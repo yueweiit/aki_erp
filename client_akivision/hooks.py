@@ -98,6 +98,7 @@ page_js = {"supplier-purchase-consolidation": "public/js/supplier_purchase_conso
 
 # include js in doctype views
 doctype_js = {
+	"User": "public/js/user_form.js",
 	"Payment Entry": "public/js/payment_entry_layout.js",
 	"Company": "public/js/company.js",
 	"Data Import": "public/js/data_import.js",
@@ -712,3 +713,5 @@ override_whitelisted_methods.update({
 })
 
 after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")
+after_migrate.append("client_akivision.utils.user_form.ensure_schema")
+after_install = "client_akivision.utils.user_form.ensure_schema"
