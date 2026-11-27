@@ -9,7 +9,7 @@
 }
 .akv-quality-inspection-layout .form-section > .section-body,
 .akv-quality-inspection-layout .form-section > .section-head {
-	max-width: 1200px !important;
+	max-width: var(--page-max-width) !important;
 }
 .akv-quality-inspection-layout .form-section .form-column {
 	min-width: 0;

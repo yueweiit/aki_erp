@@ -133,7 +133,8 @@
 }
 
 .list-view-container > .client-list-horizontal-scroll,
-.result-container > .client-list-horizontal-scroll {
+.result-container > .client-list-horizontal-scroll,
+.content.page-container .datatable > .client-datatable-scroll {
 	position: fixed;
 	left: 0;
 	right: 0;

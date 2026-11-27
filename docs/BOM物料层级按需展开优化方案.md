@@ -8,7 +8,7 @@
 - `client_akivision/public/js/bom.js:render_component_structure`：草稿默认直接组件编辑；已提交单据默认结构视图。首次仅显示根件和直接组件，支持逐分支、全部展开及收起，下级只读并链接子 BOM。切换单据或连续请求时丢弃旧响应。
 - `client_akivision/client_akivision/api/bom.py:_build_bom_version_view`：复用版本查看/草稿预览，新增可选 `expanded_nodes` 和 `node_id/parent_id/source_row` 等响应字段，保留原字段。节点路径由父路径和子表行标识组成，同一物料出现在不同分支不会合并。实际层级取自 `bom_no`，与 Excel 导入层级字段无关。
 - 下级用量 = 上级累计用量 × 子 BOM 组件用量 ÷ 子 BOM 产出数量。逐级检查读取权限、提交/启用状态、循环和非正产出数量；单次最多 5000 行、32 层，超限提示打开子 BOM。
-- `public/css/bom_form.css` 仅取消 BOM 的 900px 正文上限；表格在窄屏内部滚动并固定表头。`data_import.css` 的 1180px 限制收窄至采购收货单组件区。直接组件表默认不再重复展示 Excel 镜像/导入层级列，字段及历史数据保留。
+- 正文宽度已统一由 `public/css/desk_layout.css` 维护：Desk 页面容器使用 `--page-max-width: 100%`，BOM 和其他表单共同适应可用空间；项目、项目文件及质检布局也复用该变量，规则说明见 [README](../README.md#desk-页面宽度)。`public/css/bom_form.css` 仅保留 BOM 结构表和操作区样式，表格在窄屏内部滚动并固定表头。`data_import.css` 的 1180px 限制收窄至采购收货单组件区。直接组件表默认不再重复展示 Excel 镜像/导入层级列，字段及历史数据保留。
 
 ### 成本权限
 

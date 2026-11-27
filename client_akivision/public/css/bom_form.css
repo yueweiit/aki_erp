@@ -1,13 +1,4 @@
-/* Use the area between Desk sidebars, without changing other forms. */
-.akv-bom-form {
-	--page-max-width: 100%;
-}
-.akv-bom-form .form-layout,
-.akv-bom-form .form-column,
-.akv-bom-form .section-body,
-.akv-bom-form .frappe-control {
-	min-width: 0;
-}
+/* Shared page sizing lives in desk_layout.css; these are BOM-only controls. */
 .akv-bom-form .akv-bom-controls {
 	display: flex;
 	flex-wrap: wrap;

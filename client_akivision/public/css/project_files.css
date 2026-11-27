@@ -1,5 +1,5 @@
 .project-files-panel {
-	max-width: 960px;
+	max-width: var(--page-max-width);
 }
 
 .project-files-toolbar,

@@ -1,0 +1,26 @@
+/* Desk pages use the space between their sidebars at every viewport width.
+ * Keep this variable on page containers so login, print and body-level dialogs
+ * retain their own sizing. Native grids, lists and reports keep their scrollers.
+ */
+.content.page-container {
+	--page-max-width: 100%;
+}
+
+.content.page-container .layout-main-section-wrapper,
+.content.page-container .layout-main-section,
+.content.page-container .std-form-layout,
+.content.page-container .form-layout,
+.content.page-container .form-column,
+.content.page-container .section-body,
+.content.page-container .frappe-control {
+	min-width: 0;
+}
+
+/* DataTable's fixed layout writes an inline pixel width on every render.
+ * The scroll viewport follows its container in both directions; column widths
+ * and native header/footer scrolling remain controlled by DataTable.
+ */
+.content.page-container .datatable .dt-scrollable {
+	width: 100% !important;
+	max-width: 100%;
+}

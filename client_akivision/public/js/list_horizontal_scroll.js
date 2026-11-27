@@ -1,4 +1,9 @@
 (function () {
+	const datatable_bars = new Map();
+	const datatable_resize_observer = new ResizeObserver((entries) => {
+		entries.forEach(({ target }) => sync_datatable_bar(target));
+	});
+
 	function sync_fixed_bar(bar, anchor) {
 		if (!bar || !anchor || bar.hidden) return;
 		const rect = anchor.getBoundingClientRect();
@@ -41,7 +46,23 @@
 		}
 	}
 
+	function sync_datatable_bar(scroll) {
+		const bar = datatable_bars.get(scroll);
+		if (!bar || !scroll.isConnected) return;
+		bar.hidden = scroll.scrollWidth <= scroll.clientWidth + 1;
+		bar.firstElementChild.style.width = scroll.scrollWidth + "px";
+		bar.scrollLeft = scroll.scrollLeft;
+		sync_fixed_bar(bar, scroll.parentElement);
+	}
+
 	function scan() {
+		for (const [scroll, bar] of datatable_bars) {
+			if (!scroll.isConnected) {
+				datatable_resize_observer.unobserve(scroll);
+				datatable_bars.delete(scroll);
+				bar.remove();
+			}
+		}
 		document.querySelectorAll(".client-list-horizontal-scroll").forEach((bar) => {
 			if (!bar.closest(".result-container") && !bar.classList.contains("client-datatable-scroll")) {
 				bar.remove();
@@ -53,7 +74,10 @@
 			[...bars].slice(1).forEach((bar) => bar.remove());
 		});
 		document.querySelectorAll(".dt-scrollable").forEach((scroll) => {
-			if (scroll.dataset.clientScrollReady) return;
+			if (datatable_bars.has(scroll)) {
+				sync_datatable_bar(scroll);
+				return;
+			}
 			scroll.dataset.clientScrollReady = "1";
 			const host = scroll.parentElement;
 			if (!host) return;
@@ -61,13 +85,11 @@
 			bar.className = "client-list-horizontal-scroll client-datatable-scroll";
 			bar.innerHTML = "<div></div>";
 			host.appendChild(bar);
+			datatable_bars.set(scroll, bar);
 			bar.addEventListener("scroll", () => { scroll.scrollLeft = bar.scrollLeft; });
 			scroll.addEventListener("scroll", () => { bar.scrollLeft = scroll.scrollLeft; });
-			const update = () => {
-				bar.hidden = scroll.scrollWidth <= scroll.clientWidth + 1;
-				bar.firstElementChild.style.width = scroll.scrollWidth + "px";
-				sync_fixed_bar(bar, host);
-			};
+			const update = () => sync_datatable_bar(scroll);
+			datatable_resize_observer.observe(scroll);
 			update();
 			setTimeout(update, 300);
 		});
