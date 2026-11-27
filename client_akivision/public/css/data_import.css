@@ -11,16 +11,16 @@
 }
 
 /* Keep the Purchase Receipt item grid wide enough for its operational columns. */
-.form-layout .grid-field[data-fieldname="items"] .form-grid-container {
+.akv-purchase-receipt-items .grid-field[data-fieldname="items"] .form-grid-container {
 	overflow-x: auto;
 }
 
-.form-layout .grid-field[data-fieldname="items"] .grid-heading-row,
-.form-layout .grid-field[data-fieldname="items"] .grid-row {
+.akv-purchase-receipt-items .grid-field[data-fieldname="items"] .grid-heading-row,
+.akv-purchase-receipt-items .grid-field[data-fieldname="items"] .grid-row {
 	min-width: 1180px;
 }
 
-.form-layout .grid-field[data-fieldname="items"] .grid-body .rows {
+.akv-purchase-receipt-items .grid-field[data-fieldname="items"] .grid-body .rows {
 	min-width: 1180px;
 }
 

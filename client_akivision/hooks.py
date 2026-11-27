@@ -57,6 +57,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
 ]
 app_include_css = [
+	"/assets/client_akivision/css/bom_form.css?v=2026112701",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
 	"/assets/client_akivision/css/hide_fieldname_tooltips.css?v=2026102201",
 	"/assets/client_akivision/css/company_header_logo.css?v=2026102009",
@@ -65,7 +66,7 @@ app_include_css = [
 	"/assets/client_akivision/css/purchase_order_form.css?v=2026101312",
 	"/assets/client_akivision/css/stock_entry_form.css?v=2026101601",
 	"/assets/client_akivision/css/purchase_return_form.css?v=2026101301",
-	"/assets/client_akivision/css/data_import.css?v=2026102002",
+	"/assets/client_akivision/css/data_import.css?v=2026112701",
 	"/assets/client_akivision/css/sidebar_width.css?v=2026091401",
 	"/assets/client_akivision/css/sidebar_section_titles.css?v=2026101501",
 	"/assets/client_akivision/css/auto_fulfilment_badges.css",

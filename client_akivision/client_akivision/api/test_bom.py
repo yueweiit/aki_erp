@@ -19,7 +19,7 @@ class TestBOMPreview(TestCase):
 		permission.start()
 		self.addCleanup(permission.stop)
 		frappe.local.db = Mock()
-		frappe.local.db.get_value.return_value = None
+		frappe.local.db.get_value.side_effect = lambda dt, name, fields, **kwargs: {} if isinstance(fields, list) else name
 
 	def tearDown(self):
 		frappe.destroy()
@@ -168,8 +168,27 @@ class TestBOMPreview(TestCase):
 			has_permission=lambda permission: True,
 			items=[Record(item_code="RAW-001", item_name="原料", qty=1, bom_no=None, do_not_explode=0)],
 		)
-		with patch("client_akivision.client_akivision.api.bom.frappe.get_doc", return_value=child):
-			view = _build_bom_version_view(target, {"name": target.name}, expand_children=True)
+		for active, quantity in ((0, 1), (1, 0), (1, -1)):
+			with self.subTest(active=active, quantity=quantity):
+				child.is_active, child.quantity = active, quantity
+				with patch("client_akivision.client_akivision.api.bom.frappe.get_doc", return_value=child):
+					view = _build_bom_version_view(target, {"name": target.name}, expand_children=True)
+				self.assertEqual([row["level"] for row in view["items"]], [0, 1])
+				self.assertIn("无效", view["warnings"][0])
 
-		self.assertEqual([row["level"] for row in view["items"]], [0, 1])
-		self.assertIn("无效", view["warnings"][0])
+	def test_repeated_components_keep_distinct_paths_and_expand_individually(self):
+		target = Record(item="TEST_", name="ROOT", custom_bom_code="ROOT", quantity=1,
+			uom="Nos", company="Test", items=[
+				Record(name="left", item_code="SUB", item_name="Sub", qty=2, bom_no="CHILD", do_not_explode=0),
+				Record(name="right", item_code="SUB", item_name="Sub", qty=3, bom_no="CHILD", do_not_explode=0)])
+		child = Record(name="CHILD", docstatus=1, is_active=1, quantity=2, has_permission=lambda p: True,
+			items=[Record(name="raw", item_code="RAW", item_name="Raw", qty=4, bom_no=None, do_not_explode=0)])
+		with patch("client_akivision.client_akivision.api.bom.frappe.get_doc", return_value=child):
+			view = _build_bom_version_view(target, {}, expanded_nodes='["root/left"]')
+		self.assertEqual([row["node_id"] for row in view["items"]], ["root", "root/left", "root/left/raw", "root/right"])
+		self.assertEqual(view["items"][2]["qty"], 4)
+		self.assertIsNone(view["costs"])
+		with patch("client_akivision.client_akivision.api.bom.frappe.get_doc", return_value=child):
+			view = _build_bom_version_view(target, {}, expand_children=True)
+		self.assertEqual(len({row["node_id"] for row in view["items"]}), 5)
+		self.assertEqual(view["items"][-1]["qty"], 6)

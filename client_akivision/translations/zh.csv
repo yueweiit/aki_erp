@@ -1032,3 +1032,15 @@ BOM Cost Viewer,BOM 成本查看
 BOM cost access is required.,需要 BOM 成本查看权限。
 BOM cost access is required for this export.,此导出需要 BOM 成本查看权限。
 Company does not match the BOM.,公司与 BOM 不一致。
+BOM expansion limit reached. Open the child BOM to continue.,已达到 BOM 展开上限，请打开子 BOM 继续查看。
+Child BOM no longer exists.,子 BOM 已不存在。
+Expand all components,展开全部物料
+Collapse child components,收起下级物料
+Direct components,直接组件
+BOM structure,BOM 结构
+Toggle child components,展开或收起子件
+Child components are read-only. Open the child BOM to edit its own draft.,下级组件仅供查看；如需修改，请打开子 BOM 维护其草稿。
+Loading BOM structure…,正在加载 BOM 结构…
+Unable to load BOM structure. Switch views to retry.,BOM 结构加载失败，请切换视图重试。
+Child BOM,子 BOM
+Drawing Number,图纸号

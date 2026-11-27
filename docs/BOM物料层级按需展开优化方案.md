@@ -1,6 +1,16 @@
 # BOM 物料层级按需展开优化方案
 
-## 成本权限（2026-11-27，AKI 本地）
+
+## 当前实现（2026-11-27，AKI 本地）
+
+下文保留早期版本页方案。当前实现已覆盖生产物料页的组件区：
+
+- `client_akivision/public/js/bom.js:render_component_structure`：草稿默认直接组件编辑；已提交单据默认结构视图。首次仅显示根件和直接组件，支持逐分支、全部展开及收起，下级只读并链接子 BOM。切换单据或连续请求时丢弃旧响应。
+- `client_akivision/client_akivision/api/bom.py:_build_bom_version_view`：复用版本查看/草稿预览，新增可选 `expanded_nodes` 和 `node_id/parent_id/source_row` 等响应字段，保留原字段。节点路径由父路径和子表行标识组成，同一物料出现在不同分支不会合并。实际层级取自 `bom_no`，与 Excel 导入层级字段无关。
+- 下级用量 = 上级累计用量 × 子 BOM 组件用量 ÷ 子 BOM 产出数量。逐级检查读取权限、提交/启用状态、循环和非正产出数量；单次最多 5000 行、32 层，超限提示打开子 BOM。
+- `public/css/bom_form.css` 仅取消 BOM 的 900px 正文上限；表格在窄屏内部滚动并固定表头。`data_import.css` 的 1180px 限制收窄至采购收货单组件区。直接组件表默认不再重复展示 Excel 镜像/导入层级列，字段及历史数据保留。
+
+### 成本权限
 
 `utils/bom_cost_permissions.py` 是本功能的权限入口，`hooks.py` 在迁移末尾调用 `ensure_schema()`。
 
@@ -15,7 +25,7 @@
 
 验证在独立 `bom-qa.localhost` 完成，测试数据和账号不写入 `aki.localhost`；`utils/test_bom_cost_integration.py` 覆盖非库存组件/UOM/工作站重计价、零工价、可信手工价保留、控制器入口、Float 权限和 Routing 读写。实际 AKI 的元数据及访问验证另记录于环境 README。截图服务器不在本次部署范围。
 
-## 1. 需求背景
+## 1. 需求背景（早期方案）
 
 当前 BOM「版本」页展示物料结构时，会沿组件行关联的子 BOM 递归展开其下级物料。对于只想先核对当前 BOM 直接组件的用户，首屏信息过多，不容易区分当前 BOM 的直接用料和子 BOM 内部用料。
 

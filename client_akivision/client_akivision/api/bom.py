@@ -113,7 +113,7 @@ def get_bom_versions(bom):
 
 
 @frappe.whitelist()
-def get_bom_version_view(bom, version_bom, expand_children=0):
+def get_bom_version_view(bom, version_bom, expand_children=0, expanded_nodes=None):
 	base = frappe.get_doc("BOM", bom)
 	target = frappe.get_doc("BOM", version_bom)
 	for doc in (base, target):
@@ -124,11 +124,11 @@ def get_bom_version_view(bom, version_bom, expand_children=0):
 	summary = next((r for r in versions if r.name == target.name), None)
 	if not summary:
 		frappe.throw("无权查看所选版本。", frappe.PermissionError)
-	return _build_bom_version_view(target, summary, expand_children=cint(expand_children))
+	return _build_bom_version_view(target, summary, expand_children=cint(expand_children), expanded_nodes=expanded_nodes)
 
 
 @frappe.whitelist()
-def preview_bom_draft(doc, expand_children=0):
+def preview_bom_draft(doc, expand_children=0, expanded_nodes=None):
 	"""Preview unsaved component edits without writing BOMs or activating versions."""
 	target = frappe.get_doc(frappe.parse_json(doc))
 	if target.doctype != "BOM" or target.docstatus != 0:
@@ -143,38 +143,62 @@ def preview_bom_draft(doc, expand_children=0):
 		if saved.docstatus != 0 or saved.item != target.item or saved.company != target.company:
 			frappe.throw("仅允许预览当前草稿，不能修改已提交版本。")
 	return _build_bom_version_view(
-		target, dict(name=target.name, docstatus=0, is_current_default=False), expand_children=cint(expand_children)
+		target, dict(name=target.name, docstatus=0, is_current_default=False), expand_children=cint(expand_children), expanded_nodes=expanded_nodes
 	)
 
 
-def _build_bom_version_view(target, summary, expand_children=False):
-	items = []
-	warnings = []
+def _build_bom_version_view(target, summary, expand_children=False, expanded_nodes=None):
+	"""A path identifies an occurrence, including repeated parts in different branches."""
+	items, warnings = [], []
+	expanded = set(frappe.parse_json(expanded_nodes) or [])
 	identity = frappe.db.get_value("Item", target.item, ["custom_internal_model", "custom_external_model"], as_dict=True) or {}
 	model = identity.get("custom_external_model") or target.get("custom_excel_model") or get_item_code(target.item)
-	def append(doc, level, factor, path):
-		for row in doc.items:
+	cache = {}
+
+	def append(doc, level, factor, path, parent_id):
+		for index, row in enumerate(doc.items):
 			if not row.item_code:
 				continue
+			if len(items) >= 5000 or level > 32:
+				warnings.append(_("BOM expansion limit reached. Open the child BOM to continue."))
+				return
+			node_id = f"{parent_id}/{row.get('name') or index}"
 			qty = flt(row.qty)
-			drawing_no = row.bom_no or row.get("custom_engineering_drawing_no") or row.get("custom_excel_drawing_no") or ""
-			items.append(dict(model=model, level=level,
-				item_name=row.get("custom_excel_item_name") or row.item_name, drawing_no=drawing_no, qty=qty * factor))
-			if not expand_children or not row.bom_no or row.do_not_explode:
+			entry = dict(model=model, level=level, node_id=node_id, parent_id=parent_id,
+				source_row=row.get("name"), item_code=row.item_code, uom=row.get("uom"), bom_no=row.bom_no,
+				item_name=row.get("custom_excel_item_name") or row.item_name,
+				drawing_no=row.bom_no or row.get("custom_engineering_drawing_no") or row.get("custom_excel_drawing_no") or "",
+				qty=qty * factor, expandable=bool(row.bom_no and not row.do_not_explode))
+			items.append(entry)
+			if not entry["expandable"] or not (expand_children or node_id in expanded):
 				continue
+			warning = None
 			if row.bom_no in path:
-				warnings.append("检测到循环子 BOM，停止展开。")
-				continue
-			child = frappe.get_doc("BOM", row.bom_no)
-			if not child.has_permission("read"):
-				warnings.append("无权查看部分子 BOM 明细。")
-				continue
-			if child.docstatus != 1 or not child.is_active or not flt(child.quantity):
-				warnings.append("部分子 BOM 无效或产出数量为零，停止展开。")
-				continue
-			append(child, level + 1, factor * qty / flt(child.quantity), path | {child.name})
-	items.append(dict(model=model, level=0,
-		item_name=identity.get("custom_internal_model") or "", drawing_no=target.get("custom_bom_code") or "", qty=target.quantity))
-	append(target, 1, 1, {target.name})
+				warning = _("检测到循环子 BOM，停止展开。")
+			else:
+				try:
+					if row.bom_no not in cache:
+						cache[row.bom_no] = frappe.get_doc("BOM", row.bom_no)
+					child = cache[row.bom_no]
+					if not child.has_permission("read"):
+						warning = _("无权查看部分子 BOM 明细。")
+					elif child.docstatus != 1 or not child.is_active or flt(child.quantity) <= 0:
+						warning = _("部分子 BOM 无效或产出数量为零，停止展开。")
+					else:
+						append(child, level + 1, factor * qty / flt(child.quantity), path | {child.name}, node_id)
+				except frappe.DoesNotExistError:
+					warning = _("Child BOM no longer exists.")
+			if warning:
+				entry["expandable"] = False
+				entry["warning"] = warning
+				warnings.append(warning)
+
+	items.append(dict(model=model, level=0, node_id="root", parent_id=None, source_row=None,
+		item_code=get_item_code(target.item), item_name=identity.get("custom_internal_model") or target.get("item_name") or "",
+		drawing_no=target.get("custom_bom_code") or "", qty=target.quantity, uom=target.uom,
+		bom_no=target.name, expandable=True))
+	append(target, 1, 1, {target.name}, "root")
+	costs = dict(currency=target.currency, raw_material_cost=target.raw_material_cost,
+		operating_cost=target.operating_cost, total_cost=target.total_cost) if can_view_costs() else None
 	return dict(summary=dict(summary, business_code=target.custom_bom_code, quantity=target.quantity, uom=target.uom, company=target.company),
-		items=items, warnings=warnings, costs=(dict(currency=target.currency, raw_material_cost=target.raw_material_cost, operating_cost=target.operating_cost, total_cost=target.total_cost) if can_view_costs() else None))
+		items=items, warnings=list(dict.fromkeys(warnings)), costs=costs)

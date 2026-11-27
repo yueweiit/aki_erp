@@ -1,0 +1,70 @@
+/* Use the area between Desk sidebars, without changing other forms. */
+.akv-bom-form {
+	--page-max-width: 100%;
+}
+.akv-bom-form .form-layout,
+.akv-bom-form .form-column,
+.akv-bom-form .section-body,
+.akv-bom-form .frappe-control {
+	min-width: 0;
+}
+.akv-bom-form .akv-bom-controls {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	margin: 8px 0 12px;
+}
+.akv-bom-form .akv-bom-tree-scroll {
+	max-height: min(65vh, 720px);
+	overflow: auto;
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius);
+}
+.akv-bom-form .akv-bom-tree {
+	width: 100%;
+	min-width: 650px;
+	table-layout: fixed;
+	border-collapse: separate;
+	border-spacing: 0;
+}
+.akv-bom-tree th,
+.akv-bom-tree td {
+	padding: 9px 10px;
+	border-bottom: 1px solid var(--border-color);
+	overflow-wrap: anywhere;
+	vertical-align: top;
+}
+.akv-bom-tree th {
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	background: var(--subtle-fg);
+}
+.akv-bom-tree td:first-child {
+	padding-inline-start: calc(8px + min(var(--bom-level), 8) * 16px);
+}
+.akv-bom-tree .akv-tree-toggle {
+	width: 24px;
+	padding: 0;
+	display: inline-block;
+	vertical-align: baseline;
+}
+.akv-bom-tree [data-level="0"] {
+	font-weight: 600;
+}
+.akv-bom-form .bom-version-table .bom-level-name {
+	padding-inline-start: calc(10px + min(var(--bom-level), 8) * 16px);
+}
+.akv-bom-form .grid-field[data-fieldname="items"] .form-grid-container {
+	overflow-x: auto;
+}
+@media (max-width: 767px) {
+	.akv-bom-form .bom-identity-layout > .row {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}
+
+.akv-bom-tree td:nth-last-child(2) {
+	white-space: nowrap;
+	text-align: end;
+}

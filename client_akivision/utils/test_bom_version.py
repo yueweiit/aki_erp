@@ -48,11 +48,11 @@ class TestBOMVersion(IntegrationTestCase):
         view = get_bom_version_view(source_name, name)
         self.assertTrue(view["summary"]["is_current_default"])
         self.assertEqual(view["items"][0]["drawing_no"], activated.custom_bom_code)
-        self.assertEqual(view["items"][0]["item_name"], frappe.db.get_value("Item", source.item, "custom_internal_model") or "")
+        self.assertEqual(view["items"][0]["item_name"], frappe.db.get_value("Item", source.item, "custom_internal_model") or source.item_name or "")
         entries = get_bom_list_entries()
         self.assertIn(name, entries)
         self.assertNotIn(source_name, entries)
-        self.assertEqual(set(view["items"][0]), {"model", "level", "item_name", "drawing_no", "qty"})
+        self.assertTrue({"model", "level", "item_name", "drawing_no", "qty"}.issubset(view["items"][0]))
         self.assertEqual(view["items"][1]["qty"], draft.items[0].qty)
         activated.custom_first_activated_at = None
         with self.assertRaises(frappe.ValidationError):
