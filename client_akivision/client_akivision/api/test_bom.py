@@ -15,6 +15,9 @@ class Record(SimpleNamespace):
 class TestBOMPreview(TestCase):
 	def setUp(self):
 		frappe.init("")
+		permission = patch("client_akivision.client_akivision.api.bom.can_view_costs", return_value=False)
+		permission.start()
+		self.addCleanup(permission.stop)
 		frappe.local.db = Mock()
 		frappe.local.db.get_value.return_value = None
 

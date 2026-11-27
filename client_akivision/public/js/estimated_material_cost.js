@@ -4,6 +4,7 @@
 		refresh(frm) {
 			// Temporarily hide the estimate entry on production work orders.
 			if (frm.doctype === "Work Order") return;
+			if (frappe.session.user !== "Administrator" && (!frappe.user.has_role("BOM Cost Viewer") || !["Accounts User", "Accounts Manager", "System Manager"].some(role => frappe.user.has_role(role)))) return;
 			if (frm.is_new() || !frm.doc.company) return;
 			frm.add_custom_button(__("查看历史采购均价材料估算"), () => {
 				const dialog = new frappe.ui.Dialog({

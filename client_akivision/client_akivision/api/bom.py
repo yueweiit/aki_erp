@@ -5,6 +5,7 @@ from frappe import _
 from frappe.utils import cint, flt
 
 from client_akivision.utils.bom import get_item_code
+from client_akivision.utils.bom_cost_permissions import can_view_costs
 
 
 def _root_row(doc):
@@ -176,4 +177,4 @@ def _build_bom_version_view(target, summary, expand_children=False):
 		item_name=identity.get("custom_internal_model") or "", drawing_no=target.get("custom_bom_code") or "", qty=target.quantity))
 	append(target, 1, 1, {target.name})
 	return dict(summary=dict(summary, business_code=target.custom_bom_code, quantity=target.quantity, uom=target.uom, company=target.company),
-		items=items, warnings=warnings, costs=dict(currency=target.currency, raw_material_cost=target.raw_material_cost, operating_cost=target.operating_cost, total_cost=target.total_cost))
+		items=items, warnings=warnings, costs=(dict(currency=target.currency, raw_material_cost=target.raw_material_cost, operating_cost=target.operating_cost, total_cost=target.total_cost) if can_view_costs() else None))

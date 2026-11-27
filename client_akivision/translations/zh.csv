@@ -1028,3 +1028,7 @@ Estimated,估算
 Complete,完整
 Direct,直接新增
 Source warehouse required for stock item {0},库存物料 {0} 必须填写发料仓库
+BOM Cost Viewer,BOM 成本查看
+BOM cost access is required.,需要 BOM 成本查看权限。
+BOM cost access is required for this export.,此导出需要 BOM 成本查看权限。
+Company does not match the BOM.,公司与 BOM 不一致。

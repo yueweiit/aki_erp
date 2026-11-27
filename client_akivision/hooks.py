@@ -693,3 +693,20 @@ override_doctype_dashboards = {
 # ------------
 # List of apps whose translatable strings should be excluded from this app's translations.
 # ignore_translatable_strings_from = []
+
+# BOM costs have a separate read-only role; keep native calculation untouched.
+before_request = ["client_akivision.utils.bom_cost_permissions.scope_operation_queries"]
+after_request = ["client_akivision.utils.bom_cost_permissions.after_request"]
+has_permission["Version"] = "client_akivision.utils.bom_cost_permissions.version_has_permission"
+permission_query_conditions["Version"] = "client_akivision.utils.bom_cost_permissions.version_query"
+_bom_events = doc_events.setdefault("BOM", {})
+_bom_events["before_validate"] = "client_akivision.utils.bom_cost_permissions.preserve_cost_inputs"
+_bom_events["before_print"] = "client_akivision.utils.bom_cost_permissions.before_print"
+override_whitelisted_methods.update({
+	"frappe.core.doctype.data_export.exporter.export_data": "client_akivision.utils.bom_cost_permissions.export_data",
+	"frappe.core.doctype.data_import.data_import.download_template": "client_akivision.utils.bom_cost_permissions.download_template",
+	"erpnext.manufacturing.doctype.bom.bom.get_bom_items": "client_akivision.utils.bom_cost_permissions.get_bom_items",
+	"erpnext.manufacturing.doctype.bom.bom.get_bom_diff": "client_akivision.utils.bom_cost_permissions.get_bom_diff",
+})
+
+after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")

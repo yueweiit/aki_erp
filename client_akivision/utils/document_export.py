@@ -57,7 +57,11 @@ def download_document_export(document_type, document_names=None, filters=None):
 		condition = {k: v for k, v in condition.items() if k in allowed and v not in (None, "")}
 		names = frappe.get_list(document_type, filters=condition, pluck="name", limit_page_length=MAX_DOCUMENTS)
 		if not names: frappe.throw(_("筛选条件没有匹配记录。"))
-	config = CONFIG[document_type]
+	config = dict(CONFIG[document_type])
+	if document_type == "BOM":
+		from client_akivision.utils.bom_cost_permissions import can_view_costs, cost_fields
+		if not can_view_costs():
+			config["fields"] = [f for f in config["fields"] if f not in cost_fields()["BOM Item"]]
 	parent_meta = frappe.get_meta(document_type)
 	child_meta = frappe.get_meta(parent_meta.get_field(config["child"]).options)
 	label = lambda meta, fieldname, fallback: (meta.get_field(fieldname).label if meta.get_field(fieldname) else fallback)

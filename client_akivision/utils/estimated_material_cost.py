@@ -41,6 +41,9 @@ def preview_estimated_material_cost(doctype, name, from_date=None, to_date=None)
 	doc = frappe.get_doc(doctype, name)
 	doc.check_permission("read")
 	if doctype == "BOM":
+		from client_akivision.utils.bom_cost_permissions import can_view_costs
+		if not can_view_costs():
+			frappe.throw(_("BOM cost access is required."), frappe.PermissionError)
 		needs = _bom_requirements(name, doc.quantity)
 	else:
 		# Work Order.required_items is the planned, stock-UOM material list.

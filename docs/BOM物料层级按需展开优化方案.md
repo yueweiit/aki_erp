@@ -1,5 +1,20 @@
 # BOM 物料层级按需展开优化方案
 
+## 成本权限（2026-11-27，AKI 本地）
+
+`utils/bom_cost_permissions.py` 是本功能的权限入口，`hooks.py` 在迁移末尾调用 `ensure_schema()`。
+
+- 新增 `BOM Cost Viewer`（BOM 成本查看），仅授予 BOM 的权限级别 1 读取权。BOM 及其 4 类子表的 23 个 Currency 字段，以及 BOM Operation 的 Float 字段 `cost_per_unit`、`base_cost_per_unit` 共 25 个成本字段转入该级别；没有新增业务字段或修改计算公式。
+- 用户仍需通过原 BOM 读取权限及公司/用户权限。该角色单独不能访问 BOM，也不授予成本编辑权。Administrator 保留框架管理权限；系统不自动为现有用户分配新角色。需要手工成本编辑时应另行设计、审批权限，不能把查看角色改成全权角色。
+- 普通生产用户可维护直接组件数量、保存及提交，并忽略无成本写权限用户提交的金额。仅在计价依据不变时保留数据库中的可信原价；更换物料、子 BOM、UOM/换算率、计价设置或工作站时先清除旧价，再按 ERPNext 原生逻辑取价。`AkivisionBOMMixin.calculate_rm_cost()` 在币种/UOM 校验后的计算入口补足非库存组件的重计价，覆盖普通保存和绕过保存钩子的 `update_cost` RPC；工作站无工价时不保留旧的工序成本。
+- `BOM Operation` 由 BOM 和 Routing 共用。Routing 按自身原有级别 0 角色读写权补齐级别 1，响应过滤也保留 Routing 子行的成本；BOM 权限不会因此扩大。`before_request` 的 `scope_operation_queries()` 为直接子表查询附加父类型条件，防止当前 Frappe v16 按父单据名称连接时混入同名的另一类单据；冲突父类型参数也不能放宽范围。
+- 标准表单/REST 使用字段权限；版本预览、组件 RPC、版本差异、自定义 XLSX、原生 CSV 和数据导入模板的数据导出均过滤成本。控制器附带文档、API v2、审计时间线另在响应出口过滤。无成本权限用户不能直接读取 BOM 的 Version 记录；普通 BOM 时间线仍可查看非金额变更。
+- `before_print` 清除打印文档中的不可读字段，覆盖标准格式及直接读取 `doc` 的自定义模板。管理员编写的模板若自行调用数据库查询财务数据，应另行审查模板。
+- 本分支的 `BOM Stock Analysis` 含采购单价，通过 Custom Role 限制为成本查看角色；其他纯数量报表沿用原权限。历史采购均价估算还需原有财务角色，不因拥有 BOM 成本查看角色而获得采购成本权限。
+- 此策略针对 BOM；用户另行获得的采购、库存估值、财务或工单权限不会被该角色撤销，不能把模块菜单隐藏当成全系统金额隔离。
+
+验证在独立 `bom-qa.localhost` 完成，测试数据和账号不写入 `aki.localhost`；`utils/test_bom_cost_integration.py` 覆盖非库存组件/UOM/工作站重计价、零工价、可信手工价保留、控制器入口、Float 权限和 Routing 读写。实际 AKI 的元数据及访问验证另记录于环境 README。截图服务器不在本次部署范围。
+
 ## 1. 需求背景
 
 当前 BOM「版本」页展示物料结构时，会沿组件行关联的子 BOM 递归展开其下级物料。对于只想先核对当前 BOM 直接组件的用户，首屏信息过多，不容易区分当前 BOM 的直接用料和子 BOM 内部用料。

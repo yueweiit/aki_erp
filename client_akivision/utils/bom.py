@@ -111,6 +111,23 @@ def validate_bom(doc):
 class AkivisionBOMMixin(Document):
 	"""Keep the standard BOM controller while replacing only first-version naming."""
 
+	def calculate_rm_cost(self, save=False):
+		from client_akivision.utils.bom_cost_permissions import reprice_changed_items
+
+		reprice_changed_items(self)
+		return super().calculate_rm_cost(save=save)
+
+	def run_method(self, method, *args, **kwargs):
+		# The native controller RPC writes with db_update(), bypassing save hooks.
+		# Guard only the HTTP entry; internal costing keeps its normal lifecycle.
+		if method == "update_cost" and getattr(frappe.local, "request", None):
+			self.check_permission("write")
+			from client_akivision.utils.bom_cost_permissions import preserve_cost_inputs
+			if not self.is_new():
+				self._doc_before_save = frappe.get_doc("BOM", self.name)
+			preserve_cost_inputs(self)
+		return super().run_method(method, *args, **kwargs)
+
 	def autoname(self):
 		if self.get("custom_version_source"):
 			from client_akivision.utils.bom_version import name_version
