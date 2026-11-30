@@ -20,20 +20,13 @@ DLP_FRAMEWORK_IDX = -1
 SETTINGS_DOCNAME = "Deeplinkerp Settings"
 SETTINGS_LABEL = "Deeplinkerp Settings"
 SETTINGS_ICON_URL = "/assets/erpnext/icons/desktop_icons/solid/erpnext_settings.svg"
-PRODUCT_APP_NAMES = {"ai_assistant", "mes_integration"}
+PRODUCT_APP_NAMES = {"ai_assistant"}
 PRODUCT_APP_BY_TITLE = {
 	"AI Assistant": "ai_assistant",
-	"Mes Integration": "mes_integration",
-	"MES Integration": "mes_integration",
-	"MES Integration Log": "mes_integration",
 }
 PRODUCT_MODULE_APP_KEYS = {
 	"ai assistant": "ai_assistant",
 	"ai_assistant": "ai_assistant",
-	"mes integration": "mes_integration",
-	"mes_integration": "mes_integration",
-	"mes integration log": "mes_integration",
-	"mes_integration_log": "mes_integration",
 }
 DESKTOP_ICON_MODULE_BY_NAME = {
 	"Accounting": "Accounts",

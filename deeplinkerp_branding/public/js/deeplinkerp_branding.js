@@ -3,9 +3,9 @@
 	const DeeplinkERPBrandName = "Deeplinkerp";
 	const ERPNextSettingsName = "ERPNext Settings";
 	const DeeplinkERPSettingsName = "Deeplinkerp Settings";
-	const ProductAppNames = new Set(["ai_assistant", "mes_integration"]);
-	const ProductSidebarTitles = new Set(["AI Assistant", "Mes Integration", "MES Integration", "MES Integration Log"]);
-	const ProductSidebarSubtitles = new Set(["AI Assistant", "Mes Integration", "MES Integration", "MES Integration Log"]);
+	const ProductAppNames = new Set(["ai_assistant"]);
+	const ProductSidebarTitles = new Set(["AI Assistant"]);
+	const ProductSidebarSubtitles = new Set(["AI Assistant"]);
 	const FrappeFrameworkName = "Frappe Framework";
 	const DLPFrameworkName = "DLP Framework";
 	const translate = (text) => (typeof window.__ === "function" ? window.__(text) : text);
@@ -75,7 +75,7 @@
 
 		Object.entries(frappe.boot.workspace_sidebar_item || {}).forEach(([key, sidebar]) => {
 			if (ProductSidebarTitles.has(sidebar.label) || ProductSidebarTitles.has(sidebar.module) || ProductSidebarTitles.has(key)) {
-				sidebar.app = sidebar.app || (sidebar.label === "AI Assistant" ? "ai_assistant" : "mes_integration");
+				sidebar.app = sidebar.app || "ai_assistant";
 			}
 		});
 
@@ -83,10 +83,6 @@
 		Object.assign(frappe.boot.module_app, {
 			"ai assistant": "ai_assistant",
 			ai_assistant: "ai_assistant",
-			"mes integration": "mes_integration",
-			mes_integration: "mes_integration",
-			"mes integration log": "mes_integration",
-			mes_integration_log: "mes_integration",
 		});
 
 		(frappe.boot.workspaces?.pages || []).forEach((workspace) => {
