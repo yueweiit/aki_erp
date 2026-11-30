@@ -728,6 +728,30 @@
         "fieldtype": "Int",
         "insert_after": "custom_excel_purchase_order",
         "read_only": 1
+      },
+      {
+        "fieldname": "custom_excel_expected_qty",
+        "label": "Expected Outbound Quantity",
+        "fieldtype": "Float",
+        "insert_after": "custom_excel_source_qty"
+      },
+      {
+        "fieldname": "custom_excel_model",
+        "label": "Model",
+        "fieldtype": "Data",
+        "insert_after": "custom_excel_expected_qty"
+      },
+      {
+        "fieldname": "custom_excel_issue_category",
+        "label": "Issue Category",
+        "fieldtype": "Data",
+        "insert_after": "custom_excel_model"
+      },
+      {
+        "fieldname": "custom_excel_explanation",
+        "label": "Explanation",
+        "fieldtype": "Small Text",
+        "insert_after": "custom_excel_issue_category"
       }
     ],
     "Stock Entry": [
