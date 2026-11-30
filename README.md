@@ -78,3 +78,7 @@ AKI 两个站点已通过定向 schema 同步和原生 App 卸载移除 MES；`r
 `node docs/check_local_procurement_dialogs.cjs` 在内存中运行实际表单和列表脚本，覆盖批量发料的 7 个场景：跳过零数量行/整单、全零不发请求、超量/缺少来源仓/缺少目标仓拒绝，以及正常多行提交；不创建业务数据。
 
 `docs/playwright_local_procurement.mjs` 只登录、打开未保存表单和空明细弹窗，验证入口与脚本加载，不保存业务单据。登录参数为 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD`；工具选择沿用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE_PATH`，结果可通过 `ERP_LOCAL_PROCUREMENT_RESULT_PATH` 输出。
+
+### 构建侧栏的用户管理入口
+
+`utils/workspace_sidebar.py:add_users_to_build_sidebar` 在当前用户的 Desk boot 数据中，将原生 Users 侧栏已获授权的用户、角色、权限及审计日志入口补入 Build（构建）侧栏；保留原分组和目标路由，不复制 Users 首页。去重比较目标类型、名称、URL、路由、筛选、路由参数和表单标签，JSON 参数按规范化内容比较；带不同筛选或标签的同一 DocType 入口可以并存。已有同名分组时将缺失子项插入该组，保留原有折叠、缩进和排序设置，避免产生第二个权限/审计分组。无 Build 或 Users 侧栏时不新增入口，空权限/审计分组不会加入。原生用户入口和构建工具继续可用，操作及数据权限沿用 Frappe；仅调整内存中的导航展示，不修改 Workspace Sidebar 数据或 Frappe 核心，无需数据库迁移。

@@ -1,3 +1,6 @@
+import json
+from copy import deepcopy
+
 import frappe
 
 
@@ -13,6 +16,7 @@ def hide_selling_pos_and_non_delivery_reports(bootinfo):
     ensure_business_form_overview_page()
     sidebars = bootinfo.get("workspace_sidebar_item", {})
 
+    add_users_to_build_sidebar(sidebars)
     ensure_operations_management_sidebar(sidebars)
 
     from client_akivision.utils.master_data_sidebar import configure_boot_entries
@@ -88,6 +92,66 @@ def hide_selling_pos_and_non_delivery_reports(bootinfo):
         {"Setup", "Master", "Masters", "主数据", "设置"},
         {"Item Alternative", "Inventory Dimension", "Quality Inspection Template"},
     )
+
+
+def _sidebar_link_route_key(row):
+    """Compare navigation destinations without merging distinct filtered views."""
+    key = []
+    for field in ("link_type", "link_to", "url", "route", "filters", "route_options", "tab"):
+        value = row.get(field)
+        if value is None or value == "":
+            value = ""
+        elif field in ("filters", "route_options"):
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    pass
+            value = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        key.append(value)
+    return tuple(key)
+
+
+def add_users_to_build_sidebar(sidebars):
+    """Reuse the current user's permitted user-management links in Build."""
+    build = sidebars.get("build")
+    users = sidebars.get("users")
+    if not build or not users:
+        return
+
+    items = build.setdefault("items", [])
+    existing = {_sidebar_link_route_key(row) for row in items if row.get("type") == "Link"}
+    sections = {}
+    for row in items:
+        if row.get("type") == "Section Break":
+            sections.setdefault(row.get("label"), row)
+    section = None
+    for row in users.get("items", []):
+        if row.get("type") == "Section Break":
+            section = row
+            continue
+        if row.get("type") != "Link":
+            continue
+        if not row.get("child"):
+            section = None
+        target = _sidebar_link_route_key(row)
+        if (row.get("link_type"), row.get("link_to")) == ("Workspace", "Users") or target in existing:
+            continue
+        item = deepcopy(row)
+        if item.get("child") and section:
+            label = section.get("label")
+            if label not in sections:
+                sections[label] = deepcopy(section)
+                items.append(sections[label])
+            # Keep missing children inside the existing group, before its next root item.
+            position = next(i + 1 for i, entry in enumerate(items) if entry is sections[label])
+            while position < len(items) and items[position].get("child") and items[position].get("type") != "Section Break":
+                position += 1
+            items.insert(position, item)
+        else:
+            item["child"] = 0
+            items.append(item)
+        existing.add(target)
 
 
 def ensure_stock_entry_creation_links(sidebars):
