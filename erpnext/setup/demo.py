@@ -98,6 +98,20 @@ def create_demo_company(company):
 	frappe.db.set_default("company", new_company.name)
 
 	bank_account = create_bank_account({"company_name": new_company.name}, demo=True)
+	if not bank_account and new_company.default_bank_account:
+		# Some charts provide a Bank leaf account without a Bank account group.
+		default_bank_account = frappe.db.get_value(
+			"Account",
+			{
+				"name": new_company.default_bank_account,
+				"company": new_company.name,
+				"account_type": "Bank",
+				"is_group": 0,
+				"disabled": 0,
+			},
+		)
+		if default_bank_account:
+			bank_account = frappe.get_doc("Account", default_bank_account)
 	frappe.db.set_value("Company", new_company.name, "default_bank_account", bank_account.name)
 
 	return new_company.name
