@@ -3,6 +3,11 @@ import frappe
 
 BRAND_NAME = "Deeplinkerp"
 BRAND_LOGO_URL = "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6"
+DEFAULT_APP_LOGO_PATHS = {
+	"/assets/frappe/images/frappe-framework-logo.svg",
+	"/assets/erpnext/images/erpnext-logo.svg",
+	BRAND_LOGO_URL.split("?", 1)[0],
+}
 ERP_NEXT_NAME = "ERPNext"
 DEEPLINKERP_ICON_NAME = "Deeplinkerp"
 FRAPPE_FRAMEWORK_NAME = "Frappe Framework"
@@ -246,6 +251,10 @@ def apply_logo_branding():
 
 	for doctype in ("Navbar Settings", "Website Settings"):
 		if frappe.db.exists("DocType", doctype):
+			current_logo = frappe.db.get_single_value(doctype, "app_logo")
+			# Customer-specific logos must survive subsequent branding migrations.
+			if current_logo and current_logo.split("?", 1)[0] not in DEFAULT_APP_LOGO_PATHS:
+				continue
 			frappe.db.set_single_value(doctype, "app_logo", BRAND_LOGO_URL, update_modified=False)
 
 
