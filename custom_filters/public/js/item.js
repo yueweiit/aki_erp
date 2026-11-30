@@ -220,7 +220,6 @@ const CF_ITEM_LIVE_STOCK_FIELDS = [
 ];
 
 const CF_ITEM_INTERNAL_FIELDS = [
-    "custom_mes_issue_uom",
     "custom_specifications",
     "custom_item_short_name",
     "custom_mnemonic_code",
