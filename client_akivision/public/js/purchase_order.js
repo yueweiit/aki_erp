@@ -143,7 +143,7 @@ function arrange_purchase_order_items(frm) {
 		event.stopPropagation();
 		setCollapsed(!grid.hasClass("hide"));
 	});
-	// MES adds a second toggle that only hides .form-grid-container. Remove it:
+	// Legacy extensions added a second toggle that hid only the grid container:
 	// the left-hand toggle owns the full detail area, including footer actions.
 	label.find(".mes-po-standard-grid-collapse").remove();
 }

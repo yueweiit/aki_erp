@@ -1047,3 +1047,36 @@ Loading BOM structure…,正在加载 BOM 结构…
 Unable to load BOM structure. Switch views to retry.,BOM 结构加载失败，请切换视图重试。
 Child BOM,子 BOM
 Drawing Number,图纸号
+Issue Materials,发料
+No material remains to issue.,没有可发料的明细。
+Confirm the quantities and warehouses. A local Stock Entry will be created and submitted.,请确认发料数量和仓库，确认后创建并提交本地库存移动单。
+Creating and submitting Stock Entry...,正在创建并提交库存移动单…
+Material issue failed. Review the error details.,发料失败，请查看错误详情。
+Issuing materials...,正在发料…
+Stock Entry {0} created and submitted.,库存移动单 {0} 已创建并提交。
+Material Request must be a draft.,物料需求必须是草稿。
+Select between 1 and 50 Material Requests.,请选择 1 至 50 张物料需求单。
+The warehouse must be an enabled leaf warehouse in the same company.,仓库必须属于同一公司，且为未禁用的明细仓库。
+Conflicting material detail row: {0},物料具体明细行存在冲突：{0}
+AKI Material Request Item Detail,物料具体明细
+Invalid JSON payload.,JSON 请求格式不正确。
+Material Details,物料具体明细
+Issued Quantity,已发料数量
+Specifications,规格
+Item Short Name,物料简称
+Mnemonic Code,助记码
+Material Request Item Row,物料需求明细行号
+Model Code,型号代码
+Color,颜色
+Color Code,颜色代码
+Article Code,成品货号
+Production Information,生产信息
+Production Batch No,生产批次号
+Quantity,数量
+Order Quantity,订单数量
+Required Quantity,需求量
+Recycled Material Weight,回料重量
+New Material Weight,新料重量
+Injection Molding Issuance,注塑发料
+Semi Finished Goods Receipt,半成品入库
+Finished Goods Receipt,成品入库

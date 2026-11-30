@@ -60,3 +60,21 @@ This app can use GitHub Actions for CI. The following workflows are configured:
 ### License
 
 mit
+
+### 本地采购与发料（2026-11-30）
+
+AKI 运行环境移除 MES 接入后，本 App 承接普通采购及库存辅助：采购申请合并、按同物料库存单位合计数量的阶梯报价、实际到货汇总、本地发料/批量发料、物料具体明细及已发料进度。采购规则继续复用 ERPNext Pricing Rule；现有客户 App 缺料对话框及分层生产入口沿用原实现。
+
+- `utils/material_request_workflow.py`：采购申请映射、本地发料明细校验、缺料查询和批量处理。写入接口 `issue_from_dialog`、`submit_and_issue`、`batch_issue_material_requests` 仅接受 POST；使用原生库存单创建/提交权限、物料需求读取权限和仓库公司范围校验。父单锁和当前读取限制重复/超量发料；不强制允许零估值。批量业务校验失败逐单回滚，数据库死锁/超时完整回滚并抛出。
+- `utils/material_issue_status.py`：库存移动提交、取消时，仅对本地发料类型重算物料需求已发数量和状态，独立于任何外部系统开关；普通调拨等原生类型保持 ERPNext 的数量及状态处理。
+- `utils/purchase_order_pricing.py`：同物料不同仓库合并数量报价，使用原生采购规则；含仓库、累计等不支持的规则保留原行价并提示。报价数量及查询单价统一按库存单位计算，百分比折扣与其金额表达只应用一次；后端改价后调用原生计算重算金额、税费、大写金额和付款计划。预览校验采购订单写权限及公司、供应商读取权限；实际到货从已提交 Purchase Receipt 读取。
+- `utils/local_procurement.py:ensure_schema`、`config/local_procurement_fields.json`：幂等维护 10 个业务扩展字段和本地生产用库存类型，归属 `Client Akivision`。`AKI Material Request Item Detail` 保留旧明细字段 ID，并在退役前复制旧表行及父子关联；重复迁移遇到不一致数据会停止。
+- `public/js/material_request_workflow*.js` 和 `purchase_order_pricing.js`：本地发料表单、列表与采购报价提示；对话框辅助通过独立命名空间复用，复用表单脚本时避免重复注册。批量发料忽略本次数量为 0 的明细及整单，只将有效行发往后端；全部跳过时提示且不请求发料。新增标签及消息沿用 Frappe 翻译并补充中文资源。
+
+AKI 两个站点已通过定向 schema 同步和原生 App 卸载移除 MES；`retire_mes_metadata` 为退役时使用的非公开维护入口，删除 9 个专用字段元数据及旧模块限制，物理遗留列按 Frappe 默认机制保留。MES 门户、日志模型、对外接口、回写任务和公司开关均不再参与运行。原生送货单恢复正常控制器，不依赖 CRM。此变更不修改 BOM 成本角色、物料树或 Desk 全局宽度。
+
+回归入口：`utils/test_purchase_order_pricing.py`、`utils/test_material_issue_status.py`、`utils/test_material_request_workflow.py` 共 16 项测试，应在已初始化的 Frappe QA 站点上下文运行；仓库查询测试使用实际权限条件执行只读 SQL，验证公司范围和 Guest 拒绝。`docs/check_local_procurement.py` 需显式设置 `ERP_QA_SITE`（名称含 qa）和 `ERP_QA_WRITE_TEST=1`，使用 AKI QA 的“测试”公司、物料及至少两个仓库验证 17 项业务场景，含普通调拨提交/取消及采购订单折扣、税费、付款计划在保存/重存/提交后的一致性。最终回滚业务写入，并拒绝外部 HTTP 请求。`ERP_QA_RESULT_PATH` 可指定结果文件。
+
+`node docs/check_local_procurement_dialogs.cjs` 在内存中运行实际表单和列表脚本，覆盖批量发料的 7 个场景：跳过零数量行/整单、全零不发请求、超量/缺少来源仓/缺少目标仓拒绝，以及正常多行提交；不创建业务数据。
+
+`docs/playwright_local_procurement.mjs` 只登录、打开未保存表单和空明细弹窗，验证入口与脚本加载，不保存业务单据。登录参数为 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD`；工具选择沿用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE_PATH`，结果可通过 `ERP_LOCAL_PROCUREMENT_RESULT_PATH` 输出。

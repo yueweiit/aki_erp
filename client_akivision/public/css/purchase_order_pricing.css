@@ -1,0 +1,16 @@
+.aki-po-aggregate-price-note {
+	margin-top: 12px;
+	color: var(--text-color, #36414c);
+	font-size: 12px;
+}
+
+.aki-po-aggregate-price-note .aki-po-note-title {
+	font-size: 13px;
+	font-weight: 600;
+	margin: 0 0 6px;
+}
+
+.aki-po-aggregate-price-note ul {
+	margin: 0;
+	padding-left: 18px;
+}

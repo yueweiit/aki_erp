@@ -41,7 +41,7 @@ app_include_js = [
 	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
 	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026101603",
-	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=2026101602",
+	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
 	"/assets/client_akivision/js/stock_settings_naming.js",
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
@@ -714,4 +714,28 @@ override_whitelisted_methods.update({
 
 after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")
 after_migrate.append("client_akivision.utils.user_form.ensure_schema")
-after_install = "client_akivision.utils.user_form.ensure_schema"
+after_install = [
+	"client_akivision.utils.user_form.ensure_schema",
+	"client_akivision.utils.local_procurement.ensure_schema",
+]
+
+# Procurement and stock helpers belong to this App, independent of MES.
+for _doctype, _script in {
+	"Material Request": "public/js/material_request_workflow.js",
+	"Purchase Order": "public/js/purchase_order_pricing.js",
+}.items():
+	_scripts = doctype_js.get(_doctype, [])
+	doctype_js[_doctype] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + [_script]
+_scripts = doctype_list_js.get("Material Request", [])
+doctype_list_js["Material Request"] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + ["public/js/material_request_workflow_list.js"]
+app_include_css.append("/assets/client_akivision/css/purchase_order_pricing.css?v=20261130")
+for _doctype, _event, _method in [
+	("Material Request", "validate", "client_akivision.utils.material_request_workflow.validate_item_details"),
+	("Purchase Order", "validate", "client_akivision.utils.purchase_order_pricing.validate_aggregate_item_pricing"),
+	("Stock Entry", "on_submit", "client_akivision.utils.material_issue_status.update_material_request_transferred_qty"),
+	("Stock Entry", "on_cancel", "client_akivision.utils.material_issue_status.update_material_request_transferred_qty"),
+]:
+	_events = doc_events.setdefault(_doctype, {})
+	_methods = _events.get(_event, [])
+	_events[_event] = ([_methods] if isinstance(_methods, str) else list(_methods)) + [_method]
+after_migrate.append("client_akivision.utils.local_procurement.ensure_schema")

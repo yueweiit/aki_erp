@@ -1,0 +1,84 @@
+{
+  "Material Request": [
+    {
+      "fieldname": "custom_item_details",
+      "fieldtype": "Table",
+      "insert_after": "items",
+      "label": "Material Details",
+      "options": "AKI Material Request Item Detail",
+      "module": "Client Akivision"
+    }
+  ],
+  "Material Request Item": [
+    {
+      "fieldname": "custom_recycled_material_weight",
+      "fieldtype": "Data",
+      "insert_after": "custom_transferred_qty",
+      "label": "Recycled Material Weight",
+      "module": "Client Akivision"
+    },
+    {
+      "fieldname": "custom_new_material_weight",
+      "fieldtype": "Data",
+      "insert_after": "custom_recycled_material_weight",
+      "label": "New Material Weight",
+      "module": "Client Akivision"
+    },
+    {
+      "fieldname": "custom_transferred_qty",
+      "fieldtype": "Float",
+      "insert_after": "ordered_qty",
+      "label": "Issued Quantity",
+      "read_only": 1,
+      "no_copy": 1,
+      "module": "Client Akivision"
+    },
+    {
+      "fieldname": "custom_material_request_item_detail_button",
+      "fieldtype": "Button",
+      "insert_after": "custom_transferred_qty",
+      "label": "Material Details",
+      "in_list_view": 1,
+      "columns": 1,
+      "no_copy": 1,
+      "module": "Client Akivision"
+    }
+  ],
+  "Item": [
+    {
+      "fieldname": "custom_specifications",
+      "fieldtype": "Data",
+      "insert_after": "item_name",
+      "label": "Specifications",
+      "module": "Client Akivision"
+    },
+    {
+      "fieldname": "custom_item_short_name",
+      "fieldtype": "Data",
+      "insert_after": "custom_specifications",
+      "label": "Item Short Name",
+      "module": "Client Akivision"
+    },
+    {
+      "fieldname": "custom_mnemonic_code",
+      "fieldtype": "Data",
+      "insert_after": "custom_item_short_name",
+      "label": "Mnemonic Code",
+      "module": "Client Akivision"
+    },
+    {
+      "fieldname": "custom_sku",
+      "fieldtype": "Data",
+      "insert_after": "custom_mnemonic_code",
+      "label": "SKU",
+      "module": "Client Akivision"
+    },
+    {
+      "fieldname": "custom_dpci",
+      "fieldtype": "Data",
+      "insert_after": "custom_sku",
+      "label": "DPCI",
+      "module": "Client Akivision"
+    }
+  ]
+}
