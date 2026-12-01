@@ -33,6 +33,7 @@ app_include_js = [
 	"/assets/custom_filters/js/naming_series_i18n.js",
 	"/assets/custom_filters/js/desk_tabs.js?v=2026102201",
 	"/assets/custom_filters/js/desktop_user_menu.js",
+	"/assets/custom_filters/js/sidebar_navigation.js?v=2026120102",
 	"/assets/custom_filters/js/right_sidebar.js?v=2026102201",
 	"/assets/custom_filters/js/info_card_i18n.js",
 	"/assets/custom_filters/js/warehouse_query.js",
