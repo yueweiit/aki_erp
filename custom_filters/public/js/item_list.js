@@ -42,22 +42,9 @@
 		}
 
 		const original_onload = settings.onload;
-		const original_before_render = settings.before_render;
 		settings.add_fields = [
-			...new Set([...(settings.add_fields || []), "safety_stock", "stock_uom"]),
+			...new Set([...(settings.add_fields || []), ...master_fields()]),
 		];
-		settings.formatters = {
-			...(settings.formatters || {}),
-			safety_stock(value) {
-				return frappe.utils.escape_html(format_item_number(value));
-			},
-			warehouse_stock_summary(value) {
-				return value || "-";
-			},
-			warehouse_safety_stock_summary(value) {
-				return value || "-";
-			},
-		};
 		settings.onload = function (listview) {
 			if (original_onload) {
 				original_onload(listview);
@@ -70,145 +57,64 @@
 			}
 			replace_item_group_filter(listview);
 		};
-		settings.before_render = function () {
-			if (original_before_render) {
-				original_before_render();
-			}
-			const listview = settings._listview;
-			if (listview) {
-				load_item_stock_context(listview);
-			}
-		};
 		settings.__custom_filters_item_group_scope = true;
 
 		return settings;
 	}
 
+	function master_fields() {
+		return ["item_group", "stock_uom", "custom_version", "custom_product_category"]
+			.filter(name => frappe.meta.get_docfield("Item", name));
+	}
+
+	function is_inventory_field(name) {
+		return name?.startsWith("custom_live_stock_") || [
+			"warehouse_stock_summary", "warehouse_safety_stock_summary",
+			"total_projected_qty", "safety_stock",
+		].includes(name);
+	}
+
 	function install_item_list_columns(listview) {
-		settings_for(listview)._listview = listview;
-		listview.page.wrapper.off("click.itemWarehouseStock").on(
-			"click.itemWarehouseStock", ".item-warehouse-stock", function (event) {
-				event.preventDefault();
-				event.stopPropagation();
-				const detail = listview._item_stock_details?.[$(this).attr("data-item")];
-				if (!detail) return;
-				const rows = detail.warehouses || [];
-				frappe.msgprint({
-					title: __("仓库物料"),
-					message: rows.length ? `<table class="table table-bordered"><thead><tr><th>仓库</th><th>实际库存</th><th>单位</th></tr></thead><tbody>${rows.map((row) =>
-						`<tr><td>${escape_text(row.warehouse)}</td><td>${escape_text(format_item_number(row.actual_qty))}</td><td>${escape_text(detail.stock_uom)}</td></tr>`
-					).join("")}</tbody></table>` : __("暂无库存"),
-				});
-			}
-		);
+		listview.$result.css("overflow-x", "auto");
 		if (!listview._custom_filters_setup_columns) {
 			listview._custom_filters_setup_columns = listview.setup_columns.bind(listview);
 			listview.setup_columns = function () {
 				this._custom_filters_setup_columns();
-				append_item_context_columns(this);
+				show_master_columns(this);
 			};
 		}
-		append_item_context_columns(listview);
+		show_master_columns(listview);
 		listview.render_header(true);
-	}
-
-	function settings_for(listview) {
-		return listview.settings || current_settings;
-	}
-
-	function append_item_context_columns(listview) {
-		if (listview.view !== "List" || !Array.isArray(listview.columns)) return;
-		const has_column = (fieldname) =>
-			listview.columns.some((column) => column.df?.fieldname === fieldname);
-		const make_column = (fieldname, label) => ({
-			type: "Field",
-			df: { fieldname, fieldtype: "Data", label },
-		});
-		listview.columns = listview.columns.filter(
-			(column) =>
-				!["warehouse_safety_stock_summary"].includes(
-					column.df?.fieldname
-				)
-		);
-		if (!has_column("warehouse_safety_stock_summary")) {
-			listview.columns.push(make_column("warehouse_safety_stock_summary", __("仓库安全库存")));
-		}
-		listview.columns = listview.columns.map((column) => {
-			if (column.df?.fieldname === "item_name") {
-				return { ...column, df: { ...column.df, label: __("物料名称") } };
-			}
-			if (column.df?.fieldname === "safety_stock") {
-				return { ...column, df: { ...column.df, label: __("安全库存") } };
-			}
-			return column;
-		});
-	}
-
-	function load_item_stock_context(listview) {
-		const codes = (listview.data || []).map((doc) => doc.name).filter(Boolean);
-		if (!codes.length) return;
-		const request_key = codes.join("\n");
-		if (listview._item_context_request_key === request_key && listview._item_context_data === listview.data) return;
-		listview._item_context_request_key = request_key;
-		listview._item_context_data = listview.data;
-		const request_data = listview.data;
-		const batches = [];
-		for (let offset = 0; offset < codes.length; offset += 100) batches.push(codes.slice(offset, offset + 100));
-		Promise.all(batches.map((batch) => frappe.call({
-			method: "client_akivision.client_akivision.api.item_list.get_item_list_stock_context",
-			args: { item_codes: batch, include_zero_qty: 0 },
-		})))
-			.then((responses) => {
-				if (listview.data !== request_data) return;
-				const details = Object.assign({}, ...responses.map((response) => response.message?.items || {}));
-				listview._item_stock_details = details;
-				for (const doc of listview.data || []) {
-					const detail = details[doc.name] || {};
-					doc.warehouse_stock_summary = format_stock_summary(detail, doc.name);
-					doc.warehouse_safety_stock_summary = format_reorder_summary(detail);
-				}
-				listview.render();
-			})
-			.catch(() => {
-				if (listview.data !== request_data) return;
-				listview._item_stock_details = {};
-				for (const doc of listview.data || []) {
-					doc.warehouse_stock_summary = "-";
-					doc.warehouse_safety_stock_summary = "-";
-				}
-				listview.render();
+		if (frappe.model.can_read("Bin") && !listview._item_inventory_button) {
+			listview._item_inventory_button = true;
+			listview.page.add_inner_button(__("View Stock"), () => {
+				const names = listview.get_checked_items(true);
+				if (!names.length) return frappe.msgprint(__("Select at least one item to view stock."));
+				frappe.set_route("List", "Bin", {
+					item_code: names.length === 1 ? names[0] : ["in", names],
+				});
 			});
+		}
 	}
 
-	function format_stock_summary(detail, item_code) {
-		const rows = detail.warehouses || [];
-		if (!rows.length) return __("暂无库存");
-		const unit = detail.stock_uom || "";
-		const visible = rows.slice(0, 1).map((row) => {
-			const qty = Number(row.actual_qty || 0);
-			const text = qty < 0 ? `欠 ${format_item_number(Math.abs(qty))}` : `剩 ${format_item_number(qty)}`;
-			return `${escape_text(row.warehouse)}：${text}${unit ? ` ${escape_text(unit)}` : ""}`;
+	function show_master_columns(listview) {
+		if (listview.view !== "List" || !Array.isArray(listview.columns)) return;
+		// Saved list-column choices may still include old snapshot/aggregate fields.
+		// Keep those historical values in storage without presenting them as stock.
+		listview.columns = listview.columns.filter(column => !is_inventory_field(column.df?.fieldname));
+		for (const name of master_fields()) {
+			const df = frappe.meta.get_docfield("Item", name);
+			if (!listview.columns.some(column => column.df?.fieldname === name)
+				&& frappe.perm.has_perm("Item", df.permlevel || 0, "read")) {
+				listview.columns.push({type: "Field", df});
+			}
+		}
+		listview.columns = listview.columns.map(column => {
+			const labels = {item_name: __("Item Name"), name: __("Item Code")};
+			return labels[column.df?.fieldname]
+				? {...column, df: {...column.df, label: labels[column.df.fieldname]}}
+				: column;
 		});
-		if (rows.length > 1) visible.push(`另 ${rows.length - 1} 个仓库`);
-		return `<a href="#" class="ellipsis item-warehouse-stock" data-item="${escape_text(item_code)}" title="${escape_text(rows.map((row) => `${row.warehouse}: ${row.actual_qty}`).join("；"))}">${visible.join("；")}</a>`;
-	}
-
-	function format_reorder_summary(detail) {
-		const rows = detail.reorder_levels || [];
-		if (!rows.length) return "-";
-		return `<span class="ellipsis" title="${escape_text(rows.map((row) => `${row.warehouse}: ${row.warehouse_reorder_level}`).join("；"))}">${rows
-			.slice(0, 3)
-			.map((row) => `${escape_text(row.warehouse)}：${format_item_number(row.warehouse_reorder_level)}`)
-			.join("；")}</span>`;
-	}
-
-	function format_item_number(value) {
-		const number = Number(value || 0);
-		return Number.isInteger(number) ? String(number) : number.toFixed(2);
-	}
-
-	function escape_text(value) {
-		return frappe.utils.escape_html(String(value ?? ""));
 	}
 
 	function replace_item_group_filter(listview, attempts = 0) {

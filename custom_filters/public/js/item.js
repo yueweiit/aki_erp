@@ -202,7 +202,8 @@ async function preview_item_supplier_pricing(dialog, throwOnError = false) {
 }
 
 // Inventory snapshot values are retained for Excel import/history, but are not
-// part of the day-to-day Item form. Keep them available to lists and APIs.
+// part of the day-to-day Item form. Keep stored values available to imports,
+// exports and APIs; current inventory is queried separately from Bin.
 const CF_ITEM_LIVE_STOCK_FIELDS = [
     "custom_live_stock_version",
     "custom_live_stock_applicable_model",

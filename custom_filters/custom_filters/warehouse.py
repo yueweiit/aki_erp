@@ -11,25 +11,21 @@ def get_leaf_warehouses(warehouse):
 	if not warehouse:
 		return []
 
-	group = frappe.db.get_value(
-		"Warehouse",
-		warehouse,
-		["name", "lft", "rgt", "is_group"],
-		as_dict=True,
-	)
-	if not group:
-		return []
+	group = frappe.get_doc("Warehouse", warehouse)
+	group.check_permission("read")
 
 	if not group.is_group:
 		return [group.name]
 
-	return frappe.get_all(
+	return frappe.get_list(
 		"Warehouse",
 		filters={
+			"company": group.company,
 			"lft": [">=", group.lft],
 			"rgt": ["<=", group.rgt],
 			"is_group": 0,
 		},
 		pluck="name",
 		order_by="lft asc",
+		limit_page_length=0,
 	)

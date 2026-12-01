@@ -766,3 +766,7 @@ Pricing Tiers,数量阶梯
 Unit rate = {0},单价 = {0}
 {0} discount step(s),命中 {0} 个降价阶梯
 Quantity does not match any pricing tier.,采购数量未命中任何价格区间。
+Inventory Details,库存明细
+View Stock,查看库存
+Select at least one item to view stock.,请至少选择一个物料以查看库存。
+Bin,库存明细

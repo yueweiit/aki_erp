@@ -56,3 +56,8 @@ Create Work Orders for Available Stock,Crear órdenes de trabajo según el stock
 Only submitted Production Plans can create Work Orders.,Solo los planes de producción enviados pueden crear órdenes de trabajo.
 This action is only available for Production Plans created from Sales Orders.,Esta acción solo está disponible para planes de producción creados desde órdenes de venta.
 No complete set of raw materials is currently available for production.,No hay materias primas suficientes para producir un conjunto completo.
+Inventory Details,Detalles de inventario
+View Stock,Ver existencias
+Select at least one item to view stock.,Seleccione al menos un artículo para ver sus existencias.
+Bin,Detalles de inventario
+Realtime Inventory,Inventario en tiempo real
