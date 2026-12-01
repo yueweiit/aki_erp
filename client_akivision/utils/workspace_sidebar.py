@@ -83,6 +83,8 @@ def hide_selling_pos_and_non_delivery_reports(bootinfo):
             "Finished Goods Status",
         },
     )
+    from client_akivision.utils.stock_sidebar import configure_inventory_entries
+    configure_inventory_entries(sidebars.get("stock"))
     filter_sidebar_reports(
         sidebars.get("manufacturing"),
         {"Workshop Virtual Warehouse Inventory"},

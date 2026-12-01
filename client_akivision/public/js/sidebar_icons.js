@@ -132,6 +132,14 @@
 		const original_make = TypeLink.prototype.make;
 		TypeLink.prototype.make = function () {
 			if (this.item?.type === "Link") this.item.icon = icon_for(this.item);
+			if (this.item?.type === "Link" && !frappe.app.sidebar.editor.edit_mode
+				&& !this.item.filters && !this.item.route_options && !this.item.tab) {
+				if (this.item.link_type === "DocType" && this.item.link_to === "Bin") {
+					this.item.label = __("Inventory Details");
+				} else if (this.item.link_type === "Report" && this.item.link_to === "Realtime Inventory") {
+					this.item.label = __("Realtime Inventory");
+				}
+			}
 			return original_make.call(this);
 		};
 		TypeLink.prototype.__clientAkivisionIcons = true;
@@ -274,6 +282,8 @@
 			"主页",
 			"Dashboard",
 			"数据面板",
+			"Bin",
+			"Realtime Inventory",
 			"Item",
 			"物料",
 			"Item Group",

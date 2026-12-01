@@ -1,6 +1,7 @@
 """Idempotent Stock sidebar entries owned by client_akivision."""
 
 import frappe
+from frappe import _
 
 from client_akivision.utils.buying_sidebar import _ensure_single_link, _reindex
 
@@ -16,6 +17,42 @@ LINK_LABELS = {
 }
 
 
+def is_standard_inventory_link(item):
+	"""Keep custom warehouse/report scopes separate from the standard entries."""
+	return (
+		item.get("type") == "Link"
+		and (item.get("link_type"), item.get("link_to")) in {
+			("DocType", "Bin"), ("Report", "Realtime Inventory")
+		}
+		and not any(item.get(field) for field in ("filters", "route_options", "tab", "navigate_to_tab"))
+	)
+
+
+def configure_inventory_entries(sidebar):
+	"""Promote only links already allowed in the current user's boot payload."""
+	if not sidebar:
+		return
+	items = list(sidebar.get("items", []))
+	priority = []
+	for link_type, target, label in (
+		("DocType", "Bin", "Inventory Details"),
+		("Report", "Realtime Inventory", "Realtime Inventory"),
+	):
+		item = next((row for row in items
+			if is_standard_inventory_link(row) and row.get("link_type") == link_type
+			and row.get("link_to") == target), None)
+		if item is not None:
+			items.remove(item)
+			item.update(label=_(label), child=0)
+			priority.append(item)
+	position = max((index + 1 for index, row in enumerate(items)
+		if row.get("link_type") in {"Workspace", "Dashboard"} and row.get("link_to") == "Stock"), default=0)
+	items[position:position] = priority
+	for index, item in enumerate(items, start=1):
+		item["idx"] = index
+	sidebar["items"] = items
+
+
 def sync_stock_sidebar_entries():
 	"""Keep the Stock master-data section label stable after migrations."""
 	if not frappe.db.exists("Workspace Sidebar", SIDEBAR_NAME):
@@ -24,7 +61,7 @@ def sync_stock_sidebar_entries():
 	items = frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": SIDEBAR_NAME},
-		fields=["name", "idx", "label", "type", "link_type", "link_to"],
+		fields=["name", "idx", "label", "type", "link_type", "link_to", "filters", "route_options", "navigate_to_tab"],
 		order_by="idx, creation",
 	)
 	section_types = {"Section Break", "Card Break", "Sidebar Item Group"}
@@ -57,23 +94,21 @@ def sync_stock_sidebar_entries():
 				update_modified=False,
 			)
 
-	# Remove any Bin link previously created under the wrong sidebar.
-	for misplaced in frappe.get_all(
-		"Workspace Sidebar Item",
-		filters={"link_to": "Bin", "parent": ["!=", SIDEBAR_NAME]},
-		pluck="name",
-	):
-		frappe.delete_doc("Workspace Sidebar Item", misplaced, force=True, ignore_permissions=True)
-
+	inventory_items = [item for item in items if is_standard_inventory_link(item)]
 	bin_item = _ensure_single_link(
-		items,
+		inventory_items,
 		link_type="DocType",
 		link_to="Bin",
-		label="Bin",
+		label="Inventory Details",
 		icon="warehouse",
 		child=0,
 		parent=SIDEBAR_NAME,
 	)
+	if frappe.db.exists("Report", "Realtime Inventory"):
+		_ensure_single_link(
+			inventory_items, link_type="Report", link_to="Realtime Inventory",
+			label="Realtime Inventory", icon="sheet", child=0, parent=SIDEBAR_NAME,
+		)
 	stocktake_item = _ensure_single_link(
 		items,
 		link_type="DocType",
@@ -88,6 +123,8 @@ def sync_stock_sidebar_entries():
 			items, link_type="Report", link_to="物料折旧汇总",
 			label="物料折旧汇总", icon="chart-line", child=1, parent=SIDEBAR_NAME,
 		)
+	items = frappe.get_all("Workspace Sidebar Item", filters={"parent": SIDEBAR_NAME},
+		fields=["name", "idx", "label", "type", "link_type", "link_to"], order_by="idx, creation")
 	items = _move_after_dashboard(items, bin_item.name)
 	items = _move_after_item(items, stocktake_item.name, bin_item.name)
 	_reindex(items)
@@ -99,8 +136,11 @@ def sync_stock_sidebar_entries():
 
 def group_stock_sidebar_entries():
 	"""Put every uncategorized inventory link in one final ``其他表单`` group."""
+	from client_akivision.utils.workspace_sidebar import _sidebar_link_route_key
+
 	items = frappe.get_all("Workspace Sidebar Item", filters={"parent": SIDEBAR_NAME},
-		fields=["name", "label", "type", "link_type", "link_to"], order_by="idx, creation")
+		fields=["name", "label", "type", "link_type", "link_to", "filters", "route_options", "navigate_to_tab"],
+		order_by="idx, creation")
 	links = [item for item in items if item.type == "Link"]
 	for item in list(links):
 		if item.link_to == "Product List":
@@ -131,11 +171,14 @@ def group_stock_sidebar_entries():
 			matches = [item for item in links if item.name not in used and item.link_to == target]
 			for item in matches:
 				# Do not show duplicate navigation rows (not duplicate business data).
-				if item.link_to in seen_targets:
+				key = item.link_to
+				if item.link_to in {"Bin", "Realtime Inventory"}:
+					key = _sidebar_link_route_key({**item, "tab": item.get("navigate_to_tab")})
+				if key in seen_targets:
 					frappe.delete_doc("Workspace Sidebar Item", item.name, ignore_permissions=True)
 					used.add(item.name)
 					continue
-				seen_targets.add(item.link_to)
+				seen_targets.add(key)
 				used.add(item.name)
 				frappe.db.set_value("Workspace Sidebar Item", item.name, "child", 1, update_modified=False)
 				ordered.append(item)
@@ -153,12 +196,13 @@ def group_stock_sidebar_entries():
 			ordered.append(item)
 			used.add(item.name)
 
-	# Keep the screenshot's six selected entries at the sidebar root, including
-	# Outbound List even though its link type is Report.
-	for target in ("Stock Entry", "Purchase Receipt", "Delivery Note",
+	# Keep current balances and the existing summary report visible at the top.
+	for target in ("Bin", "Realtime Inventory", "Stock Entry", "Purchase Receipt", "Delivery Note",
 		"Outbound List", "Material Stocktake Summary"):
 		for item in links:
 			if item.link_to == target and item.name not in used:
+				if target in {"Bin", "Realtime Inventory"} and not is_standard_inventory_link(item):
+					continue
 				frappe.db.set_value("Workspace Sidebar Item", item.name, "child", 0, update_modified=False)
 				ordered.append(item)
 				used.add(item.name)

@@ -6,6 +6,10 @@ function installItemSellingPriceRenderer() {
 		const requestedItem = frm.doc.name;
 		const $container = frm.fields_dict.prices_html?.$wrapper;
 		if (!$container?.length) return;
+		if (!frappe.model.can_read("Item Price")) {
+			$container.empty();
+			return;
+		}
 		$container.html(`<div class="text-muted text-center" style="padding: 20px;">${__("Loading...")}</div>`);
 		frappe.call({
 			method: "client_akivision.utils.item_purchase_average.get_item_selling_prices",
@@ -31,6 +35,10 @@ function installItemSellingPriceRenderer() {
 		erpnext.item.render_item_prices = renderSellingPrices;
 	}
 }
+
+// The native Item refresh renders prices before custom refresh handlers run.
+// Install now so inventory-only users never request an unreadable price card.
+installItemSellingPriceRenderer();
 
 frappe.ui.form.on("Item", {
 	refresh(frm) {

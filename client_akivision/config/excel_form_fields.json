@@ -169,14 +169,14 @@
       {"fieldname":"custom_department_manager_sign_date","label":"部门经理签字日期","fieldtype":"Date","insert_after":"custom_project_leader_sign_date"}
     ],
     "Item": [
-      {"fieldname":"custom_live_stock_version","label":"库存快照版本","fieldtype":"Data","insert_after":"custom_version","in_list_view":1},
-      {"fieldname":"custom_live_stock_applicable_model","label":"库存快照适用机种","fieldtype":"Data","insert_after":"custom_live_stock_version","in_list_view":1},
+      {"fieldname":"custom_live_stock_version","label":"库存快照版本","fieldtype":"Data","insert_after":"custom_version","in_list_view":0},
+      {"fieldname":"custom_live_stock_applicable_model","label":"库存快照适用机种","fieldtype":"Data","insert_after":"custom_live_stock_version","in_list_view":0},
       {"fieldname":"custom_live_stock_category","label":"库存快照类别","fieldtype":"Data","insert_after":"custom_live_stock_applicable_model"},
       {"fieldname":"custom_live_stock_opening_qty","label":"库存快照期初","fieldtype":"Float","insert_after":"custom_live_stock_category"},
       {"fieldname":"custom_live_stock_total_in_qty","label":"库存快照总入库","fieldtype":"Float","insert_after":"custom_live_stock_opening_qty"},
       {"fieldname":"custom_live_stock_total_out_qty","label":"库存快照总出库","fieldtype":"Float","insert_after":"custom_live_stock_total_in_qty"},
-      {"fieldname":"custom_live_stock_qty","label":"库存快照实时库存","fieldtype":"Float","insert_after":"custom_live_stock_total_out_qty","in_list_view":1,"in_standard_filter":1},
-      {"fieldname":"custom_live_stock_new_warehouse","label":"库存快照新货位","fieldtype":"Data","insert_after":"custom_live_stock_qty","in_list_view":1},
+      {"fieldname":"custom_live_stock_qty","label":"Inventory Snapshot Quantity","fieldtype":"Float","insert_after":"custom_live_stock_total_out_qty","in_list_view":0,"in_standard_filter":0},
+      {"fieldname":"custom_live_stock_new_warehouse","label":"库存快照新货位","fieldtype":"Data","insert_after":"custom_live_stock_qty","in_list_view":0},
       {"fieldname":"custom_live_stock_count_date","label":"库存快照盘点日期","fieldtype":"Date","insert_after":"custom_live_stock_new_warehouse"},
       {"fieldname":"custom_live_stock_unit_price","label":"库存快照单价","fieldtype":"Currency","insert_after":"custom_live_stock_count_date"},
       {"fieldname":"custom_live_stock_total_value","label":"库存快照总值","fieldtype":"Currency","insert_after":"custom_live_stock_unit_price"},

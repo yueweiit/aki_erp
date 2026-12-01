@@ -2,6 +2,16 @@
 
 akivision
 
+### 物料主档与库存查询
+
+物料列表用于维护编码、名称、物料组、产品分类、版本和单位等主档；`custom_filters/public/js/item_list.js` 移除库存快照、主档预计数量和仓库汇总列，同时兼容旧列表列配置。选中一个或多个物料后可通过“查看库存”跳转原生 Bin，并携带物料筛选。物料表单的非销售库存物料也提供此入口，销售产品保留原有授权仓库库存弹窗。价格卡片渲染器在原生首次刷新前安装；没有物料价格读取权限的库存用户不请求价格卡片，不改变后端价格权限。
+
+库存模块顶部提供“库存明细”和“实时库存”。库存明细复用原生 Bin 的逐物料、逐仓库余额，展示实际库存、预留、单位、库存金额及公司；公司变化会清除旧仓库范围，仓库组筛选只返回有权限的下级仓库。实时库存继续使用已有 `Realtime Inventory` 报表，保留公司、仓库和日期筛选及既有计算。两种查询不回写 Item 中的数量字段，也不创建库存或总账记录。
+
+`utils/stock_sidebar.py` 与 `utils/report_sidebar.py` 在迁移时保持上述标准入口置顶；`utils/workspace_sidebar.py` 在 boot 中重排当前用户已经获授权的库存链接，不增加报表或单据权限。标准入口不携带 `filters`、`route_options` 或 `tab`；带这些参数的自定义库存/实时库存入口保留名称和范围，迁移去重时区分不同路由，不会替代标准入口。`public/js/sidebar_icons.js` 在实际渲染时翻译标准入口，侧栏编辑模式不重命名。基础资料中的标准 Bin 入口显示为“库存明细”，保留原 DocType 名和路由。历史 `custom_live_stock_*` 字段继续保存 Excel 快照和支持原导入映射，默认不进入物料列表；快照数量标签改为 `Inventory Snapshot Quantity`，避免被当作当前库存。
+
+相关客户端文件由 `custom_filters`、本 App 的 `hooks.py:doctype_js/doctype_list_js` 加载，无新增业务表或字段。库存读取沿用 Frappe 的 Bin、Warehouse、公司和报表权限；无 Bin 读取权限的用户不显示“查看库存”。本分支的中文资源位于 `translations/zh.csv`，英文采用源文案；列表相关西班牙语沿用 `custom_filters/translations/es.csv`。
+
 ### Desk 页面宽度
 
 `client_akivision/public/css/desk_layout.css` 通过 `hooks.py:app_include_css` 加载，统一将 Desk 页面容器的 `--page-max-width` 设为 `100%`，让表单正文、工作区和树形页面使用侧栏之间的可用空间。布局容器允许收缩，列表、报表和子表继续使用 Frappe 自带的内部滚动；DataTable 滚动视口使用全宽规则覆盖固定布局写入的内联像素宽度，同时适应窗口放大、缩小和侧栏变化，列宽及表头/汇总行滚动仍由原生组件控制。

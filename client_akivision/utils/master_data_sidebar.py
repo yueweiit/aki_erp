@@ -1,7 +1,9 @@
 """Idempotent desktop and sidebar entries for existing master data."""
 
 import frappe
+from frappe import _
 
+from client_akivision.utils.stock_sidebar import is_standard_inventory_link
 
 SIDEBAR_NAME = "基础资料"
 ICON_NAME = SIDEBAR_NAME
@@ -28,7 +30,7 @@ SECTIONS = (
 			("物料分类", "Item Group", "folder"),
 			("计量单位", "UOM", "scale"),
 			("仓库", "Warehouse", "warehouse"),
-			("储位", "Bin", "warehouse"),
+			("Inventory Details", "Bin", "warehouse"),
 			("品牌", "Brand", "tag"),
 		),
 	),
@@ -127,6 +129,11 @@ def configure_boot_entries(bootinfo):
 		sidebar["items"] = [row for row in sidebar.get("items", [])
 			if row.get("link_to") != "Product List"]
 	items = sidebars[sidebar_key].get("items", [])
+	if _can_access_link("Inventory Details", "Bin", "DocType") and not any(
+		is_standard_inventory_link(item) and item.get("link_to") == "Bin" for item in items
+	):
+		position = next((i + 1 for i, item in enumerate(items) if item.get("link_to") == "Warehouse"), len(items))
+		items.insert(position, frappe._dict(label="Inventory Details", link_to="Bin", link_type="DocType", type="Link", icon="warehouse", child=1))
 	if frappe.has_permission("BOM", "read") and not any(item.get("link_to") == "BOM" for item in items):
 		position = next((i + 1 for i, item in enumerate(items) if item.get("link_to") == "Item"), len(items))
 		items.insert(position, frappe._dict(label="BOM汇总", link_to="BOM", link_type="DocType", type="Link", icon="layers", child=1))
@@ -134,6 +141,10 @@ def configure_boot_entries(bootinfo):
 		for item in sidebar.get("items", []):
 			if item.get("link_type") == "DocType" and item.get("link_to") == "BOM":
 				item["label"] = "BOM汇总"
+			if is_standard_inventory_link(item) and item.get("link_to") == "Bin":
+				item["label"] = _("Inventory Details")
+	for index, item in enumerate(sidebars[sidebar_key].get("items", []), start=1):
+		item["idx"] = index
 
 	desktop_icons = bootinfo.setdefault("desktop_icons", [])
 	existing_icon = next((icon for icon in desktop_icons if icon.get("label") == SIDEBAR_NAME), None)
@@ -187,6 +198,7 @@ def ensure_master_data_sidebar():
 		(row.link_type, row.link_to): row
 		for row in sidebar.items
 		if row.type == "Link" and row.link_type and row.link_to
+		and (row.link_to != "Bin" or is_standard_inventory_link(row))
 	}
 	owned_links = {
 		(_link_type(link), link[1])
@@ -196,7 +208,8 @@ def ensure_master_data_sidebar():
 	kept_custom_rows = [
 		row
 		for row in sidebar.items
-		if not (row.type == "Link" and (row.link_type, row.link_to) in owned_links)
+		if not (row.type == "Link" and (row.link_type, row.link_to) in owned_links
+			and (row.link_to != "Bin" or is_standard_inventory_link(row)))
 		and not (row.type == "Link" and row.link_type == "DocType" and row.link_to == "Product List")
 		and not (row.type == "Section Break" and row.label in {section[0] for section in SECTIONS})
 	]

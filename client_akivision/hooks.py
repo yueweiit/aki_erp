@@ -46,7 +46,7 @@ app_include_js = [
 	"/assets/client_akivision/js/stock_settings_naming.js",
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
 	"/assets/client_akivision/js/desktop_icon_logo.js?v=2026110402",
-	"/assets/client_akivision/js/sidebar_icons.js",
+	"/assets/client_akivision/js/sidebar_icons.js?v=2026120101",
 	"/assets/client_akivision/js/auto_fulfilment_badges.js",
 	"/assets/client_akivision/js/project_progress_click_fix.js?v=2026091501",
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",

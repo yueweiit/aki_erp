@@ -7,9 +7,43 @@ from client_akivision.utils.master_data_sidebar import (
 	configure_boot_entries,
 	sync_master_data_sidebar,
 )
+from client_akivision.utils.stock_sidebar import is_standard_inventory_link, sync_stock_sidebar_entries
 
 
 class TestMasterDataSidebar(IntegrationTestCase):
+	def test_sync_preserves_scoped_inventory_links(self):
+		sync_master_data_sidebar()
+		sync_stock_sidebar_entries()
+		fixtures = []
+		for parent in ("Stock", SIDEBAR_NAME):
+			for field, value in (
+				("filters", '{"warehouse":"QA warehouse A"}'),
+				("filters", '{"warehouse":"QA warehouse B"}'),
+				("route_options", '{"company":"QA company"}'),
+				("navigate_to_tab", "details"),
+			):
+				target = "Realtime Inventory" if field == "route_options" else "Bin"
+				row = frappe.get_doc({
+					"doctype": "Workspace Sidebar Item", "parent": parent,
+					"parenttype": "Workspace Sidebar", "parentfield": "items",
+					"type": "Link", "link_type": "Report" if target == "Realtime Inventory" else "DocType",
+					"link_to": target, "label": "QA scoped inventory", "child": 1, "idx": 9999,
+					field: value,
+				}).insert(ignore_permissions=True)
+				fixtures.append((row.name, field, value))
+		for _ in range(2):
+			sync_stock_sidebar_entries()
+			sync_master_data_sidebar()
+		for name, field, value in fixtures:
+			row = frappe.get_doc("Workspace Sidebar Item", name)
+			self.assertEqual(row.label, "QA scoped inventory")
+			self.assertEqual(row.get(field), value)
+			self.assertEqual(row.child, 1)
+		for parent in ("Stock", SIDEBAR_NAME):
+			rows = frappe.get_all("Workspace Sidebar Item", filters={"parent": parent},
+				fields=["type", "link_type", "link_to", "filters", "route_options", "navigate_to_tab"])
+			self.assertEqual(sum(is_standard_inventory_link(row) and row.link_to == "Bin" for row in rows), 1)
+
 	def test_sync_is_idempotent_and_uses_existing_doctypes(self):
 		sync_master_data_sidebar()
 		sync_master_data_sidebar()
@@ -34,7 +68,7 @@ class TestMasterDataSidebar(IntegrationTestCase):
 			("物料分类", "Item Group"),
 			("计量单位", "UOM"),
 			("仓库", "Warehouse"),
-			("储位", "Bin"),
+			("Inventory Details", "Bin"),
 			("品牌", "Brand"),
 			("地址表", "Address"),
 			("联系人", "Contact"),

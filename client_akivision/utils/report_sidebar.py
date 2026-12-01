@@ -101,6 +101,13 @@ def sync_report_sidebar_entries():
 	for sidebar_name, labels in OBSOLETE_EMPTY_SECTIONS.items():
 		_remove_empty_sections(sidebar_name, labels)
 
+	# Report sync recreates links under Reports. Restore the two inventory
+	# entry points after that sync, including on existing upgraded sites.
+	from client_akivision.utils.stock_sidebar import group_stock_sidebar_entries
+
+	if frappe.db.exists("Workspace Sidebar", "Stock"):
+		group_stock_sidebar_entries()
+
 	frappe.cache.delete_key("bootinfo")
 	frappe.clear_cache()
 

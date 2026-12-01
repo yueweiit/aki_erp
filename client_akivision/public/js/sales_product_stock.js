@@ -19,8 +19,10 @@
 	}
 	frappe.ui.form.on("Item", {
 		refresh(frm) {
-			if (can_view() && !frm.is_new() && frm.doc.is_sales_item && !frm.doc.disabled) {
-				frm.add_custom_button(__("查看库存"), () => show_stock([frm.doc.name]));
+			if (can_view() && frappe.model.can_read("Bin") && !frm.is_new() && frm.doc.is_sales_item && !frm.doc.disabled) {
+				frm.add_custom_button(__("View Stock"), () => show_stock([frm.doc.name]));
+			} else if (!frm.is_new() && frm.doc.is_stock_item && frappe.model.can_read("Bin")) {
+				frm.add_custom_button(__("View Stock"), () => frappe.set_route("List", "Bin", {item_code: frm.doc.name}));
 			}
 		},
 	});
