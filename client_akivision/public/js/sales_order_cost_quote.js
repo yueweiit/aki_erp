@@ -62,6 +62,7 @@ frappe.ui.form.on("Sales Order Item", {
 
 frappe.ui.form.on("Sales Order", {
 	refresh(frm) {
+		if (frappe.boot.aki_permission_policy?.enabled && !frappe.boot.aki_permission_policy.can_view_costs) return;
 		const financeRoles = ["System Manager", "Accounts Manager", "Accounts User", "China Finance User",
 			"China Finance Manager", "China Finance Auditor", "Sales Order Finance Reader", "Sales Order Finance Editor"];
 		if (frm.is_new() || !financeRoles.some((role) => frappe.user.has_role(role))) return;

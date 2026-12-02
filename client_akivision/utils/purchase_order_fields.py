@@ -143,6 +143,12 @@ def get_current_user_procurement_specialist():
 
 def set_and_validate_procurement_specialist(doc, method=None):
 	"""Assign new POs to their creating Purchase User and prevent reassignment."""
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		policy.validate(doc, method)
+		if doc.is_new() and not policy.is_admin():
+			doc.custom_procurement_specialist = get_current_employee()
+		return
 	if doc.doctype != "Purchase Order" or not is_scoped_user("Purchase Order"):
 		return
 

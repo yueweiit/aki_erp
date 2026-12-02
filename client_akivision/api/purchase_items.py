@@ -68,6 +68,15 @@ def get_purchase_item_context(item_code):
 	item = frappe.get_doc("Item", item_code)
 	item.check_permission("read")
 	can_read_rules = frappe.has_permission("Item Supplier Pricing Rule", "read")
+	from client_akivision.utils import access_policy as policy
+
+	if policy.enabled():
+		from client_akivision.utils.access_policy_pricing import purchase_supplier_rows
+		suppliers = purchase_supplier_rows(item)
+	else:
+		suppliers = [{"name": row.name, "supplier": row.supplier, "supplier_part_no": row.supplier_part_no,
+			"pricing_rule": row.custom_active_pricing_rule if can_read_rules else None,
+			"summary": row.custom_pricing_rule_summary if can_read_rules else None} for row in item.supplier_items]
 	return {
 		"item": {"name": item.name, "item_name": item.item_name, "description": item.description, "item_group": item.item_group, "stock_uom": item.stock_uom,
 			"purchase_uom": item.purchase_uom, "min_order_qty": item.min_order_qty, "lead_time_days": item.lead_time_days,
@@ -75,7 +84,7 @@ def get_purchase_item_context(item_code):
 			"last_purchase_rate": item.last_purchase_rate, "delivered_by_supplier": item.delivered_by_supplier},
 		"can_edit_item": bool(item.has_permission("write")),
 		"can_write": bool(item.has_permission("write") and frappe.has_permission("Item Supplier Pricing Rule", "create")),
-		"suppliers": [{"name": row.name, "supplier": row.supplier, "supplier_part_no": row.supplier_part_no, "pricing_rule": row.custom_active_pricing_rule if can_read_rules else None, "summary": row.custom_pricing_rule_summary if can_read_rules else None} for row in item.supplier_items],
+		"suppliers": suppliers,
 	}
 
 

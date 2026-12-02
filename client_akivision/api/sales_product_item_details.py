@@ -58,7 +58,14 @@ def get_item_master_details(item_code, company=None):
 def get_stock_balance(item_code, warehouse, posting_date=None, posting_time=None,
 		with_valuation_rate=False, with_serial_no=False, inventory_dimensions_dict=None):
 	from erpnext.stock.utils import get_stock_balance as native_get_stock_balance
-	if _sales_only_user():
+	from client_akivision.utils import access_policy as policy
+
+	if policy.enabled():
+		frappe.has_permission("Item", "read", doc=item_code, throw=True)
+		frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
+		if not policy.can_view_costs():
+			with_valuation_rate = False
+	elif _sales_only_user():
 		frappe.has_permission("Item", "read", doc=item_code, throw=True)
 		frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
 		if frappe.utils.cint(with_valuation_rate):

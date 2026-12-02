@@ -739,3 +739,35 @@ for _doctype, _event, _method in [
 	_methods = _events.get(_event, [])
 	_events[_event] = ([_methods] if isinstance(_methods, str) else list(_methods)) + [_method]
 after_migrate.append("client_akivision.utils.local_procurement.ensure_schema")
+
+# Opt-in business responsibility policy; native role and User Permissions remain in force.
+permission_query_conditions["*"] = "client_akivision.utils.access_policy.query_conditions"
+has_permission["*"] = "client_akivision.utils.access_policy.has_permission"
+for _event in ("before_insert", "validate", "before_submit", "before_cancel"):
+	_events = doc_events.setdefault("*", {})
+	_methods = _events.get(_event, [])
+	_events[_event] = ([_methods] if isinstance(_methods, str) else list(_methods)) + ["client_akivision.utils.access_policy.validate"]
+doc_events["*"].setdefault("before_validate", []).append("client_akivision.utils.access_policy.protect_cost_inputs")
+before_request.append("client_akivision.utils.access_policy.before_request")
+after_request.append("client_akivision.utils.access_policy_output.after_request")
+after_migrate.append("client_akivision.utils.access_policy_setup.ensure_schema")
+after_install.append("client_akivision.utils.access_policy_setup.ensure_schema")
+for _event in ("before_print",):
+	doc_events.setdefault("*", {}).setdefault(_event, []).append("client_akivision.utils.access_policy_output.before_print")
+override_whitelisted_methods.update({
+	"frappe.core.doctype.data_export.exporter.export_data": "client_akivision.utils.access_policy_output.export_data",
+	"frappe.core.doctype.data_import.data_import.download_template": "client_akivision.utils.access_policy_output.download_template",
+	"custom_filters.item_supplier_pricing.save_item_supplier_pricing_rule": "client_akivision.utils.access_policy_pricing.save_price",
+	"custom_filters.item_supplier_pricing.get_item_supplier_pricing_overview": "client_akivision.utils.access_policy_pricing.overview",
+	"custom_filters.item_supplier_pricing.get_pricing_dialog_context": "client_akivision.utils.access_policy_pricing.dialog_context",
+})
+
+auth_hooks = ["client_akivision.utils.access_policy.auth_guard"]
+doctype_js["Item"].append("public/js/access_policy_item.js")
+
+boot_session.append("client_akivision.utils.access_policy.boot_session")
+
+override_whitelisted_methods.update({
+	"erpnext.stock.utils.get_latest_stock_qty": "client_akivision.utils.access_policy_inventory.latest_stock_qty",
+	"erpnext.stock.dashboard.item_dashboard.get_data": "client_akivision.utils.access_policy_inventory.stock_dashboard",
+})

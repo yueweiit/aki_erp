@@ -144,6 +144,9 @@ def refresh_from_delivery_note(doc, method=None):
 
 @frappe.whitelist()
 def refresh_sales_order_cost(sales_order):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		policy.require_costs()
 	if not {"Accounts User", "Accounts Manager", "China Finance User", "China Finance Manager", "China Finance Auditor", "Sales Order Finance Reader", "Sales Order Finance Editor", "System Manager"}.intersection(frappe.get_roles(frappe.session.user)):
 		frappe.throw(_("无权查看订单生产成本。"), frappe.PermissionError)
 	frappe.has_permission("Sales Order", "read", doc=sales_order, throw=True)

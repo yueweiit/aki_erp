@@ -92,6 +92,12 @@ def get_current_user_sales_person():
 
 def enforce_current_user_sales_person(doc, method=None):
 	"""Keep individual Sales User orders assigned to the current account."""
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		policy.validate(doc, method)
+		if not policy.is_admin():
+			doc.custom_sales_person = _get_customer_sales_person(doc.customer)
+		return
 	from client_akivision.utils.order_record_permissions import get_current_sales_person, is_scoped_user
 
 	if doc.doctype != "Sales Order" or not is_scoped_user("Sales Order"):

@@ -1,0 +1,331 @@
+"""AKI business responsibility policy. Native role/company permissions still apply.
+
+Only an explicitly enabled site uses this policy. Ownership is resolved from
+stored responsibility records, never from display names or client-side filters.
+"""
+
+import re
+
+import frappe
+from frappe import _
+
+SETTINGS = "AKI Permission Settings"
+ADMIN = "AKI Business Administrator"
+COST = "AKI Cost Viewer"
+SALES_READER = "AKI Sales Order Reader"
+MAINTAINER = "AKI Master Data Maintainer"
+PRICE_ENTRY = "AKI Purchase Price Entry"
+FINISHED_STOCK = "AKI Finished Stock Reader"
+WAREHOUSE_SCOPE = "AKI Warehouse Scoped User"
+READ = {None, "read", "select", "report", "export", "print", "email"}
+MASTERS = {"Customer", "Supplier", "Item", "Item Group", "Brand", "UOM", "Warehouse", "Address", "Contact"}
+SALES = {"Sales Order", "Quotation", "Delivery Note", "Sales Invoice", "Sample Loan Out"}
+PURCHASE = {"Purchase Order", "Supplier Quotation", "Purchase Receipt", "Purchase Invoice",
+	"Item Supplier Pricing Rule", "Supplier Quote Import", "Supplier Rating Record", "Sample Loan In",
+	"Purchase Receiving Notice", "Purchase Quality Return"}
+STOCK = {"Stock Entry": ("Stock Entry Detail", ("s_warehouse", "t_warehouse")),
+	"Stock Reconciliation": ("Stock Reconciliation Item", ("warehouse",)),
+	"Material Request": ("Material Request Item", ("warehouse",))}
+COST_DOCUMENTS = {"GL Entry", "Payment Ledger Entry", "Journal Entry", "Payment Entry", "Account",
+	"Product Cost Quotation", "Sales Order Cost Quote Snapshot", "Inventory Impairment",
+	"Project Cost Detail", "Project Development Budget Detail", "Purchase Comparison"}
+INTERNAL_LEDGERS = {"GL Entry", "Payment Ledger Entry"}
+SCOPED = SALES | PURCHASE | set(STOCK) | {"Customer", "Supplier", "Project", "Task", "Item Price", "Pricing Rule",
+	"Bin", "Stock Ledger Entry", "Warehouse", "Work Order", "Job Card", "Quality Inspection", "Item", "Project Progress Reference"}
+
+
+def settings():
+	# Not cached across requests: changing mode/reassigning a supplier revokes access immediately.
+	if not frappe.db.exists("DocType", SETTINGS) or not frappe.db.table_exists("AKI Finished Item Group"):
+		return frappe._dict(enabled=0)
+	return frappe.get_cached_doc(SETTINGS)
+
+
+def enabled():
+	return bool(settings().get("enabled"))
+
+
+def roles(user=None):
+	return set(frappe.get_roles(user or frappe.session.user))
+
+
+def is_admin(user=None):
+	return (user or frappe.session.user) == "Administrator" or ADMIN in roles(user)
+
+
+def can_view_costs(user=None):
+	return (user or frappe.session.user) == "Administrator" or COST in roles(user)
+
+
+def require_costs():
+	if not can_view_costs():
+		frappe.throw(_("Cost access is required."), frappe.PermissionError)
+
+
+def customer_condition(alias, user):
+	return f"""EXISTS (SELECT 1 FROM `tabSales Person` sp JOIN `tabEmployee` emp ON emp.name=sp.employee
+		WHERE sp.name={alias}.custom_responsible_sales_person AND sp.enabled=1 AND sp.is_group=0
+		AND emp.status='Active' AND emp.user_id={frappe.db.escape(user)})"""
+
+
+def supplier_condition(alias, user):
+	if settings().get("procurement_scope") == "Supplier":
+		return f"{alias}.custom_responsible_buyer={frappe.db.escape(user)}"
+	u = frappe.db.escape(user)
+	return f"({alias}.custom_responsible_buyer={u} OR (IFNULL({alias}.custom_responsible_buyer,'')='' AND {alias}.owner={u}))"
+
+
+def finished_condition(alias):
+	groups = [row.item_group for row in settings().get("finished_item_groups", []) if row.item_group]
+	if not groups:
+		return "1=0"
+	values = ",".join(frappe.db.escape(group) for group in groups)
+	return f"""EXISTS (SELECT 1 FROM `tabItem Group` fg JOIN `tabItem Group` ig
+		ON ig.lft>=fg.lft AND ig.rgt<=fg.rgt WHERE fg.name IN ({values}) AND ig.name={alias}.item_group)"""
+
+
+def warehouse_condition(alias, user, field="name"):
+	if WAREHOUSE_SCOPE not in roles(user):
+		return "1=1"  # Native Company/Warehouse User Permissions remain additional restrictions.
+	return f"""EXISTS (SELECT 1 FROM `tabUser Permission` up JOIN `tabWarehouse` allowed ON allowed.name=up.for_value
+		JOIN `tabWarehouse` target ON target.name={alias}.{field}
+		WHERE up.user={frappe.db.escape(user)} AND up.allow='Warehouse'
+		AND target.lft>=allowed.lft AND target.rgt<=allowed.rgt)"""
+
+
+def condition(doctype, user=None, alias=None, ptype="read"):
+	user = user or frappe.session.user
+	if not enabled() or user == "Administrator":
+		return ""
+	if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias or "record"):
+		frappe.throw(_("Invalid SQL table alias"))
+	a = alias or f"`tab{doctype}`"
+	u = frappe.db.escape(user)
+	if doctype in {"Version", "Prepared Report"}:
+		return "" if can_view_costs(user) and is_admin(user) else "1=0"
+	if doctype in COST_DOCUMENTS:
+		return "" if can_view_costs(user) else "1=0"
+	if is_admin(user):
+		return ""
+	if doctype in {"Customer", "Supplier"} and MAINTAINER in roles(user):
+		return ""
+	if doctype == "Customer":
+		return customer_condition(a, user)
+	if doctype == "Supplier":
+		return supplier_condition(a, user)
+	if doctype == "Item Supplier":
+		return f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
+	if doctype in SALES:
+		if doctype == "Sales Order" and ptype in READ and SALES_READER in roles(user):
+			return ""
+		field = "party_name" if doctype == "Quotation" else "customer"
+		return f"EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={a}.{field} AND ({customer_condition('c', user)}))"
+	if doctype in PURCHASE:
+		if settings().get("procurement_scope") == "Creator":
+			return f"{a}.owner={u}"
+		return f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
+	if doctype in {"Item Price", "Pricing Rule"}:
+		# Global selling lists and mixed-party pricing rules disclose other customers' amounts.
+		return f"{a}.supplier IS NOT NULL AND {a}.supplier!='' AND " + (
+			f"{a}.owner={u}" if settings().get("procurement_scope") == "Creator" else
+			f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))")
+	if doctype == "Project":
+		return f"""({a}.owner={u} OR {a}.custom_project_leader={u} OR EXISTS
+			(SELECT 1 FROM `tabProject User` pu WHERE pu.parent={a}.name AND pu.parenttype='Project' AND pu.user={u}))"""
+	if doctype in {"Task", "Project Progress Reference"}:
+		pc = condition("Project", user, "p", ptype)
+		return f"EXISTS (SELECT 1 FROM `tabProject` p WHERE p.name={a}.project AND ({pc}))"
+	if doctype in STOCK and WAREHOUSE_SCOPE in roles(user):
+		child, columns = STOCK[doctype]
+		checks = [f"(IFNULL(st.{field},'')='' OR ({warehouse_condition('st', user, field)}))" for field in columns]
+		return f"NOT EXISTS (SELECT 1 FROM `tab{child}` st WHERE st.parent={a}.name AND NOT ({' AND '.join(checks)}))"
+	if doctype in {"Warehouse", "Bin", "Stock Ledger Entry"}:
+		wc = warehouse_condition(a, user, "name" if doctype == "Warehouse" else "warehouse")
+		if doctype != "Warehouse" and FINISHED_STOCK in roles(user):
+			return f"({wc}) AND EXISTS (SELECT 1 FROM `tabItem` i WHERE i.name={a}.item_code AND ({finished_condition('i')}))"
+		return wc
+	if doctype == "Item" and FINISHED_STOCK in roles(user):
+		return finished_condition(a)
+	if doctype in {"Work Order", "Job Card", "Quality Inspection"}:
+		# Ownership and explicit assignment are operational responsibility, not Manager roles.
+		assignment = f"""({a}.owner={u} OR EXISTS (SELECT 1 FROM `tabToDo` todo WHERE todo.reference_type={frappe.db.escape(doctype)}
+			AND todo.reference_name={a}.name AND todo.allocated_to={u} AND todo.status!='Cancelled'))"""
+		if doctype in {"Work Order", "Job Card"}:
+			pc = condition("Project", user, "p", ptype)
+			return f"({assignment} OR EXISTS (SELECT 1 FROM `tabProject` p WHERE p.name={a}.project AND ({pc})))"
+		return assignment
+	return ""
+
+
+def query_conditions(user=None, doctype=None):
+	return condition(doctype, user)
+
+
+def matches(doctype, name, user=None, ptype="read"):
+	predicate = condition(doctype, user, "scoped", ptype)
+	return not predicate or bool(frappe.db.sql(
+		f"SELECT 1 FROM `tab{doctype}` scoped WHERE scoped.name=%s AND ({predicate}) LIMIT 1", (name,)))
+
+
+def has_permission(doc, ptype=None, user=None, debug=False):
+	if not enabled():
+		return True
+	user = user or frappe.session.user
+	if doc.doctype in COST_DOCUMENTS and not can_view_costs(user):
+		return False
+	if ptype == "create" or doc.is_new():
+		return not (doc.doctype in MASTERS and settings().get("centralized_master_data")
+			and not is_admin(user) and MAINTAINER not in roles(user))
+	if doc.doctype == "Version":
+		return can_view_costs(user) and matches(doc.ref_doctype, doc.docname, user)
+	if doc.doctype == "File" and doc.get("attached_to_doctype"):
+		if doc.attached_to_doctype == "Prepared Report" and not can_view_costs(user):
+			return False
+		if doc.get("attached_to_name") and doc.attached_to_doctype in SCOPED | COST_DOCUMENTS:
+			return matches(doc.attached_to_doctype, doc.attached_to_name, user)
+	if doc.doctype in SCOPED or doc.doctype in COST_DOCUMENTS:
+		return matches(doc.doctype, doc.name, user, ptype)
+	return True
+
+
+def validate(doc, method=None):
+	if not enabled():
+		return
+	if doc.doctype == "DocShare" and doc.get("share_doctype") in SCOPED | COST_DOCUMENTS:
+		frappe.throw(_("Assign responsibility or a business role instead of sharing this document."), frappe.PermissionError)
+	if frappe.session.user == "Administrator":
+		return
+	user = frappe.session.user
+	if doc.doctype in MASTERS and doc.is_new() and settings().get("centralized_master_data"):
+		if not is_admin(user) and MAINTAINER not in roles(user):
+			frappe.throw(_("Master data must be created by the designated maintainer."), frappe.PermissionError)
+	# Native posting creates these ledger rows with a server-only permission flag.
+	# Keep direct ledger reads/writes denied, and do not exempt financial vouchers.
+	if doc.doctype in COST_DOCUMENTS and not (
+		doc.doctype in INTERNAL_LEDGERS and doc.flags.ignore_permissions
+	):
+		require_costs()
+	if is_admin(user):
+		return
+	if doc.doctype in SCOPED and not doc.is_new() and not matches(doc.doctype, doc.name, user, "write"):
+		frappe.throw(_("This document is outside your responsibility scope."), frappe.PermissionError)
+	# Validate the new target too: changing customer/supplier/project must not move a document out of scope.
+	links = []
+	if doc.doctype in SALES:
+		links.append(("Customer", doc.get("party_name") if doc.doctype == "Quotation" else doc.get("customer")))
+	if doc.doctype in PURCHASE | {"Item Price", "Pricing Rule"}:
+		links.append(("Supplier", doc.get("supplier")))
+	if doc.doctype in {"Task", "Project Progress Reference"}:
+		links.append(("Project", doc.get("project")))
+	for dt, name in links:
+		if not name or not matches(dt, name, user, "write"):
+			frappe.throw(_("The linked party or project is outside your responsibility scope."), frappe.PermissionError)
+	if doc.doctype in STOCK and WAREHOUSE_SCOPE in roles(user):
+		for row in doc.get("items") or []:
+			for field in STOCK[doc.doctype][1]:
+				if row.get(field) and not matches("Warehouse", row.get(field), user):
+					frappe.throw(_("You do not have permission to operate in this warehouse."), frappe.PermissionError)
+	if doc.doctype in {"Customer", "Supplier"}:
+		field = "custom_responsible_sales_person" if doc.doctype == "Customer" else "custom_responsible_buyer"
+		old = doc.get_doc_before_save()
+		if old and old.get(field) != doc.get(field) and MAINTAINER not in roles(user):
+			frappe.throw(_("Only an administrator or master data maintainer may transfer responsibility."), frappe.PermissionError)
+		if doc.is_new() and MAINTAINER not in roles(user):
+			if doc.doctype == "Customer":
+				from client_akivision.utils.order_record_permissions import get_current_sales_person
+				doc.set(field, get_current_sales_person(user))
+				if not doc.get(field):
+					frappe.throw(_("An active Sales Person linked to this user is required."))
+			else:
+				doc.set(field, user)
+	if doc.doctype in {"Item Supplier Pricing Rule", "Item Price", "Pricing Rule"} and PRICE_ENTRY not in roles(user):
+		frappe.throw(_("Purchase price entry access is required."), frappe.PermissionError)
+
+
+def protect_cost_inputs(doc, method=None):
+	"""Restore child cost inputs before controllers calculate authoritative values.
+
+	Frappe skips child permlevel restoration when inserting a parent. BOM has its
+	own pricing-basis-aware protection; other operational children need the same
+	boundary for both new parents and rows added to an existing document.
+	"""
+	if not enabled() or frappe.session.user == "Administrator" or doc.flags.ignore_permissions:
+		return
+	from client_akivision.utils.access_policy_setup import LEVEL, operation_doctypes, protected_fields
+
+	if doc.doctype == "BOM" or doc.doctype not in operation_doctypes():
+		return
+	if LEVEL in doc.get_permlevel_access("write"):
+		return
+	previous = doc.get_doc_before_save()
+	old_rows = {(row.doctype, row.parentfield, row.name): row
+		for row in previous.get_all_children()} if previous else {}
+	defaults = {}
+	for row in doc.get_all_children():
+		if row.doctype not in operation_doctypes():
+			continue
+		fields = protected_fields(row.doctype)
+		if row.doctype in {"Stock Entry Detail", "Stock Reconciliation Item"}:
+			fields = fields | {field for field in ("set_basic_rate_manually", "allow_zero_valuation_rate")
+				if row.meta.has_field(field)}
+		if not fields:
+			continue
+		source = old_rows.get((row.doctype, row.parentfield, row.name))
+		if source is None:
+			if row.doctype not in defaults:
+				defaults[row.doctype] = frappe.new_doc(row.doctype)
+			source = defaults[row.doctype]
+		for field in fields:
+			row.set(field, source.get(field))
+
+
+def before_request():
+	if not enabled() or frappe.session.user in {"Administrator", "Guest"}:
+		return
+	form = frappe.form_dict
+	cmd = form.get("cmd") or getattr(frappe.local.request, "path", "").split("/method/")[-1]
+	if not is_admin():
+		payloads = [form]
+		if form.get("args"):
+			args = frappe.parse_json(form.args) if isinstance(form.args, str) else form.args
+			if isinstance(args, dict):
+				payloads.append(args)
+		for payload in payloads:
+			links = [(dt, payload.get(field)) for field, dt in (("customer", "Customer"), ("supplier", "Supplier"),
+				("project", "Project"), ("item_code", "Item"), ("warehouse", "Warehouse"),
+				("s_warehouse", "Warehouse"), ("t_warehouse", "Warehouse"))]
+			if payload.get("party_type") in {"Customer", "Supplier"}:
+				links.append((payload.get("party_type"), payload.get("party")))
+			for dt, name in links:
+				if name and not matches(dt, name):
+					frappe.throw(_("The linked party or project is outside your responsibility scope."), frappe.PermissionError)
+				if name and dt in {"Item", "Warehouse"}:
+					frappe.has_permission(dt, "read", doc=name, throw=True)
+	if not can_view_costs():
+		if cmd == "erpnext.stock.utils.get_stock_balance":
+			form.with_valuation_rate = False
+		if cmd.startswith("china_finance.") or any(part in cmd for part in (
+			".product_cost", ".purchase_average_cost.", ".estimated_material_cost.", ".china_cost_summary.", ".purchase_comparison.")):
+			require_costs()
+		# Reports may use raw SQL/prepared result files; do not infer safety from DocType roles.
+		if cmd.startswith("frappe.desk.query_report.") and form.get("report_name") != "Realtime Inventory":
+			frappe.throw(_("This report requires cost access. Use the scoped inventory or document list."), frappe.PermissionError)
+		if cmd == "frappe.desk.query_report.run":
+			form.ignore_prepared_report = 1
+			form.user = frappe.session.user
+		if form.get("print_format") not in (None, "", "Standard") or form.get("format") not in (None, "", "Standard"):
+			frappe.throw(_("Only the standard permission-aware print format is available."), frappe.PermissionError)
+	if not is_admin():
+		if ".operations_kpi" in cmd or ".business_form_overview." in cmd:
+			frappe.throw(_("This aggregate endpoint requires business administrator access."), frappe.PermissionError)
+
+
+def auth_guard():
+	# Frappe before_request runs before API-key/OAuth authentication; enforce again afterwards.
+	before_request()
+
+
+def boot_session(bootinfo):
+	bootinfo.aki_permission_policy = {"enabled": enabled(), "can_view_costs": can_view_costs()}
+	if enabled() and settings().get("centralized_master_data") and not is_admin() and MAINTAINER not in roles():
+		bootinfo.user.can_create = [dt for dt in bootinfo.user.can_create if dt not in MASTERS]

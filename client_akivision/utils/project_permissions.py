@@ -17,6 +17,9 @@ PROJECT_FINANCE_FIELDS = {
 
 
 def is_project_finance_user(user=None):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return policy.can_view_costs(user)
 	user = user or frappe.session.user
 	return user == "Administrator" or bool(set(frappe.get_roles(user)) & (FINANCE_ROLES | ADMIN_ROLES))
 
@@ -27,6 +30,9 @@ def require_project_finance():
 
 
 def can_read_project(doc, user=None):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return policy.matches("Project", doc if isinstance(doc, str) else doc.name, user)
 	user = user or frappe.session.user
 	if user == "Administrator" or set(frappe.get_roles(user)) & (ADMIN_ROLES | {"Projects Manager"}):
 		return True
@@ -41,6 +47,9 @@ def can_read_project(doc, user=None):
 
 
 def project_has_permission(doc, ptype=None, user=None):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return policy.has_permission(doc, ptype, user)
 	if not doc:
 		return True
 	user = user or frappe.session.user
@@ -50,6 +59,9 @@ def project_has_permission(doc, ptype=None, user=None):
 
 
 def project_permission_query(user=None):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return policy.condition("Project", user)
 	user = user or frappe.session.user
 	if user == "Administrator" or set(frappe.get_roles(user)) & (ADMIN_ROLES | {"Projects Manager"}):
 		return ""
@@ -86,35 +98,23 @@ def ensure_schema():
 	]
 	if custom_finance_fields:
 		create_custom_fields({"Project": custom_finance_fields}, update=True)
-	project_meta = frappe.get_doc("DocType", "Project")
-	for role in sorted(PROJECT_COLLABORATOR_ROLES):
+	# Site authorization belongs in Custom DocPerm, not in the standard DocType
+	# JSON. This also works on production sites with developer_mode disabled.
+	from frappe.permissions import setup_custom_perms, add_permission, update_permission_property
+	setup_custom_perms("Project")
+	for role in sorted(PROJECT_COLLABORATOR_ROLES | FINANCE_ROLES):
 		if not frappe.db.exists("Role", role):
 			continue
-		permission = next((row for row in project_meta.permissions if row.role == role and row.permlevel == 0), None)
-		if not permission:
-			permission = project_meta.append("permissions", {"role": role, "permlevel": 0, "read": 1})
-		else:
-			permission.read = 1
-			permission.write = 0
-			permission.create = 0
-			permission.delete = 0
-			permission.submit = 0
-			permission.cancel = 0
-			permission.amend = 0
-	for role in sorted(FINANCE_ROLES):
-		if not frappe.db.exists("Role", role):
-			continue
-		base_permission = next((row for row in project_meta.permissions if row.role == role and row.permlevel == 0), None)
-		if not base_permission:
-			project_meta.append("permissions", {"role": role, "permlevel": 0, "read": 1})
-		else:
-			base_permission.read = 1
-		permission = next((row for row in project_meta.permissions if row.role == role and row.permlevel == 9), None)
-		if not permission:
-			permission = project_meta.append("permissions", {"role": role, "permlevel": 9, "read": 1})
-		else:
-			permission.read = 1
-	project_meta.save(ignore_permissions=True)
+		if not frappe.db.exists("Custom DocPerm", {"parent": "Project", "role": role, "permlevel": 0}):
+			add_permission("Project", role, 0)
+		update_permission_property("Project", role, 0, "read", 1, validate=False)
+		if role in PROJECT_COLLABORATOR_ROLES:
+			for action in ("write", "create", "delete", "submit", "cancel", "amend"):
+				update_permission_property("Project", role, 0, action, 0, validate=False)
+		if role in FINANCE_ROLES:
+			if not frappe.db.exists("Custom DocPerm", {"parent": "Project", "role": role, "permlevel": 9}):
+				add_permission("Project", role, 9)
+			update_permission_property("Project", role, 9, "read", 1, validate=False)
 	for report_name, roles in {
 		"Project wise Stock Tracking": FINANCE_ROLES,
 		"Timesheet Billing Summary": FINANCE_ROLES,

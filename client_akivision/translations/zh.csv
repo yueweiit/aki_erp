@@ -1102,3 +1102,59 @@ Inventory Details,库存明细
 View Stock,查看库存
 Inventory Snapshot Quantity,库存快照数量
 Bin,库存明细
+AKI Permission Settings,AKI权限设置
+AKI Finished Item Group,AKI成品物料组
+Enable AKI Responsibility Policy,启用AKI负责范围权限
+Procurement Scope,采购负责范围
+Creator,创建人
+Finished Goods Item Groups,成品物料组
+Centralize Master Data Creation,集中维护主数据新增
+"Configure user roles, customer and supplier responsibility, project members and warehouse permissions before enabling.",启用前请配置用户角色、客户和供应商负责人、项目成员及仓库权限。
+"Supplier mode immediately revokes access from the previous buyer, including historical documents and prices.",供应商模式下，转交后原负责人立即失去访问权限，包括历史单据和价格。
+Includes child groups. Required when enabling the policy; no classification is guessed from the sales flag.,包含下级物料组，启用权限时必填，不根据可销售标记推断成品分类。
+Only designated maintainers and business administrators may create master data. Business document creation remains unchanged.,仅专职维护员和业务管理员可新增主数据，业务单据的新增权限保持不变。
+Cost access is required.,需要成本查看权限。
+Invalid SQL table alias,无效的SQL表别名
+Master data must be created by the designated maintainer.,主数据请由专职维护员新增。
+This document is outside your responsibility scope.,该单据不在您的负责范围内。
+The linked party or project is outside your responsibility scope.,关联的客户、供应商或项目不在您的负责范围内。
+Only an administrator or master data maintainer may transfer responsibility.,仅管理员或主数据维护员可以转交负责人。
+An active Sales Person linked to this user is required.,需要为当前账号关联有效的业务人员。
+Purchase price entry access is required.,需要采购价格录入权限。
+This report requires cost access. Use the scoped inventory or document list.,该报表需要成本查看权限，请使用按负责范围显示的库存报表或单据列表。
+Only the standard permission-aware print format is available.,当前仅允许使用遵循权限的标准打印格式。
+This aggregate endpoint requires business administrator access.,该汇总接口需要业务管理员权限。
+Assign an enabled master data maintainer before centralizing creation.,请先为启用的系统用户分配主数据维护员角色，再集中维护新增。
+Select the finished goods item groups before enabling the policy.,启用权限前请选择成品物料组。
+Invalid export field selection.,导出字段选择无效。
+Export the parent document to preserve responsibility checks.,请从主单据导出，以保留负责范围检查。
+Use the permission-aware document export for existing records.,导出现有记录请使用遵循权限的单据导出功能。
+Invalid price parameters.,价格参数无效。
+Supplier Price Entry,供应商价格录入
+Save the item before entering supplier prices.,请先保存物料，再录入供应商价格。
+No supplier within your responsibility is linked to this item.,该物料尚未关联您负责的供应商。
+You do not have permission to operate in this warehouse.,您无权操作此仓库。
+You do not have permission to read this warehouse.,您无权查看此仓库。
+Assign responsibility or a business role instead of sharing this document.,请分配负责人或业务角色，此类单据不允许通过共享授权。
+Responsible Buyer,负责采购人员
+AKI Business Administrator,AKI业务全模块管理员
+AKI Cost Viewer,AKI成本查看员
+AKI Sales Order Reader,AKI全部销售订单只读
+AKI Master Data Maintainer,AKI主数据维护员
+AKI Purchase Price Entry,AKI采购价格录入员
+AKI Stock Reader,AKI库存只读
+AKI Finished Stock Reader,AKI仅成品库存
+AKI Warehouse Scoped User,AKI指定仓库操作员
+AKI Project Contributor,AKI项目执行员
+AKI General Management,AKI总经理岗位
+AKI Finance,AKI财务岗位
+AKI Sales Lead,AKI销售主管岗位
+AKI Sales,AKI业务岗位
+AKI Purchasing,AKI采购岗位
+AKI Engineering,AKI研发岗位
+AKI Production,AKI生产岗位
+AKI Warehouse,AKI仓库岗位
+AKI Quality,AKI品质岗位
+AKI Master Data,AKI主数据录入岗位
+AKI Item Creator,AKI物料新增员
+Invalid inventory sort order.,库存排序条件无效。

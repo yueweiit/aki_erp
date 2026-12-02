@@ -19,12 +19,18 @@ def _sales_only_user(user=None):
 
 def sales_item_query_conditions(user=None):
 	"""Apply to permission-aware Item queries, including the native list and exports."""
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return ""  # The central policy supplies the matching list and document predicates.
 	if _sales_only_user(user):
 		return "`tabItem`.`is_sales_item` = 1 AND `tabItem`.`disabled` = 0"
 	return ""
 
 
 def sales_item_has_permission(doc, ptype=None, user=None, debug=False):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return policy.has_permission(doc, ptype, user)
 	if ptype == "create" and _sales_only_user(user) and not doc.is_sales_item:
 		return False
 	if ptype in ("read", "select", "export", "print", "write", "delete") and _sales_only_user(user):
@@ -34,12 +40,18 @@ def sales_item_has_permission(doc, ptype=None, user=None, debug=False):
 
 
 def sales_price_query_conditions(user=None):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return ""  # The central policy supplies the matching list and document predicates.
 	if _sales_only_user(user):
 		return "`tabItem Price`.`selling` = 1 AND `tabItem Price`.`buying` = 0 AND `tabItem Price`.`price_list` IN (SELECT name FROM `tabPrice List` WHERE selling = 1 AND buying = 0 AND enabled = 1) AND `tabItem Price`.`item_code` IN (SELECT name FROM `tabItem` WHERE is_sales_item = 1 AND disabled = 0)"
 	return ""
 
 
 def sales_price_has_permission(doc, ptype=None, user=None, debug=False):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return policy.has_permission(doc, ptype, user)
 	if not _sales_only_user(user):
 		return True
 	price_list = frappe.db.get_value("Price List", doc.price_list, ["selling", "buying", "enabled"], as_dict=True)

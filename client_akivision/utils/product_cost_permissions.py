@@ -8,6 +8,10 @@ APPROVERS = {"System Manager", "Accounts Manager"}
 
 
 def require_cost_user():
+    from client_akivision.utils import access_policy as policy
+    if policy.enabled():
+        policy.require_costs()
+        return
     if frappe.session.user == "Guest" or not ROLES.intersection(frappe.get_roles()):
         frappe.throw("仅内部成本核算人员可访问", frappe.PermissionError)
 
@@ -80,6 +84,9 @@ def check_sources(doc):
 
 
 def has_permission(doc, ptype=None, user=None):
+    from client_akivision.utils import access_policy as policy
+    if policy.enabled() and not policy.can_view_costs(user):
+        return False
     # Sharing a cost document must not expose its embedded source snapshots.
     user = user or frappe.session.user
     roles = set(frappe.get_roles(user))

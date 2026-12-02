@@ -6,10 +6,16 @@ from erpnext.stock.report.stock_balance.stock_balance import execute as execute_
 
 
 def execute(filters=None):
+    from client_akivision.utils import access_policy as policy
+    if policy.enabled() and (not policy.is_admin() or not policy.can_view_costs()):
+        from client_akivision.utils.access_policy_inventory import execute as scoped_inventory
+        return scoped_inventory(frappe._dict(filters or {}))
     filters = frappe._dict(filters or {})
     company = filters.get("company") or frappe.defaults.get_user_default("Company")
     if not company:
         frappe.throw(_("请先选择公司"))
+    if policy.enabled():
+        frappe.has_permission("Company", "read", doc=company, throw=True)
 
     from_date = filters.get("from_date") or nowdate()
     to_date = filters.get("to_date") or nowdate()

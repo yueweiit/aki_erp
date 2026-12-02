@@ -10,6 +10,10 @@ FINANCE_ROLES = {"Accounts User", "Accounts Manager", "System Manager"}
 
 
 def _require_finance_role():
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		policy.require_costs()
+		return
 	if not FINANCE_ROLES.intersection(frappe.get_roles(frappe.session.user)):
 		frappe.throw(_("仅财务角色可访问材料成本估算。"), frappe.PermissionError)
 

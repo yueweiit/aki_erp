@@ -1,0 +1,15 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Permission Settings",
+ "module": "Client Akivision",
+ "issingle": 1,
+ "track_changes": 1,
+ "field_order": ["enabled", "procurement_scope", "finished_item_groups", "centralized_master_data"],
+ "fields": [
+  {"fieldname": "enabled", "fieldtype": "Check", "label": "Enable AKI Responsibility Policy", "default": "0", "description": "Configure user roles, customer and supplier responsibility, project members and warehouse permissions before enabling."},
+  {"fieldname": "procurement_scope", "fieldtype": "Select", "label": "Procurement Scope", "options": "Creator\nSupplier", "default": "Creator", "reqd": 1, "description": "Supplier mode immediately revokes access from the previous buyer, including historical documents and prices."},
+  {"fieldname": "finished_item_groups", "fieldtype": "Table MultiSelect", "options": "AKI Finished Item Group", "label": "Finished Goods Item Groups", "description": "Includes child groups. Required when enabling the policy; no classification is guessed from the sales flag."},
+  {"fieldname": "centralized_master_data", "fieldtype": "Check", "label": "Centralize Master Data Creation", "default": "0", "description": "Only designated maintainers and business administrators may create master data. Business document creation remains unchanged."}
+ ],
+ "permissions": [{"role": "System Manager", "read": 1, "write": 1}]
+}

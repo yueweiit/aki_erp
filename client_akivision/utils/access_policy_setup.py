@@ -1,0 +1,149 @@
+"""Idempotent policy installation. Never assigns a role to a named employee."""
+
+import re
+
+import frappe
+from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+from frappe.custom.doctype.property_setter.property_setter import make_property_setter
+from frappe.permissions import setup_custom_perms
+from frappe.utils.caching import request_cache
+
+from client_akivision.utils import access_policy as policy
+
+LEVEL = 9
+PROFILES = {
+	"AKI General Management": [policy.ADMIN, policy.COST, "Accounts Manager", "Sales User", "Purchase User", "Stock User", "Manufacturing User", "Projects Manager", "Quality Manager"],
+	"AKI Finance": [policy.ADMIN, policy.COST, "Accounts Manager", "Sales User", "Purchase User", "Stock User", "Manufacturing User", "Projects Manager", "Quality Manager"],
+	"AKI Sales Lead": ["Sales User", policy.SALES_READER, "AKI Stock Reader", "Projects User"],
+	"AKI Sales": ["Sales User", policy.FINISHED_STOCK, "AKI Stock Reader", "Projects User"],
+	"AKI Purchasing": ["Purchase User", policy.PRICE_ENTRY, "AKI Item Creator", "AKI Stock Reader", "Projects User"],
+	"AKI Engineering": ["Projects User", "AKI Project Contributor", "Manufacturing User", "AKI Item Creator", "AKI Stock Reader"],
+	"AKI Production": ["Manufacturing User", "AKI Stock Reader", policy.WAREHOUSE_SCOPE],
+	"AKI Warehouse": ["Stock User", "AKI Item Creator", policy.WAREHOUSE_SCOPE],
+	"AKI Quality": ["Quality Manager"],
+	"AKI Master Data": [policy.MAINTAINER],
+}
+TRANSACTION_PRICES = policy.SALES | policy.PURCHASE | {"Item Price", "Pricing Rule"}
+OPERATIONS = {"Item", "Item Supplier", "Bin", "Stock Ledger Entry", "BOM", "BOM Item", "BOM Explosion Item", "BOM Operation",
+	"BOM Scrap Item", "Work Order", "Work Order Item", "Work Order Operation", "Job Card", "Project",
+	"Stock Entry", "Stock Entry Detail", "Stock Reconciliation", "Stock Reconciliation Item", "Delivery Note",
+	"Delivery Note Item", "Material Request", "Material Request Item", "Routing", "Quotation Item",
+	"Sales Order", "Sales Order Item", "Sales Invoice", "Sales Invoice Item", "Purchase Order",
+	"Purchase Order Item", "Supplier Quotation", "Supplier Quotation Item", "Purchase Receipt",
+	"Purchase Receipt Item", "Purchase Invoice", "Purchase Invoice Item"}
+
+
+@request_cache
+def operation_doctypes():
+	"""Include monetary custom child rows (labor/budgets), not just native items."""
+	doctypes = {dt for dt in OPERATIONS if frappe.db.exists("DocType", dt)}
+	for dt in tuple(doctypes):
+		doctypes.update(df.options for df in frappe.get_meta(dt).get_table_fields())
+	return doctypes
+
+
+@request_cache
+def protected_fields(doctype):
+	from client_akivision.utils.project_permissions import PROJECT_FINANCE_FIELDS
+	from client_akivision.utils.sales_order_production_cost import SO_COST_FIELDS
+
+	meta = frappe.get_meta(doctype)
+	transaction = doctype in TRANSACTION_PRICES or doctype.removesuffix(" Item") in TRANSACTION_PRICES
+	transaction = transaction or any(doctype in {df.options for df in frappe.get_meta(parent).get_table_fields()}
+		for parent in TRANSACTION_PRICES if frappe.db.exists("DocType", parent))
+	# Prices on sales/purchase transactions are allowed only after the row-scope check.
+	fields = {df.fieldname for df in meta.fields if (
+		(df.fieldtype == "Currency" and not transaction)
+		or re.search(r"valuation|gross_profit|gross_margin|(^|_)cost($|_)|profit_margin", df.fieldname or "")
+	) and df.fieldtype not in {"Tab Break", "Section Break", "Column Break"}}
+	if doctype == "Project":
+		fields |= {field for field in PROJECT_FINANCE_FIELDS if meta.has_field(field)}
+	if doctype == "Sales Order":
+		fields |= {field for field in SO_COST_FIELDS if meta.has_field(field)}
+		fields |= {df.fieldname for df in meta.fields if df.permlevel == 8}
+	if doctype == "Item Supplier":
+		fields |= {field for field in ("custom_pricing_rule_summary", "custom_active_pricing_rule") if meta.has_field(field)}
+	return fields
+
+
+def _grant(doctype, role, level=0, **rights):
+	if not frappe.db.exists("DocType", doctype):
+		return
+	setup_custom_perms(doctype)
+	filters = {"parent": doctype, "role": role, "permlevel": level, "if_owner": 0}
+	name = frappe.db.get_value("Custom DocPerm", filters)
+	doc = frappe.get_doc("Custom DocPerm", name) if name else frappe.get_doc({
+		"doctype": "Custom DocPerm", "parenttype": "DocType", "parentfield": "permissions", **filters})
+	# Explicitly clear defaults (notably export=1) on new permission rows.
+	for right in ("read", "write", "create", "delete", "submit", "cancel", "amend", "report", "export", "print", "email", "share"):
+		doc.set(right, int(bool(rights.get(right))))
+	doc.save(ignore_permissions=True)
+	frappe.clear_cache(doctype=doctype)
+
+
+def ensure_schema():
+	for role in sorted({r for rows in PROFILES.values() for r in rows}):
+		if not frappe.db.exists("Role", role):
+			frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 1}).insert(ignore_permissions=True)
+	create_custom_fields({"Supplier": [{"fieldname": "custom_responsible_buyer", "label": "Responsible Buyer",
+		"fieldtype": "Link", "options": "User", "insert_after": "supplier_name", "in_list_view": 1}]}, update=True)
+	for name, roles in PROFILES.items():
+		# Existing profiles may have been deliberately adjusted by the administrator.
+		if not frappe.db.exists("Role Profile", name):
+			frappe.get_doc({"doctype": "Role Profile", "role_profile": name,
+				"roles": [{"role": role} for role in roles]}).insert(ignore_permissions=True)
+	for dt in ("Item", "Bin", "Warehouse", "Item Reorder"):
+		if not frappe.get_meta(dt).istable:
+			_grant(dt, "AKI Stock Reader", read=1, report=1)
+	_grant("Sales Order", policy.SALES_READER, read=1, print=1, export=1)
+	for dt in ("Project", "Task"):
+		_grant(dt, "AKI Project Contributor", read=1, write=1, create=1)
+	for dt in ("Customer", "Supplier", "Item", "Item Group", "UOM", "Company"):
+		_grant(dt, policy.ADMIN, read=1, write=1, create=1)
+	for dt in policy.MASTERS:
+		_grant(dt, policy.MAINTAINER, read=1, create=1, write=1)
+	for dt in ("Item Supplier Pricing Rule", "Item Price", "Pricing Rule"):
+		_grant(dt, policy.PRICE_ENTRY, read=1, create=1, write=1)
+	_grant("Supplier", policy.PRICE_ENTRY, read=1, create=1, write=1)
+	_grant("Item", "AKI Item Creator", read=1, create=1)
+	if frappe.db.exists("Report", "Realtime Inventory"):
+		_report_roles("Realtime Inventory", {"Stock User", "Stock Manager", "Accounts User", "Accounts Manager", "AKI Stock Reader"})
+	if not policy.enabled():
+		return
+	if frappe.db.exists("Report", "Realtime Inventory"):
+		# Cached reports made under another responsibility scope must never be reused.
+		frappe.db.set_value("Report", "Realtime Inventory", "prepared_report", 0)
+	# Frappe may re-grant access from DocShare after a deny-only document hook.
+	# Responsibility-controlled records therefore use roles/membership, not sharing.
+	frappe.db.delete("DocShare", {"share_doctype": ["in", sorted(policy.SCOPED | policy.COST_DOCUMENTS)]})
+	if frappe.db.exists("Report", "BOM Stock Analysis"):
+		_report_roles("BOM Stock Analysis", {policy.COST})
+	for dt in sorted(operation_doctypes()):
+		if not frappe.db.exists("DocType", dt):
+			continue
+		fields = protected_fields(dt)
+		child_costs = any(protected_fields(df.options) for df in frappe.get_meta(dt).get_table_fields())
+		if not fields and not child_costs:
+			continue
+		for field in fields:
+			if frappe.get_meta(dt).get_field(field).permlevel != LEVEL:
+				make_property_setter(dt, field, "permlevel", LEVEL, "Int", validate_fields_for_doctype=False)
+		if not frappe.get_meta(dt).istable:
+			# Remove persisted broad grants from the previous schema helpers as well as native grants.
+			setup_custom_perms(dt)
+			levels = {LEVEL} | ({8} if dt == "Sales Order" else set()) | ({1} if dt == "BOM" else set())
+			frappe.db.delete("Custom DocPerm", {"parent": dt, "permlevel": ["in", sorted(levels)]})
+			_grant(dt, policy.COST, LEVEL, read=1, write=1)
+	# Supplier rows contain versioned price summaries; keep them out of general Item reads.
+	for field in ("supplier_items", "custom_purchase_average_cost_html"):
+		if frappe.get_meta("Item").has_field(field):
+			make_property_setter("Item", field, "permlevel", LEVEL, "Int", validate_fields_for_doctype=False)
+	frappe.clear_cache()
+
+
+def _report_roles(report, roles):
+	name = frappe.db.get_value("Custom Role", {"report": report})
+	doc = frappe.get_doc("Custom Role", name) if name else frappe.new_doc("Custom Role")
+	doc.report = report
+	doc.set("roles", [{"role": role} for role in sorted(roles) if frappe.db.exists("Role", role)])
+	doc.save(ignore_permissions=True)

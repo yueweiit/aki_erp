@@ -14,6 +14,9 @@ EXTRA_COST_FIELDS = {"BOM Operation": {"cost_per_unit", "base_cost_per_unit"}}
 
 
 def can_view_costs(user=None):
+	from client_akivision.utils import access_policy as policy
+	if policy.enabled():
+		return policy.can_view_costs(user)
 	user = user or frappe.session.user
 	return user == "Administrator" or ROLE in frappe.get_roles(user)
 
@@ -105,9 +108,12 @@ def _basis_changed(current, previous, fields):
 
 def preserve_cost_inputs(doc, method=None):
 	"""Keep trusted costs only while their pricing basis remains unchanged."""
+	from client_akivision.utils import access_policy as policy
+
 	if frappe.session.user == "Administrator" or doc.flags.ignore_permissions:
 		return
-	if PERMLEVEL in doc.get_permlevel_access("write"):
+	level = 9 if policy.enabled() else PERMLEVEL
+	if level in doc.get_permlevel_access("write"):
 		return
 	fields = cost_fields()
 	previous = doc.get_doc_before_save()
@@ -286,10 +292,20 @@ def _export_fields(selected, *, child_fieldnames=False):
 def export_data(doctype=None, parent_doctype=None, all_doctypes=True, with_data=False,
 	select_columns=None, file_type="CSV", template=False, filters=None, export_without_column_meta=False):
 	from frappe.core.doctype.data_export.exporter import export_data as original
+	from client_akivision.utils import access_policy as policy
 
 	dt = doctype[0] if isinstance(doctype, list) else doctype
 	if dt == "BOM" and parent_doctype not in (None, "", "BOM"):
 		frappe.throw(_("{0} is not a valid parent DocType for {1}").format(parent_doctype, dt), frappe.PermissionError)
+	# Both the legacy public method and the policy wrapper reach this boundary.
+	if policy.enabled() and not policy.can_view_costs():
+		from client_akivision.utils.access_policy_output import export_fields
+
+		if frappe.get_meta(dt).istable:
+			frappe.throw(_("Export the parent document to preserve responsibility checks."), frappe.PermissionError)
+		if parent_doctype not in (None, "", dt):
+			frappe.throw(_("{0} is not a valid parent DocType for {1}").format(parent_doctype, dt), frappe.PermissionError)
+		select_columns = export_fields(select_columns, dt)
 	if (dt in cost_fields() or parent_doctype == "BOM") and not can_view_costs():
 		select_columns = _export_fields(select_columns)
 	return original(doctype=doctype, parent_doctype=parent_doctype, all_doctypes=all_doctypes,
@@ -300,7 +316,10 @@ def export_data(doctype=None, parent_doctype=None, all_doctypes=True, with_data=
 @frappe.whitelist()
 def download_template(doctype, export_fields=None, export_records=None, export_filters=None, file_type="CSV"):
 	from frappe.core.doctype.data_import.data_import import download_template as original
+	from client_akivision.utils import access_policy as policy
 
+	if policy.enabled() and not policy.can_view_costs() and export_records not in (None, "", "blank_template"):
+		frappe.throw(_("Use the permission-aware document export for existing records."), frappe.PermissionError)
 	if doctype == "BOM" and not can_view_costs():
 		export_fields = _export_fields(export_fields, child_fieldnames=True)
 	return original(doctype, export_fields, export_records, export_filters, file_type)

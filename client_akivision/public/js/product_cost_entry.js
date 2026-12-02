@@ -11,6 +11,7 @@
     ["Item", "Project", "Work Order"].forEach((doctype) => {
         frappe.ui.form.on(doctype, {
             refresh(frm) {
+                if (frappe.boot.aki_permission_policy?.enabled && !frappe.boot.aki_permission_policy.can_view_costs) return;
                 if (frm.is_new() || !costing_roles.some((role) => frappe.user.has_role(role))) return;
                 frm.add_custom_button(__("新建成本报价单"), async () => {
                     let item_code;
