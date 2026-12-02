@@ -1,61 +1,87 @@
-/* Shared page sizing lives in desk_layout.css; these are BOM-only controls. */
-.akv-bom-form .akv-bom-controls {
-	display: flex;
-	flex-wrap: wrap;
-	gap: 8px;
-	margin: 8px 0 12px;
+/* Shared page sizing lives in desk_layout.css; these rules only affect BOMs. */
+.akv-bom-form .frappe-control[data-fieldname="items"] .form-grid-container {
+	overflow-x: auto;
 }
-.akv-bom-form .akv-bom-tree-scroll {
-	max-height: min(65vh, 720px);
-	overflow: auto;
-	border: 1px solid var(--border-color);
-	border-radius: var(--border-radius);
+
+/* Keep the native grid's column sizing and scroll controls, with readable cells. */
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-static-col[data-fieldname] {
+	min-width: 96px;
 }
-.akv-bom-form .akv-bom-tree {
-	width: 100%;
-	min-width: 650px;
-	table-layout: fixed;
-	border-collapse: separate;
-	border-spacing: 0;
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-static-col[data-fieldname="item_code"],
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-static-col[data-fieldname="item_name"] {
+	min-width: 220px;
 }
-.akv-bom-tree th,
-.akv-bom-tree td {
-	padding: 9px 10px;
-	border-bottom: 1px solid var(--border-color);
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-static-col[data-fieldname="custom_engineering_drawing_no"],
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-static-col[data-fieldname="bom_no"] {
+	min-width: 200px;
+}
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-heading-row {
+	height: auto;
+}
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-heading-row .grid-static-col {
+	height: auto;
+	min-height: 32px;
+	max-height: none;
+}
+.akv-bom-form .frappe-control[data-fieldname="items"] .grid-body .grid-row:not(.grid-row-open) .grid-static-col {
+	height: auto;
+	min-height: 43px;
+	max-height: none;
+}
+.akv-bom-form .frappe-control[data-fieldname="items"] .static-area,
+.akv-bom-form .frappe-control[data-fieldname="items"] .static-area .ellipsis,
+.akv-bom-form .frappe-control[data-fieldname="items"] .static-area a {
+	white-space: normal;
+	text-overflow: clip;
 	overflow-wrap: anywhere;
-	vertical-align: top;
+	overflow: visible;
 }
-.akv-bom-tree th {
-	position: sticky;
-	top: 0;
-	z-index: 1;
-	background: var(--subtle-fg);
+.akv-bom-form .frappe-control[data-fieldname="items"] .form-grid-container:has(.grid-row-open) {
+	overflow-x: clip;
 }
-.akv-bom-tree td:first-child {
-	padding-inline-start: calc(8px + min(var(--bom-level), 8) * 16px);
+
+.akv-bom-form .bom-version-table th,
+.akv-bom-form .bom-version-table td {
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
-.akv-bom-tree .akv-tree-toggle {
-	width: 24px;
-	padding: 0;
-	display: inline-block;
-	vertical-align: baseline;
+.akv-bom-form .bom-version-table {
+	min-width: 1180px;
 }
-.akv-bom-tree [data-level="0"] {
-	font-weight: 600;
+.akv-bom-form .bom-version-table.bom-draft-table {
+	min-width: 1260px;
+}
+.akv-bom-form .bom-version-table td.bom-quantity {
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+}
+.akv-bom-form .bom-version-table td.bom-material-actions {
+	text-align: center;
+}
+.akv-bom-form .bom-material-actions .btn {
+	margin: 2px;
+}
+.akv-bom-detail-dialog .bom-component-details {
+	display: grid;
+	grid-template-columns: repeat(2, minmax(0, 1fr));
+	gap: 12px 24px;
+}
+.akv-bom-detail-dialog .bom-component-detail-field {
+	min-width: 0;
+}
+.akv-bom-detail-dialog .bom-component-details dd {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
 }
 .akv-bom-form .bom-version-table .bom-level-name {
 	padding-inline-start: calc(10px + min(var(--bom-level), 8) * 16px);
 }
-.akv-bom-form .grid-field[data-fieldname="items"] .form-grid-container {
-	overflow-x: auto;
-}
+
 @media (max-width: 767px) {
 	.akv-bom-form .bom-identity-layout > .row {
 		grid-template-columns: minmax(0, 1fr);
 	}
-}
-
-.akv-bom-tree td:nth-last-child(2) {
-	white-space: nowrap;
-	text-align: end;
+	.akv-bom-detail-dialog .bom-component-details {
+		grid-template-columns: minmax(0, 1fr);
+	}
 }

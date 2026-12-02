@@ -1,5 +1,8 @@
 frappe.ui.form.on("BOM", {
 	setup(frm) {
+		$(frm.wrapper).off("hide.akvBomDetails").on("hide.akvBomDetails", event => {
+			if (event.target === frm.wrapper) invalidate_bom_detail_requests(frm);
+		});
 		const toggle_display = frm.toggle_display.bind(frm);
 		frm.toggle_display = (fields, show) => {
 			// Keep the company cell in this form's paired identity layout.
@@ -19,11 +22,17 @@ frappe.ui.form.on("BOM", {
 		configure_basic_drawing_edit(frm);
 		render_bom_item_models(frm);
 		configure_items_grid(frm);
-		show_collapsible_components(frm);
-		render_component_structure(frm);
+		configure_component_editor(frm);
 		frm.set_df_property("custom_bom_structure", "hidden", 1);
 		render_versions(frm);
 		configure_version_actions(frm);
+	},
+	on_tab_change(frm) {
+		invalidate_bom_detail_requests(frm);
+		if (frm.doc?.docstatus !== 0 || frm.active_tab_map?.[frm.docname]?.df?.fieldname !== "custom_bom_version_tab") return;
+		const view = frm.__bom_versions_view;
+		if (view?.doc === frm.doc) return view.refresh();
+		return render_versions(frm);
 	},
 	item(frm) {
 		render_bom_item_models(frm);
@@ -155,8 +164,14 @@ frappe.ui.form.on("BOM Item", {
 	},
 });
 
-function show_collapsible_components(frm) {
-	frm.set_df_property("materials_section", "hidden", 0);
+function configure_component_editor(frm) {
+	const field = frm.fields_dict.items;
+	if (!field) return;
+	// Keep the native grid for complete draft editing. Saved structures and
+	// historical versions share the existing table on the Version tab.
+	field.$wrapper.prev(".akv-bom-components").remove();
+	field.$wrapper.show();
+	frm.set_df_property("materials_section", "hidden", frm.doc.docstatus !== 0 ? 1 : 0);
 	frm.set_df_property("materials_section", "label", __("Components"));
 	frm.set_df_property("materials_section", "collapsible", 0);
 	frm.fields_dict.materials_section?.section?.collapse(false);
@@ -302,7 +317,9 @@ function configure_version_actions(frm) {
 }
 
 async function render_versions(frm) {
+	invalidate_bom_detail_requests(frm);
 	const render_request = frm.__bom_versions_render = (frm.__bom_versions_render || 0) + 1;
+	frm.__bom_versions_view = null;
 	if (!document.getElementById("bom-version-view-style")) {
 		$("<style id='bom-version-view-style'>").text(`
 			.bom-version-toolbar { margin-bottom:16px; }
@@ -318,7 +335,6 @@ async function render_versions(frm) {
 			.bom-version-table th:last-child, .bom-version-table td:last-child { border-right:0; }
 			.bom-version-table tbody tr:last-child td { border-bottom:0; }
 			.bom-version-table td:nth-child(2) { text-align:center; }
-			.bom-version-table td:last-child { text-align:right; font-variant-numeric:tabular-nums; }
 			.bom-version-table .bom-product-row { background:#fff; font-weight:700; }
 			.bom-version-table tbody tr:hover { background:#edf6ff; }
 			.bom-version-footer { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; margin-top:16px; }
@@ -326,7 +342,6 @@ async function render_versions(frm) {
 			.bom-version-footer > a { white-space:nowrap; }
 			.bom-draft-table td:nth-child(2) { text-align:left; }
 			.bom-draft-table td:nth-child(3) { text-align:center; }
-			.bom-draft-table td:nth-child(6) { text-align:right; }
 			.bom-draft-table td:last-child { text-align:center; }
 			@media (max-width:575px) { .bom-version-controls { align-items:stretch; flex-direction:column; } .bom-version-select { max-width:none; width:100%; } }
 		`).appendTo(document.head);
@@ -336,7 +351,9 @@ async function render_versions(frm) {
 	const wrapper = field.$wrapper.empty();
 	if (frm.is_new()) {
 		wrapper.html('<div class="bom-version-detail"></div>');
-		await render_bom_draft_editor(frm, wrapper.find(".bom-version-detail"), false, true);
+		const detail = wrapper.find(".bom-version-detail");
+		frm.__bom_versions_view = {doc: frm.doc, refresh: () => render_bom_draft_editor(frm, detail, Boolean(detail.data("expand-children")), true)};
+		await frm.__bom_versions_view.refresh();
 		return;
 	}
 	try {
@@ -347,25 +364,30 @@ async function render_versions(frm) {
 		const escape = frappe.utils.escape_html;
 		const rows = [...(data.rows || [])].reverse();
 		if (!rows.length) { wrapper.text(__("没有可查看的版本。")); return; }
-		wrapper.html(`<div class="bom-version-toolbar"><label>${__("查看版本")}</label><div class="bom-version-controls"><select class="form-control bom-version-select" aria-label="查看版本"></select><button class="btn btn-default bom-toggle-expansion" type="button" aria-expanded="false">展开全部物料</button></div><div class="bom-version-activation"></div></div><div class="bom-version-detail"></div>`);
+		wrapper.html(`<div class="bom-version-toolbar"><label>${__("查看版本")}</label><div class="bom-version-controls"><select class="form-control bom-version-select" aria-label="查看版本"></select><button class="btn btn-default bom-toggle-expansion" type="button" aria-expanded="false">${__("Expand all components")}</button></div><div class="bom-version-activation"></div></div><div class="bom-version-detail"></div>`);
 		const select = wrapper.find("select");
 		const expansion_button = wrapper.find(".bom-toggle-expansion");
 		rows.forEach(row => $("<option>").val(row.name).text(`V${row.version_no} · ${row.display_status}`).appendTo(select));
-		const initial = (frm.doc.docstatus === 0 ? rows.find(r => r.is_current) : rows.find(r => r.is_current_default)) || rows.find(r => r.is_current) || rows[0];
+		// This is also the material view for submitted BOMs, including old versions
+		// referenced by existing work orders. Start from the document being opened.
+		const initial = rows.find(r => r.is_current) || rows.find(r => r.is_current_default) || rows[0];
 		select.val(initial.name);
 		let sequence = 0;
-		let expand_children = false;
 		const source = frm.doc.name;
+		const source_doc = frm.doc;
 		const detail = wrapper.find(".bom-version-detail");
+		detail.data("expand-children", false).data("expansion-button", expansion_button);
+		const active = () => frm.doc === source_doc && render_request === frm.__bom_versions_render && select[0].isConnected;
 		const load = async (reset_expansion = true) => {
+			invalidate_bom_detail_requests(frm);
 			const request = ++sequence;
 			const selected = rows.find(row => row.name === select.val());
-			if (reset_expansion) expand_children = false;
-			expansion_button.text(expand_children ? "收起下级物料" : "展开全部物料").attr("aria-expanded", String(expand_children)).prop("disabled", true);
+			if (reset_expansion) detail.data("expand-children", false);
+			const expand_children = Boolean(detail.data("expand-children"));
+			expansion_button.text(__(expand_children ? "Collapse child components" : "Expand all components")).attr("aria-expanded", String(expand_children)).prop("disabled", true);
 			wrapper.find(".bom-version-activation").text(`启用时间：${selected?.first_activated_at ? frappe.datetime.str_to_user(selected.first_activated_at) : selected?.docstatus === 0 ? "尚未启用" : "未记录"}`);
 			if (selected?.name === frm.doc.name && can_edit_bom_draft(frm)) {
 				await render_bom_draft_editor(frm, detail, expand_children, false);
-				expansion_button.prop("disabled", false);
 				return;
 			}
 			// Invalidate any pending draft preview when switching to a saved version.
@@ -374,20 +396,21 @@ async function render_versions(frm) {
 			detail.text(__("正在加载所选版本…"));
 			try {
 				const result = await frappe.call("client_akivision.client_akivision.api.bom.get_bom_version_view", {bom: source, version_bom: selected.name, expand_children: Number(expand_children)});
-				if (request !== sequence || frm.doc.name !== source || !select[0].isConnected) return;
+				if (request !== sequence || !active()) return;
 				render_saved_bom_view(detail, result.message, escape, expand_children);
-				expansion_button.prop("disabled", false);
+				bind_bom_component_details(frm, detail, result.message);
 			} catch (error) {
-				if (request === sequence) {
-					expansion_button.prop("disabled", false);
-					detail.text(__("所选版本加载失败，请重新选择或刷新。"));
+				if (request === sequence && active()) {
+					render_bom_load_error(detail, __("Unable to load the selected BOM version. Please try again."),
+						() => load(false), () => request === sequence && active());
 				}
 			}
 		};
+		frm.__bom_versions_view = {doc: source_doc, refresh: () => load(false)};
 		select.on("change", () => load(true));
 		expansion_button.on("click", () => {
 			if (expansion_button.prop("disabled")) return;
-			expand_children = !expand_children;
+			detail.data("expand-children", !detail.data("expand-children"));
 			load(false);
 		});
 		await load();
@@ -396,43 +419,182 @@ async function render_versions(frm) {
 	}
 }
 
+function bom_material_columns(draft = false) {
+	const widths = draft ? [4, 17, 4, 21, 15, 15, 7, 5, 12] : [18, 5, 23, 16, 16, 7, 5, 10];
+	const labels = ["Item Code", "Level", "Item Name", "Drawing Number", "Child BOM", "Usage Quantity", "UOM", "Actions"];
+	if (draft) labels.unshift("Select");
+	return `<colgroup>${widths.map(width => `<col style="width:${width}%">`).join("")}</colgroup><thead><tr>${labels.map(label => `<th scope="col">${frappe.utils.escape_html(__(label))}</th>`).join("")}</tr></thead>`;
+}
+
+function bom_material_cells(row, escape) {
+	const link = (doctype, name) => name ? frappe.utils.get_form_link(doctype, name, true, escape(String(name))) : "—";
+	return `<td data-column="item_code">${row.level ? link("Item", row.item_code) : escape(row.item_code || "")}</td>
+		<td data-column="level" class="bom-level">${escape(String(row.level))}</td>
+		<td data-column="item_name" class="bom-level-name">${escape(row.item_name || "")}</td>
+		<td data-column="drawing_no">${escape(row.engineering_drawing_no ?? row.drawing_no ?? "")}</td>
+		<td data-column="bom_no">${row.level ? link("BOM", row.bom_no) : "—"}</td>
+		<td data-column="qty" class="bom-quantity">${escape(frappe.format(row.qty, {fieldtype: "Float"}, {inline: true}))}</td>
+		<td data-column="uom">${escape(__(row.uom || ""))}</td>`;
+}
+
+function bom_component_detail_button(row, escape) {
+	if (!row.source_row || !row.parent_bom) return "";
+	return `<button type="button" class="btn btn-default btn-xs bom-component-detail" data-node="${escape(row.node_id)}">${escape(__("View details"))}</button>`;
+}
+
+function get_bom_component_detail_fields(row, allow_costs) {
+	return frappe.get_meta("BOM Item").fields.filter(df => df.label && !df.hidden
+		&& !["custom_excel_level", "custom_import_level"].includes(df.fieldname)
+		&& !(frappe.model.no_value_type || []).includes(df.fieldtype)
+		&& (!df.permlevel || ([1, 9].includes(df.permlevel) && allow_costs))
+		&& Object.prototype.hasOwnProperty.call(row, df.fieldname));
+}
+
+function invalidate_bom_detail_requests(frm) {
+	frm.__bom_detail_request = (frm.__bom_detail_request || 0) + 1;
+}
+
+function is_bom_detail_context_active(frm, source_doc, detail, request) {
+	const route = frappe.get_route();
+	return Boolean(frm.doc === source_doc && request === frm.__bom_detail_request
+		&& route[0] === "Form" && route[1] === "BOM" && route[2] === source_doc.name
+		&& frm.active_tab_map?.[frm.docname]?.df?.fieldname === "custom_bom_version_tab"
+		&& detail[0]?.isConnected && detail.is(":visible"));
+}
+
+function format_bom_component_detail_value(value, df, doc, row) {
+	if (["Currency", "Float", "Int", "Percent"].includes(df.fieldtype)) {
+		// Preserve currency-field options, company context and configured precision.
+		return frappe.format(value, df, {inline: true}, {...doc, ...row});
+	}
+	if (df.fieldtype === "Check") return __(value ? "Yes" : "No");
+	if (df.fieldtype === "Select" || (df.fieldtype === "Link" && df.options === "UOM")) return __(value || "");
+	if (df.fieldtype === "Text Editor") return strip_html(value || "");
+	return value;
+}
+
+function bind_bom_component_details(frm, detail, view) {
+	const source_doc = frm.doc;
+	const rows = new Map(view.items.map(row => [row.node_id, row]));
+	detail.find(".bom-component-detail").on("click", async function () {
+		const entry = rows.get($(this).attr("data-node"));
+		if (!entry) return;
+		const request = frm.__bom_detail_request = (frm.__bom_detail_request || 0) + 1;
+		const active = () => is_bom_detail_context_active(frm, source_doc, detail, request);
+		try {
+			let doc;
+			if (can_edit_bom_draft(frm) && entry.parent_bom === source_doc.name) {
+				doc = source_doc;
+			} else {
+				// Reuse native document and field-level read permissions for saved rows.
+				const response = await frappe.call({method: "frappe.client.get", args: {doctype: "BOM", name: entry.parent_bom}, freeze: true});
+				doc = response.message;
+			}
+			if (!active()) return;
+			const row = doc?.items?.find(item => item.name === entry.source_row);
+			if (!row) return frappe.msgprint(__("Component details are unavailable. Refresh and try again."));
+			const dialog = new frappe.ui.Dialog({title: __("Component details"), size: "large", fields: [{fieldname: "details", fieldtype: "HTML"}]});
+			dialog.$wrapper.addClass("akv-bom-detail-dialog");
+			if (entry.level > 1) $("<p class='text-muted'>").text(__("These are source BOM values before parent quantity scaling.")).appendTo(dialog.fields_dict.details.$wrapper);
+			$("<p class='text-muted'>").text(__("Hierarchy levels are relative to the selected BOM (root: 0).")).appendTo(dialog.fields_dict.details.$wrapper);
+			const list = $('<dl class="bom-component-details">').appendTo(dialog.fields_dict.details.$wrapper);
+			const show_field = (fieldname, label, value) => {
+				const field = $('<div class="bom-component-detail-field">').attr("data-fieldname", fieldname).appendTo(list);
+				$("<dt>").text(label).appendTo(field);
+				$("<dd>").text(value == null || value === "" ? "—" : String(value)).appendTo(field);
+			};
+			show_field("bom_view_level", __("Level"), frappe.format(entry.level, {fieldtype: "Int"}, {inline: true}));
+			for (const df of get_bom_component_detail_fields(row, Boolean(view.costs))) {
+				const value = format_bom_component_detail_value(row[df.fieldname], df, doc, row);
+				show_field(df.fieldname, __(df.label, null, "BOM Item"), value);
+			}
+			dialog.set_secondary_action_label(__("Open source BOM"));
+			dialog.set_secondary_action(() => { dialog.hide(); frappe.set_route("Form", "BOM", entry.parent_bom); });
+			dialog.show();
+		} catch (error) {
+			if (active()) frappe.msgprint(__("Unable to load component details. Please try again."));
+		}
+	});
+}
+
+function get_bom_expansion_state(view, expanded) {
+	const has_descendants = view.items.some(row => row.level > 1);
+	// The product row is not a branch; only component child-BOM links can expand.
+	const available = has_descendants || view.items.some(row => row.level > 0 && row.expandable);
+	return {
+		expanded: Boolean(available && expanded),
+		disabled: !available,
+		label: __(available ? expanded ? "Collapse child components" : "Expand all components" : "No expandable child components"),
+		message: available && expanded && !has_descendants
+			? __("No expandable child components. Direct components are always shown.") : "",
+	};
+}
+
+function update_bom_expansion_controls(detail, state) {
+	detail.data("expand-children", state.expanded);
+	detail.find(".bom-toggle-expansion").add(detail.data("expansion-button") || [])
+		.text(state.label).attr("aria-expanded", String(state.expanded)).prop("disabled", state.disabled)
+		.toggle(!state.disabled);
+}
+
 function render_saved_bom_view(detail, view, escape, expanded) {
 	const summary = view.summary;
-	const table = `<div class="bom-version-table-scroll"><table class="bom-version-table"><colgroup><col style="width:22%"><col style="width:8%"><col style="width:36%"><col style="width:26%"><col style="width:8%"></colgroup><thead><tr>${["型号", "层级", "物料名称", "图纸号", "用量"].map(t => `<th scope="col">${t}</th>`).join("")}</tr></thead><tbody>${view.items.map(row => `<tr${row.level === 0 ? ' class="bom-product-row"' : ""} data-level="${row.level}" style="--bom-level:${row.level}">${[row.model, row.level, row.item_name, row.drawing_no || "-", row.qty].map((value, index) => `<td class="${index === 2 ? "bom-level-name" : ""}">${escape(String(value ?? ""))}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
-	const empty = expanded && !view.items.some(row => row.level > 1) ? `<div class="bom-expand-empty">${__("没有可展开的下级物料")}</div>` : "";
+	const table = `<div class="bom-version-table-scroll"><table class="bom-version-table">${bom_material_columns()}<tbody>${view.items.map(row => `<tr${row.level === 0 ? ' class="bom-product-row"' : ""} data-level="${row.level}" style="--bom-level:${row.level}">${bom_material_cells(row, escape)}<td class="bom-material-actions">${bom_component_detail_button(row, escape)}</td></tr>`).join("")}</tbody></table></div>`;
+	const state = get_bom_expansion_state(view, expanded);
+	const empty = state.message ? `<div class="bom-expand-empty">${escape(state.message)}</div>` : "";
 	detail.html(`${table}${empty}<div class="bom-version-footer">${view.costs ? `<details><summary>成本估算</summary><p>币种：${escape(view.costs.currency)}　物料成本：${escape(String(view.costs.raw_material_cost))}　工序成本：${escape(String(view.costs.operating_cost))}　总成本：${escape(String(view.costs.total_cost))}</p><p class="text-muted small">单据保存的估算成本，不代表实际库存成本。</p></details>` : ""}${frappe.utils.get_form_link("BOM", summary.name, true, summary.docstatus === 0 ? "打开此草稿编辑" : "打开此版本详情")}</div>${view.warnings?.length ? `<p class="text-warning">${view.warnings.map(escape).join("<br>")}</p>` : ""}`);
+	update_bom_expansion_controls(detail, state);
 }
 
 function can_edit_bom_draft(frm) {
 	return frm.doc.docstatus === 0 && frappe.perm.get_field_display_status(frm.fields_dict.items.df, frm.doc, frm.perm) === "Write";
 }
 
-async function render_bom_draft_editor(frm, detail, expand_children = false, show_expansion_button = true) {
+function render_bom_load_error(detail, message, retry, active) {
+	detail.empty();
+	$("<p class='text-danger small mb-2' role='alert'>").text(message).appendTo(detail);
+	const button = $('<button type="button" class="btn btn-default btn-sm bom-retry-load">')
+		.text(__("Retry")).appendTo(detail);
+	button.on("click", async () => {
+		if (button.prop("disabled") || !active()) return;
+		button.prop("disabled", true);
+		try { await retry(); }
+		finally { button.prop("disabled", false); }
+	});
+}
+
+async function render_bom_draft_editor(frm, detail, expand_children = Boolean(detail.data("expand-children")), show_expansion_button = detail.data("show-expansion-button") ?? true) {
+	invalidate_bom_detail_requests(frm);
 	const request = (detail.data("draft-request") || 0) + 1;
 	detail.data("draft-request", request).data("editing-bom", frm.doc.name);
-	detail.find(".bom-toggle-expansion").prop("disabled", true);
+	detail.data("expand-children", expand_children).data("show-expansion-button", show_expansion_button);
+	detail.find(".bom-toggle-expansion").add(detail.data("expansion-button") || []).prop("disabled", true);
 	if (!frm.doc.item || !frm.doc.company) {
 		detail.text("请先在生产物料页选择公司和型号，再添加物料。");
 		return;
 	}
-	const source = frm.doc.name;
+	const source_doc = frm.doc;
+	const active = () => detail.data("draft-request") === request && frm.doc === source_doc && detail[0].isConnected;
 	const direct = (frm.doc.items || []).filter(row => row.item_code);
 	const escape = frappe.utils.escape_html;
 	detail.text("正在加载草稿明细…");
 	try {
 		const response = await frappe.call("client_akivision.client_akivision.api.bom.preview_bom_draft", {doc: JSON.stringify(frm.doc), expand_children: Number(expand_children)});
-		if (detail.data("draft-request") !== request || frm.doc.name !== source || !detail[0].isConnected) return;
+		if (!active()) return;
 		const view = response.message;
 		let index = 0;
 		const rows = view.items.map(r => {
 			const row = r.level === 1 ? direct[index++] : null;
 			const id = row ? escape(row.name) : "";
-			return `<tr${r.level === 0 ? ' class="bom-product-row"' : ""}><td>${row ? `<input type="checkbox" class="bom-edit-select" data-row="${id}" aria-label="选择物料">` : ""}</td>${[r.model, r.level, r.item_name, r.drawing_no || "—", r.qty].map(v => `<td>${escape(String(v ?? ""))}</td>`).join("")}<td>${row ? `<button class="btn btn-default btn-xs bom-edit-row" data-row="${id}">编辑</button>${row.bom_no ? `<div>${frappe.utils.get_form_link("BOM", row.bom_no, true, "子BOM")}</div>` : ""}` : r.level > 1 ? "子BOM" : ""}</td></tr>`;
+			return `<tr${r.level === 0 ? ' class="bom-product-row"' : ""} data-level="${r.level}" style="--bom-level:${r.level}"><td>${row ? `<input type="checkbox" class="bom-edit-select" data-row="${id}" aria-label="${escape(__("Select"))}">` : ""}</td>${bom_material_cells(r, escape)}<td class="bom-material-actions">${row ? `<button type="button" class="btn btn-default btn-xs bom-edit-row" data-row="${id}">${__("Edit")}</button>` : ""}${bom_component_detail_button(r, escape)}</td></tr>`;
 		}).join("");
-		const expansion_button = show_expansion_button ? `<button class="btn btn-default btn-sm bom-toggle-expansion" type="button" aria-expanded="${expand_children}">${expand_children ? "收起下级物料" : "展开全部物料"}</button>` : "";
-		const empty = expand_children && !view.items.some(row => row.level > 1) ? `<div class="bom-expand-empty">${__("没有可展开的下级物料")}</div>` : "";
-		detail.html(`<div class="bom-draft-actions mb-3"><button class="btn btn-default btn-sm bom-add-row">添加物料</button> <button class="btn btn-default btn-sm bom-delete-rows">删除选中</button> ${expansion_button}</div><div class="bom-version-table-scroll"><table class="bom-version-table bom-draft-table"><colgroup><col style="width:4%"><col style="width:19%"><col style="width:6%"><col style="width:29%"><col style="width:25%"><col style="width:8%"><col style="width:9%"></colgroup><thead><tr>${["选择", "型号", "层级", "物料名称", "图纸号", "用量", "操作"].map(t => `<th scope="col">${t}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>${empty}<div class="mt-3"><button class="btn btn-default btn-sm bom-save-draft">保存草稿</button>${frm.perm.some(p => p.submit) ? ' <button class="btn btn-primary btn-sm bom-activate-draft">保存并启用</button>' : ""}</div>${view.warnings?.length ? `<p class="text-warning">${view.warnings.map(escape).join("<br>")}</p>` : ""}`);
-		detail.find(".bom-toggle-expansion").on("click", () => render_bom_draft_editor(frm, detail, !expand_children, show_expansion_button));
+		const state = get_bom_expansion_state(view, expand_children);
+		const expansion_button = show_expansion_button ? `<button class="btn btn-default btn-sm bom-toggle-expansion" type="button" aria-expanded="${state.expanded}">${escape(state.label)}</button>` : "";
+		const empty = state.message ? `<div class="bom-expand-empty">${escape(state.message)}</div>` : "";
+		detail.html(`<div class="bom-draft-actions mb-3"><button class="btn btn-default btn-sm bom-add-row">添加物料</button> <button class="btn btn-default btn-sm bom-delete-rows">删除选中</button> ${expansion_button}</div><div class="bom-version-table-scroll"><table class="bom-version-table bom-draft-table">${bom_material_columns(true)}<tbody>${rows}</tbody></table></div>${empty}<div class="mt-3"><button class="btn btn-default btn-sm bom-save-draft">保存草稿</button>${frm.perm.some(p => p.submit) ? ' <button class="btn btn-primary btn-sm bom-activate-draft">保存并启用</button>' : ""}</div>${view.warnings?.length ? `<p class="text-warning">${view.warnings.map(escape).join("<br>")}</p>` : ""}`);
+		bind_bom_component_details(frm, detail, view);
+		update_bom_expansion_controls(detail, state);
+		detail.find(".bom-toggle-expansion").on("click", () => render_bom_draft_editor(frm, detail, !detail.data("expand-children"), show_expansion_button));
 		detail.find(".bom-add-row").on("click", () => edit_bom_component(frm, detail));
 		detail.find(".bom-edit-row").on("click", function () {
 			edit_bom_component(frm, detail, frm.doc.items.find(row => row.name === $(this).attr("data-row")));
@@ -471,9 +633,9 @@ async function render_bom_draft_editor(frm, detail, expand_children = false, sho
 			}
 		}));
 	} catch (error) {
-		if (detail.data("draft-request") !== request || frm.doc.name !== source || !detail[0].isConnected) return;
-		detail.html(`<div class="text-danger small">${__("草稿明细加载失败，请重试。")}</div>${show_expansion_button ? `<button class="btn btn-default btn-sm bom-toggle-expansion" type="button" aria-expanded="${expand_children}">${expand_children ? "收起下级物料" : "展开全部物料"}</button>` : ""}`);
-		detail.find(".bom-toggle-expansion").on("click", () => render_bom_draft_editor(frm, detail, expand_children, show_expansion_button));
+		if (!active()) return;
+		render_bom_load_error(detail, __("Unable to load BOM draft details. Please try again."),
+			() => render_bom_draft_editor(frm, detail, expand_children, show_expansion_button), active);
 	}
 }
 
@@ -490,14 +652,23 @@ function edit_bom_component(frm, detail, original) {
 	if (!can_edit_bom_draft(frm)) return;
 	const source = frm.doc.name;
 	let busy = false;
-	const dialog = new frappe.ui.Dialog({
+	let selected_item = original?.item_code || "";
+	// Link defaults can fire onchange while the Dialog is still constructing.
+	let dialog;
+	dialog = new frappe.ui.Dialog({
 		title: original ? "编辑物料" : "添加物料",
 		fields: [
 			{fieldname: "item_code", fieldtype: "Link", options: "Item", label: "物料", reqd: 1, default: original?.item_code,
-				get_query: () => ({filters: {disabled: 0}}), onchange: () => { dialog.set_value("bom_no", ""); }},
+				get_query: () => ({filters: {disabled: 0}}), onchange: () => {
+					if (!dialog) return;
+					const item = dialog.get_value("item_code") || "";
+					if (item === selected_item) return;
+					selected_item = item;
+					return dialog.set_value("bom_no", "");
+				}},
 			{fieldname: "qty", fieldtype: "Float", label: "用量", reqd: 1, default: original?.qty || 1},
 			{fieldname: "bom_no", fieldtype: "Link", options: "BOM", label: "子 BOM", default: original?.bom_no,
-				get_query: () => ({filters: {item: dialog.get_value("item_code"), docstatus: 1, is_active: 1}}),
+				get_query: () => ({filters: {item: (dialog ? dialog.get_value("item_code") : original?.item_code) || "", docstatus: 1, is_active: 1}}),
 				description: "半成品可选择已启用的子 BOM；不选时沿用系统默认匹配规则。"},
 		],
 		primary_action_label: "应用到草稿",
@@ -573,86 +744,4 @@ function configure_items_grid(frm) {
 		if (grid.get_docfield(name)) grid.update_docfield_property(name, "in_list_view", 0);
 	});
 	grid.reset_grid();
-}
-
-function render_component_structure(frm) {
-	const field = frm.fields_dict.items;
-	if (!field) return;
-	const source = frm.doc.name;
-	let host = field.$wrapper.prev(".akv-bom-components");
-	if (!host.length) host = $('<div class="akv-bom-components">').insertBefore(field.$wrapper);
-	const previous = frm.__component_structure;
-	const state = previous?.source === source ? previous : {source, tree: frm.doc.docstatus !== 0, expanded: new Set(["root"]), all: false};
-	frm.__component_structure = state;
-	const generation = (state.generation || 0) + 1;
-	state.generation = generation;
-	const active = () => frm.doc.name === source && state.generation === generation && host[0].isConnected;
-	const controls = $('<div class="akv-bom-controls">');
-	host.empty().append(controls);
-	const toggle = $('<button type="button" class="btn btn-default btn-sm akv-bom-view-toggle">').appendTo(controls);
-	const expand = $('<button type="button" class="btn btn-default btn-sm akv-bom-expand-all">').text(__("Expand all components")).appendTo(controls);
-	const collapse = $('<button type="button" class="btn btn-default btn-sm akv-bom-collapse-all">').text(__("Collapse child components")).appendTo(controls);
-	const detail = $('<div class="akv-bom-tree-view">').appendTo(host);
-	let request = 0;
-	let lastView;
-	function visibility() {
-		field.$wrapper.toggle(!state.tree);
-		detail.toggle(state.tree);
-		expand.toggle(state.tree);
-		collapse.toggle(state.tree);
-		toggle.text(state.tree ? __("Direct components") : __("BOM structure"));
-		toggle.attr("aria-pressed", String(state.tree));
-	}
-	function paint(view) {
-		lastView = view;
-		if (state.all) {
-			view.items.filter(row => row.expandable).forEach(row => state.expanded.add(row.node_id));
-			state.all = false;
-		}
-		const escape = value => frappe.utils.escape_html(String(value ?? ""));
-		const visible = new Set();
-		const rows = view.items.filter(row => {
-			if (row.parent_id && (!visible.has(row.parent_id) || !state.expanded.has(row.parent_id))) return false;
-			visible.add(row.node_id);
-			return true;
-		});
-		const headers = ["Item Code", "Item Name", "Drawing Number", "Child BOM", "Quantity", "UOM"];
-		detail.html(`<div class="akv-bom-tree-scroll"><table class="akv-bom-tree"><colgroup><col style="width:24%"><col style="width:24%"><col style="width:18%"><col style="width:18%"><col style="width:9%"><col style="width:7%"></colgroup><thead><tr>${headers.map(label => `<th scope="col">${escape(__(label))}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr data-node="${escape(row.node_id)}" data-level="${row.level}" style="--bom-level:${row.level}"><td>${row.expandable ? `<button type="button" class="btn btn-link btn-xs akv-tree-toggle" data-node="${escape(row.node_id)}" aria-label="${escape(__("Toggle child components"))}" aria-expanded="${state.expanded.has(row.node_id)}">${state.expanded.has(row.node_id) ? "▾" : "▸"}</button>` : '<span class="akv-tree-toggle"></span>'}${escape(row.item_code)}</td><td>${escape(row.item_name)}</td><td>${escape(row.drawing_no)}</td><td>${row.bom_no && row.level > 0 ? frappe.utils.get_form_link("BOM", row.bom_no, true) : ""}</td><td>${escape(format_number(row.qty))}</td><td>${escape(__(row.uom || ""))}</td></tr>`).join("")}</tbody></table></div><p class="text-muted small mt-2">${escape(__("Child components are read-only. Open the child BOM to edit its own draft."))}</p>${view.warnings.map(warning => `<p class="text-warning small">${escape(warning)}</p>`).join("")}`);
-		detail.find(".akv-tree-toggle").on("click", function () {
-			const id = $(this).attr("data-node");
-			if (state.expanded.has(id)) {
-				state.expanded.delete(id);
-				paint(lastView);
-			} else {
-				state.expanded.add(id);
-				load();
-			}
-		});
-	}
-	async function load() {
-		const current = ++request;
-		controls.find("button").prop("disabled", true);
-		detail.text(__("Loading BOM structure…"));
-		try {
-			const draft = frm.doc.docstatus === 0;
-			const args = {expand_children: Number(state.all), expanded_nodes: JSON.stringify([...state.expanded])};
-			if (draft) args.doc = JSON.stringify(frm.doc);
-			else Object.assign(args, {bom: source, version_bom: source});
-			const result = await frappe.call(`client_akivision.client_akivision.api.bom.${draft ? "preview_bom_draft" : "get_bom_version_view"}`, args);
-			if (active() && current === request) paint(result.message);
-		} catch (error) {
-			if (active() && current === request) detail.text(__("Unable to load BOM structure. Switch views to retry."));
-		} finally {
-			if (active() && current === request) controls.find("button").prop("disabled", false);
-		}
-	}
-	toggle.on("click", () => {
-		state.tree = !state.tree;
-		visibility();
-		if (state.tree) load();
-	});
-	expand.on("click", () => { state.all = true; load(); });
-	collapse.on("click", () => { state.all = false; state.expanded = new Set(["root"]); if (lastView) paint(lastView); });
-	visibility();
-	if (state.tree) load();
 }

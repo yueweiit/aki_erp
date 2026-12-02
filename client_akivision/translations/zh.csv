@@ -1039,6 +1039,14 @@ BOM expansion limit reached. Open the child BOM to continue.,已达到 BOM 展�
 Child BOM no longer exists.,子 BOM 已不存在。
 Expand all components,展开全部物料
 Collapse child components,收起下级物料
+No expandable child components,无可展开的下级物料
+No expandable child components. Direct components are always shown.,没有可展开的下级物料；直接组件会始终显示。
+Imported level (original value),导入层级（原始值）
+Hierarchy levels are relative to the selected BOM (root: 0). Imported levels do not control the hierarchy.,层级以当前所选 BOM 为基准（根件为 0）；导入层级不参与结构计算。
+Hierarchy levels are relative to the selected BOM (root: 0).,层级以当前所选 BOM 为基准（根件为 0）。
+Retry,重试
+Unable to load BOM draft details. Please try again.,草稿明细加载失败，请重试。
+Unable to load the selected BOM version. Please try again.,所选版本加载失败，请重试。
 Direct components,直接组件
 BOM structure,BOM 结构
 Toggle child components,展开或收起子件
@@ -1046,6 +1054,16 @@ Child components are read-only. Open the child BOM to edit its own draft.,下级
 Loading BOM structure…,正在加载 BOM 结构…
 Unable to load BOM structure. Switch views to retry.,BOM 结构加载失败，请切换视图重试。
 Child BOM,子 BOM
+Level,层级
+Select,选择
+Edit,编辑
+Usage Quantity,用量
+View details,查看详情
+Component details,物料明细
+Open source BOM,打开所属 BOM
+Component details are unavailable. Refresh and try again.,物料明细不可用，请刷新后重试。
+Unable to load component details. Please try again.,物料明细加载失败，请重试。
+These are source BOM values before parent quantity scaling.,以下为所属 BOM 的原始明细，用量未按上级数量折算。
 Drawing Number,图纸号
 Issue Materials,发料
 No material remains to issue.,没有可发料的明细。

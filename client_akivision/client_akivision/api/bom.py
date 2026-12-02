@@ -166,6 +166,9 @@ def _build_bom_version_view(target, summary, expand_children=False, expanded_nod
 			qty = flt(row.qty)
 			entry = dict(model=model, level=level, node_id=node_id, parent_id=parent_id,
 				source_row=row.get("name"), item_code=row.item_code, uom=row.get("uom"), bom_no=row.bom_no,
+				parent_bom=doc.name,
+				engineering_drawing_no=row.get("custom_engineering_drawing_no") or row.get("custom_excel_drawing_no") or "",
+				drawing_revision=row.get("custom_engineering_drawing_revision") or "",
 				item_name=row.get("custom_excel_item_name") or row.item_name,
 				drawing_no=row.bom_no or row.get("custom_engineering_drawing_no") or row.get("custom_excel_drawing_no") or "",
 				qty=qty * factor, expandable=bool(row.bom_no and not row.do_not_explode))
@@ -195,6 +198,8 @@ def _build_bom_version_view(target, summary, expand_children=False, expanded_nod
 
 	items.append(dict(model=model, level=0, node_id="root", parent_id=None, source_row=None,
 		item_code=get_item_code(target.item), item_name=identity.get("custom_internal_model") or target.get("item_name") or "",
+		parent_bom=None, engineering_drawing_no=target.get("custom_engineering_drawing_no") or target.get("custom_excel_drawing_no") or "",
+		drawing_revision=target.get("custom_engineering_drawing_revision") or "",
 		drawing_no=target.get("custom_bom_code") or "", qty=target.quantity, uom=target.uom,
 		bom_no=target.name, expandable=True))
 	append(target, 1, 1, {target.name}, "root")

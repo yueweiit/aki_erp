@@ -24,6 +24,30 @@ class TestBOMPreview(TestCase):
 	def tearDown(self):
 		frappe.destroy()
 
+	def test_component_identity_and_source_are_available_without_costs(self):
+		target = Record(
+			item="FG", name="BOM-FG", custom_bom_code="BOM-FG", quantity=1,
+			uom="Nos", company="Test Company", currency="CNY",
+			raw_material_cost=123, operating_cost=0, total_cost=123,
+			items=[Record(
+				name="ROW-SUB", item_code="SUB", item_name="Subassembly", qty=2,
+				uom="Nos", bom_no="BOM-SUB", do_not_explode=0, rate=999,
+				custom_engineering_drawing_no="DWG-SUB", custom_engineering_drawing_revision="B",
+			)],
+		)
+		view = _build_bom_version_view(target, {"name": target.name})
+		row = view["items"][1]
+		self.assertEqual(row["item_code"], "SUB")
+		self.assertEqual(row["uom"], "Nos")
+		self.assertEqual(row["parent_bom"], "BOM-FG")
+		self.assertEqual(row["source_row"], "ROW-SUB")
+		self.assertEqual(row["engineering_drawing_no"], "DWG-SUB")
+		self.assertEqual(row["drawing_revision"], "B")
+		self.assertEqual(row["drawing_no"], "BOM-SUB")  # Preserve the legacy response field.
+		self.assertIsNone(view["costs"])
+		self.assertNotIn("rate", row)
+		self.assertNotIn("amount", row)
+
 	def test_incomplete_draft_rows_do_not_break_preview(self):
 		target = Record(
 			item="TEST_",
