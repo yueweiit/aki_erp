@@ -10,6 +10,13 @@ frappe.ui.form.on("Project", {
 	},
 	refresh(frm) {
 		if (!frm.fields_dict.custom_project_progress_items) return;
+		const hasStarted = (frm.doc.custom_project_progress_items || []).some(row => row.actual_started_on || ![undefined, null, "", "待开始"].includes(row.status));
+		frm.set_df_property("custom_progress_sequence_mode", "read_only", hasStarted);
+		frm.set_df_property("custom_check_progress_conditions", "read_only", !!(frm.doc.custom_project_progress_items || []).length && !["System Manager", "Projects Manager"].some(role => frappe.user.has_role(role)) && frappe.session.user !== "Administrator");
+		const stageLocked = hasStarted && frm.doc.custom_progress_mode === "业务完成模式" && frm.doc.custom_progress_sequence_mode === "Parallel Within Stage";
+		frm.fields_dict.custom_project_progress_items.grid.update_docfield_property("progress_category", "read_only", stageLocked);
+		frm.set_df_property("custom_project_progress_items", "cannot_add_rows", stageLocked);
+		frm.set_df_property("custom_project_progress_items", "cannot_delete_rows", stageLocked);
 		expand_progress_grid(frm);
 		setup_progress_reference_query(frm);
 		render_progress_reference_summary(frm);
@@ -86,7 +93,8 @@ function render_progress_reference_summary(frm) {
 			const rows = (frm.doc.custom_project_progress_items || []).map(row => ({...row, references: references.get(row.name) || []}));
 			const wrapper = get_progress_reference_summary_wrapper(frm);
 			if (!wrapper) return;
-			wrapper.innerHTML = build_progress_reference_summary_html(rows);
+			const checksEnabled = frm.doc.custom_progress_mode !== "业务完成模式" || frm.doc.custom_check_progress_conditions == null || !!cint(frm.doc.custom_check_progress_conditions);
+			wrapper.innerHTML = build_progress_reference_summary_html(rows, checksEnabled);
 			const field = frm.fields_dict.custom_project_progress_items;
 			field.wrapper.style.display = frm.__progress_editing ? "" : "none";
 			wrapper.querySelector("[data-edit-progress]")?.addEventListener("click", () => {
@@ -117,7 +125,7 @@ function get_progress_reference_summary_wrapper(frm) {
 	return wrapper;
 }
 
-function build_progress_reference_summary_html(rows) {
+function build_progress_reference_summary_html(rows, checksEnabled = true) {
 	const escape = frappe.utils.escape_html;
 	const text = value => escape(String(value || "—"));
 	const date = value => value ? escape(String(value).slice(0, 10)) : "—";
@@ -137,13 +145,13 @@ function build_progress_reference_summary_html(rows) {
 		if (!index || (rows[index - 1].progress_category || "未分类") !== category) {
 			let span = 1;
 			while (index + span < rows.length && (rows[index + span].progress_category || "未分类") === category) span++;
-			categoryCell = `<td rowspan="${span}" class="client-progress-category">${text(category)}</td>`;
+			categoryCell = `<td rowspan="${span}" class="client-progress-category">${text(__(category))}</td>`;
 		}
 		return `
 			<tr>
 				${categoryCell}
 				<td>${text(row.subject)}</td>
-				<td class="client-progress-long-text">${text(row.business_summary)}</td>
+				<td class="client-progress-long-text">${text(checksEnabled ? row.business_summary : __("Manual completion; business condition checks are disabled."))}</td>
 				<td>${text(row.responsible_user)}</td>
 				<td>${escape(String(flt(row.weight, 2)))}%</td>
 				<td>${date(row.expected_end_date)}</td>
@@ -163,7 +171,7 @@ function build_progress_reference_summary_html(rows) {
 					<colgroup><col style="width:100px"><col style="width:180px"><col style="width:280px"><col style="width:150px"><col style="width:80px"><col style="width:125px"><col style="width:125px"><col style="width:240px"><col style="width:95px"><col style="width:260px"></colgroup>
 					<thead>
 						<tr>
-							<th>${__("进度类别")}</th>
+							<th>${__("Business Stage")}</th>
 							<th>${__("节点名称")}</th>
 							<th>${__("进度情况")}</th><th>${__("负责人")}</th><th>${__("权重")}</th>
 							<th>${__("计划完成日期")}</th><th>${__("实际完成日期")}</th>
@@ -292,9 +300,10 @@ function complete_project(frm) {
 
 function apply_progress_template(frm) {
 	frappe.prompt([
+		{ fieldtype: "HTML", options: `<p class="text-muted">${__("For templates scheduled by stage, set the project planned start and end dates first. Template settings apply when the project has no nodes.")}</p>` },
 		{ fieldname: "template", fieldtype: "Link", options: "Project Progress Template", label: __("进度模板"), reqd: 1, get_query: () => ({ filters: { enabled: 1 } }) },
 		{ fieldname: "mode", fieldtype: "Select", label: __("应用方式"), options: "append\nreplace_unlinked", default: "append", reqd: 1 },
-		{ fieldname: "responsible_user", fieldtype: "Link", options: "User", label: "初始负责人（应用后可逐节点调整）", reqd: frm.doc.custom_progress_mode === "业务完成模式", get_query: () => ({filters: {enabled: 1, user_type: "System User"}}) },
+		{ fieldname: "responsible_user", fieldtype: "Link", options: "User", label: __("Initial Assignee (adjust each node after applying)"), default: frappe.session.user, reqd: frm.doc.custom_progress_mode === "业务完成模式", get_query: () => ({filters: {enabled: 1, user_type: "System User"}}) },
 	], (values) => invoke_progress(frm, "apply_progress_template", values), __("应用进度模板"));
 }
 

@@ -6,6 +6,8 @@ from frappe.utils import flt
 
 class ProjectProgressTemplate(Document):
 	def validate(self):
+		from client_akivision.utils.project_lifecycle import validate_sequence
+		validate_sequence(self.items, self.get("sequence_mode"))
 		used = {row.milestone_code for row in self.items if row.milestone_code}
 		next_number = 1
 		for row in self.items:
@@ -24,7 +26,7 @@ class ProjectProgressTemplate(Document):
 				frappe.throw(_("节点 {0} 的权重必须大于零").format(row.subject))
 			if row.end_day_offset < row.start_day_offset:
 				frappe.throw(_("节点 {0} 的完成日偏移不能早于开始日偏移").format(row.subject))
-			if row.completion_rule == "Document Submitted" and not row.reference_doctype:
+			if self.get("check_completion_conditions") != 0 and row.completion_rule == "Document Submitted" and not row.reference_doctype:
 				frappe.throw(_("节点 {0} 必须选择关联表单").format(row.subject))
 		if self.items and abs(sum(flt(row.weight) for row in self.items) - 100) > 0.01:
 			frappe.throw(_("模板节点权重合计必须等于 100%"))

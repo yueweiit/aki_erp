@@ -6,7 +6,7 @@
  "editable_grid": 1,
  "field_order": ["progress_category", "milestone_code", "subject", "weight", "start_day_offset", "end_day_offset", "completion_rule", "reference_doctype", "remarks"],
  "fields": [
-  {"fieldname":"progress_category","fieldtype":"Select","label":"进度类别","options":"\n光学参数\n结构\n光源\n物料表\n其他","in_list_view":1},
+  {"fieldname":"progress_category","fieldtype":"Select","label":"Business Stage","options":"\nProject Initiation\nR&D Design\nPE Engineering\nMaterial Procurement\nPilot Validation\nMass Production\nQuality Testing\nProject Closure\n光学参数\n结构\n光源\n物料表\n其他","in_list_view":1},
   {"fieldname":"milestone_code","fieldtype":"Data","label":"节点编码","read_only":1,"hidden":1},
   {"fieldname":"subject","fieldtype":"Data","label":"节点名称","reqd":1,"in_list_view":1},
   {"fieldname":"weight","fieldtype":"Percent","label":"权重","reqd":1,"in_list_view":1},

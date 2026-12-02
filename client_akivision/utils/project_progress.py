@@ -30,7 +30,9 @@ PROJECT_FIELDS = [
 	{"fieldname": "custom_progress_section", "label": "进度计划与执行", "fieldtype": "Section Break", "insert_after": "custom_progress_tab"},
 	{"fieldname": "custom_project_stage", "label": "项目阶段", "fieldtype": "Select", "options": "待处理\n进行中\n已完成\n已取消\n暂停", "default": "待处理", "read_only": 1, "insert_after": "custom_progress_section"},
 	{"fieldname": "custom_progress_template", "label": "进度模板", "fieldtype": "Link", "options": "Project Progress Template", "insert_after": "custom_project_stage"},
-	{"fieldname": "custom_expected_progress", "label": "预期进度", "fieldtype": "Percent", "read_only": 1, "insert_after": "custom_progress_template"},
+	{"fieldname": "custom_progress_sequence_mode", "label": "Progress Sequencing", "fieldtype": "Select", "options": "Sequential Nodes\nParallel Within Stage", "default": "Sequential Nodes", "insert_after": "custom_progress_template", "depends_on": "eval:doc.custom_progress_mode=='业务完成模式'"},
+	{"fieldname": "custom_check_progress_conditions", "label": "Check Completion Conditions", "fieldtype": "Check", "default": "1", "insert_after": "custom_progress_sequence_mode", "depends_on": "eval:doc.custom_progress_mode=='业务完成模式'", "description": "When disabled, the assignee completes nodes manually without checking linked business documents."},
+	{"fieldname": "custom_expected_progress", "label": "预期进度", "fieldtype": "Percent", "read_only": 1, "insert_after": "custom_check_progress_conditions"},
 	{"fieldname": "custom_actual_process_progress", "label": "流程实际进度", "fieldtype": "Percent", "read_only": 1, "insert_after": "custom_expected_progress"},
 	{"fieldname": "custom_progress_variance", "label": "进度偏差", "fieldtype": "Percent", "read_only": 1, "insert_after": "custom_actual_process_progress"},
 	{"fieldname": "custom_progress_health", "label": "进度状态", "fieldtype": "Select", "options": "未配置\n正常\n关注\n延期\n已完成", "read_only": 1, "insert_after": "custom_progress_variance"},
@@ -42,6 +44,10 @@ PROJECT_FIELDS = [
 
 
 def ensure_schema():
+	project_had_checks = frappe.db.has_column("Project", "custom_check_progress_conditions")
+	project_had_sequence = frappe.db.has_column("Project", "custom_progress_sequence_mode")
+	template_had_checks = frappe.db.table_exists("Project Progress Template") and frappe.db.has_column("Project Progress Template", "check_completion_conditions")
+	template_had_sequence = frappe.db.table_exists("Project Progress Template") and frappe.db.has_column("Project Progress Template", "sequence_mode")
 	for doctype in ("project_progress_item", "project_progress_template_item", "project_progress_template", "project_progress_reference"):
 		frappe.reload_doc("client_akivision", "doctype", doctype, force=True)
 	fields = {"Project": PROJECT_FIELDS, "Material Request": MATERIAL_REQUEST_PROGRESS_FIELDS}
@@ -52,6 +58,17 @@ def ensure_schema():
 	for doctype in fields:
 		frappe.db.updatedb(doctype)
 		frappe.clear_cache(doctype=doctype)
+	# Initialize only newly introduced columns. Later migrations preserve switches.
+	if not project_had_checks:
+		frappe.db.sql("update `tabProject` set custom_check_progress_conditions=1")
+	if not template_had_checks:
+		frappe.db.sql("update `tabProject Progress Template` set check_completion_conditions=1")
+	if not project_had_sequence:
+		frappe.db.sql("update `tabProject` set custom_progress_sequence_mode=%s", "Sequential Nodes")
+	if not template_had_sequence:
+		frappe.db.sql("update `tabProject Progress Template` set sequence_mode=%s", "Sequential Nodes")
+	from client_akivision.utils.project_lifecycle import ensure_default_template
+	ensure_default_template()
 
 
 def _project_fieldname(doctype):
@@ -729,13 +746,22 @@ def complete_project_from_last_step(project):
 
 @frappe.whitelist()
 def apply_progress_template(project, template, mode="append", responsible_user=None):
+	from client_akivision.utils.project_lifecycle import SEQUENTIAL, STAGE_PARALLEL, template_dates
 	doc = frappe.get_doc("Project", project)
 	doc.check_permission("write")
 	template_doc = frappe.get_doc("Project Progress Template", template)
+	template_doc.check_permission("read")
 	if not template_doc.enabled:
 		frappe.throw(_("进度模板已停用"))
 	if mode not in ("append", "replace_unlinked"):
 		frappe.throw(_("无效的模板应用方式"))
+	conditions = template_doc.get("check_completion_conditions")
+	if doc.get("custom_progress_mode") != "业务完成模式" and (
+		template_doc.get("sequence_mode") == STAGE_PARALLEL or (conditions is not None and not frappe.utils.cint(conditions))
+	):
+		frappe.throw(_("This template requires Business Completion Mode. Switch the project progress mode before applying it."))
+	had_nodes = bool(doc.custom_project_progress_items)
+	dates = template_dates(template_doc, doc)
 	if mode == "replace_unlinked":
 		kept = [
 			row for row in doc.custom_project_progress_items
@@ -744,15 +770,18 @@ def apply_progress_template(project, template, mode="append", responsible_user=N
 		]
 		doc.set("custom_project_progress_items", [row.as_dict() for row in kept])
 	existing = {row.milestone_code for row in doc.custom_project_progress_items}
-	start = getdate(doc.expected_start_date or today())
+	if not had_nodes:
+		doc.custom_progress_sequence_mode = template_doc.get("sequence_mode") or SEQUENTIAL
+		value = template_doc.get("check_completion_conditions")
+		doc.custom_check_progress_conditions = 1 if value is None else frappe.utils.cint(value)
 	for source in template_doc.items:
 		if source.milestone_code in existing:
 			continue
 		doc.append("custom_project_progress_items", {
 			"progress_category": source.progress_category,
 			"milestone_code": source.milestone_code, "subject": source.subject, "weight": source.weight,
-			"expected_start_date": add_days(start, source.start_day_offset),
-			"expected_end_date": add_days(start, source.end_day_offset),
+			"expected_start_date": dates[source.milestone_code][0],
+			"expected_end_date": dates[source.milestone_code][1],
 			"completion_rule": source.completion_rule, "reference_doctype": source.reference_doctype,
 			"status": "待开始", "source_template_item": source.name, "remarks": source.remarks,
 			"responsible_user": responsible_user,
@@ -764,6 +793,7 @@ def apply_progress_template(project, template, mode="append", responsible_user=N
 
 @frappe.whitelist()
 def save_project_progress_as_template(project, template_name):
+	from client_akivision.utils.project_lifecycle import SEQUENTIAL, checks_enabled
 	frappe.only_for(("System Manager", "Projects Manager"))
 	doc = frappe.get_doc("Project", project)
 	doc.check_permission("read")
@@ -780,7 +810,9 @@ def save_project_progress_as_template(project, template_name):
 			"completion_rule": row.completion_rule, "reference_doctype": row.reference_doctype,
 			"remarks": row.remarks,
 		})
-	template = frappe.get_doc({"doctype": "Project Progress Template", "template_name": template_name, "project_type": doc.project_type, "items": items}).insert()
+	template = frappe.get_doc({"doctype": "Project Progress Template", "template_name": template_name,
+		"project_type": doc.project_type, "sequence_mode": doc.get("custom_progress_sequence_mode") or SEQUENTIAL,
+		"check_completion_conditions": int(checks_enabled(doc)), "items": items}).insert()
 	doc.db_set("custom_progress_template", template.name)
 	return {"name": template.name, "row_count": len(items)}
 

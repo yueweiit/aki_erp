@@ -7,6 +7,8 @@ from frappe.utils import now_datetime
 from client_akivision.utils.project_business_progress import refresh_project
 from client_akivision.utils.project_workbench import act_on_node, get_node_details, get_nodes, close_project
 from client_akivision.utils.project_business_progress import evaluate, reached
+from client_akivision.utils.project_lifecycle import DEFAULT_TEMPLATE, STAGE_PARALLEL, SEQUENTIAL, ensure_default_template
+from client_akivision.utils.project_progress import apply_progress_template, save_project_progress_as_template, start_project
 
 
 class TestProjectWorkbench(unittest.TestCase):
@@ -89,6 +91,238 @@ class TestProjectWorkbench(unittest.TestCase):
 			self.assertTrue(any("i.warehouse=original.rejected_warehouse" in query for query in queries))
 		self.assertFalse(reached(99.98, 100, 2))
 		self.assertTrue(reached(100, 100, 2))
+
+	def configure_stages(self, checks=0):
+		self.project.reload()
+		self.project.custom_progress_sequence_mode = STAGE_PARALLEL
+		self.project.custom_check_progress_conditions = checks
+		for row in self.project.custom_project_progress_items:
+			row.progress_category = "Project Initiation"
+			row.weight = 30
+		self.project.append("custom_project_progress_items", {
+			"subject": "下一阶段", "progress_category": "R&D Design", "weight": 40,
+			"expected_end_date": "2026-12-03", "completion_rule": "Manual", "responsible_user": "Administrator",
+		})
+		self.project.save()
+		return self.project.custom_project_progress_items[2]
+
+	def test_checks_off_requires_manual_completion_and_stage_barrier(self):
+		third = self.configure_stages()
+		with patch("client_akivision.utils.project_business_progress.evaluate") as evaluator:
+			refresh_project(self.project.name)
+			evaluator.assert_not_called()
+		self.first.reload()
+		self.assertEqual(self.first.status, "待开始")
+		self.assertEqual(frappe.parse_json(self.first.business_details), [])
+		with self.assertRaises(frappe.ValidationError):
+			act_on_node(self.first.name, "complete", "")
+		act_on_node(self.second.name, "complete", "same stage may finish first")
+		with self.assertRaises(frappe.ValidationError):
+			act_on_node(third.name, "start")
+		with self.assertRaises(frappe.ValidationError):
+			close_project(self.project.name)
+		act_on_node(self.first.name, "complete", "no business condition needed")
+		data = get_nodes(page_length=100)
+		self.assertTrue(next(row for row in data["rows"] if row.name == third.name).unlocked)
+		act_on_node(third.name, "complete", "next stage complete")
+		close_project(self.project.name)
+		self.assertEqual(frappe.db.get_value("Project", self.project.name, "custom_project_stage"), "已完成")
+
+	def test_enabled_checks_and_auto_completion_respect_parallel_stages(self):
+		third = self.configure_stages(checks=1)
+		frappe.db.set_value("Project Progress Item", self.second.name, "completion_rule", "Document Submitted")
+		frappe.get_doc({"doctype": "Project Progress Reference", "name": frappe.generate_hash(length=10), "project": self.project.name,
+			"progress_item": self.second.name, "reference_doctype": "Purchase Order", "reference_name": "TEST-SECOND"}).db_insert()
+		with self.assertRaises(frappe.ValidationError):
+			act_on_node(self.first.name, "complete", "cannot bypass evidence")
+		def evidence(doctype, name):
+			return {"doctype": doctype, "name": name, "complete": name == "TEST-SECOND", "summary": "evidence", "exception": ""}
+		with patch("client_akivision.utils.project_business_progress.evaluate", side_effect=evidence):
+			refresh_project(self.project.name)
+		self.second.reload()
+		self.assertEqual(self.second.status, "已完成")
+		with self.assertRaises(frappe.ValidationError):
+			act_on_node(third.name, "start")
+
+	def test_template_settings_dates_and_idempotent_seed(self):
+		project = frappe.get_doc({"doctype": "Project", "project_name": "全流程模板测试-" + frappe.generate_hash(length=8),
+			"expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02"}).insert(ignore_permissions=True)
+		apply_progress_template(project.name, DEFAULT_TEMPLATE, responsible_user="Administrator")
+		project.reload()
+		self.assertEqual(len(project.custom_project_progress_items), 38)
+		self.assertEqual(project.custom_progress_sequence_mode, STAGE_PARALLEL)
+		self.assertEqual(project.custom_check_progress_conditions, 0)
+		self.assertEqual(str(project.custom_project_progress_items[-1].expected_end_date), "2027-01-02")
+		apply_progress_template(project.name, DEFAULT_TEMPLATE, responsible_user="Administrator")
+		self.assertEqual(len(frappe.get_doc("Project", project.name).custom_project_progress_items), 38)
+		result = save_project_progress_as_template(project.name, "全流程另存测试-" + frappe.generate_hash(length=8))
+		saved = frappe.get_doc("Project Progress Template", result["name"])
+		self.assertEqual((saved.sequence_mode, saved.check_completion_conditions, saved.schedule_from_project_dates), (STAGE_PARALLEL, 0, 0))
+		frappe.db.set_value("Project Progress Template", DEFAULT_TEMPLATE, "description", "preserve administrator edits")
+		ensure_default_template()
+		self.assertEqual(frappe.db.get_value("Project Progress Template", DEFAULT_TEMPLATE, "description"), "preserve administrator edits")
+		start_project(project.name)
+		stages = list(dict.fromkeys(row.progress_category for row in project.custom_project_progress_items))
+		for index, stage in enumerate(stages):
+			if index + 1 < len(stages):
+				next_node = next(row for row in project.custom_project_progress_items if row.progress_category == stages[index + 1])
+				with self.assertRaises(frappe.ValidationError):
+					act_on_node(next_node.name, "start")
+			for row in reversed([row for row in project.custom_project_progress_items if row.progress_category == stage]):
+				act_on_node(row.name, "complete", "stage-parallel lifecycle regression")
+		close_project(project.name)
+		project.reload()
+		self.assertEqual(project.custom_project_stage, "已完成")
+		self.assertEqual(project.custom_actual_process_progress, 100)
+
+	def test_started_sequence_and_execution_state_cannot_be_rewritten(self):
+		act_on_node(self.first.name, "start")
+		self.project.reload()
+		self.project.custom_progress_sequence_mode = STAGE_PARALLEL
+		for row in self.project.custom_project_progress_items:
+			row.progress_category = "Project Initiation"
+		with self.assertRaises(frappe.ValidationError):
+			self.project.save()
+
+	def test_existing_project_settings_preserved_and_switch_is_manager_only(self):
+		# Reapplying a template to matching nodes must not silently change policy.
+		frappe.db.set_value("Project Progress Item", self.first.name, "milestone_code", "LIFE-01-01")
+		frappe.db.set_value("Project Progress Item", self.second.name, "milestone_code", "LIFE-01-02")
+		with patch("client_akivision.utils.project_workbench.is_admin", return_value=False), patch("frappe.get_roles", return_value=[]):
+			self.project.reload()
+			self.project.custom_check_progress_conditions = 0
+			with self.assertRaises(frappe.PermissionError):
+				self.project.save()
+		# Existing settings are also preserved when every template node already exists.
+		template = frappe.get_doc({"doctype": "Project Progress Template", "template_name": "保留设置测试-" + frappe.generate_hash(length=8),
+			"sequence_mode": STAGE_PARALLEL, "check_completion_conditions": 0, "items": [
+				{"milestone_code": "LIFE-01-01", "subject": "A", "progress_category": "Project Initiation", "weight": 50, "completion_rule": "Manual", "end_day_offset": 0},
+				{"milestone_code": "LIFE-01-02", "subject": "B", "progress_category": "Project Initiation", "weight": 50, "completion_rule": "Manual", "end_day_offset": 0},
+			]}).insert(ignore_permissions=True)
+		apply_progress_template(self.project.name, template.name)
+		self.project.reload()
+		self.assertEqual(self.project.custom_progress_sequence_mode, SEQUENTIAL)
+		self.assertEqual(self.project.custom_check_progress_conditions, 1)
+
+	def test_reenabled_checks_block_start_and_completion_before_background_refresh(self):
+		third = self.configure_stages()
+		act_on_node(self.first.name, "complete", "manual completion while checks disabled")
+		act_on_node(self.second.name, "complete", "finish stage one")
+		self.project.reload()
+		self.project.custom_check_progress_conditions = 1
+		self.project.save()
+		incomplete = {"doctype": "Purchase Order", "name": "TEST-SOURCE", "complete": False, "summary": "入库80%", "exception": ""}
+		with patch("client_akivision.utils.project_business_progress.evaluate", return_value=incomplete):
+			for action in ("start", "complete"):
+				frappe.db.savepoint("node_request")
+				with self.assertRaises(frappe.ValidationError):
+					act_on_node(third.name, action, "must not bypass incomplete previous stage")
+				# Match a failed HTTP request rollback: the next attempt must also
+				# be rejected even when the cached exception was rolled back.
+				frappe.db.rollback(save_point="node_request")
+		third.reload()
+		self.assertEqual(third.status, "待开始")
+		self.assertFalse(third.actual_started_on)
+		self.assertFalse(third.actual_completed_on)
+
+	def test_preflight_validation_does_not_auto_complete_requested_node(self):
+		ready = {"doctype": "Purchase Order", "name": "TEST-SOURCE", "complete": True, "summary": "入库100%", "exception": ""}
+		with patch("client_akivision.utils.project_business_progress.evaluate", return_value=ready):
+			with self.assertRaises(frappe.ValidationError):
+				act_on_node(self.first.name, "complete", "purchase fulfillment stays automatic")
+			self.first.reload()
+			self.assertEqual(self.first.status, "待开始")
+			refresh_project(self.project.name)
+		self.first.reload()
+		self.assertEqual(self.first.status, "已完成")
+
+	def test_running_stage_structure_is_frozen_but_planning_details_are_editable(self):
+		self.configure_stages()
+		act_on_node(self.first.name, "start")
+		for change in ("category", "stage_order", "idx_only", "replace_pending_node"):
+			project = frappe.get_doc("Project", self.project.name)
+			rows = project.custom_project_progress_items
+			if change == "category":
+				rows[2].progress_category = "Project Initiation"
+			elif change == "stage_order":
+				project.set("custom_project_progress_items", [rows[2], rows[0], rows[1]])
+				for idx, row in enumerate(project.custom_project_progress_items, 1):
+					row.idx = idx
+			elif change == "idx_only":
+				rows[2].idx, rows[0].idx, rows[1].idx = 1, 2, 3
+			else:
+				values = rows[2].as_dict()
+				project.remove(rows[2])
+				for field in ("name", "idx", "parent", "parenttype", "parentfield"):
+					values.pop(field, None)
+				project.append("custom_project_progress_items", values)
+			with self.assertRaises(frappe.ValidationError):
+				project.save()
+		project = frappe.get_doc("Project", self.project.name)
+		first, second, third = project.custom_project_progress_items
+		project.set("custom_project_progress_items", [second, first, third])
+		for idx, row in enumerate(project.custom_project_progress_items, 1):
+			row.idx = idx
+		first.subject = "调整事项名称"
+		first.expected_end_date = "2026-12-05"
+		first.remarks = "计划调整不改变阶段依赖"
+		project.save()
+		project.reload()
+		self.assertEqual(project.custom_project_progress_items[0].name, second.name)
+		self.assertEqual(project.custom_project_progress_items[1].subject, "调整事项名称")
+
+	def test_legacy_project_requires_explicit_mode_change_for_business_template(self):
+		project = frappe.get_doc({"doctype": "Project", "project_name": "旧模式模板兼容测试-" + frappe.generate_hash(length=8),
+			"expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02", "custom_progress_mode": "旧交接模式"})
+		project.flags.keep_legacy_progress = True
+		project.insert(ignore_permissions=True)
+		with self.assertRaises(frappe.ValidationError):
+			apply_progress_template(project.name, DEFAULT_TEMPLATE, responsible_user="Administrator")
+		project.reload()
+		self.assertEqual(project.custom_progress_mode, "旧交接模式")
+		self.assertFalse(project.custom_project_progress_items)
+		template = frappe.get_doc({"doctype": "Project Progress Template", "template_name": "旧交接兼容模板-" + frappe.generate_hash(length=8),
+			"sequence_mode": SEQUENTIAL, "check_completion_conditions": 1, "items": [
+				{"subject": "旧交接事项", "weight": 100, "completion_rule": "Manual", "end_day_offset": 0},
+			]}).insert(ignore_permissions=True)
+		apply_progress_template(project.name, template.name, responsible_user="Administrator")
+		project.reload()
+		self.assertEqual(len(project.custom_project_progress_items), 1)
+		self.assertEqual(project.custom_progress_mode, "旧交接模式")
+		# The same guard also covers a sequential template with checks disabled.
+		template.check_completion_conditions = 0
+		template.save()
+		with self.assertRaises(frappe.ValidationError):
+			apply_progress_template(project.name, template.name, responsible_user="Administrator")
+
+	def test_disabled_check_hint_is_not_cached_in_a_workers_language(self):
+		self.configure_stages()
+		previous_lang = frappe.local.lang
+		try:
+			for language in ("en", "zh"):
+				frappe.local.lang = language
+				refresh_project(self.project.name)
+				self.first.reload()
+				self.assertFalse(self.first.business_summary)
+				self.assertEqual(get_node_details(self.first.name)["details"][0]["summary"],
+					frappe._("Manual completion; business condition checks are disabled."))
+		finally:
+			frappe.local.lang = previous_lang
+
+	def test_empty_legacy_project_can_explicitly_switch_before_applying_template(self):
+		project = frappe.get_doc({"doctype": "Project", "project_name": "旧模式显式切换测试-" + frappe.generate_hash(length=8),
+			"expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02", "custom_progress_mode": "旧交接模式"})
+		project.flags.keep_legacy_progress = True
+		project.insert(ignore_permissions=True)
+		project.custom_progress_mode = "业务完成模式"
+		project.save()
+		apply_progress_template(project.name, DEFAULT_TEMPLATE, responsible_user="Administrator")
+		start_project(project.name)
+		project.reload()
+		self.assertEqual(project.custom_progress_sequence_mode, STAGE_PARALLEL)
+		self.assertEqual(project.custom_check_progress_conditions, 0)
+		self.assertEqual(len(project.custom_project_progress_items), 38)
+		self.assertTrue(any(row.parent == project.name for row in get_nodes(page_length=100)["rows"]))
 
 
 def run_checks():

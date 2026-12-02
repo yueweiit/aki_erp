@@ -1,7 +1,9 @@
 """Personal node workbench. Scope is enforced on every backend entry point."""
 import frappe
+from frappe import _
 from frappe.utils import cint, getdate, now_datetime, today
 from client_akivision.utils.project_business_progress import MODE, refresh_project
+from client_akivision.utils.project_lifecycle import checks_enabled, node_is_unlocked, validate_sequence, validate_started_sequence
 
 
 def is_admin():
@@ -21,6 +23,11 @@ def validate_project(doc):
 		frappe.throw("业务完成模式不能直接切回旧模式，以免绕过业务完成条件")
 	if doc.get("custom_progress_mode") != MODE:
 		return
+	validate_sequence(doc.custom_project_progress_items, doc.get("custom_progress_sequence_mode"))
+	if old:
+		validate_started_sequence(doc, old)
+		if old.custom_project_progress_items and checks_enabled(old) != checks_enabled(doc) and not (is_admin() or "Projects Manager" in frappe.get_roles()):
+			frappe.throw(_("Only project managers can change completion condition checks."), frappe.PermissionError)
 	if old and old.custom_project_stage != doc.custom_project_stage:
 		frappe.throw("项目阶段请通过项目操作按钮变更")
 	if old and old.get("custom_progress_mode") != MODE and any(r.status != "待开始" for r in old.custom_project_progress_items):
@@ -67,7 +74,7 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	elif responsible_user:
 		filters["responsible_user"] = responsible_user
 	# Scope and project permission are applied before totals or pagination.
-	rows = frappe.get_all("Project Progress Item", filters=filters, fields=["name", "parent", "subject", "responsible_user", "status", "expected_end_date", "business_summary", "business_details", "business_exception", "last_synced_on", "idx"], order_by="expected_end_date asc, parent asc, idx asc")
+	rows = frappe.get_all("Project Progress Item", filters=filters, fields=["name", "parent", "subject", "progress_category", "responsible_user", "status", "expected_end_date", "business_summary", "business_details", "business_exception", "last_synced_on", "idx"], order_by="expected_end_date asc, parent asc, idx asc")
 	visible = []
 	projects = {}
 	for row in rows:
@@ -77,12 +84,13 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 		if project.custom_progress_mode != MODE or (not is_admin() and not frappe.has_permission("Project", "read", doc=project)):
 			continue
 		row.project_name = project.project_name
+		row.check_completion_conditions = checks_enabled(project)
 		details = frappe.parse_json(row.pop("business_details", None) or "[]")
 		# Return only the precomputed collaboration summary, never raw source details.
-		row.business_summary = row.business_summary or ""
+		row.business_summary = (row.business_summary or "") if checks_enabled(project) else _("Manual completion; business condition checks are disabled.")
 		row.business_exception = 0
 		row.project_stage = project.custom_project_stage
-		row.unlocked = not any(r.idx < row.idx and (r.status != "已完成" or r.business_exception) for r in project.custom_project_progress_items)
+		row.unlocked = node_is_unlocked(project, row)
 		row.overdue = bool(row.status != "已完成" and row.expected_end_date and getdate(row.expected_end_date) < getdate(today()))
 		row.bucket = "已完成" if row.status == "已完成" else "已暂停" if project.custom_project_stage in ("暂停", "已取消", "已完成") or project.status in ("Completed", "Cancelled") else "未来节点" if not row.unlocked or project.custom_project_stage != "进行中" else "待处理" if row.status == "待开始" else "进行中"
 		visible.append(row)
@@ -98,6 +106,10 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 @frappe.whitelist()
 def get_node_details(node):
 	row, project = checked_node(node)
+	if not checks_enabled(project):
+		return {"subject": row.subject, "status": row.status, "exception": "", "details": [
+			{"summary": _("Manual completion; business condition checks are disabled.")}
+		]}
 	details = frappe.parse_json(row.business_details or "[]")
 	# Check source-document access separately; never leak invoice or order details.
 	safe_details = []
@@ -127,7 +139,14 @@ def act_on_node(node, action, reason=None):
 			frappe.throw("只有管理员可填写原因退回节点", frappe.PermissionError)
 		frappe.db.set_value("Project Progress Item", node, {"status": "进行中", "actual_completed_on": None, "completed_by": None, "completion_source": None})
 	else:
-		if any(r.idx < row.idx and (r.status != "已完成" or r.business_exception) for r in project.custom_project_progress_items):
+		if checks_enabled(project):
+			# Re-evaluate under the project lock before trusting cached predecessor
+			# exceptions, including immediately after condition checks are enabled.
+			# This pass must not automatically complete the requested node.
+			refresh_project(project.name, auto_complete=False)
+			row.reload()
+			project.reload()
+		if not node_is_unlocked(project, row):
 			frappe.throw("前置节点尚未完成或存在异常")
 		if row.status == "已完成":
 			frappe.throw("节点已经完成")
@@ -135,7 +154,7 @@ def act_on_node(node, action, reason=None):
 		if action == "complete":
 			if not (reason or "").strip():
 				frappe.throw("请填写完成说明")
-			if row.completion_rule != "Manual":
+			if checks_enabled(project) and row.completion_rule != "Manual":
 				links = frappe.get_all("Project Progress Reference", filters={"project": project.name, "progress_item": node}, fields=["reference_doctype", "reference_name"])
 				if not links or any(l.reference_doctype in ("Purchase Order", "Work Order", "Sales Order") or frappe.db.get_value(l.reference_doctype, l.reference_name, "docstatus") != 1 for l in links):
 					frappe.throw("业务节点按实际履约自动完成；其他单据须全部提交")
@@ -164,7 +183,7 @@ def close_project(project):
 		frappe.throw("只有项目管理人员可确认结项", frappe.PermissionError)
 	refresh_project(project)
 	doc.reload()
-	if doc.custom_project_stage != "进行中" or not doc.custom_project_progress_items or any(r.status != "已完成" or r.business_exception for r in doc.custom_project_progress_items):
+	if doc.custom_project_stage != "进行中" or not doc.custom_project_progress_items or any(r.status != "已完成" or (checks_enabled(doc) and r.business_exception) for r in doc.custom_project_progress_items):
 		frappe.throw("全部节点完成且无业务异常后才能结项")
 	doc.db_set("custom_project_stage", "已完成")
 	doc.add_comment("Info", "项目全部业务节点完成，管理人员确认结项")

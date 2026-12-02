@@ -1158,3 +1158,34 @@ AKI Quality,AKI品质岗位
 AKI Master Data,AKI主数据录入岗位
 AKI Item Creator,AKI物料新增员
 Invalid inventory sort order.,库存排序条件无效。
+Business Stage,业务阶段
+Progress Sequencing,节点推进顺序
+Sequential Nodes,逐节点顺序推进
+Parallel Within Stage,按阶段推进，同阶段可并行
+Check Completion Conditions,校验完成条件
+"When disabled, the assignee completes nodes manually without checking linked business documents.",关闭时由负责人手动完成节点，跳过关联单据等业务条件校验。
+Schedule Using Project Dates,按项目计划日期排期
+Distribute stage dates across the project planned start and end dates; otherwise use the node day offsets.,在项目计划起止日期内按阶段分配日期；关闭时使用节点的日偏移。
+Project Initiation,项目立项
+R&D Design,研发设计
+PE Engineering,PE 工程化
+Material Procurement,物料采购
+Pilot Validation,试产验证
+Mass Production,批量生产
+Quality Testing,品质测试
+Project Closure,完工结项
+Invalid project sequencing mode.,项目节点推进顺序无效。
+Select a business stage for node {0}.,请为节点“{0}”选择业务阶段。
+Keep nodes from the same business stage together.,同一业务阶段的节点必须连续排列。
+Set the project planned start and end dates before applying this template.,应用此模板前，请先填写并保存项目计划开始日期和结束日期。
+Project planned end date cannot precede its start date.,项目计划结束日期不能早于开始日期。
+Project sequencing cannot change after nodes have started.,已有节点开始执行，不能更改节点推进顺序。
+Only project managers can change completion condition checks.,已有节点的完成条件校验开关仅限项目经理或系统管理员修改。
+Manual completion; business condition checks are disabled.,由负责人手动完成，业务条件校验已关闭。
+Eight business stages and 38 activities. Stages have equal weights and use the project planned dates. Activities are manually completed; configure evidence rules before enabling condition checks.,8 个业务阶段、38 个事项，阶段权重均分并按项目计划日期排期。默认由负责人手动完成；如需开启完成条件校验，请先配置各节点的完成依据。
+"For templates scheduled by stage, set the project planned start and end dates first. Template settings apply when the project has no nodes.",按阶段排期的模板需要先保存项目计划起止日期。项目尚无节点时会同时采用模板的推进顺序和完成条件校验设置。
+Initial Assignee (adjust each node after applying),初始负责人（应用后可逐节点调整）
+Completion Note,完成说明
+Confirm Completion,确认完成
+Stage membership and stage order cannot change after nodes have started.,节点已开始执行，不能增删节点、跨阶段移动节点或改变阶段顺序；仍可调整负责人、计划日期和同阶段内的排序。
+This template requires Business Completion Mode. Switch the project progress mode before applying it.,此模板需要“业务完成模式”。请先切换并保存项目的节点推进模式，再应用模板；已执行的旧项目请先核实历史节点。

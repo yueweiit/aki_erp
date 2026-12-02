@@ -71,10 +71,10 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 	}
 
 	function completeNode(row) {
-		frappe.prompt({ fieldname: "reason", fieldtype: "Small Text", label: "完成说明（仅手工事项或非履约型单据）", reqd: 1 }, async (values) => {
+		frappe.prompt({ fieldname: "reason", fieldtype: "Small Text", label: __("Completion Note"), reqd: 1 }, async (values) => {
 			await frappe.call({ method: api + "act_on_node", args: { node: row.name, action: "complete", reason: values.reason }, freeze: true });
 			load();
-		}, "确认完成");
+		}, __("Confirm Completion"));
 	}
 
 	function openProcess(row) {
@@ -114,6 +114,7 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 			$('<td class="project-workbench-node"></td>')
 				.append($('<a href="#"></a>').text(row.project_name || row.parent).on("click", (event) => { event.preventDefault(); frappe.set_route("Form", "Project", row.parent); }))
 				.append($('<strong></strong>').text(row.subject))
+				.append($('<span class="text-muted"></span>').text(__(row.progress_category || "")))
 				.append($('<span class="project-workbench-status"></span>').toggleClass("is-overdue", row.overdue).text(row.overdue ? "已逾期" : row.bucket)).appendTo(tr);
 			$('<td></td>').text(row.responsible_user || "未分配").appendTo(tr);
 			$('<td></td>').text(row.expected_end_date || "未设置").appendTo(tr);
