@@ -569,7 +569,8 @@ frappe.ui.form.on("BOM", {
 			freeze: true,
 			args: {
 				update_parent: true,
-				save: save_doc,
+				// Form events pass the DocType as the second argument, not a save flag.
+				save: save_doc === true,
 				from_child_bom: false,
 			},
 			callback(r) {
@@ -690,7 +691,8 @@ erpnext.bom.BomController = class BomController extends erpnext.TransactionContr
 		}
 	}
 
-	plc_conversion_rate(doc) {
+	// TransactionController calls this without arguments; legacy field events pass doc.
+	plc_conversion_rate(doc = this.frm.doc) {
 		if (!this.in_apply_price_list && doc.rm_cost_as_per === "Price List") {
 			this.apply_price_list(null, true);
 		}
