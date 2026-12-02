@@ -99,8 +99,10 @@ function apply_sales_order_header_layout(frm) {
 		settlement_section.hide();
 	}
 	frm.fields_dict.is_subcontracted?.$wrapper.appendTo(target);
+	// Also support sites whose saved field order still places this control in More Info.
+	move_sales_order_customer_po_to_header(frm, target);
 	const order = [
-		"company", "order_type", "naming_series", "customer", "custom_sales_person",
+		"company", "order_type", "naming_series", "customer", "po_no", "custom_sales_person",
 		"transaction_date", "custom_excel_year", "custom_excel_month", "delivery_date",
 		"custom_china_settlement_mode", "custom_is_high_tech_revenue", "is_subcontracted",
 	];
@@ -109,6 +111,35 @@ function apply_sales_order_header_layout(frm) {
 	["custom_is_high_tech_revenue", "is_subcontracted"].forEach((name) => {
 		frm.fields_dict[name]?.$wrapper.addClass("akv-so-header-check");
 	});
+}
+
+function move_sales_order_customer_po_to_header(frm, target) {
+	const field = frm.fields_dict.po_no;
+	const customer = frm.fields_dict.customer;
+	if (!field?.$wrapper || !customer?.section) return;
+
+	// Keep browser Tab navigation consistent with the visible customer/PO order.
+	field.$wrapper.insertAfter(customer.$wrapper);
+	field.parent = target[0];
+	if (field.section !== customer.section) {
+		const old_section = field.section;
+		const index = old_section?.fields_list.indexOf(field) ?? -1;
+		if (index !== -1) old_section.fields_list.splice(index, 1);
+		if (old_section?.fields_dict.po_no === field) delete old_section.fields_dict.po_no;
+		customer.section.add_field(field);
+	}
+	field.tab = customer.tab;
+
+	// Native field location and keyboard navigation use these bindings, not the DOM.
+	for (const fields of [frm.layout?.fields_list, customer.section.fields_list]) {
+		if (!fields) continue;
+		const customer_code = frm.fields_dict.custom_excel_customer_code;
+		const anchor = fields.includes(customer_code) ? customer_code : customer;
+		const index = fields.indexOf(field);
+		if (index === -1 || !fields.includes(anchor)) continue;
+		fields.splice(index, 1);
+		fields.splice(fields.indexOf(anchor) + 1, 0, field);
+	}
 }
 
 function balance_sales_order_cost_layout(frm) {

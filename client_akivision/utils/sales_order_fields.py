@@ -166,7 +166,7 @@ def backfill_sales_order_period_fields():
 
 
 def ensure_sales_order_layout():
-	"""Move the native Sales Team block into the first details tab."""
+	"""Keep customer references in the header and Sales Team in the details tab."""
 	if not frappe.db.exists("DocType", "Sales Order"):
 		return
 
@@ -206,6 +206,13 @@ def ensure_sales_order_layout():
 					property_type,
 					is_system_generated=True,
 				)
+
+	# Older Excel layouts placed the native customer PO number in More Info.
+	if meta.get_field("po_no") and meta.get_field("customer"):
+		while "po_no" in field_order:
+			field_order.remove("po_no")
+		anchor = customer_code_field if meta.get_field(customer_code_field) else "customer"
+		field_order.insert(field_order.index(anchor) + 1, "po_no")
 
 	for fieldname in ("section_break1", "sales_team"):
 		while fieldname in field_order:

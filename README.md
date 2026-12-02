@@ -24,6 +24,14 @@ akivision
 
 浏览器回归入口为 `docs/playwright_desk_layout.mjs`，通过环境变量 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD` 提供测试站点登录信息；可用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE_PATH` 选择已有工具，`ERP_LAYOUT_RESULT_PATH` 指定结果文件。脚本仅创建浏览器内存中的 45 行表格，覆盖双向缩放、侧栏切换、滚动条显隐、末列可达、表头/汇总行对齐和移除清理，不创建或保存业务单据。
 
+### 销售订单客户订单号
+
+`utils/sales_order_fields.py:ensure_sales_order_layout` 在迁移时将原生 `Sales Order.po_no` 放回“详细信息”的客户信息表头，兼容旧 Excel 布局中该字段被排到“更多信息”的情况。`public/js/sales_order_delivery.js` 在表头网格中把现有控件排在客户旁边，并同步原生页签、区块及导航顺序，移除旧区块中的控件引用，保证 Tab、反向 Tab 和字段定位仍能找到表头输入框。旧元数据下也复用同一控件；重复刷新不复制字段，沿用原标签、权限、只读规则和历史值，无新增数据库字段。
+
+回归入口为 `client_akivision/utils/test_sales_order_layout.py`，应在隔离 QA 站点运行，覆盖旧布局修复、字段属性与历史值保留及重复执行不改写布局。
+
+浏览器回归入口为 `docs/playwright_sales_order_header.mjs`，使用 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD` 登录，或通过 `ERP_SESSION_ID` 提供临时测试会话；工具路径选择与 Desk 布局脚本相同，`ERP_HEADER_RESULT_PATH` 可指定结果文件。脚本分别用当前元数据和浏览器内存中的旧元数据初始化新表单，覆盖原生布局归属、正反向 Tab、字段定位、键盘输入、粘贴和重复刷新，不保存单据或修改站点元数据。
+
 ### 新增用户
 
 `utils/user_form.py:ensure_schema` 在安装及迁移时通过原生 Property Setter 关闭 User 的快速新增，新增操作直接进入完整表单；不修改 Frappe 核心代码。`public/js/user_form.js` 只为具备 User 权限级别 1 写权限的管理人员，在未保存的新用户上初始化原生 RoleEditor。用户可在「角色与权限」选择具体角色并随首次保存写入，选择角色模板后沿用原生锁定及同步规则；已有账号的编辑流程保持原样。
