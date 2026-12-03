@@ -50,14 +50,16 @@ class TestProjectWorkbench(unittest.TestCase):
 		self.assertTrue(self.first.business_exception)
 		self.assertEqual(frappe.db.get_value("Project", self.project.name, "custom_project_stage"), "已完成")
 
-	def test_non_admin_cannot_read_or_mutate_another_owner(self):
+	def test_non_admin_cannot_read_or_mutate_unassigned_or_other_owners_nodes(self):
 		with patch("client_akivision.utils.project_workbench.is_admin", return_value=False):
-			frappe.db.set_value("Project Progress Item", self.first.name, "responsible_user", "Guest")
-			for call in (lambda: get_node_details(self.first.name), lambda: act_on_node(self.first.name, "start")):
-				with self.assertRaises(frappe.PermissionError):
-					call()
-			data = get_nodes(responsible_user="Guest", page_length=100)
-			self.assertFalse(any(r.name == self.first.name for r in data["rows"]))
+			for assignee in (None, "Guest"):
+				with self.subTest(assignee=assignee):
+					frappe.db.set_value("Project Progress Item", self.first.name, "responsible_user", assignee)
+					for call in (lambda: get_node_details(self.first.name), lambda: act_on_node(self.first.name, "start")):
+						with self.assertRaises(frappe.PermissionError):
+							call()
+					data = get_nodes(responsible_user=assignee, page_length=100)
+					self.assertFalse(any(r.name == self.first.name for r in data["rows"]))
 
 	def test_project_state_cannot_be_forged(self):
 		self.project.reload()
@@ -147,9 +149,10 @@ class TestProjectWorkbench(unittest.TestCase):
 	def test_template_settings_dates_and_idempotent_seed(self):
 		project = frappe.get_doc({"doctype": "Project", "project_name": "全流程模板测试-" + frappe.generate_hash(length=8),
 			"company": self.project.company, "expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02"}).insert(ignore_permissions=True)
-		apply_progress_template(project.name, DEFAULT_TEMPLATE, responsible_user="Administrator")
+		apply_progress_template(project.name, DEFAULT_TEMPLATE)
 		project.reload()
 		self.assertEqual(len(project.custom_project_progress_items), 38)
+		self.assertTrue(all(not row.responsible_user for row in project.custom_project_progress_items))
 		self.assertEqual(project.custom_progress_sequence_mode, STAGE_PARALLEL)
 		self.assertEqual(project.custom_check_progress_conditions, 0)
 		self.assertEqual(str(project.custom_project_progress_items[-1].expected_end_date), "2027-01-02")
@@ -183,17 +186,23 @@ class TestProjectWorkbench(unittest.TestCase):
 			"company": self.project.company, "expected_start_date": "2027-01-01", "expected_end_date": "2027-01-31",
 			"custom_progress_template": DEFAULT_TEMPLATE, "custom_progress_sequence_mode": preview["sequence_mode"],
 			"custom_check_progress_conditions": preview["check_completion_conditions"],
-			"custom_project_progress_items": [{**row, "responsible_user": "Administrator"} for row in preview["items"]],
+			"custom_project_progress_items": preview["items"],
 		}).insert()
 		project.custom_project_progress_items[0].remarks = "填写后保存并重新打开"
 		project.custom_project_progress_items[0].expected_end_date = "2027-01-04"
+		project.custom_project_progress_items[0].responsible_user = "Administrator"
 		project.save()
 		project.reload()
 		self.assertEqual(len(project.custom_project_progress_items), 38)
 		self.assertEqual(len({row.progress_category for row in project.custom_project_progress_items}), 8)
 		self.assertEqual(project.custom_project_progress_items[0].remarks, "填写后保存并重新打开")
 		self.assertEqual(str(project.custom_project_progress_items[0].expected_end_date), "2027-01-04")
+		self.assertEqual(project.custom_project_progress_items[0].responsible_user, "Administrator")
+		self.assertTrue(all(not row.responsible_user for row in project.custom_project_progress_items[1:]))
 		self.assertTrue(all(row.status == "待开始" for row in project.custom_project_progress_items))
+		project.custom_project_progress_items[0].responsible_user = "Guest"
+		with self.assertRaises(frappe.ValidationError):
+			project.save()
 
 	def test_started_sequence_and_execution_state_cannot_be_rewritten(self):
 		act_on_node(self.first.name, "start")

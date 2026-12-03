@@ -1159,6 +1159,8 @@ AKI Master Data,AKI主数据录入岗位
 AKI Item Creator,AKI物料新增员
 Invalid inventory sort order.,库存排序条件无效。
 Business Stage,业务阶段
+All Stages,全部阶段
+No Stage,未分类
 Progress Sequencing,节点推进顺序
 Sequential Nodes,逐节点顺序推进
 Parallel Within Stage,按阶段推进，同阶段可并行
@@ -1377,13 +1379,16 @@ Unable to finish saving the order. Please try again.,订单保存未完成，请
 Discard the current order input and start a new order?,放弃当前填写的内容，重新录入一张订单？
 Unable to open order entry. Reload this page and try again.,订单录入页加载失败，请刷新页面后重试。
 Wait for the progress template to finish loading before saving.,请等待进度模板加载完成后再保存。
+Review the project sequencing or select a compatible template. {0},请核对项目的节点推进顺序，或选择兼容的进度模板。{0}
 This project has linked documents. Use Apply Progress Template to preserve linked nodes.,项目已有绑定单据，请使用“应用进度模板”入口，以保留已关联的节点。
 Replace the current unstarted nodes with all nodes from this template? Unsaved node details will be replaced.,确定使用此模板的全部节点替换当前未开始的节点吗？当前填写的节点信息将被替换。
 All {0} template nodes are ready. Fill in the details and save the project.,已带出模板全部 {0} 个节点，请填写节点信息后保存项目。
 Finish Filling,完成填写
 Fill Node Details,填写节点信息
+Configure Nodes,配置节点
+Close Node Configuration,收起节点配置
 Select a template to load all stages and nodes. Save the project after filling in the details.,选择模板后自动带出全部业务阶段和节点，填写完成后请保存项目。
-"Select a progress template to load all stages and nodes, or add custom nodes in the node editor.",请选择进度模板带出全部业务阶段和节点，或展开节点编辑添加自定义节点。
+"Select a progress template to load all stages and nodes, or add custom nodes in the node editor.",请选择进度模板，或通过「配置节点」添加自定义节点。
 "The import sheet is empty. Add data or open the sheet that contains the data, save the file and upload it again.",当前工作表为空。请填写数据或切换到有数据的工作表，保存后重新上传。
 The import sheet has a header but no data rows. Enter at least one row and upload the file again.,当前工作表只有表头。请至少填写一行数据，再重新上传。
 The import attachment could not be found. Upload the file again.,找不到导入附件，请重新上传文件。

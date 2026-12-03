@@ -34,11 +34,10 @@ def validate_project(doc):
 		frappe.throw("已执行的旧模式项目暂不支持直接切换，请先核实历史节点后迁移")
 	old_rows = {r.name: r for r in old.custom_project_progress_items} if old else {}
 	for row in doc.custom_project_progress_items:
-		if not row.responsible_user:
-			frappe.throw(f"节点 {row.subject} 请填写负责人")
-		user = frappe.db.get_value("User", row.responsible_user, ["enabled", "user_type"], as_dict=True)
-		if not user or not user.enabled or user.user_type != "System User":
-			frappe.throw("节点负责人必须是启用的系统用户")
+		if row.responsible_user:
+			user = frappe.db.get_value("User", row.responsible_user, ["enabled", "user_type"], as_dict=True)
+			if not user or not user.enabled or user.user_type != "System User":
+				frappe.throw("节点负责人必须是启用的系统用户")
 		previous = old_rows.get(row.name)
 		if previous:
 			for field in ("status", "actual_started_on", "actual_completed_on", "completed_by", "completion_source", "business_exception", "business_details", "business_summary"):

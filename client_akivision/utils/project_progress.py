@@ -745,9 +745,11 @@ def complete_project_from_last_step(project):
 
 
 @frappe.whitelist()
-def get_progress_template_preview(template, project=None, expected_start_date=None, expected_end_date=None):
+def get_progress_template_preview(
+	template, project=None, expected_start_date=None, expected_end_date=None, project_sequence_mode=None,
+):
 	"""Prepare all template rows for the form without saving or replacing project data."""
-	from client_akivision.utils.project_lifecycle import SEQUENTIAL, has_started_nodes
+	from client_akivision.utils.project_lifecycle import SEQUENTIAL, has_started_nodes, validate_sequence
 	from client_akivision.utils.project_workbench import is_admin
 
 	doc = None
@@ -767,6 +769,13 @@ def get_progress_template_preview(template, project=None, expected_start_date=No
 	if not template_doc.enabled:
 		frappe.throw(_("进度模板已停用"))
 	plan = frappe._dict(expected_start_date=expected_start_date, expected_end_date=expected_end_date)
+	items = _progress_template_rows(template_doc, plan, allow_missing_dates=True)
+	if project_sequence_mode is not None:
+		try:
+			validate_sequence([frappe._dict(item, idx=idx) for idx, item in enumerate(items, 1)], project_sequence_mode)
+		except frappe.ValidationError as error:
+			frappe.clear_last_message()
+			return {"sequence_error": str(error), "items": []}
 	conditions = template_doc.get("check_completion_conditions")
 	return {
 		"template": template_doc.name,
@@ -774,7 +783,7 @@ def get_progress_template_preview(template, project=None, expected_start_date=No
 		"check_completion_conditions": 1 if conditions is None else frappe.utils.cint(conditions),
 		"can_change_completion_conditions": not doc or not doc.custom_project_progress_items
 			or is_admin() or "Projects Manager" in frappe.get_roles(),
-		"items": _progress_template_rows(template_doc, plan, allow_missing_dates=True),
+		"items": items,
 	}
 
 

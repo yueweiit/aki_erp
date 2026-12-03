@@ -94,7 +94,7 @@ test("selecting a template prefills every node on an unsaved project without sav
 	assert.deepEqual(frm.doc.custom_project_progress_items.map(row => [row.subject, row.progress_category]), [
 		["需求确认", "Project Initiation"], ["光学设计", "R&D Design"],
 	]);
-	assert(frm.doc.custom_project_progress_items.every(row => row.responsible_user === "planner@example.com"));
+	assert(frm.doc.custom_project_progress_items.every(row => !row.responsible_user));
 	assert.equal(frm.doc.custom_progress_sequence_mode, "Parallel Within Stage");
 	assert.equal(frm.doc.custom_check_progress_conditions, 0);
 	assert.equal(frm.changed, true);
@@ -102,6 +102,157 @@ test("selecting a template prefills every node on an unsaved project without sav
 	assert.equal(frm.__progress_template_loading, false);
 	await context.load_progress_template(frm);
 	assert.equal(requests, 1);
+});
+
+function saved_project_form(context, rows = []) {
+	const frm = template_form(context, rows);
+	Object.assign(frm.doc, {
+		name: "SAVED-PROJECT", docstatus: 0, status: "Open", custom_project_stage: "待处理",
+		custom_progress_sequence_mode: "Sequential Nodes", custom_check_progress_conditions: 1,
+	});
+	frm.__progress_template = frm.doc.custom_progress_template;
+	frm.is_new = () => false;
+	frm.is_dirty = () => !!frm.changed;
+	frm.has_perm = permission => permission === "write";
+	return frm;
+}
+
+test("opening a saved project with a selected template and no rows fills nodes without changing its settings", async () => {
+	const context = setup("en"), frm = saved_project_form(context);
+	let requests = 0;
+	context.frappe.call = async ({args}) => {
+		assert.equal(args.project, "SAVED-PROJECT");
+		assert.equal(args.template, "Full Flow");
+		assert.equal(args.project_sequence_mode, "Sequential Nodes");
+		requests++;
+		return {message: {...template_preview(), can_change_completion_conditions: false}};
+	};
+	frm.set_value = () => assert.fail("opening an existing project must keep its saved settings");
+	await context.restore_saved_progress_template(frm);
+	assert.equal(requests, 1);
+	assert.deepEqual(frm.doc.custom_project_progress_items.map(row => row.subject), ["需求确认", "光学设计"]);
+	assert.equal(frm.doc.custom_progress_sequence_mode, "Sequential Nodes");
+	assert.equal(frm.doc.custom_check_progress_conditions, 1);
+	assert.equal(frm.__progress_template_prefilled, true);
+	assert.equal(frm.changed, true);
+	await context.restore_saved_progress_template(frm);
+	assert.equal(requests, 1);
+});
+
+test("automatic restoration skips read-only, already planned, and non-pending projects", async () => {
+	const context = setup("en");
+	context.frappe.call = () => assert.fail("protected projects should not load a template on open");
+	const planned = saved_project_form(context, [{subject: "existing node"}]);
+	await context.restore_saved_progress_template(planned);
+	planned.doc.custom_project_progress_items = [];
+	await context.restore_saved_progress_template(planned);
+	for (const stage of ["进行中", "暂停", "已完成", "已取消"]) {
+		const frm = saved_project_form(context);
+		frm.doc.custom_project_stage = stage;
+		await context.restore_saved_progress_template(frm);
+	}
+	const readOnly = saved_project_form(context);
+	readOnly.has_perm = () => false;
+	await context.restore_saved_progress_template(readOnly);
+});
+
+test("automatic restoration keeps nodes entered while the preview is pending", async () => {
+	const context = setup("en"), frm = saved_project_form(context);
+	let finish;
+	context.frappe.call = () => new Promise(resolve => {finish = resolve;});
+	const loading = context.restore_saved_progress_template(frm);
+	const manualNode = {subject: "manual node"};
+	frm.doc.custom_project_progress_items.push(manualNode);
+	finish({message: template_preview()});
+	await loading;
+	assert.deepEqual(frm.doc.custom_project_progress_items, [manualNode]);
+	assert.equal(frm.__progress_template_loading, false);
+});
+
+test("a reload can restore the same saved template and discard the prior document's response", async () => {
+	const context = setup("en"), frm = saved_project_form(context);
+	const responses = [];
+	context.frappe.call = () => new Promise(resolve => responses.push(resolve));
+	const oldLoad = context.restore_saved_progress_template(frm);
+	frm.doc = {...frm.doc, custom_project_progress_items: []};
+	const reloaded = context.restore_saved_progress_template(frm);
+	assert.equal(responses.length, 2);
+	const freshPreview = template_preview();
+	freshPreview.items[0].subject = "reloaded node";
+	responses[1]({message: freshPreview});
+	await reloaded;
+	responses[0]({message: template_preview()});
+	await oldLoad;
+	assert.equal(frm.doc.custom_project_progress_items[0].subject, "reloaded node");
+});
+
+test("restoration waits for the latest dates before installing scheduled nodes", async () => {
+	const context = setup("en"), frm = saved_project_form(context);
+	Object.assign(frm.doc, {expected_start_date: "2027-01-01", expected_end_date: "2027-01-31"});
+	const requests = [];
+	context.frappe.call = ({args}) => new Promise(resolve => requests.push({args, resolve}));
+	const loading = context.restore_saved_progress_template(frm);
+	Object.assign(frm.doc, {expected_start_date: "2027-02-01", expected_end_date: "2027-02-28"});
+	await context.project_handlers.expected_start_date(frm);
+	await context.project_handlers.expected_end_date(frm);
+	const respond = ({args, resolve}) => resolve({message: {...template_preview(), items: [{
+		subject: "Scheduled", source_template_item: "source",
+		expected_start_date: args.expected_start_date, expected_end_date: args.expected_end_date,
+	}]}});
+	respond(requests[0]);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(requests.length, 2);
+	assert.deepEqual(frm.doc.custom_project_progress_items, []);
+	await assert.rejects(context.project_handlers.before_save(frm), /finish loading/);
+	respond(requests[1]);
+	await loading;
+	await context.project_handlers.before_save(frm);
+	assert.equal(frm.doc.custom_project_progress_items[0].expected_start_date, "2027-02-01");
+	assert.equal(frm.doc.custom_project_progress_items[0].expected_end_date, "2027-02-28");
+	assert.equal(requests.length, 2);
+});
+
+test("restoration leaves the project and template selection intact when its sequencing is incompatible", async () => {
+	const context = setup("en"), frm = saved_project_form(context);
+	frm.doc.custom_progress_sequence_mode = "Parallel Within Stage";
+	const warnings = [];
+	context.frappe.msgprint = message => warnings.push(message);
+	context.frappe.call = async ({args}) => {
+		assert.equal(args.project_sequence_mode, "Parallel Within Stage");
+		return {message: {sequence_error: "Select a business stage for node Draft.", items: []}};
+	};
+	await context.restore_saved_progress_template(frm);
+	assert.deepEqual(frm.doc.custom_project_progress_items, []);
+	assert.equal(frm.doc.custom_progress_template, "Full Flow");
+	assert.equal(frm.doc.custom_progress_sequence_mode, "Parallel Within Stage");
+	assert.equal(frm.doc.custom_check_progress_conditions, 1);
+	assert.equal(frm.changed, undefined);
+	assert.match(warnings[0], /Review the project sequencing/);
+	assert.equal(frm.__progress_template_loading, false);
+});
+
+test("switching back to a saved template reloads its missing nodes before saving", async () => {
+	const context = setup("en"), frm = saved_project_form(context);
+	const requests = [];
+	context.frappe.call = ({args}) => new Promise(resolve => requests.push({args, resolve}));
+	const opening = context.restore_saved_progress_template(frm);
+	frm.doc.custom_progress_template = "Other Flow";
+	const switching = context.project_handlers.custom_progress_template(frm);
+	frm.doc.custom_progress_template = "Full Flow";
+	const returning = context.project_handlers.custom_progress_template(frm);
+	assert.deepEqual(requests.map(({args}) => args.template), ["Full Flow", "Other Flow", "Full Flow"]);
+	requests[0].resolve({message: template_preview()});
+	requests[1].resolve({message: template_preview("Other Flow")});
+	await Promise.all([opening, switching]);
+	assert.deepEqual(frm.doc.custom_project_progress_items, []);
+	await assert.rejects(context.project_handlers.before_save(frm), /finish loading/);
+	requests[2].resolve({message: template_preview()});
+	await returning;
+	await context.project_handlers.before_save(frm);
+	assert.equal(frm.doc.custom_project_progress_items.length, 2);
+	assert.equal(frm.doc.custom_progress_template, "Full Flow");
+	assert.equal(frm.doc.custom_progress_sequence_mode, "Sequential Nodes");
+	assert.equal(frm.doc.custom_check_progress_conditions, 1);
 });
 
 test("cancelling a replacement or failing to load preserves existing details and the previous template", async () => {
@@ -195,6 +346,34 @@ test("grouped filling leaves stage and subject as text and exposes only planning
 	assert(!readonly.includes("data-fill-progress"));
 	assert(!readonly.includes("data-edit-progress"));
 	assert(readonly.includes("&lt;note&gt;"));
+});
+
+test("stage navigation keeps later-stage edits bound to their original row", () => {
+	const context = setup("en");
+	const rows = [
+		{subject: "Requirements", progress_category: "Project Initiation"},
+		{subject: "Review", progress_category: "Project Initiation"},
+		{subject: "Shipment", progress_category: "Project & Closure"},
+		{subject: "Ad hoc task"},
+	];
+	const initial = context.build_progress_reference_summary_html(rows, true, true, true);
+	assert.match(initial, /data-progress-stage="Project Initiation"\s+aria-pressed="true"/);
+	assert.match(initial, /Project Initiation \(2\)/);
+	assert(!initial.includes("Shipment"));
+
+	const closure = context.build_progress_reference_summary_html(rows, true, true, true, "Project & Closure");
+	assert.match(closure, /data-progress-stage="Project &amp; Closure"\s+aria-pressed="true"/);
+	assert(closure.includes("Shipment"));
+	assert(!closure.includes("Requirements"));
+	assert(closure.includes('data-progress-index="2" data-progress-field="responsible_user"'));
+	assert(closure.includes('data-progress-index="2" data-progress-field="remarks"'));
+
+	const ungrouped = context.build_progress_reference_summary_html(rows, true, false, true, "");
+	assert(ungrouped.includes("Ad hoc task"));
+	assert(!ungrouped.includes("Shipment"));
+	const all = context.build_progress_reference_summary_html(rows, true, false, true, null);
+	assert.match(all, /data-progress-all-stages\s+aria-pressed="true"/);
+	assert.equal((all.match(/<tbody>[\s\S]*<\/tbody>/)[0].match(/<tr>/g) || []).length, rows.length);
 });
 
 test("project dates entered while a template is loading still schedule the newly loaded nodes", async () => {
@@ -299,8 +478,6 @@ test("a discarded template request cannot surface an error or unlock a newer req
 	const pending = new Map();
 	context.frappe.call = ({args}) => new Promise((resolve, reject) => pending.set(args.template, {resolve, reject}));
 	const first = context.load_progress_template(frm);
-	frm.doc.custom_progress_template = "Original";
-	await context.load_progress_template(frm);
 	frm.doc.custom_progress_template = "Latest";
 	const latest = context.load_progress_template(frm);
 	pending.get("Full Flow").reject(new Error("stale response"));

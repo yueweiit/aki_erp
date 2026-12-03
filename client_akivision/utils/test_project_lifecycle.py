@@ -155,6 +155,24 @@ class TestProgressTemplatePreview(unittest.TestCase):
 			with self.assertRaises(frappe.PermissionError):
 				get_progress_template_preview(template.name)
 
+	def test_preview_validates_rows_against_the_existing_project_sequencing(self):
+		from client_akivision.utils.project_progress import get_progress_template_preview
+
+		template = frappe.get_doc({
+			"doctype": "Project Progress Template", "name": "Sequential Preview", "enabled": 1,
+			"sequence_mode": SEQUENTIAL, "items": [{
+				"name": "source-one", "milestone_code": "A", "subject": "Unstaged node",
+				"weight": 100, "start_day_offset": 0, "end_day_offset": 2, "completion_rule": "Manual",
+			}],
+		})
+		with patch.object(frappe, "get_doc", return_value=template), patch.object(frappe, "has_permission", return_value=True), patch.object(template, "check_permission"):
+			incompatible = get_progress_template_preview(template.name, project_sequence_mode=STAGE_PARALLEL)
+			compatible = get_progress_template_preview(template.name, project_sequence_mode=SEQUENTIAL)
+		self.assertEqual(incompatible["items"], [])
+		self.assertIn("Unstaged node", incompatible["sequence_error"])
+		self.assertEqual(len(compatible["items"]), 1)
+		self.assertNotIn("sequence_error", compatible)
+
 	def test_preview_reports_existing_completion_check_permissions_without_changing_policy(self):
 		from client_akivision.utils.project_progress import get_progress_template_preview
 		template = self.make_template()
