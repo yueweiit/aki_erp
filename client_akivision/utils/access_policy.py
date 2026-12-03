@@ -93,6 +93,26 @@ def warehouse_condition(alias, user, field="name"):
 		AND target.lft>=allowed.lft AND target.rgt<=allowed.rgt)"""
 
 
+def is_warehouse_operator(user=None):
+	return WAREHOUSE_SCOPE in roles(user) and bool(roles(user) & {"Stock User", "Stock Manager"})
+
+
+def warehouse_rows_condition(child, alias, user, columns=("warehouse",)):
+	checks = [f"(IFNULL(wi.{field},'')='' OR ({warehouse_condition('wi', user, field)}))" for field in columns]
+	present = " OR ".join(f"IFNULL(wi.{field},'')!=''" for field in columns)
+	return (f"EXISTS (SELECT 1 FROM `tab{child}` wi WHERE wi.parent={alias}.name AND ({present})) "
+		f"AND NOT EXISTS (SELECT 1 FROM `tab{child}` wi WHERE wi.parent={alias}.name AND NOT ({' AND '.join(checks)}))")
+
+
+def operational_purchase_condition(doctype, alias, user, ptype):
+	if is_warehouse_operator(user):
+		if (doctype in {"Purchase Order", "Purchase Receiving Notice"} and ptype in READ) or doctype == "Purchase Receipt":
+			return warehouse_rows_condition(doctype + " Item", alias, user)
+	if "AKI Quality Operator" in roles(user) and doctype == "Purchase Receipt" and ptype in READ:
+		return f"{alias}.docstatus=1 AND {alias}.custom_aki_quarantine_receipt=1"
+	return None
+
+
 def condition(doctype, user=None, alias=None, ptype="read"):
 	user = user or frappe.session.user
 	if not enabled() or user == "Administrator":
@@ -112,6 +132,8 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 	if doctype == "Customer":
 		return customer_condition(a, user)
 	if doctype == "Supplier":
+		if ptype in READ and is_warehouse_operator(user):
+			return f"({supplier_condition(a, user)} OR EXISTS (SELECT 1 FROM `tabPurchase Order` po WHERE po.supplier={a}.name AND po.docstatus=1 AND ({warehouse_rows_condition('Purchase Order Item', 'po', user)})))"
 		return supplier_condition(a, user)
 	if doctype == "Item Supplier":
 		return f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
@@ -125,9 +147,13 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		field = "party_name" if doctype == "Quotation" else "customer"
 		return f"EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={a}.{field} AND ({customer_condition('c', user)}))"
 	if doctype in PURCHASE:
-		if settings().get("procurement_scope") == "Creator":
-			return f"{a}.owner={u}"
-		return f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
+		operational = operational_purchase_condition(doctype, a, user, ptype)
+		purchase = f"{a}.owner={u}" if settings().get("procurement_scope") == "Creator" else f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
+		if operational is not None:
+			if is_warehouse_operator(user) and roles(user) & {"Purchase User", "Purchase Manager", PRICE_ENTRY}:
+				return f"({purchase} OR ({operational}))"
+			return operational
+		return purchase
 	if doctype in {"Item Price", "Pricing Rule"}:
 		# Global selling lists and mixed-party pricing rules disclose other customers' amounts.
 		return f"{a}.supplier IS NOT NULL AND {a}.supplier!='' AND " + (
@@ -139,6 +165,15 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 	if doctype in {"Task", "Project Progress Reference"}:
 		pc = condition("Project", user, "p", ptype)
 		return f"EXISTS (SELECT 1 FROM `tabProject` p WHERE p.name={a}.project AND ({pc}))"
+	if doctype == "Stock Entry" and "AKI Quality Operator" in roles(user) and ptype in READ:
+		return f"{a}.docstatus=1 AND {a}.custom_aki_quarantine_receipt=1"
+	if doctype == "Quality Inspection" and is_warehouse_operator(user) and ptype in READ:
+		return f"""({a}.docstatus=1 AND (
+			({a}.reference_type='Purchase Receipt' AND EXISTS (SELECT 1 FROM `tabPurchase Receipt Item` wi
+			WHERE wi.parent={a}.reference_name AND wi.name={a}.custom_aki_source_row AND ({warehouse_condition('wi', user, 'warehouse')})))
+			OR ({a}.reference_type='Stock Entry' AND EXISTS (SELECT 1 FROM `tabStock Entry Detail` wi
+			WHERE wi.parent={a}.reference_name AND wi.name={a}.custom_aki_source_row AND ({warehouse_condition('wi', user, 't_warehouse')})))
+		))"""
 	if doctype in STOCK and WAREHOUSE_SCOPE in roles(user):
 		child, columns = STOCK[doctype]
 		checks = [f"(IFNULL(st.{field},'')='' OR ({warehouse_condition('st', user, field)}))" for field in columns]
@@ -217,7 +252,9 @@ def validate(doc, method=None):
 	links = []
 	if doc.doctype in SALES:
 		links.append(("Customer", doc.get("party_name") if doc.doctype == "Quotation" else doc.get("customer")))
-	if doc.doctype in PURCHASE | {"Item Price", "Pricing Rule"}:
+	if doc.doctype == "Purchase Receipt" and is_warehouse_operator(user):
+		validate_warehouse_purchase_receipt(doc, user)
+	elif doc.doctype in PURCHASE | {"Item Price", "Pricing Rule"}:
 		links.append(("Supplier", doc.get("supplier")))
 	if doc.doctype in {"Task", "Project Progress Reference"}:
 		links.append(("Project", doc.get("project")))
@@ -333,3 +370,64 @@ def boot_session(bootinfo):
 	bootinfo.aki_permission_policy = {"enabled": enabled(), "can_view_costs": can_view_costs()}
 	if enabled() and settings().get("centralized_master_data") and not is_admin() and MAINTAINER not in roles():
 		bootinfo.user.can_create = [dt for dt in bootinfo.user.can_create if dt not in MASTERS]
+
+
+def validate_warehouse_purchase_receipt(doc, user):
+	"""Receiving authority comes from scoped purchase rows, never supplier ownership."""
+	if not doc.items:
+		frappe.throw(_("Receipt items must belong to an accessible purchase order."), frappe.PermissionError)
+	orders = {}
+	for row in doc.items:
+		if row.purchase_order not in orders:
+			if not row.purchase_order:
+				frappe.throw(_("Receipt items must belong to an accessible purchase order."), frappe.PermissionError)
+			po = frappe.get_doc("Purchase Order", row.purchase_order)
+			po.check_permission("read")
+			orders[row.purchase_order] = po
+		po = orders[row.purchase_order]
+		source = next((r for r in po.items if r.name == row.purchase_order_item), None)
+		if po.docstatus != 1 or po.company != doc.company or po.supplier != doc.supplier or not source or source.item_code != row.item_code:
+			frappe.throw(_("Receipt items must belong to an accessible purchase order."), frappe.PermissionError)
+		for warehouse in (row.warehouse, row.get("rejected_warehouse")):
+			if warehouse and not matches("Warehouse", warehouse, user):
+				frappe.throw(_("You do not have permission to operate in this warehouse."), frappe.PermissionError)
+
+
+def preserve_receipt_prices(doc, method=None):
+	if not enabled() or is_admin() or not is_warehouse_operator() or can_view_purchase_prices():
+		return
+	validate_warehouse_purchase_receipt(doc, frappe.session.user)
+	if doc.get("is_return"):
+		if not doc.get("return_against"):
+			frappe.throw(_("Receipt items must belong to an accessible purchase order."), frappe.PermissionError)
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+		financial = make_return_doc("Purchase Receipt", doc.return_against)
+		original = frappe.get_doc("Purchase Receipt", doc.return_against)
+		original.check_permission("read")
+	else:
+		financial = frappe.get_doc("Purchase Order", doc.items[0].purchase_order)
+	for field in ("currency", "conversion_rate", "buying_price_list", "price_list_currency", "plc_conversion_rate",
+		"apply_discount_on", "additional_discount_percentage", "discount_amount", "taxes_and_charges",
+		"tax_category", "shipping_rule"):
+		if doc.meta.has_field(field):
+			doc.set(field, financial.get(field))
+	doc.set("taxes", [{df.fieldname: tax.get(df.fieldname) for df in tax.meta.fields
+		if df.fieldtype not in {"Section Break", "Column Break", "Tab Break"}} for tax in financial.get("taxes", [])])
+	for row in doc.items:
+		source = frappe.get_doc("Purchase Order Item", row.purchase_order_item)
+		if doc.get("is_return"):
+			source = next((r for r in original.items if r.name == row.get("purchase_receipt_item") and r.item_code == row.item_code), None)
+			if not source:
+				frappe.throw(_("Receipt items must belong to an accessible purchase order."), frappe.PermissionError)
+		for field in ("rate", "price_list_rate", "base_price_list_rate", "discount_percentage", "discount_amount", "margin_type", "margin_rate_or_amount", "rate_with_margin"):
+			if row.meta.has_field(field):
+				row.set(field, source.get(field))
+
+
+def can_view_purchase_prices(user=None):
+	return can_view_costs(user) or bool(roles(user) & {"Purchase User", "Purchase Manager", PRICE_ENTRY})
+
+
+def validate_stock_settings(doc, method=None):
+	if enabled() and doc.get("auto_insert_price_list_rate_if_missing"):
+		frappe.throw(_("Automatic generic Item Price creation is incompatible with responsibility-scoped pricing. Use the supplier price entry service instead."))

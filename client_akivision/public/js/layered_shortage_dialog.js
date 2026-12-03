@@ -223,7 +223,7 @@ frappe.ui.form.on('Work Order', {
 
 frappe.ui.form.on('Stock Entry', {
     async refresh(frm) {
-        if(!frm.doc.work_order || frm.doc.purpose!=='Manufacture') return;
+        if(!frm.doc.work_order || frm.doc.purpose!=='Manufacture' || frm.doc.docstatus !== 0) return;
         const {message}=await frappe.db.get_value('Work Order',frm.doc.work_order,'custom_layered_mode');
         if(message?.custom_layered_mode && frm.doc.docstatus===0) {
             frm.set_df_property('custom_quality_inspection','read_only',0);

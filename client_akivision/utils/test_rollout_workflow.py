@@ -18,7 +18,7 @@ def setup_company():
 	year = getdate(today()).year
 	if not frappe.db.exists("Fiscal Year", str(year)):
 		frappe.get_doc({"doctype": "Fiscal Year", "year": str(year), "year_start_date": f"{year}-01-01", "year_end_date": f"{year}-12-31"}).insert()
-	for purpose in ("Material Receipt", "Material Transfer", "Manufacture"):
+	for purpose in ("Material Receipt", "Material Transfer", "Manufacture", "Material Issue"):
 		if not frappe.db.exists("Stock Entry Type", purpose):
 			frappe.get_doc({"doctype": "Stock Entry Type", "name": purpose, "purpose": purpose}).insert()
 	warehouses = {}
@@ -335,6 +335,62 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertEqual(frappe.get_doc("Delivery Note", drafts[0].name).items[0].qty, 10)
 		self.assertEqual(sum(r.qty for r in auto.reserved(order, order.items[0])), 6)
 
+	def isolated_fulfilment_service(self):
+		# Restrict operator selection to this test's fixtures. tearDown rolls these
+		# role rows back together with the users, permissions and business documents.
+		frappe.db.delete("Has Role", {"parenttype": "User", "role": ["in", ["Stock User", "Stock Manager"]]})
+		user = frappe.get_doc({"doctype": "User", "email": "rollout-service-" + frappe.generate_hash(length=8) + "@example.invalid",
+			"first_name": "Rollout service", "user_type": "System User", "send_welcome_email": 0,
+			"roles": [{"role": role} for role in ("AKI Business Administrator", "AKI Cost Viewer",
+				"Stock User", "Sales User", "Manufacturing User", "Accounts Manager")]}).insert()
+		self.assertNotIn("System Manager", frappe.get_roles(user.name))
+		frappe.db.set_value("Company", self.company.name, "custom_aki_fulfilment_user", user.name)
+		frappe.clear_document_cache("Company", self.company.name)
+		return user
+
+	def test_service_user_can_assign_warehouse_tasks_without_system_manager(self):
+		user = self.isolated_fulfilment_service()
+		operator = frappe.get_doc({"doctype": "User", "email": "rollout-warehouse-" + frappe.generate_hash(length=8) + "@example.invalid",
+			"first_name": "Rollout warehouse", "user_type": "System User", "send_welcome_email": 0,
+			"roles": [{"role": role} for role in ("Stock User", "AKI Warehouse Scoped User")]}).insert()
+		frappe.get_doc({"doctype": "Has Role", "parent": "Administrator", "parenttype": "User",
+			"parentfield": "roles", "role": "Stock User"}).db_insert()
+		for doctype, name in (("Company", self.company.name), ("Warehouse", self.warehouses["Available"])):
+			frappe.get_doc({"doctype": "User Permission", "user": operator.name, "allow": doctype,
+				"for_value": name, "apply_to_all_doctypes": 1}).insert()
+		receipt = self.receive(1); qi = self.inspect(receipt, 1, 1); self.release(qi, 1)
+		order = self.order(2)
+		result = auto.process(order.name)
+		self.assertTrue(result["delivery_note"])
+		self.assertTrue(result["draft"])
+		for name in (result["delivery_note"], result["draft"]):
+			task = frappe.get_doc("ToDo", {"reference_type": "Delivery Note", "reference_name": name,
+				"custom_aki_warehouse_task": 1})
+			self.assertEqual(task.assigned_by, user.name)
+			self.assertEqual(task.allocated_to, operator.name)
+			self.assertTrue(frappe.has_permission("ToDo", "write", doc=task, user=user.name))
+			self.assertTrue(frappe.has_permission("ToDo", "read", doc=task, user=operator.name))
+		self.assertFalse(auto.process(order.name)["delivery_note"])
+		self.assertEqual(frappe.db.count("ToDo", {"reference_type": "Delivery Note",
+			"reference_name": ["in", [result["delivery_note"], result["draft"]]], "custom_aki_warehouse_task": 1}), 2)
+
+	def test_warehouse_tasks_fall_back_to_service_user_without_other_operators(self):
+		user = self.isolated_fulfilment_service()
+		receipt = self.receive(1); qi = self.inspect(receipt, 1, 1); self.release(qi, 1)
+		order = self.order(2)
+		result = auto.process(order.name)
+		self.assertTrue(result["delivery_note"])
+		self.assertTrue(result["draft"])
+		for name in (result["delivery_note"], result["draft"]):
+			task = frappe.get_doc("ToDo", {"reference_type": "Delivery Note", "reference_name": name,
+				"custom_aki_warehouse_task": 1})
+			self.assertEqual(task.assigned_by, user.name)
+			self.assertEqual(task.allocated_to, user.name)
+			self.assertTrue(frappe.has_permission("ToDo", "write", doc=task, user=user.name))
+		self.assertFalse(auto.process(order.name)["delivery_note"])
+		self.assertEqual(frappe.db.count("ToDo", {"reference_type": "Delivery Note",
+			"reference_name": ["in", [result["delivery_note"], result["draft"]]], "custom_aki_warehouse_task": 1}), 2)
+
 	def test_fixed_discount_is_split_on_reused_delivery_drafts(self):
 		receipt = self.receive(10); qi = self.inspect(receipt, 10, 10); self.release(qi, 1)
 		order = self.order(10, discount_amount=500, apply_discount_on="Net Total")
@@ -550,3 +606,27 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertGreater(finished.basic_rate, 0)
 		self.assertEqual(finished.t_warehouse, self.warehouses["Quarantine"])
 		self.assertFalse(auto.process(order.name)["work_orders"])
+
+	def test_production_posting_updates_native_project_cost_without_budget_access(self):
+		user = frappe.get_doc({"doctype": "User", "email": "rollout-production-" + frappe.generate_hash(length=8) + "@example.invalid",
+			"first_name": "Production", "send_welcome_email": 0,
+			"role_profiles": [{"role_profile": "AKI Production"}]}).insert()
+		for doctype, name in (("Company", self.company.name), ("Warehouse", self.warehouses["Available"])):
+			frappe.get_doc({"doctype": "User Permission", "user": user.name, "allow": doctype,
+				"for_value": name, "apply_to_all_doctypes": 1}).insert()
+		project = frappe.get_doc({"doctype": "Project", "project_name": "Rollout project " + frappe.generate_hash(length=8),
+			"company": self.company.name, "custom_project_leader": user.name}).insert()
+		receipt = self.receive(1); qi = self.inspect(receipt, 1, 1); self.release(qi, 1)
+		frappe.set_user(user.name)
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+		entry = make_stock_entry(item_code=self.item.name, qty=1, from_warehouse=self.warehouses["Available"],
+			company=self.company.name, do_not_save=True)
+		entry.stock_entry_type = "Material Issue"
+		entry.project = project.name
+		entry.items[0].project = project.name
+		entry.insert(); entry.submit()
+		self.assertEqual(frappe.db.get_value("Project", project.name, "total_consumed_material_cost"), 20)
+		from client_akivision.utils.project_permissions import is_project_finance_user
+		self.assertFalse(is_project_finance_user())
+		entry.cancel()
+		self.assertEqual(frappe.db.get_value("Project", project.name, "total_consumed_material_cost"), 0)

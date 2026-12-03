@@ -65,21 +65,33 @@ function progress_project_field(frm) {
 	return frm.doctype === "Material Request" ? "custom_progress_project" : "project";
 }
 
-function setup_progress_selection(frm) {
+async function setup_progress_selection(frm) {
 	const project = frm.doc[progress_project_field(frm)];
 	frm.toggle_enable("custom_progress_milestone_code", Boolean(project) && frm.doc.docstatus === 0);
 	frm.toggle_display("custom_progress_step_name", Boolean(frm.doc.custom_progress_step_name));
 	frm.toggle_display("custom_progress_actual_completed_on", Boolean(frm.doc.custom_progress_actual_completed_on));
-	if (!project) {
+	if (!project || frm.doc.docstatus !== 0 || !frappe.model.can_read("Project")) {
+		frm.toggle_enable("custom_progress_milestone_code", false);
 		frm._client_progress_steps = [];
 		frm.set_df_property("custom_progress_milestone_code", "options", []);
 		frm.fields_dict.custom_progress_milestone_code?.$wrapper?.find(".client-progress-step-picker").remove();
+		return;
+	}
+	const name = frm.doc.name;
+	const projects = await frappe.db.get_list("Project", {filters: {name: project}, fields: ["name"], limit: 1});
+	if (frm.doc.name !== name || frm.doc[progress_project_field(frm)] !== project) return;
+	if (!projects.length) {
+		frm.fields_dict.custom_progress_milestone_code?.$wrapper?.find(".client-progress-step-picker").remove();
+		frm.toggle_enable("custom_progress_milestone_code", false);
+		frm._client_progress_steps = [];
+		frm.set_df_property("custom_progress_milestone_code", "options", []);
 		return;
 	}
 	frappe.call({
 		method: "client_akivision.utils.project_progress.get_project_progress_steps",
 		args: { project, reference_doctype: frm.doctype, only_open: 1 },
 		callback(response) {
+			if (frm.doc.name !== name || frm.doc[progress_project_field(frm)] !== project || frm.doc.docstatus !== 0) return;
 			const rows = response.message || [];
 			frm._client_progress_steps = rows;
 			const options = rows.map((row) => `${row.milestone_code} - ${row.subject}（${row.status}）`);

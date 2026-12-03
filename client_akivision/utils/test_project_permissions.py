@@ -33,7 +33,7 @@ class TestProjectPermissions(unittest.TestCase):
 			name="PROJ-1",
 			estimated_costing=200,
 			custom_project_budget_total=100,
-			meta=frappe._dict(get_valid_columns=lambda: ["estimated_costing", "custom_project_budget_total"]),
+			meta=frappe._dict(get_valid_columns=lambda: ["estimated_costing", "custom_project_budget_total"], get_field=lambda field: frappe._dict(fieldtype="Currency")),
 			get_doc_before_save=lambda: old,
 		)
 		with patch("client_akivision.utils.project_permissions.is_project_finance_user", return_value=False):

@@ -183,21 +183,24 @@ function render_connections_tab(frm) {
 		{ fieldname: "bom_no", label: __("BOM"), options: "BOM", editable: true },
 	].forEach((field) => {
 		const wrapper = $('<div class="col-sm-6 col-lg-4"></div>').appendTo(row);
+		const can_link = frappe.model.can_read(field.options) || frappe.model.can_select(field.options);
+		const editable = field.editable && can_link && frm.doc.docstatus === 0 && frm.has_perm("write");
 		const control = frappe.ui.form.make_control({
 			parent: wrapper,
+			doctype: frm.doctype,
 			df: {
-				fieldtype: "Link",
+				fieldtype: can_link ? "Link" : "Data",
 				fieldname: `akv_connection_${field.fieldname}`,
 				label: field.label,
 				options: field.options,
-				read_only: !field.editable,
+				read_only: !editable,
 				change() {
-					if (field.editable) frm.set_value(field.fieldname, control.get_value());
+					if (editable) frm.set_value(field.fieldname, control.get_value());
 				},
 			},
 			render_input: true,
 		});
-		control.set_value(frm.doc[field.fieldname] || "");
+		control.set_input(frm.doc[field.fieldname] || "");
 		add_connection_open_button(frm, wrapper, field);
 	});
 
@@ -205,14 +208,20 @@ function render_connections_tab(frm) {
 
 function add_connection_open_button(frm, wrapper, field) {
 	const value = frm.doc[field.fieldname];
-	if (!value) return;
+	if (!value || !frappe.model.can_read(field.options)) return;
 
 	$(`<button class="btn btn-xs btn-default mt-1">${__("Open")}</button>`)
 		.appendTo(wrapper)
 		.on("click", () => frappe.set_route("Form", field.options, value));
 }
 
+function can_edit_work_order_costs() {
+	const policy = frappe.boot.aki_permission_policy;
+	return !policy?.enabled || !!policy.can_view_costs;
+}
+
 function set_default_labor_rate(frm) {
+	if (!can_edit_work_order_costs()) return;
 	if (!frm.doc.company || frm.doc.custom_labor_hourly_rate) return;
 	frappe.db.get_value("Company", frm.doc.company, "custom_labor_hourly_rate").then((r) => {
 		const rate = r.message && r.message.custom_labor_hourly_rate;
@@ -223,12 +232,14 @@ function set_default_labor_rate(frm) {
 }
 
 function calculate_preview(frm) {
+	if (!can_edit_work_order_costs()) return;
 	const hours = flt(frm.doc.custom_actual_labor_hours);
 	const rate = flt(frm.doc.custom_labor_hourly_rate);
 	frm.set_value("custom_actual_labor_cost", hours * rate);
 }
 
 function load_employee_rate(frm, row) {
+	if (!can_edit_work_order_costs()) return;
 	if (!row.employee) return;
 	frappe.db.get_value("Employee", row.employee, "custom_labor_hourly_rate").then((r) => {
 		if (!row.hourly_rate) {
@@ -238,6 +249,7 @@ function load_employee_rate(frm, row) {
 }
 
 function calculate_labor_row(row) {
+	if (!can_edit_work_order_costs()) return;
 	frappe.model.set_value(row.doctype, row.name, "labor_cost", flt(row.hours) * flt(row.hourly_rate));
 }
 
@@ -246,6 +258,7 @@ function calculate_labor_summary(frm) {
 	const hours = rows.reduce((sum, row) => sum + flt(row.hours), 0);
 	const cost = rows.reduce((sum, row) => sum + flt(row.hours) * flt(row.hourly_rate), 0);
 	frm.set_value("custom_actual_labor_hours", hours);
+	if (!can_edit_work_order_costs()) return;
 	frm.set_value("custom_labor_hourly_rate", hours ? cost / hours : 0);
 	frm.set_value("custom_actual_labor_cost", cost);
 }

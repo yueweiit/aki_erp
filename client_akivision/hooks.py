@@ -492,8 +492,8 @@ doc_events = {
 	},
 	"Project": {
 		"before_insert": "client_akivision.utils.project_number.assign_project_number",
+		"before_validate": "client_akivision.utils.project_permissions.validate_project_finance_access",
 		"validate": [
-			"client_akivision.utils.project_permissions.validate_project_finance_access",
 			"client_akivision.utils.project_cost.validate_project_cost_details",
 			"client_akivision.utils.project_development_application.validate_project_application",
 			"client_akivision.utils.project_progress.validate_project_progress",
@@ -607,6 +607,7 @@ scheduler_events = {
 # 	"Task": "client_akivision.custom.task.CustomTaskMixin"
 # }
 extend_doctype_class = {
+	"Project": ["client_akivision.overrides.project.ProjectInvitationMixin"],
 	"BOM": ["client_akivision.utils.bom.AkivisionBOMMixin"],
 }
 
@@ -820,3 +821,9 @@ _aki_add_event("Purchase Receipt", "before_submit", "client_akivision.utils.qual
 for _dt in ("Purchase Order", "Purchase Receiving Notice"):
 	_previous_js = doctype_js.get(_dt, [])
 	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + ["public/js/erp_rollout.js"]
+
+_aki_add_event("Purchase Receipt", "before_validate", "client_akivision.utils.access_policy.preserve_receipt_prices")
+_aki_add_event("Stock Settings", "validate", "client_akivision.utils.access_policy.validate_stock_settings")
+for _dt, _event in (("Work Order", "on_update"), ("Work Order", "on_update_after_submit"),
+	("Work Order", "on_cancel"), ("Stock Entry", "on_submit"), ("Stock Entry", "on_cancel")):
+	_aki_add_event(_dt, _event, "client_akivision.utils.automatic_delivery.sync_production_task")

@@ -5,6 +5,7 @@ const test = require('node:test');
 
 function setup({mode = '自制', bom = 'BOM-B', fail = false, purchase = 1} = {}) {
     let dialog, html = '', calls = [], messages = [];
+    const handlers = {};
     const checked = {};
     const row = {item_code: 'B', warehouse: 'W', item_name: '半成品', allocatable_qty: 3,
         required_qty: 3, available_qty: 0, shortage_qty: 3, pending_qty: 0, links: [],
@@ -17,7 +18,7 @@ function setup({mode = '自制', bom = 'BOM-B', fail = false, purchase = 1} = {}
         frappe: {
             utils: {escape_html: s => String(s), get_form_link: () => ''},
             msgprint: message => messages.push(message),
-            ui: {form: {on() {}}, Dialog: function(options) {
+            ui: {form: {on(dt, handler) {handlers[dt] = handler;}}, Dialog: function(options) {
                 dialog = this;
                 this.options = options;
                 this.$body = {html() {}};
@@ -37,7 +38,7 @@ function setup({mode = '自制', bom = 'BOM-B', fail = false, purchase = 1} = {}
         }
     };
     vm.runInNewContext(fs.readFileSync(require.resolve('../layered_shortage_dialog.js'), 'utf8'), context);
-    return {context, checked, calls, messages, get dialog() {return dialog;}, get html() {return html;},
+    return {context, checked, calls, messages, handlers, get dialog() {return dialog;}, get html() {return html;},
         open: () => context.window.akivision_layered_shortage({doc: {}}, null)};
 }
 
@@ -124,4 +125,11 @@ test('non-purchase Item still blocks purchasing', async () => {
     await h.dialog.options.primary_action();
     assert.equal(h.calls.length, 2);
     assert.match(h.messages[0], /不允许采购/);
+});
+
+
+test('submitted production receipts do not query work-order editing controls', async () => {
+    const h = setup();
+    await h.handlers['Stock Entry'].refresh({doc: {work_order: 'WO', purpose: 'Manufacture', docstatus: 1}});
+    assert.deepEqual(h.calls, []);
 });

@@ -4,7 +4,16 @@ import frappe
 from frappe import _
 
 from client_akivision.utils import access_policy as policy
-from client_akivision.utils.access_policy_setup import operation_doctypes, protected_fields
+from client_akivision.utils.access_policy_setup import operation_doctypes, protected_fields as base_protected_fields
+
+
+def protected_fields(doctype, parenttype=None):
+	fields = base_protected_fields(doctype)
+	if not policy.can_view_costs():
+		meta = frappe.get_meta(doctype)
+		allowed = set(meta.get_permlevel_access("read", parenttype=parenttype)) if not meta.istable or parenttype else set()
+		fields = fields | {df.fieldname for df in meta.fields if df.permlevel == 7 and 7 not in allowed}
+	return fields
 
 
 def before_print(doc, method=None, print_settings=None):
@@ -13,14 +22,14 @@ def before_print(doc, method=None, print_settings=None):
 	doctypes = operation_doctypes()
 	for row in [doc, *doc.get_all_children()]:
 		if row.doctype in doctypes:
-			for field in protected_fields(row.doctype):
+			for field in protected_fields(row.doctype, row.get("parenttype")):
 				row.set(field, None)
 
 
 def after_request(response, request=None):
 	if not policy.enabled() or policy.can_view_costs() or not response.is_json:
 		return
-	fields = {dt: protected_fields(dt) for dt in operation_doctypes()}
+	fields = {dt: base_protected_fields(dt) for dt in operation_doctypes()}
 	# Untyped item-details/controller responses use these stable cost keys. Transaction
 	# rate/amount are intentionally absent: their party-scoped prices remain available.
 	common = {"valuation_rate", "last_purchase_rate", "stock_value", "gross_profit", "gross_margin",
@@ -42,13 +51,15 @@ def after_request(response, request=None):
 		from urllib.parse import unquote
 		default_dt = unquote(request.path.split("/resource/", 1)[1].split("/", 1)[0])
 
-	def visit(value, parent_dt=None):
+	def visit(value, parent_dt=None, transaction_parent=None):
 		if isinstance(value, list):
-			return [visit(row, parent_dt) for row in value]
+			return [visit(row, parent_dt, transaction_parent) for row in value]
 		if not isinstance(value, dict):
 			return value
 		dt = value.get("doctype") or parent_dt
-		blocked = common | fields.get(dt, set())
+		if dt in fields and not frappe.get_meta(dt).istable:
+			transaction_parent = dt
+		blocked = common | (protected_fields(dt, value.get("parenttype") or transaction_parent or form.get("parent")) if dt in fields else set())
 		result = {}
 		for key, child in value.items():
 			if key in blocked:
@@ -60,7 +71,7 @@ def after_request(response, request=None):
 					child_dt = df.options
 			if key == "versions":
 				child = []  # Historical JSON snapshots can contain hidden amounts.
-			result[key] = visit(child, child_dt)
+			result[key] = visit(child, child_dt, transaction_parent)
 		return result
 
 	response.set_data(frappe.as_json(visit(response.get_json(), default_dt)))
@@ -77,7 +88,7 @@ def export_fields(mapping, doctype):
 		selected = (mapping or {}).get(dt)
 		if selected is None:
 			selected = ["name", *[df.fieldname for df in frappe.get_meta(dt).fields]]
-		blocked = protected_fields(dt) if dt in operation_doctypes() else set()
+		blocked = protected_fields(dt, doctype if dt != doctype else None) if dt in operation_doctypes() else set()
 		result[dt] = [field for field in selected if field not in blocked]
 	return result
 

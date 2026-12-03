@@ -178,18 +178,16 @@ def set_delivery_discount(order, delivery_note, mapped):
 def todo(dn, status):
 	if dn.doctype == "Delivery Note":
 		dn.db_set("custom_aki_dispatch_status", status, update_modified=False)
-	# Assignment is scoped to operators able to read this entire delivery.
-	operators = frappe.db.sql("""SELECT DISTINCT u.name FROM `tabUser` u JOIN `tabHas Role` r ON r.parent=u.name
-		WHERE u.enabled=1 AND u.user_type='System User' AND r.role IN ('Stock User','Stock Manager') ORDER BY u.name""", pluck=True)
-	assignee = next((u for u in operators if u != frappe.session.user and frappe.has_permission(dn.doctype, "read", doc=dn, user=u)), frappe.session.user)
+	assignee = operational_assignee(dn, "warehouse") or frappe.session.user
 	name = frappe.db.get_value("ToDo", {"reference_type": dn.doctype, "reference_name": dn.name,
 		"custom_aki_warehouse_task": 1}, "name")
 	text = {"Awaiting Dispatch": _("Warehouse dispatch confirmation"), "Blocked": _("Automatic delivery needs review")}.get(status, _("Awaiting replenishment"))
 	if name:
-		frappe.db.set_value("ToDo", name, {"description": text, "status": "Open"})
+		frappe.db.set_value("ToDo", name, {"description": text, "status": "Open", "allocated_to": assignee, "assigned_by": frappe.session.user})
 	else:
 		frappe.get_doc({"doctype": "ToDo", "reference_type": dn.doctype, "reference_name": dn.name,
-			"allocated_to": assignee, "description": text, "custom_aki_warehouse_task": 1}).insert()
+			"allocated_to": assignee, "assigned_by": frappe.session.user,
+			"description": text, "custom_aki_warehouse_task": 1}).insert()
 
 
 def block_delivery(doc, draft, result, error):
@@ -324,6 +322,9 @@ def _process(sales_order, notify_user=None):
 			WHERE s.docstatus=1 AND s.custom_aki_quarantine_receipt=1 AND i.is_finished_item=1
 			AND wo.sales_order=%s GROUP BY wo.sales_order_item""", doc.name, as_dict=True)
 		for row in held: work_qty[row.sales_order_item] = work_qty.get(row.sales_order_item, 0) + flt(row.qty)
+		for name in frappe.get_all("Work Order", filters={"sales_order": doc.name, "custom_auto_fulfilment": 1,
+			"docstatus": ["<", 2], "status": ["not in", ["Closed", "Stopped", "Completed", "Cancelled"]]}, pluck="name"):
+			assign_production(frappe.get_doc("Work Order", name), result)
 		for row in doc.items:
 			qty = max(shortages.get(row.name, 0) - work_qty.get(row.name, 0), 0)
 			if qty <= EPSILON: continue
@@ -332,6 +333,7 @@ def _process(sales_order, notify_user=None):
 				result["issues"].append(_("Item {0} is short by {1} and has no active submitted BOM.").format(row.item_code, qty))
 				continue
 			wo = legacy._create_draft_work_order(doc, row, qty, bom, ignore_permissions=False)
+			assign_production(wo, result)
 			result["work_orders"].append(wo.name)
 		return finish(doc, result)
 
@@ -416,3 +418,56 @@ def order_status_changed(doc, method=None):
 		if row.custom_auto_fulfilment:
 			frappe.db.set_value("ToDo", {"reference_type": "Delivery Note", "reference_name": row.name,
 				"custom_aki_warehouse_task": 1}, "status", "Cancelled")
+
+
+def operational_assignee(doc, kind):
+	from client_akivision.utils import access_policy as policy
+	roles = ("Stock User", "Stock Manager") if kind == "warehouse" else ("AKI Production Operator",)
+	users = frappe.db.sql("""SELECT DISTINCT u.name FROM `tabUser` u JOIN `tabHas Role` r
+		ON r.parent=u.name AND r.parenttype='User' WHERE u.enabled=1 AND u.user_type='System User'
+		AND r.role IN %s AND u.name NOT IN ('Administrator', %s) ORDER BY u.name""",
+		(roles, frappe.session.user), pluck=True)
+	warehouses = {r.warehouse for r in doc.items if r.get("warehouse")} if kind == "warehouse" else {doc.fg_warehouse}
+	for user in users:
+		if policy.is_admin(user) or (policy.enabled() and policy.WAREHOUSE_SCOPE not in policy.roles(user)):
+			continue
+		if not warehouses or not all(w and policy.matches("Warehouse", w, user)
+			and frappe.has_permission("Warehouse", "read", doc=w, user=user) for w in warehouses):
+			continue
+		if kind == "warehouse":
+			if frappe.has_permission(doc.doctype, "read", doc=doc, user=user):
+				return user
+		elif frappe.has_permission("Work Order", "submit", user=user):
+			return user
+	return None
+
+
+def assign_production(work_order, result):
+	assignee = operational_assignee(work_order, "production")
+	if not assignee:
+		message = _("No production operator is assigned to the work order warehouse. Assign a responsible operator before production.")
+		if message not in result["issues"]:
+			result["issues"].append(message)
+		assignee = frappe.session.user
+	# Serialize callers via the sales order lock; the same plan has one assignment.
+	name = frappe.db.get_value("ToDo", {"reference_type": "Work Order", "reference_name": work_order.name,
+		"custom_aki_warehouse_task": 1}, "name")
+	values = {"allocated_to": assignee, "assigned_by": frappe.session.user,
+		"description": _("Review and schedule replenishment production"), "status": "Open"}
+	if name:
+		frappe.db.set_value("ToDo", name, values)
+	else:
+		frappe.get_doc({"doctype": "ToDo", "reference_type": "Work Order", "reference_name": work_order.name,
+			"custom_aki_warehouse_task": 1, **values}).insert()
+
+
+def sync_production_task(doc, method=None):
+	work_order = doc.name if doc.doctype == "Work Order" else doc.get("work_order")
+	if not work_order:
+		return
+	work = frappe.db.get_value("Work Order", work_order, ["docstatus", "status", "custom_auto_fulfilment"], as_dict=True)
+	if not work or not work.custom_auto_fulfilment:
+		return
+	status = "Cancelled" if work.docstatus == 2 else "Closed" if work.status in {"Completed", "Closed", "Stopped"} else "Open"
+	frappe.db.set_value("ToDo", {"reference_type": "Work Order", "reference_name": work_order,
+		"custom_aki_warehouse_task": 1}, "status", status)

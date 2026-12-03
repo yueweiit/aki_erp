@@ -1,6 +1,11 @@
 """Project collaboration scope and finance-only data protection."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import frappe
+from frappe import _
+from frappe.utils import flt
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 
@@ -168,6 +173,19 @@ def _sync_auto_members(doc, method=None):
 			frappe.clear_cache(user=user)
 
 
+_stock_cost_projects = ContextVar("aki_stock_cost_projects", default=frozenset())
+
+
+@contextmanager
+def native_stock_project_costs(entry):
+	# A server-only context, never a client-supplied document flag.
+	token = _stock_cost_projects.set(frozenset(row.project for row in entry.items if row.project))
+	try:
+		yield
+	finally:
+		_stock_cost_projects.reset(token)
+
+
 def validate_project_finance_access(doc, method=None):
 	"""Reject direct financial edits and preserve existing values on ordinary saves."""
 	if is_project_finance_user():
@@ -181,8 +199,14 @@ def validate_project_finance_access(doc, method=None):
 	for fieldname in PROJECT_FINANCE_FIELDS:
 		if fieldname not in doc.meta.get_valid_columns():
 			continue
-		if doc.get(fieldname) != old.get(fieldname):
-			frappe.throw("仅财务人员和管理员可修改项目预算及成本信息", frappe.PermissionError)
+		if fieldname == "total_consumed_material_cost" and doc.name in _stock_cost_projects.get():
+			continue
+		df = doc.meta.get_field(fieldname)
+		current, previous = doc.get(fieldname), old.get(fieldname)
+		if df and df.fieldtype in {"Currency", "Float", "Percent", "Int"}:
+			current, previous = flt(current), flt(previous)
+		if current != previous:
+			frappe.throw(_("Only finance users may edit project budget and cost inputs."), frappe.PermissionError)
 
 
 def filter_project_print_fields(doc, method=None):

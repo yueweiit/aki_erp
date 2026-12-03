@@ -18,9 +18,9 @@ PROFILES = {
 	"AKI Sales": ["Sales User", policy.FINISHED_STOCK, "AKI Stock Reader", "Projects User"],
 	"AKI Purchasing": ["Purchase User", policy.PRICE_ENTRY, "AKI Item Creator", "AKI Stock Reader", "Projects User"],
 	"AKI Engineering": ["Projects User", "AKI Project Contributor", "Manufacturing User", "AKI Item Creator", "AKI Stock Reader"],
-	"AKI Production": ["Manufacturing User", "AKI Stock Reader", policy.WAREHOUSE_SCOPE],
-	"AKI Warehouse": ["Stock User", "AKI Item Creator", policy.WAREHOUSE_SCOPE],
-	"AKI Quality": ["Quality Manager"],
+	"AKI Production": ["Manufacturing User", "AKI Stock Reader", policy.WAREHOUSE_SCOPE, "AKI Production Operator"],
+	"AKI Warehouse": ["Stock User", "AKI Item Creator", policy.WAREHOUSE_SCOPE, "AKI Warehouse Operator"],
+	"AKI Quality": ["Quality Manager", "AKI Quality Operator", "AKI Stock Reader"],
 	"AKI Master Data": [policy.MAINTAINER],
 }
 TRANSACTION_PRICES = policy.SALES | policy.PURCHASE | {"Item Price", "Pricing Rule"}
@@ -75,7 +75,7 @@ def _grant(doctype, role, level=0, **rights):
 	doc = frappe.get_doc("Custom DocPerm", name) if name else frappe.get_doc({
 		"doctype": "Custom DocPerm", "parenttype": "DocType", "parentfield": "permissions", **filters})
 	# Explicitly clear defaults (notably export=1) on new permission rows.
-	for right in ("read", "write", "create", "delete", "submit", "cancel", "amend", "report", "export", "print", "email", "share"):
+	for right in ("select", "read", "write", "create", "delete", "submit", "cancel", "amend", "report", "export", "print", "email", "share"):
 		doc.set(right, int(bool(rights.get(right))))
 	doc.save(ignore_permissions=True)
 	frappe.clear_cache(doctype=doctype)
@@ -92,9 +92,25 @@ def ensure_schema():
 		if not frappe.db.exists("Role Profile", name):
 			frappe.get_doc({"doctype": "Role Profile", "role_profile": name,
 				"roles": [{"role": role} for role in roles]}).insert(ignore_permissions=True)
+		elif name in {"AKI Production", "AKI Warehouse", "AKI Quality"}:
+			profile = frappe.get_doc("Role Profile", name)
+			additions = {"AKI Production": {"AKI Production Operator"},
+				"AKI Warehouse": {"AKI Warehouse Operator"},
+				"AKI Quality": {"AKI Quality Operator", "AKI Stock Reader"}}[name]
+			if {r.role for r in profile.roles} == set(roles) - additions:
+				for role in sorted(additions):
+					profile.append("roles", {"role": role})
+				profile.save(ignore_permissions=True)
+				profile.update_all_users()
 	for dt in ("Item", "Bin", "Warehouse", "Item Reorder"):
 		if not frappe.get_meta(dt).istable:
 			_grant(dt, "AKI Stock Reader", read=1, report=1)
+	for role in ("AKI Production Operator", "AKI Quality Operator"):
+		_grant("Company", role, select=1)
+	_grant("Material Request", "AKI Production Operator", read=1, create=1, write=1, submit=1)
+	for dt in ("Purchase Receipt", "Stock Entry", "Warehouse", "Item", "BOM", "Stock Settings"):
+		_grant(dt, "AKI Quality Operator", read=1)
+	_grant("Quality Inspection", "AKI Warehouse Operator", read=1)
 	_grant("Sales Order", policy.SALES_READER, read=1, print=1, export=1)
 	for dt in ("Project", "Task"):
 		_grant(dt, "AKI Project Contributor", read=1, write=1, create=1)
@@ -110,6 +126,35 @@ def ensure_schema():
 		_report_roles("Realtime Inventory", {"Stock User", "Stock Manager", "Accounts User", "Accounts Manager", "AKI Stock Reader"})
 	if not policy.enabled():
 		return
+	# Generic automatic Item Price writes have no customer/supplier boundary.
+	# Keep transaction rates and the explicitly scoped supplier-price entry service.
+	frappe.db.set_single_value("Stock Settings", "auto_insert_price_list_rate_if_missing", 0)
+	frappe.clear_document_cache("Stock Settings", "Stock Settings")
+	price_tables = set()
+	for dt in ("Purchase Order", "Purchase Receipt"):
+		children = {df.options for df in frappe.get_meta(dt).get_table_fields()}
+		price_tables.update(children)
+		for table in {dt} | children:
+			for field in purchase_price_fields(table) - protected_fields(table):
+				make_property_setter(table, field, "permlevel", 7, "Int", validate_fields_for_doctype=False)
+	# Configuration templates can share these tables too; preserve their finance
+	# and purchasing roles without granting operational warehouse roles prices.
+	parents = set(frappe.get_all("DocField", filters={"fieldtype": ["in", ["Table", "Table MultiSelect"]],
+		"options": ["in", sorted(price_tables)]}, pluck="parent"))
+	parents.update(frappe.get_all("Custom Field", filters={"fieldtype": ["in", ["Table", "Table MultiSelect"]],
+		"options": ["in", sorted(price_tables)]}, pluck="dt"))
+	for dt in sorted(parents - policy.SALES - policy.PURCHASE):
+		for role in {p.role for p in frappe.get_meta(dt).permissions if p.read and p.permlevel == 0} & {
+			"Purchase User", "Purchase Manager", "Sales User", "Sales Manager", "Accounts User", "Accounts Manager", "System Manager"} | {policy.COST}:
+			_grant(dt, role, 7, read=1, write=1)
+	# Taxes and payment schedules are shared child tables. Keep native sales and
+	# purchasing users' access on every affected transaction parent.
+	for dt in sorted(policy.SALES | policy.PURCHASE):
+		if not frappe.db.exists("DocType", dt) or not price_tables.intersection(df.options for df in frappe.get_meta(dt).get_table_fields()):
+			continue
+		price_roles = ("Sales User", "Sales Manager") if dt in policy.SALES else ("Purchase User", "Purchase Manager", policy.PRICE_ENTRY)
+		for role in (*price_roles, policy.COST):
+			_grant(dt, role, 7, read=1, write=1)
 	if frappe.db.exists("Report", "Realtime Inventory"):
 		# Cached reports made under another responsibility scope must never be reused.
 		frappe.db.set_value("Report", "Realtime Inventory", "prepared_report", 0)
@@ -147,3 +192,7 @@ def _report_roles(report, roles):
 	doc.report = report
 	doc.set("roles", [{"role": role} for role in sorted(roles) if frappe.db.exists("Role", role)])
 	doc.save(ignore_permissions=True)
+
+
+def purchase_price_fields(doctype):
+	return {df.fieldname for df in frappe.get_meta(doctype).fields if df.fieldtype == "Currency"}

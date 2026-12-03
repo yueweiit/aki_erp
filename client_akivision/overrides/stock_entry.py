@@ -3,6 +3,11 @@ from client_akivision.utils.quality_release import quarantine_receipt, validate_
 
 
 class QuarantineStockEntry(StockEntry):
+	def update_cost_in_project(self):
+		from client_akivision.utils.project_permissions import native_stock_project_costs
+		with native_stock_project_costs(self):
+			return super().update_cost_in_project()
+
 	def validate_inspection(self):
 		if quarantine_receipt(self):
 			# Inspection is mandatory before release rather than before this held receipt.

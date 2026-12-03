@@ -1337,3 +1337,12 @@ Automatic delivery needs review,自动送货需要人工处理
 This receipt item has no uninspected quantity remaining.,该收货明细已没有待检数量。
 Sequential node order cannot change after nodes have started.,节点启动后不能更改串行任务的执行顺序。
 Warehouse dispatch tracking is not enabled on this site.,本站点尚未启用仓库发运跟踪。
+Only finance users may edit project budget and cost inputs.,仅财务人员可修改项目预算及成本输入。
+Project saved without sending invitations. Configure outgoing email and save again to send pending invitations.,项目已保存，邀请邮件尚未发送。配置发信邮箱后再次保存即可发送待发邀请。
+Receipt items must belong to an accessible purchase order.,收货明细必须关联有权访问的采购订单。
+No production operator is assigned to the work order warehouse. Assign a responsible operator before production.,工单库位尚无生产负责人，请先分派负责人再安排生产。
+Review and schedule replenishment production,审核并安排补货生产
+AKI Production Operator,AKI 生产操作员
+AKI Warehouse Operator,AKI 仓库操作员
+AKI Quality Operator,AKI 质检操作员
+Automatic generic Item Price creation is incompatible with responsibility-scoped pricing. Use the supplier price entry service instead.,自动创建通用物料价格与负责范围定价不兼容，请通过供应商价格入口维护价格。
