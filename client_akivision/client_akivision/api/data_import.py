@@ -350,10 +350,6 @@ def _normalize_import_doc(doctype, doc, filename=""):
 	if not doc:
 		return doc
 	_apply_import_value_aliases(doctype, doc)
-	if doctype == "Customer":
-		doc.customer_type = doc.get("customer_type") or "Company"
-		doc.customer_group = doc.get("customer_group") or _first_existing("Customer Group")
-		doc.territory = doc.get("territory") or _first_existing("Territory")
 	if doctype == "Supplier":
 		doc.supplier_type = doc.get("supplier_type") or "Company"
 		doc.supplier_group = doc.get("supplier_group") or _first_existing("Supplier Group")
@@ -689,6 +685,30 @@ def _ensure_excel_supplier(value):
 	})
 	supplier.insert(ignore_permissions=True)
 	return supplier.name
+
+
+def _ensure_excel_customer(value):
+	if not value:
+		return None
+	resolved = _resolve_reference("Customer", value)
+	if resolved:
+		return resolved
+	candidates = frappe.get_all("Customer", filters={"customer_name": value}, pluck="name", limit_page_length=2)
+	if len(candidates) > 1:
+		frappe.throw(_("Multiple customers match {0}. Enter a customer number in the workbook.").format(value))
+	if candidates:
+		return candidates[0]
+	group = _first_existing("Customer Group", {"is_group": 0})
+	territory = _first_existing("Territory", {"is_group": 0})
+	if not group or not territory:
+		frappe.throw(_("Set up a customer group and territory before importing a new customer."))
+	return frappe.get_doc({
+		"doctype": "Customer",
+		"customer_name": value,
+		"customer_type": "Company",
+		"customer_group": group,
+		"territory": territory,
+	}).insert(ignore_permissions=True).name
 
 
 def _ensure_excel_item(row):
@@ -1568,6 +1588,46 @@ def start_inline_import(data_import):
 	return {"queued": True, "name": doc.name}
 
 
+def _import_customer_row(importer, payload):
+	from client_akivision.utils.customer_numbering import CODE_FIELD
+
+	row = payload.doc
+	customer_id = _excel_text(row.get("name"))
+	code = _excel_text(row.get(CODE_FIELD))
+	name_by_code = frappe.db.get_value("Customer", {CODE_FIELD: code}, "name") if code else None
+	identifier = customer_id or code
+	name_by_id = frappe.db.exists("Customer", identifier) if identifier else None
+	if name_by_code and (customer_id or name_by_id) and name_by_id != name_by_code:
+		frappe.throw(_("The imported Customer ID and customer number refer to different records."))
+	if existing_name := name_by_code or name_by_id:
+		if code and not name_by_code and code != existing_name:
+			frappe.throw(_("The imported Customer ID and customer number refer to different records."))
+		customer = frappe.get_doc("Customer", existing_name)
+		# The insert template includes defaults for fields omitted from the source row.
+		source = payload.rows[0]
+		columns = source.header.get_columns(source.header.get_column_indexes("Customer"))
+		fields = {column.df.fieldname for column in columns if source.get(column.index) not in (None, "")}
+		fields.update(table.fieldname for _, table in source.header.doctypes if table and row.get(table.fieldname))
+		customer.update({
+			field: row[field]
+			for field in fields.difference({"name", CODE_FIELD})
+			if row.get(field) is not None
+		})
+		return customer.save()
+
+	row.customer_type = row.get("customer_type") or "Company"
+	row.customer_group = row.get("customer_group") or _first_existing("Customer Group", {"is_group": 0})
+	row.territory = row.get("territory") or _first_existing("Territory", {"is_group": 0})
+	previous = frappe.flags.in_import
+	frappe.flags.in_import = True
+	try:
+		if importer.import_type == "Insert or Update Records":
+			return importer.insert_record(row)
+		return importer.process_doc(row)
+	finally:
+		frappe.flags.in_import = previous
+
+
 def run_inline_import(data_import):
 	"""Run the standard importer with Excel-specific defaults and idempotent masters."""
 	from frappe.core.doctype.data_import.importer import Importer, create_import_log
@@ -1613,8 +1673,8 @@ def run_inline_import(data_import):
 				create_import_log(doc.name, index, {"success": True, "docname": "Skipped blank purchase row", "row_indexes": row_indexes})
 				logs.append(True)
 				continue
-			if doc.reference_doctype in ("Customer", "Supplier", "Payment Terms Template", "Project", "Item"):
-				identity_field = {"Customer": "custom_customer_code", "Supplier": "custom_supplier_code", "Payment Terms Template": "custom_mode_code", "Project": "custom_project_code", "Item": "item_code"}[doc.reference_doctype]
+			if doc.reference_doctype in ("Supplier", "Payment Terms Template", "Project", "Item"):
+				identity_field = {"Supplier": "custom_supplier_code", "Payment Terms Template": "custom_mode_code", "Project": "custom_project_code", "Item": "item_code"}[doc.reference_doctype]
 				existing_name = frappe.db.get_value(doc.reference_doctype, {identity_field: payload.doc.get(identity_field)}, "name")
 				if existing_name:
 					existing = frappe.get_doc(doc.reference_doctype, existing_name)
@@ -1624,7 +1684,10 @@ def run_inline_import(data_import):
 					logs.append(True)
 					frappe.db.commit()
 					continue
-			created = importer.process_doc(payload.doc)
+			if doc.reference_doctype == "Customer":
+				created = _import_customer_row(importer, payload)
+			else:
+				created = importer.process_doc(payload.doc)
 			create_import_log(doc.name, index, {"success": True, "docname": created.name, "row_indexes": row_indexes})
 			logs.append(True)
 			frappe.db.commit()
@@ -1654,16 +1717,11 @@ def import_sample_loan_excel(import_file):
 	for row_index, raw in enumerate(rows[1:], start=2):
 		if not any(raw): continue
 		row = dict(zip(headers, raw))
-		customer = _excel_text(row.get("客户"))
+		customer = _ensure_excel_customer(_excel_text(row.get("客户")))
 		company = _first_existing("Company")
-		if customer and not frappe.db.exists("Customer", customer):
-			cg = _first_existing("Customer Group"); territory = _first_existing("Territory")
-			if cg and territory:
-				frappe.get_doc({"doctype":"Customer", "customer_name":customer, "customer_type":"Company", "customer_group":cg, "territory":territory}).insert(ignore_permissions=True)
-		customer = customer if frappe.db.exists("Customer", customer) else None
 		doc = frappe.new_doc("Sample Loan Out")
 		doc.customer = customer
-		doc.customer = customer; doc.company = company
+		doc.company = company
 		doc.loan_date = _excel_date(row.get("借出日期")); doc.expected_return_date = _excel_date(row.get("归还日期"))
 		raw_loan_form = _excel_text(row.get("借样形式")); doc.loan_form = raw_loan_form if raw_loan_form in ("", "书面合同", "口头协议", "免费试用", "付费借用") else ""; doc.contract_no = _excel_text(row.get("合同号"))
 		doc.contact_person = _excel_text(row.get("客户联系人")); doc.phone = _excel_text(row.get("客户电话")); doc.remarks = _excel_text(row.get("备注"))
@@ -1677,7 +1735,7 @@ def import_sample_loan_excel(import_file):
 			frappe.get_doc({"doctype":"Item","item_code":item_code,"item_name":model,"item_group":group,"stock_uom":uom,"is_stock_item":1,"custom_internal_model":_excel_text(row.get("机种")),"custom_external_model":model}).insert(ignore_permissions=True)
 		serial = f"SLO-{doc.contract_no or row_index}"; item = doc.append("items", {}); item.customer = customer; item.item_code = item_code; item.serial_no = serial; item.qty = float(row.get("借出数量") or 0); item.returned_qty = float(row.get("归还数量") or 0); item.return_date = _excel_date(row.get("归还日期")); item.returned = int(item.returned_qty >= item.qty and item.qty > 0); item.status = {"已归还":"已归还", "借出中":"借出中", "转销售":"已转销售"}.get(status, "借出中"); item.loaned_by = doc.loaned_by; item.contact_person = doc.contact_person; item.phone = doc.phone; item.loan_form = doc.loan_form
 		if not frappe.db.exists("Serial No", item.serial_no):
-			frappe.get_doc({"doctype":"Serial No", "serial_no":item.serial_no, "item_code":item.item_code}).insert(ignore_permissions=True)
+			frappe.get_doc({"doctype":"Serial No", "serial_no":item.serial_no, "item_code":item.item_code, "company":company}).insert(ignore_permissions=True)
 		item.loan_warehouse = _first_existing("Warehouse", {"company": company, "is_group": 0}) or _first_existing("Warehouse"); item.source_warehouse = item.loan_warehouse
 		item.source_warehouse = item.loan_warehouse
 		if frappe.get_meta("Sample Loan Out Item").has_field("custom_excel_machine_model"): item.custom_excel_machine_model = _excel_text(row.get("机种"))

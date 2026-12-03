@@ -18,6 +18,11 @@ class ManuallyNumberedSupplier(Supplier):
 	def validate(self):
 		super().validate()
 		code = str(self.get("custom_supplier_code") or "").strip()
+		previous = self.get_doc_before_save()
+		if previous and code == str(previous.get("custom_supplier_code") or "").strip():
+			# Historical records may have no business code. Ordinary edits keep their identifier.
+			self.custom_supplier_code = previous.get("custom_supplier_code")
+			return
 		if not code:
 			frappe.throw(_("供应商编号必填，并作为系统编号使用。"))
 		self.custom_supplier_code = code
@@ -27,14 +32,17 @@ class ManuallyNumberedSupplier(Supplier):
 	def on_update(self):
 		super().on_update()
 		code = str(self.get("custom_supplier_code") or "").strip()
+		previous = self.get_doc_before_save()
+		if previous and code == str(previous.get("custom_supplier_code") or "").strip():
+			return
 		if code and self.name != code:
-			rename_doc(
-				doctype="Supplier",
-				old=self.name,
-				new=code,
-				ignore_permissions=False,
-				show_alert=False,
-			)
+			old_key = (self.doctype, self.name)
+			self.name = rename_doc(doc=self, new=code, show_alert=False)
+			# Keep the rest of the save and its cleanup on the renamed document.
+			saving = frappe.flags.currently_saving
+			if old_key in saving:
+				saving[saving.index(old_key)] = (self.doctype, self.name)
+			self.reload()
 
 	def after_rename(self, old, new, merge=False):
 		if not merge and self.custom_supplier_code != new:

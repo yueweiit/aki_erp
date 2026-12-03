@@ -1346,6 +1346,22 @@ AKI Production Operator,AKI 生产操作员
 AKI Warehouse Operator,AKI 仓库操作员
 AKI Quality Operator,AKI 质检操作员
 Automatic generic Item Price creation is incompatible with responsibility-scoped pricing. Use the supplier price entry service instead.,自动创建通用物料价格与负责范围定价不兼容，请通过供应商价格入口维护价格。
+System ID,系统编号
+Assigned on save from the customer naming rule.,保存时按当前客户命名规则分配。
+The AC customer number is assigned on save.,保存后自动分配 AC 客户编号。
+Use Rename to change an AC customer number.,如需更改 AC 客户编号，请使用重命名。
+"Enter an AC number with at least three digits, for example AC001.",请输入至少含三位数字的 AC 编号，例如 AC001。
+The imported Customer ID and customer number refer to different records.,导入的客户系统编号与客户编号不匹配。
+Multiple customers match {0}. Enter a customer number in the workbook.,找到多个与 {0} 匹配的客户，请在表格中填写客户编号。
+Set up a customer group and territory before importing a new customer.,请先配置客户组和区域，再导入新客户。
+Automatically Assign AC Customer Numbers,自动分配 AC 客户编号
+Confirmed AC Numbering Baseline,已确认的 AC 编号基准
+Enter the last confirmed AC customer number. AC000 sets the first number to AC001.,填写最后一个已确认的 AC 编号。使用 AC000 作为基准时，首个编号为 AC001。
+"Enter a valid AC customer number as the baseline, for example AC000.",请填写有效的 AC 编号作为基准，例如 AC000。
+No AC numbering baseline exists. Confirm the customer numbering baseline before enabling automatic numbering.,尚无 AC 编号基准，请先确认客户编号基准再启用自动编号。
+Customer AC numbering conflicts with the current Customer document naming rule.,AC 自动编号与当前客户单据命名规则冲突。
+Choose Customer Name or Auto Name before enabling AC customer numbering.,启用 AC 自动编号前，请把原生客户命名方式设为客户名称或自动命名。
+The {0} numbering sequence has reached its limit.,{0} 编号序列已达到上限。
 Wait for the progress template to finish loading before saving.,请等待进度模板加载完成后再保存。
 This project has linked documents. Use Apply Progress Template to preserve linked nodes.,项目已有绑定单据，请使用“应用进度模板”入口，以保留已关联的节点。
 Replace the current unstarted nodes with all nodes from this template? Unsaved node details will be replaced.,确定使用此模板的全部节点替换当前未开始的节点吗？当前填写的节点信息将被替换。

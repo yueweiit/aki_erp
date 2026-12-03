@@ -9,6 +9,14 @@ frappe.ui.form.on("Customer", {
 	},
 	refresh(frm) {
 		apply_customer_details_layout(frm);
+		if (frappe.boot.aki_customer_auto_numbering && frm.is_new() && frm.fields_dict.custom_customer_code) {
+			frm.set_df_property("custom_customer_code", "read_only", 1);
+			frm.set_df_property("customer_name", "description", __("The AC customer number is assigned on save."));
+		}
+		if (frm.doc.__onload?.aki_managed_customer_number && frm.fields_dict.custom_customer_code) {
+			frm.set_df_property("custom_customer_code", "read_only", 1);
+			frm.set_df_property("custom_customer_code", "description", __("Use Rename to change an AC customer number."));
+		}
 	},
 });
 

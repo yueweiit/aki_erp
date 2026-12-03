@@ -36,7 +36,7 @@ required_apps = ["erpnext", "custom_filters"]
 # include js, css files in header of desk.html
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
 app_include_js = [
-	"/assets/client_akivision/js/customer_quick_entry.js?v=2026102902",
+	"/assets/client_akivision/js/customer_quick_entry.js?v=2026120304",
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
 	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
@@ -143,8 +143,8 @@ doctype_list_js = {
 	"Material Request": "public/js/material_request_list.js",
 	"Purchase Order": "public/js/purchase_order_list.js",
 	"Delivery Note": ["public/js/delivery_note_list.js", "public/js/auto_draft_read_badge.js"],
-	"Supplier": "public/js/supplier_list.js",
-	"Customer": "public/js/customer_list.js",
+	"Supplier": ["public/js/party_list_codes.js", "public/js/supplier_list.js"],
+	"Customer": ["public/js/party_list_codes.js", "public/js/customer_list.js"],
 	"Finished Goods Status": "public/js/finished_goods_status_list.js",
 	"Stock Entry": "public/js/document_export_list.js",
 	"Material Stocktake Summary": "public/js/document_export_list.js",
@@ -607,6 +607,7 @@ scheduler_events = {
 # 	"Task": "client_akivision.custom.task.CustomTaskMixin"
 # }
 extend_doctype_class = {
+	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
 	"Project": ["client_akivision.overrides.project.ProjectInvitationMixin"],
 	"BOM": ["client_akivision.utils.bom.AkivisionBOMMixin"],
 }
@@ -767,6 +768,7 @@ auth_hooks = ["client_akivision.utils.access_policy.auth_guard"]
 doctype_js["Item"].append("public/js/access_policy_item.js")
 
 boot_session.append("client_akivision.utils.access_policy.boot_session")
+boot_session.append("client_akivision.utils.customer_numbering.boot_session")
 
 override_whitelisted_methods.update({
 	"erpnext.stock.utils.get_latest_stock_qty": "client_akivision.utils.access_policy_inventory.latest_stock_qty",
@@ -775,6 +777,8 @@ override_whitelisted_methods.update({
 
 # Phased ERP rollout: additive schema and server-side association validation.
 after_migrate.append("client_akivision.utils.erp_rollout.ensure_schema")
+after_migrate.append("client_akivision.utils.customer_numbering.ensure_schema")
+after_install.append("client_akivision.utils.customer_numbering.ensure_schema")
 doctype_js["Project"].append("public/js/project_purchasing.js")
 doc_events["Project"]["validate"].append("client_akivision.utils.project_purchasing.validate_links")
 
@@ -796,6 +800,9 @@ _aki_add_event("Quality Inspection", "before_cancel", "client_akivision.utils.qu
 override_doctype_class["Stock Entry"] = "client_akivision.overrides.stock_entry.QuarantineStockEntry"
 
 _aki_add_event("Company", "validate", "client_akivision.utils.automatic_delivery.validate_company")
+_aki_add_event("Selling Settings", "validate", "client_akivision.utils.customer_numbering.validate_settings")
+_aki_add_event("Customer", "before_naming", "client_akivision.utils.customer_numbering.prepare_customer_name")
+_aki_add_event("Customer", "validate", "client_akivision.utils.customer_numbering.validate_customer_number")
 _aki_add_event("Sales Order", "before_submit", "client_akivision.utils.automatic_delivery.validate_order")
 _aki_add_event("Delivery Note", "on_cancel", "client_akivision.utils.automatic_delivery.delivery_cancelled")
 for _dt in ("Stock Entry", "Purchase Receipt"):

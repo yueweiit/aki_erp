@@ -113,3 +113,4 @@ client_akivision.patches.v0_0_1.add_direct_component_supply_mode
 client_akivision.patches.v0_0_1.add_project_workbench
 client_akivision.patches.v0_0_1.setup_product_cost_quotation
 client_akivision.patches.v0_0_1.migrate_product_list_to_item
+client_akivision.patches.v0_0_1.restore_party_list_code_columns

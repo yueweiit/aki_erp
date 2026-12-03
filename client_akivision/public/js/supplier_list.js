@@ -21,19 +21,18 @@ supplier_list_settings.add_fields = [
 	"custom_credit_days",
 ];
 
-// 翻译原生状态指示器：已启用 → 合作中，已停用 → 已停用
-supplier_list_settings.get_indicator = function(doc) {
-	if (cint(doc.on_hold)) {
-		return [__("On Hold"), "red"];
-	}
-	if (cint(doc.disabled)) {
-		return [__("已停用"), "grey", "disabled,=,1"];
-	}
-	return [__("合作中"), "blue", "disabled,=,0"];
-};
-
 supplier_list_settings.formatters = {
 	...(supplier_list_settings.formatters || {}),
+	custom_cooperation_status(value, df) {
+		if (!value) {
+			return `<span class="text-muted ellipsis">${frappe.utils.escape_html(__("Not Set"))}</span>`;
+		}
+		const status = frappe.utils.escape_html(value);
+		const label = frappe.utils.escape_html(__(value));
+		const color = frappe.utils.guess_colour(value);
+		const filterable = frappe.get_meta("Supplier").masked_fields?.includes(df.fieldname) ? "no-underline" : "filterable";
+		return `<span class="${filterable} indicator-pill ${color} ellipsis" data-filter="${df.fieldname},=,${status}"><span class="ellipsis">${label}</span></span>`;
+	},
 	custom_supplier_rating(value) {
 		if (!value) {
 			return "";
@@ -57,6 +56,7 @@ supplier_list_settings.onload = function(listview) {
 	if (supplier_list_onload) {
 		supplier_list_onload(listview);
 	}
+	setup_aki_party_list_code(listview, "custom_supplier_code");
 
 	if (!listview._client_akivision_setup_columns) {
 		listview._client_akivision_setup_columns = listview.setup_columns.bind(listview);

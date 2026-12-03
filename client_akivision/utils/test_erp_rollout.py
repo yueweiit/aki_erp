@@ -4,6 +4,7 @@ from uuid import uuid4
 from unittest.mock import patch
 
 import frappe
+from frappe.client import save as save_document
 
 from client_akivision.utils import project_purchasing as purchasing
 from client_akivision.utils import supplier_numbering as numbering
@@ -54,6 +55,70 @@ class TestRollout(unittest.TestCase):
 		frappe.db.set_value("Supplier", doc.name, "custom_supplier_code", f"AKS{maximum:03}")
 		self.assertEqual(numbering.historical_maximum(), maximum)
 		self.assertTrue(frappe.db.exists("Supplier", "AKS9"))
+
+	def test_editing_legacy_supplier_preserves_its_identifier(self):
+		for index, code in enumerate((None, self.key + "-OLD-CODE")):
+			with self.subTest(code=code):
+				name = f"{self.key}-LEGACY-{index}"
+				frappe.get_doc({
+					"doctype": "Supplier", "name": name, "supplier_name": "Previous name",
+					"supplier_type": "Company", "custom_supplier_code": code,
+				}).db_insert()
+				supplier = frappe.get_doc("Supplier", name)
+				supplier.supplier_name = "Updated name"
+				supplier.custom_cooperation_status = "暂停合作"
+				supplier.save()
+				saved = frappe.get_doc("Supplier", name)
+				self.assertEqual(saved.supplier_name, "Updated name")
+				self.assertEqual(saved.custom_cooperation_status, "暂停合作")
+				self.assertEqual(saved.custom_supplier_code, code)
+
+	def test_editing_supplier_cannot_clear_an_existing_code(self):
+		supplier = frappe.get_doc({
+			"doctype": "Supplier", "supplier_name": "Supplier with code", "supplier_type": "Company",
+			"custom_supplier_code": self.key,
+		}).insert()
+		supplier.custom_supplier_code = ""
+		with self.assertRaises(frappe.ValidationError):
+			supplier.save()
+		self.assertEqual(frappe.db.get_value("Supplier", supplier.name, "custom_supplier_code"), self.key)
+
+	def test_supplier_code_change_returns_renamed_document(self):
+		payable = self.key + "-PAYABLE"
+		company = frappe.get_doc({
+			"doctype": "Company", "name": self.key, "company_name": self.key,
+			"abbr": self.key[-5:], "default_currency": "CNY", "default_payable_account": payable,
+		})
+		company.db_insert()
+		frappe.get_doc({
+			"doctype": "Account", "name": payable, "account_name": payable, "company": company.name,
+			"root_type": "Liability", "report_type": "Balance Sheet",
+			"account_type": "Payable", "account_currency": "CNY", "is_group": 0,
+		}).db_insert()
+		supplier = frappe.get_doc({
+			"doctype": "Supplier", "supplier_name": "Supplier with code", "supplier_type": "Company",
+			"custom_supplier_code": self.key, "accounts": [{"company": company.name, "account": payable}],
+		}).insert()
+		old_name = supplier.name
+		new_name = old_name + "-UPDATED"
+		purchase = frappe.get_doc({
+			"doctype": "Purchase Order", "name": self.key + "-PO", "company": company.name,
+			"supplier": old_name, "currency": "CNY",
+		})
+		purchase.db_insert()
+
+		supplier.custom_supplier_code = new_name
+		with patch.object(frappe, "enqueue"):
+			saved = save_document(supplier.as_json())
+
+		self.assertEqual(saved.name, new_name)
+		self.assertEqual(saved.custom_supplier_code, new_name)
+		self.assertEqual(saved.accounts[0].parent, new_name)
+		self.assertEqual(frappe.get_doc("Supplier", saved.name).supplier_name, supplier.supplier_name)
+		self.assertEqual(frappe.db.get_value("Purchase Order", purchase.name, "supplier"), new_name)
+		self.assertFalse(frappe.db.exists("Supplier", old_name))
+		self.assertNotIn(("Supplier", old_name), frappe.flags.currently_saving)
+		self.assertNotIn(("Supplier", new_name), frappe.flags.currently_saving)
 
 	def fixtures(self):
 		company = frappe.get_doc({"doctype": "Company", "name": self.key, "company_name": self.key,

@@ -42,6 +42,7 @@ customer_list_settings.onload = function(listview) {
 	if (customer_list_onload) {
 		customer_list_onload(listview);
 	}
+	setup_aki_party_list_code(listview, "custom_customer_code");
 
 	if (!listview._client_akivision_setup_columns) {
 		listview._client_akivision_setup_columns = listview.setup_columns.bind(listview);
