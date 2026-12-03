@@ -1,6 +1,7 @@
 """Stage scheduling and unlocking rules, without business data writes."""
 import unittest
 from decimal import Decimal
+from unittest.mock import Mock, patch
 
 import frappe
 from frappe.utils import getdate
@@ -104,3 +105,80 @@ class TestProjectLifecycle(unittest.TestCase):
 		new.custom_progress_sequence_mode = SEQUENTIAL
 		new.custom_project_progress_items = list(reversed(rows))
 		with self.assertRaises(frappe.ValidationError): validate_started_sequence(new, old)
+
+
+class TestProgressTemplatePreview(unittest.TestCase):
+	def make_template(self):
+		return frappe.get_doc({
+			"doctype": "Project Progress Template", "name": "Preview Full Flow", "enabled": 1,
+			"sequence_mode": STAGE_PARALLEL, "check_completion_conditions": 0, "schedule_from_project_dates": 1,
+			"items": [{**row, "name": f"source-{index}"} for index, row in enumerate(lifecycle_template_items())],
+		})
+
+	def test_preview_includes_all_nodes_before_project_dates_are_filled(self):
+		from client_akivision.utils.project_progress import get_progress_template_preview
+		template = self.make_template()
+		with patch.object(frappe, "get_doc", return_value=template), patch.object(frappe, "has_permission", return_value=True) as permission, patch.object(template, "check_permission") as template_permission:
+			preview = get_progress_template_preview(template.name)
+		permission.assert_called_once_with("Project", "create", throw=True)
+		template_permission.assert_called_once_with("read")
+		self.assertEqual(len(preview["items"]), 38)
+		self.assertEqual(len({row["progress_category"] for row in preview["items"]}), 8)
+		self.assertTrue(all(row["subject"] and row["source_template_item"] and row["status"] == "待开始" for row in preview["items"]))
+		self.assertTrue(all(row["expected_end_date"] is None for row in preview["items"]))
+		self.assertEqual(len(template.items), 38)
+
+	def test_preview_and_existing_apply_use_the_same_scheduled_rows(self):
+		from client_akivision.utils.project_progress import _progress_template_rows, get_progress_template_preview
+		template = self.make_template()
+		plan = frappe._dict(expected_start_date="2027-01-01", expected_end_date="2027-01-31")
+		with patch.object(frappe, "get_doc", return_value=template), patch.object(frappe, "has_permission", return_value=True), patch.object(template, "check_permission"):
+			preview = get_progress_template_preview(template.name, **plan)
+		self.assertEqual(preview["items"], _progress_template_rows(template, plan))
+		self.assertEqual(getdate(preview["items"][0]["expected_start_date"]), getdate(plan.expected_start_date))
+		self.assertEqual(getdate(preview["items"][-1]["expected_end_date"]), getdate(plan.expected_end_date))
+		with self.assertRaises(frappe.ValidationError):
+			_progress_template_rows(template, frappe._dict())
+		with self.assertRaises(frappe.ValidationError):
+			_progress_template_rows(template, frappe._dict(expected_start_date="2027-02-02", expected_end_date="2027-02-01"), allow_missing_dates=True)
+
+	def test_preview_checks_project_write_and_template_read_permissions(self):
+		from client_akivision.utils.project_progress import get_progress_template_preview
+		project = Mock(custom_project_progress_items=[])
+		project.check_permission.side_effect = frappe.PermissionError
+		with patch.object(frappe, "get_doc", return_value=project):
+			with self.assertRaises(frappe.PermissionError):
+				get_progress_template_preview("Hidden", project="Private")
+		project.check_permission.assert_called_once_with("write")
+		template = self.make_template()
+		with patch.object(frappe, "get_doc", return_value=template), patch.object(frappe, "has_permission", return_value=True), patch.object(template, "check_permission", side_effect=frappe.PermissionError):
+			with self.assertRaises(frappe.PermissionError):
+				get_progress_template_preview(template.name)
+
+	def test_preview_reports_existing_completion_check_permissions_without_changing_policy(self):
+		from client_akivision.utils.project_progress import get_progress_template_preview
+		template = self.make_template()
+		for has_nodes, admin, roles, expected in (
+			(False, False, [], True),
+			(True, False, [], False),
+			(True, False, ["Projects Manager"], True),
+			(True, True, [], True),
+		):
+			with self.subTest(has_nodes=has_nodes, admin=admin, roles=roles):
+				project = Mock(custom_project_progress_items=[frappe._dict(status="待开始")] if has_nodes else [])
+				with patch.object(frappe, "get_doc", side_effect=[project, template]), patch.object(frappe.db, "exists", return_value=False), patch.object(template, "check_permission"), patch("client_akivision.utils.project_workbench.is_admin", return_value=admin), patch.object(frappe, "get_roles", return_value=roles):
+					preview = get_progress_template_preview(template.name, project="Existing")
+				self.assertEqual(preview["can_change_completion_conditions"], expected)
+				project.check_permission.assert_called_once_with("write")
+				project.save.assert_not_called()
+
+	def test_preview_rejects_disabled_templates_started_projects_and_linked_nodes(self):
+		from client_akivision.utils.project_progress import get_progress_template_preview
+		template = self.make_template()
+		template.enabled = 0
+		with patch.object(frappe, "get_doc", return_value=template), patch.object(frappe, "has_permission", return_value=True), patch.object(template, "check_permission"):
+			with self.assertRaises(frappe.ValidationError): get_progress_template_preview(template.name)
+		for row, linked in ((frappe._dict(status="进行中"), False), (frappe._dict(status="待开始", reference_name="PO-001"), False), (frappe._dict(status="待开始"), True)):
+			project = Mock(custom_project_progress_items=[row])
+			with patch.object(frappe, "get_doc", return_value=project), patch.object(frappe.db, "exists", return_value=linked):
+				with self.assertRaises(frappe.ValidationError): get_progress_template_preview("Full Flow", project="Protected")

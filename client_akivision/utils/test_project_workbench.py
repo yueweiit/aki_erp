@@ -15,7 +15,7 @@ class TestProjectWorkbench(unittest.TestCase):
 	def setUp(self):
 		frappe.set_user("Administrator")
 		frappe.db.savepoint("project_workbench_tests")
-		self.project = frappe.get_doc({"doctype": "Project", "project_name": "工作台隔离测试-" + frappe.generate_hash(length=8), "expected_start_date": "2026-10-20", "custom_project_progress_items": [
+		self.project = frappe.get_doc({"doctype": "Project", "project_name": "工作台隔离测试-" + frappe.generate_hash(length=8), "company": frappe.db.get_value("Company", {}, "name"), "expected_start_date": "2026-10-20", "custom_progress_sequence_mode": SEQUENTIAL, "custom_project_progress_items": [
 			{"subject": "采购", "weight": 50, "expected_end_date": "2026-12-01", "completion_rule": "Document Submitted", "responsible_user": "Administrator"},
 			{"subject": "资料", "weight": 50, "expected_end_date": "2026-12-02", "completion_rule": "Manual", "responsible_user": "Administrator"}
 		]}).insert(ignore_permissions=True)
@@ -146,7 +146,7 @@ class TestProjectWorkbench(unittest.TestCase):
 
 	def test_template_settings_dates_and_idempotent_seed(self):
 		project = frappe.get_doc({"doctype": "Project", "project_name": "全流程模板测试-" + frappe.generate_hash(length=8),
-			"expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02"}).insert(ignore_permissions=True)
+			"company": self.project.company, "expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02"}).insert(ignore_permissions=True)
 		apply_progress_template(project.name, DEFAULT_TEMPLATE, responsible_user="Administrator")
 		project.reload()
 		self.assertEqual(len(project.custom_project_progress_items), 38)
@@ -174,6 +174,26 @@ class TestProjectWorkbench(unittest.TestCase):
 		project.reload()
 		self.assertEqual(project.custom_project_stage, "已完成")
 		self.assertEqual(project.custom_actual_process_progress, 100)
+
+	def test_template_preview_rows_save_and_reload_with_filled_details(self):
+		from client_akivision.utils.project_progress import get_progress_template_preview
+		preview = get_progress_template_preview(DEFAULT_TEMPLATE, expected_start_date="2027-01-01", expected_end_date="2027-01-31")
+		project = frappe.get_doc({
+			"doctype": "Project", "project_name": "模板预填保存测试-" + frappe.generate_hash(length=8),
+			"company": self.project.company, "expected_start_date": "2027-01-01", "expected_end_date": "2027-01-31",
+			"custom_progress_template": DEFAULT_TEMPLATE, "custom_progress_sequence_mode": preview["sequence_mode"],
+			"custom_check_progress_conditions": preview["check_completion_conditions"],
+			"custom_project_progress_items": [{**row, "responsible_user": "Administrator"} for row in preview["items"]],
+		}).insert()
+		project.custom_project_progress_items[0].remarks = "填写后保存并重新打开"
+		project.custom_project_progress_items[0].expected_end_date = "2027-01-04"
+		project.save()
+		project.reload()
+		self.assertEqual(len(project.custom_project_progress_items), 38)
+		self.assertEqual(len({row.progress_category for row in project.custom_project_progress_items}), 8)
+		self.assertEqual(project.custom_project_progress_items[0].remarks, "填写后保存并重新打开")
+		self.assertEqual(str(project.custom_project_progress_items[0].expected_end_date), "2027-01-04")
+		self.assertTrue(all(row.status == "待开始" for row in project.custom_project_progress_items))
 
 	def test_started_sequence_and_execution_state_cannot_be_rewritten(self):
 		act_on_node(self.first.name, "start")
@@ -273,7 +293,7 @@ class TestProjectWorkbench(unittest.TestCase):
 
 	def test_legacy_project_requires_explicit_mode_change_for_business_template(self):
 		project = frappe.get_doc({"doctype": "Project", "project_name": "旧模式模板兼容测试-" + frappe.generate_hash(length=8),
-			"expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02", "custom_progress_mode": "旧交接模式"})
+			"company": self.project.company, "expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02", "custom_progress_mode": "旧交接模式"})
 		project.flags.keep_legacy_progress = True
 		project.insert(ignore_permissions=True)
 		with self.assertRaises(frappe.ValidationError):
@@ -311,7 +331,7 @@ class TestProjectWorkbench(unittest.TestCase):
 
 	def test_empty_legacy_project_can_explicitly_switch_before_applying_template(self):
 		project = frappe.get_doc({"doctype": "Project", "project_name": "旧模式显式切换测试-" + frappe.generate_hash(length=8),
-			"expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02", "custom_progress_mode": "旧交接模式"})
+			"company": self.project.company, "expected_start_date": "2026-12-02", "expected_end_date": "2027-01-02", "custom_progress_mode": "旧交接模式"})
 		project.flags.keep_legacy_progress = True
 		project.insert(ignore_permissions=True)
 		project.custom_progress_mode = "业务完成模式"

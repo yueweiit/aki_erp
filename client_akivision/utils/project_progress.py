@@ -745,8 +745,60 @@ def complete_project_from_last_step(project):
 
 
 @frappe.whitelist()
+def get_progress_template_preview(template, project=None, expected_start_date=None, expected_end_date=None):
+	"""Prepare all template rows for the form without saving or replacing project data."""
+	from client_akivision.utils.project_lifecycle import SEQUENTIAL, has_started_nodes
+	from client_akivision.utils.project_workbench import is_admin
+
+	doc = None
+	if project:
+		doc = frappe.get_doc("Project", project)
+		doc.check_permission("write")
+		if has_started_nodes(doc):
+			frappe.throw(_("Node selection and dependencies cannot change after nodes have started."))
+		if any(row.reference_name for row in doc.custom_project_progress_items) or frappe.db.exists(
+			"Project Progress Reference", {"project": project}
+		):
+			frappe.throw(_("This project has linked documents. Use Apply Progress Template to preserve linked nodes."))
+	else:
+		frappe.has_permission("Project", "create", throw=True)
+	template_doc = frappe.get_doc("Project Progress Template", template)
+	template_doc.check_permission("read")
+	if not template_doc.enabled:
+		frappe.throw(_("进度模板已停用"))
+	plan = frappe._dict(expected_start_date=expected_start_date, expected_end_date=expected_end_date)
+	conditions = template_doc.get("check_completion_conditions")
+	return {
+		"template": template_doc.name,
+		"sequence_mode": template_doc.get("sequence_mode") or SEQUENTIAL,
+		"check_completion_conditions": 1 if conditions is None else frappe.utils.cint(conditions),
+		"can_change_completion_conditions": not doc or not doc.custom_project_progress_items
+			or is_admin() or "Projects Manager" in frappe.get_roles(),
+		"items": _progress_template_rows(template_doc, plan, allow_missing_dates=True),
+	}
+
+
+def _progress_template_rows(template_doc, project, responsible_user=None, allow_missing_dates=False):
+	from client_akivision.utils.project_lifecycle import template_dates
+
+	missing_dates = template_doc.get("schedule_from_project_dates") and (
+		not project.expected_start_date or not project.expected_end_date
+	)
+	dates = {} if allow_missing_dates and missing_dates else template_dates(template_doc, project)
+	return [{
+		"progress_category": source.progress_category,
+		"milestone_code": source.milestone_code, "subject": source.subject, "weight": source.weight,
+		"expected_start_date": dates.get(source.milestone_code, (None, None))[0],
+		"expected_end_date": dates.get(source.milestone_code, (None, None))[1],
+		"completion_rule": source.completion_rule, "reference_doctype": source.reference_doctype,
+		"status": "待开始", "source_template_item": source.name, "remarks": source.remarks,
+		"predecessor_codes": source.get("predecessor_codes"), "responsible_user": responsible_user,
+	} for source in template_doc.items]
+
+
+@frappe.whitelist()
 def apply_progress_template(project, template, mode="append", responsible_user=None, selected_codes=None):
-	from client_akivision.utils.project_lifecycle import SEQUENTIAL, STAGE_PARALLEL, template_dates
+	from client_akivision.utils.project_lifecycle import SEQUENTIAL, STAGE_PARALLEL
 	doc = frappe.get_doc("Project", project)
 	doc.check_permission("write")
 	template_doc = frappe.get_doc("Project Progress Template", template)
@@ -772,7 +824,7 @@ def apply_progress_template(project, template, mode="append", responsible_user=N
 		from client_akivision.utils.project_lifecycle import validate_sequence
 		validate_sequence(template_doc.items, template_doc.get("sequence_mode") or SEQUENTIAL)
 	had_nodes = bool(doc.custom_project_progress_items)
-	dates = template_dates(template_doc, doc)
+	template_rows = _progress_template_rows(template_doc, doc, responsible_user)
 	if mode == "replace_unlinked":
 		kept = [
 			row for row in doc.custom_project_progress_items
@@ -785,19 +837,10 @@ def apply_progress_template(project, template, mode="append", responsible_user=N
 		doc.custom_progress_sequence_mode = template_doc.get("sequence_mode") or SEQUENTIAL
 		value = template_doc.get("check_completion_conditions")
 		doc.custom_check_progress_conditions = 1 if value is None else frappe.utils.cint(value)
-	for source in template_doc.items:
-		if source.milestone_code in existing:
+	for row in template_rows:
+		if row["milestone_code"] in existing:
 			continue
-		doc.append("custom_project_progress_items", {
-			"progress_category": source.progress_category,
-			"milestone_code": source.milestone_code, "subject": source.subject, "weight": source.weight,
-			"expected_start_date": dates[source.milestone_code][0],
-			"expected_end_date": dates[source.milestone_code][1],
-			"completion_rule": source.completion_rule, "reference_doctype": source.reference_doctype,
-			"status": "待开始", "source_template_item": source.name, "remarks": source.remarks,
-			"predecessor_codes": source.get("predecessor_codes"),
-			"responsible_user": responsible_user,
-		})
+		doc.append("custom_project_progress_items", row)
 	if selected_codes is not None:
 		normalize_selected_weights(doc.custom_project_progress_items)
 	doc.custom_progress_template = template_doc.name

@@ -106,7 +106,7 @@
 }
 .client-progress-reference-summary .client-project-progress-overview {
 	width: 100%;
-	min-width: 1635px;
+	min-width: 1790px;
 	table-layout: fixed;
 }
 .client-progress-reference-summary table.client-project-progress-overview th {
@@ -129,4 +129,37 @@
 .client-project-progress-overview .client-progress-reference-item {
 	width: auto;
 	display: block;
+}
+
+.client-progress-toolbar {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.client-project-progress-overview thead th:first-child,
+.client-project-progress-overview .client-progress-category {
+	position: sticky;
+	left: 0;
+	z-index: 2;
+	background: var(--subtle-fg, #f8f9fa);
+}
+
+.client-project-progress-overview thead th:nth-child(2),
+.client-project-progress-overview .client-progress-subject {
+	position: sticky;
+	left: 110px;
+	z-index: 2;
+	background: var(--card-bg, #fff);
+}
+
+.client-project-progress-overview .client-progress-input .frappe-control {
+	margin-bottom: 0;
+}
+
+.client-project-progress-overview .client-progress-input textarea {
+	min-height: 38px;
+	height: 60px;
+	resize: vertical;
 }

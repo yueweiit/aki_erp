@@ -9,11 +9,18 @@ const zh = fs.readFileSync(path.join(__dirname, "../../../translations/zh.csv"),
 	.split(/\r?\n/).find(line => line.startsWith(hint + ",")).slice(hint.length + 1);
 
 function setup(language) {
+	const project_handlers = {};
 	const context = {
+		project_handlers,
 		__: value => language === "zh" && value === hint ? zh : value,
 		flt: value => Number(value) || 0,
+		cint: value => Number(value) || 0,
 		frappe: {
-			ui: {form: {on: () => {}}},
+			ui: {form: {on: (doctype, handlers) => {
+				if (doctype === "Project") Object.assign(project_handlers, handlers);
+			}}},
+			throw: message => { throw new Error(message); },
+			datetime: {str_to_user: value => value},
 			utils: {escape_html: value => String(value).replace(/[&<>"']/g, char => ({
 				"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 			}[char]))},
@@ -47,4 +54,329 @@ test("enabled checks preserve actual business progress text", () => {
 	const html = context.build_progress_reference_summary_html([{business_summary: "PO-001: received 80%"}], true);
 	assert(html.includes("PO-001: received 80%"));
 	assert(!html.includes(zh));
+});
+
+function template_form(context, rows = []) {
+	context.frappe.session = {user: "planner@example.com"};
+	context.frappe.show_alert = () => {};
+	context.frappe.msgprint = () => {};
+	context.render_progress_reference_summary = () => {};
+	return {
+		doc: {name: "new-project", custom_progress_mode: "业务完成模式", custom_progress_template: "Full Flow", custom_project_progress_items: rows},
+		__progress_template: "",
+		is_new: () => true,
+		clear_table(field) { this.doc[field] = []; },
+		add_child(field, row) { this.doc[field].push({...row}); },
+		async set_value(values) { Object.assign(this.doc, values); },
+		refresh_field() {},
+		dirty() { this.changed = true; },
+	};
+}
+
+function template_preview(name = "Full Flow") {
+	return {template: name, sequence_mode: "Parallel Within Stage", check_completion_conditions: 0, can_change_completion_conditions: true, items: [
+		{subject: "需求确认", progress_category: "Project Initiation", milestone_code: "A", weight: 50},
+		{subject: "光学设计", progress_category: "R&D Design", milestone_code: "B", weight: 50},
+	]};
+}
+
+test("selecting a template prefills every node on an unsaved project without saving", async () => {
+	const context = setup("zh"), frm = template_form(context);
+	let requests = 0;
+	context.frappe.call = async ({args, method}) => {
+		assert(method.endsWith("get_progress_template_preview"));
+		assert.equal(args.project, null);
+		requests++;
+		return {message: template_preview()};
+	};
+	await context.load_progress_template(frm);
+	assert.equal(requests, 1);
+	assert.deepEqual(frm.doc.custom_project_progress_items.map(row => [row.subject, row.progress_category]), [
+		["需求确认", "Project Initiation"], ["光学设计", "R&D Design"],
+	]);
+	assert(frm.doc.custom_project_progress_items.every(row => row.responsible_user === "planner@example.com"));
+	assert.equal(frm.doc.custom_progress_sequence_mode, "Parallel Within Stage");
+	assert.equal(frm.doc.custom_check_progress_conditions, 0);
+	assert.equal(frm.changed, true);
+	assert.equal(frm.__progress_filling, true);
+	assert.equal(frm.__progress_template_loading, false);
+	await context.load_progress_template(frm);
+	assert.equal(requests, 1);
+});
+
+test("cancelling a replacement or failing to load preserves existing details and the previous template", async () => {
+	for (const fail of [false, true]) {
+		const context = setup("en"), rows = [{subject: "custom", remarks: "keep this", status: "待开始"}];
+		const frm = template_form(context, rows);
+		frm.__progress_template = "Old Template";
+		context.frappe.call = async () => {
+			if (fail) throw new Error("template unavailable");
+			return {message: template_preview()};
+		};
+		context.frappe.confirm = (message, yes, no) => no();
+		if (fail) await assert.rejects(context.load_progress_template(frm), /template unavailable/);
+		else await context.load_progress_template(frm);
+		assert.equal(frm.doc.custom_project_progress_items, rows);
+		assert.equal(rows[0].remarks, "keep this");
+		assert.equal(frm.doc.custom_progress_template, "Old Template");
+		assert.equal(frm.changed, undefined);
+		assert.equal(frm.__progress_template_loading, false);
+	}
+});
+
+test("started and linked nodes cannot be replaced through the template field", async () => {
+	for (const row of [{status: "进行中"}, {status: "待开始", reference_name: "PO-001"}]) {
+		const context = setup("en"), frm = template_form(context, [row]);
+		frm.__progress_template = "Old Template";
+		context.frappe.call = () => assert.fail("must not fetch a template for protected nodes");
+		await context.load_progress_template(frm);
+		assert.equal(frm.doc.custom_progress_template, "Old Template");
+		assert.equal(frm.doc.custom_project_progress_items[0], row);
+	}
+});
+
+test("rapid template changes discard older responses and keep the newest selection", async () => {
+	const context = setup("en"), frm = template_form(context);
+	const pending = new Map();
+	context.frappe.call = ({args}) => new Promise(resolve => pending.set(args.template, resolve));
+	const first = context.load_progress_template(frm);
+	frm.doc.custom_progress_template = "New Flow";
+	const second = context.load_progress_template(frm);
+	const newest = template_preview("New Flow");
+	newest.items[0].subject = "newest node";
+	pending.get("New Flow")({message: newest});
+	await second;
+	pending.get("Full Flow")({message: template_preview()});
+	await first;
+	assert.equal(frm.doc.custom_project_progress_items[0].subject, "newest node");
+	assert.equal(frm.doc.custom_progress_template, "New Flow");
+	assert.equal(frm.__progress_template, "New Flow");
+});
+
+test("entering project dates fills only missing template dates", async () => {
+	const context = setup("en"), rows = [
+		{doctype: "Project Progress Item", name: "one", source_template_item: "source-1", expected_end_date: "2027-03-20"},
+		{doctype: "Project Progress Item", name: "two", source_template_item: "source-2"},
+	];
+	const frm = template_form(context, rows);
+	frm.__progress_template_prefilled = true;
+	Object.assign(frm.doc, {expected_start_date: "2027-03-01", expected_end_date: "2027-03-31"});
+	context.frappe.call = async () => ({message: {items: rows.map(row => ({source_template_item: row.source_template_item,
+		expected_start_date: "2027-03-01", expected_end_date: "2027-03-31"}))}});
+	context.frappe.model = {set_value: async (doctype, name, field, value) => { rows.find(row => row.name === name)[field] = value; }};
+	await context.fill_missing_progress_dates(frm);
+	assert.equal(rows[0].expected_end_date, "2027-03-20");
+	assert.equal(rows[0].expected_start_date, "2027-03-01");
+	assert.equal(rows[1].expected_end_date, "2027-03-31");
+});
+
+test("changing project dates does not reschedule existing saved or linked nodes", async () => {
+	const context = setup("en"), row = {source_template_item: "old-source", reference_name: "PO-001"};
+	const frm = template_form(context, [row]);
+	Object.assign(frm.doc, {expected_start_date: "2027-03-01", expected_end_date: "2027-03-31"});
+	context.frappe.call = () => assert.fail("existing project planning must not request template replacement");
+	await context.fill_missing_progress_dates(frm);
+	assert.equal(row.expected_start_date, undefined);
+});
+
+test("grouped filling leaves stage and subject as text and exposes only planning inputs", () => {
+	const context = setup("zh");
+	const rows = [
+		{subject: "<one>", progress_category: "Project Initiation", remarks: "<note>"},
+		{subject: "two", progress_category: "Project Initiation"},
+	];
+	const html = context.build_progress_reference_summary_html(rows, true, true, true);
+	assert.equal((html.match(/rowspan="2"/g) || []).length, 1);
+	assert(html.includes("&lt;one&gt;"));
+	assert(!html.includes('data-progress-field="subject"'));
+	assert(!html.includes('data-progress-field="progress_category"'));
+	assert.equal((html.match(/data-progress-field=/g) || []).length, 10);
+	const readonly = context.build_progress_reference_summary_html(rows, true, false, false);
+	assert(!readonly.includes("data-fill-progress"));
+	assert(!readonly.includes("data-edit-progress"));
+	assert(readonly.includes("&lt;note&gt;"));
+});
+
+test("project dates entered while a template is loading still schedule the newly loaded nodes", async () => {
+	const context = setup("en"), frm = template_form(context);
+	const preview = template_preview();
+	preview.items.forEach((row, index) => { row.source_template_item = `source-${index}`; });
+	let completeFirstRequest;
+	context.frappe.call = ({args}) => {
+		if (!args.expected_start_date) return new Promise(resolve => { completeFirstRequest = resolve; });
+		return Promise.resolve({message: {items: preview.items.map(row => ({...row,
+			expected_start_date: args.expected_start_date, expected_end_date: args.expected_end_date}))}});
+	};
+	const add = frm.add_child;
+	frm.add_child = function(field, row) {
+		add.call(this, field, {...row, doctype: "Project Progress Item", name: row.milestone_code});
+	};
+	context.frappe.model = {set_value: async (doctype, name, field, value) => {
+		frm.doc.custom_project_progress_items.find(row => row.name === name)[field] = value;
+	}};
+	const loading = context.load_progress_template(frm);
+	Object.assign(frm.doc, {expected_start_date: "2027-04-01", expected_end_date: "2027-04-30"});
+	completeFirstRequest({message: preview});
+	await loading;
+	assert(frm.doc.custom_project_progress_items.every(row => row.expected_end_date === "2027-04-30"));
+});
+
+test("replacing an unsaved project's template also adopts the final sequencing and checks", async () => {
+	const context = setup("en"), frm = template_form(context);
+	context.frappe.call = async () => ({message: template_preview()});
+	await context.load_progress_template(frm);
+	const sequential = {...template_preview("Sequential"), sequence_mode: "Sequential Nodes", check_completion_conditions: 1,
+		items: [{subject: "Sequential activity", milestone_code: "S", weight: 100, progress_category: ""}]};
+	context.frappe.call = async () => ({message: sequential});
+	context.frappe.confirm = (message, yes) => yes();
+	frm.doc.custom_progress_template = "Sequential";
+	await context.load_progress_template(frm);
+	assert.equal(frm.doc.custom_project_progress_items[0].subject, "Sequential activity");
+	assert.equal(frm.doc.custom_progress_sequence_mode, "Sequential Nodes");
+	assert.equal(frm.doc.custom_check_progress_conditions, 1);
+});
+
+test("a saved project's protected completion checks are rejected before replacing any nodes", async () => {
+	const context = setup("en"), rows = [{subject: "keep", remarks: "entered details", status: "待开始"}];
+	const frm = template_form(context, rows);
+	frm.is_new = () => false;
+	frm.__progress_template = "Old";
+	Object.assign(frm.doc, {custom_check_progress_conditions: 1, custom_progress_sequence_mode: "Sequential Nodes"});
+	context.frappe.call = async () => ({message: {...template_preview(), can_change_completion_conditions: false}});
+	context.frappe.confirm = () => assert.fail("permission must be checked before confirming replacement");
+	await context.load_progress_template(frm);
+	assert.equal(frm.doc.custom_project_progress_items, rows);
+	assert.equal(frm.doc.custom_progress_template, "Old");
+	assert.equal(frm.doc.custom_check_progress_conditions, 1);
+	assert.equal(frm.changed, undefined);
+});
+
+test("authorized replacement of a saved project's template updates both sequencing and checks", async () => {
+	const context = setup("en"), frm = template_form(context, [{subject: "old", status: "待开始"}]);
+	frm.is_new = () => false;
+	frm.__progress_template = "Old";
+	Object.assign(frm.doc, {custom_check_progress_conditions: 0, custom_progress_sequence_mode: "Parallel Within Stage"});
+	context.frappe.call = async () => ({message: {...template_preview(), sequence_mode: "Sequential Nodes", check_completion_conditions: 1}});
+	context.frappe.confirm = (message, yes) => yes();
+	await context.load_progress_template(frm);
+	assert.equal(frm.doc.custom_check_progress_conditions, 1);
+	assert.equal(frm.doc.custom_progress_sequence_mode, "Sequential Nodes");
+});
+
+test("users without check-change permission may replace nodes when the check policy stays the same", async () => {
+	const context = setup("en"), frm = template_form(context, [{subject: "old", status: "待开始"}]);
+	frm.is_new = () => false;
+	frm.__progress_template = "Old";
+	frm.doc.custom_check_progress_conditions = 0;
+	context.frappe.call = async () => ({message: {...template_preview(), can_change_completion_conditions: false}});
+	context.frappe.confirm = (message, yes) => yes();
+	await context.load_progress_template(frm);
+	assert.equal(frm.doc.custom_project_progress_items[0].subject, "需求确认");
+	assert.equal(frm.doc.custom_progress_template, "Full Flow");
+	assert.equal(frm.doc.custom_check_progress_conditions, 0);
+});
+
+test("switching back to the applied template immediately allows saving despite a pending request", async () => {
+	const context = setup("en"), row = {subject: "Original", remarks: "keep"}, frm = template_form(context, [row]);
+	frm.__progress_template = "Original";
+	let finish;
+	context.frappe.call = () => new Promise(resolve => { finish = resolve; });
+	const loading = context.load_progress_template(frm);
+	assert.equal(frm.__progress_template_loading, true);
+	frm.doc.custom_progress_template = "Original";
+	await context.load_progress_template(frm);
+	assert.equal(frm.__progress_template_loading, false);
+	await context.project_handlers.before_save(frm);
+	finish({message: template_preview()});
+	await loading;
+	assert.equal(frm.doc.custom_project_progress_items[0], row);
+	assert.equal(frm.doc.custom_progress_template, "Original");
+});
+
+test("a discarded template request cannot surface an error or unlock a newer request", async () => {
+	const context = setup("en"), frm = template_form(context);
+	frm.__progress_template = "Original";
+	const pending = new Map();
+	context.frappe.call = ({args}) => new Promise((resolve, reject) => pending.set(args.template, {resolve, reject}));
+	const first = context.load_progress_template(frm);
+	frm.doc.custom_progress_template = "Original";
+	await context.load_progress_template(frm);
+	frm.doc.custom_progress_template = "Latest";
+	const latest = context.load_progress_template(frm);
+	pending.get("Full Flow").reject(new Error("stale response"));
+	await first;
+	assert.equal(frm.__progress_template_loading, true);
+	pending.get("Latest").resolve({message: template_preview("Latest")});
+	await latest;
+	assert.equal(frm.doc.custom_progress_template, "Latest");
+	assert.equal(frm.__progress_template_loading, false);
+});
+
+function scheduled_form(context) {
+	const row = {doctype: "Project Progress Item", name: "node", source_template_item: "source", expected_end_date: "2027-01-10"};
+	const frm = template_form(context, [row]);
+	frm.__progress_template_prefilled = true;
+	Object.assign(frm.doc, {name: "SAVED-PROJECT", expected_start_date: "2027-01-01", expected_end_date: "2027-01-31"});
+	frm.is_new = () => false;
+	context.frappe.model = {set_value: async (doctype, name, field, value) => {row[field] = value; frm.dirty();}};
+	return {frm, row};
+}
+
+function scheduled_preview(start = "2027-01-01") {
+	return {message: {items: [{source_template_item: "source", expected_start_date: start, expected_end_date: "2027-01-31"}]}};
+}
+
+test("before_save waits for date filling so the saved snapshot includes every generated date", async () => {
+	const context = setup("en"), {frm, row} = scheduled_form(context);
+	let finish, requests = 0, saved = false;
+	context.frappe.call = () => {requests++; return new Promise(resolve => {finish = resolve;});};
+	const filling = context.fill_missing_progress_dates(frm);
+	const saving = context.project_handlers.before_save(frm).then(() => {saved = true; assert.equal(row.expected_start_date, "2027-01-01");});
+	await Promise.resolve();
+	assert.equal(saved, false);
+	assert.equal(requests, 1);
+	finish(scheduled_preview());
+	await Promise.all([filling, saving]);
+	context.project_handlers.after_save(frm);
+	assert.equal(frm.__progress_template_prefilled, false);
+	assert.equal(row.expected_end_date, "2027-01-10");
+});
+
+test("a date response arriving after save cannot modify the project or mark it dirty", async () => {
+	const context = setup("en"), {frm, row} = scheduled_form(context);
+	let finish;
+	context.frappe.call = () => new Promise(resolve => {finish = resolve;});
+	const filling = context.fill_missing_progress_dates(frm);
+	context.project_handlers.after_save(frm);
+	finish(scheduled_preview());
+	await filling;
+	assert.equal(row.expected_start_date, undefined);
+	assert.equal(frm.changed, undefined);
+});
+
+test("failed date filling blocks save and a subsequent retry can complete", async () => {
+	const context = setup("en"), {frm, row} = scheduled_form(context);
+	context.frappe.call = async () => {throw new Error("date preview unavailable");};
+	await assert.rejects(context.project_handlers.before_save(frm), /date preview unavailable/);
+	assert.equal(frm.__progress_date_fill, null);
+	context.frappe.call = async () => scheduled_preview();
+	await context.project_handlers.before_save(frm);
+	assert.equal(row.expected_start_date, "2027-01-01");
+});
+
+test("before_save follows the latest date request and ignores out-of-order responses", async () => {
+	const context = setup("en"), {frm, row} = scheduled_form(context);
+	const pending = new Map();
+	context.frappe.call = ({args}) => new Promise(resolve => pending.set(args.expected_start_date, resolve));
+	const first = context.fill_missing_progress_dates(frm);
+	frm.doc.expected_start_date = "2027-01-02";
+	const latest = context.fill_missing_progress_dates(frm);
+	const saving = context.project_handlers.before_save(frm);
+	pending.get("2027-01-02")(scheduled_preview("2027-01-02"));
+	await Promise.all([latest, saving]);
+	context.project_handlers.after_save(frm);
+	pending.get("2027-01-01")(scheduled_preview("2027-01-01"));
+	await first;
+	assert.equal(row.expected_start_date, "2027-01-02");
+	assert.equal(frm.__progress_date_fill, null);
 });

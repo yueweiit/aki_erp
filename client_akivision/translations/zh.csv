@@ -1346,3 +1346,11 @@ AKI Production Operator,AKI 生产操作员
 AKI Warehouse Operator,AKI 仓库操作员
 AKI Quality Operator,AKI 质检操作员
 Automatic generic Item Price creation is incompatible with responsibility-scoped pricing. Use the supplier price entry service instead.,自动创建通用物料价格与负责范围定价不兼容，请通过供应商价格入口维护价格。
+Wait for the progress template to finish loading before saving.,请等待进度模板加载完成后再保存。
+This project has linked documents. Use Apply Progress Template to preserve linked nodes.,项目已有绑定单据，请使用“应用进度模板”入口，以保留已关联的节点。
+Replace the current unstarted nodes with all nodes from this template? Unsaved node details will be replaced.,确定使用此模板的全部节点替换当前未开始的节点吗？当前填写的节点信息将被替换。
+All {0} template nodes are ready. Fill in the details and save the project.,已带出模板全部 {0} 个节点，请填写节点信息后保存项目。
+Finish Filling,完成填写
+Fill Node Details,填写节点信息
+Select a template to load all stages and nodes. Save the project after filling in the details.,选择模板后自动带出全部业务阶段和节点，填写完成后请保存项目。
+"Select a progress template to load all stages and nodes, or add custom nodes in the node editor.",请选择进度模板带出全部业务阶段和节点，或展开节点编辑添加自定义节点。
