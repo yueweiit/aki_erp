@@ -1384,3 +1384,22 @@ Finish Filling,完成填写
 Fill Node Details,填写节点信息
 Select a template to load all stages and nodes. Save the project after filling in the details.,选择模板后自动带出全部业务阶段和节点，填写完成后请保存项目。
 "Select a progress template to load all stages and nodes, or add custom nodes in the node editor.",请选择进度模板带出全部业务阶段和节点，或展开节点编辑添加自定义节点。
+"The import sheet is empty. Add data or open the sheet that contains the data, save the file and upload it again.",当前工作表为空。请填写数据或切换到有数据的工作表，保存后重新上传。
+The import sheet has a header but no data rows. Enter at least one row and upload the file again.,当前工作表只有表头。请至少填写一行数据，再重新上传。
+The import attachment could not be found. Upload the file again.,找不到导入附件，请重新上传文件。
+Map exactly one column to Item Code (Items) before importing sales documents.,请将一列产品编码映射为明细的物料编码，再导入单据。
+No unique item you can access matches the value in row {0} ({1}). Enter an existing item code.,第 {0} 行的物料（{1}）无法匹配到唯一且可读取的物料。请填写系统已有的物料编码。
+{0} more rows have unmatched item values. Check the item code column.,另有 {0} 行的物料无法匹配，请检查物料编码列。
+The import preview could not be generated. Check the error log or upload the file again.,未能生成导入预览，请查看错误日志或重新上传文件。
+The import file has a problem.,导入文件存在问题。
+Enter an item code in row {0}.,请填写第 {0} 行的物料编码。
+The customer in row {0} could not be matched. Enter an existing customer code.,第 {0} 行的客户无法匹配。请填写系统已有的客户编码。
+Enter a customer in row {0}.,请填写第 {0} 行的客户。
+Row {0} has a different number of cells than the header. Check the file and upload it again.,第 {0} 行的列数与表头不一致。请检查文件后重新上传。
+Row {0} needs a value in a document header column before its item rows. Check the column headings and the first data row.,第 {0} 行需要至少一个单据表头字段。请检查列名和第一行数据。
+The import is queued or running. Wait for it to finish before changing the file or mapping.,任务已排队或正在导入。请在任务结束后修改文件或列映射。
+"This import has successful rows. Keep its confirmed file and mapping to retry, or start a new import with the remaining rows.",此任务已有成功记录。请使用已确认的文件和映射重试，或将剩余行作为新任务导入。
+"The file, mapping or resolved records have changed since the preview. Reload the file and review the preview again.",文件、列映射或匹配到的记录在预览后发生了变化。请重新加载文件并确认预览。
+This task already has imported rows and has no confirmed preview. Import the remaining rows as a new task.,此任务已有成功记录，且缺少已确认的预览。请将剩余行作为新任务导入。
+The background import stopped before completion. Check the import log and retry this task.,后台导入提前结束。请查看导入日志并重试。
+Retry Failed Rows,重试失败行

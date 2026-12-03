@@ -22,6 +22,42 @@
 		wrapper.html(`<div class="alert alert-${indicator} client-inline-import-status">${message}</div>`);
 	};
 
+	const message_html = (message) => frappe.utils.escape_html(frappe.utils.unescape_html(
+		String(message || "").replace(/<\/?(?:strong|b|em|i|code)>/gi, "")
+	));
+
+	const preview_error_message = (error, fallback = __("The import preview could not be generated. Check the error log or upload the file again.")) => {
+		const messages = error?.responseJSON?._server_messages;
+		try {
+			for (const entry of JSON.parse(messages || "[]")) {
+				let msg = entry;
+				if (typeof entry === "string") {
+					try {
+						msg = JSON.parse(entry);
+					} catch {
+						// Frappe also accepts plain strings as server messages.
+					}
+				}
+				if (typeof msg === "string" && msg.trim()) return msg;
+				if (typeof msg?.message === "string" && msg.message.trim()) return msg.message;
+			}
+		} catch {
+			// Keep the framework's error report available for unexpected failures.
+		}
+		return fallback;
+	};
+
+	const warning_items = (warnings) => warnings.map((warning) => (
+		`<li data-col="${Number(warning.col) || ""}">${message_html(warning.message || __("The import file has a problem."))}</li>`
+	));
+
+	const show_preview_error = (dialog, state, request_id, error) => {
+		if (request_id !== state.request_id) return;
+		state.has_blocking_warnings = true;
+		dialog.disable_primary_action();
+		set_status(dialog, message_html(preview_error_message(error)), "danger");
+	};
+
 	const get_values = (dialog) => {
 		const values = dialog.get_values() || {};
 		return {
@@ -98,7 +134,7 @@
 		update_count();
 	};
 
-	const render_preview = async (dialog, state, preview_data) => {
+	const render_preview = async (dialog, state, preview_data, request_id) => {
 		preview_data = preview_data || {};
 		preview_data.warnings = preview_data.warnings || [];
 		preview_data.import_log = preview_data.import_log || [];
@@ -123,6 +159,8 @@
 			return;
 		}
 		await require_import_bundle();
+		await frappe.model.with_doctype(state.doctype);
+		if (request_id !== state.request_id) return;
 		const wrapper = dialog.fields_dict.preview_html.$wrapper;
 		wrapper.empty();
 		const warnings = (preview_data.warnings || []).filter((warning) => warning.type !== "info");
@@ -142,7 +180,13 @@
 				if (fieldname === "import_warnings") return { $wrapper: wrapper };
 				return { $wrapper: wrapper };
 			},
-			scroll_to_field() {},
+			scroll_to_field() {
+				const warnings_panel = wrapper.find(".client-inline-import-warnings")[0];
+				if (!warnings_panel) return;
+				const details = warnings_panel.querySelector("details");
+				if (details) details.open = true;
+				warnings_panel.scrollIntoView({block: "nearest"});
+			},
 		};
 
 		state.preview_component = new frappe.data_import.ImportPreview({
@@ -152,27 +196,54 @@
 			import_log: preview_data.import_log || [],
 			frm: fake_frm,
 			events: {
-				async remap_column(changed_map) {
-					const options = JSON.parse(state.template_options || "{}");
-					options.column_to_field_map = options.column_to_field_map || {};
-					Object.assign(options.column_to_field_map, changed_map);
-					state.template_options = JSON.stringify(options);
-					const response = await call("update_inline_import_template_options", {
+				remap_column(changed_map) {
+					if (state.running || state.finished || state.preview_data !== preview_data) return;
+					return request_preview(dialog, state, () => call("update_inline_import_template_options", {
 						data_import: state.task_name,
-						template_options: state.template_options,
-					});
-					await render_preview(dialog, state, response.message);
+						template_options: JSON.stringify({column_to_field_map: changed_map}),
+					}));
 				},
 			},
 		});
 		if (warnings.length) {
-			const warning_html = warnings
-				.slice(0, 8)
-				.map((warning) => `<li>${frappe.utils.escape_html(warning.message || warning.type || "导入文件存在问题")}</li>`)
-				.join("");
-			wrapper.prepend(`<div class="alert alert-warning"><strong>${__("导入前需要处理以下问题")}</strong><ul class="mb-0">${warning_html}</ul></div>`);
+			const warning_html = warning_items(warnings);
+			const remaining = warning_html.length > 8
+				? `<details><summary>${__("Show Warnings")}</summary><ul class="mb-0">${warning_html.slice(8).join("")}</ul></details>`
+				: "";
+			wrapper.prepend(`<div class="alert alert-warning client-inline-import-warnings"><strong>${__("导入前需要处理以下问题")}</strong><ul class="mb-0">${warning_html.slice(0, 8).join("")}</ul>${remaining}</div>`);
 		}
 		state.has_blocking_warnings = warnings.length > 0;
+	};
+
+	const apply_preview = async (dialog, state, data, request_id) => {
+		if (request_id !== state.request_id) return;
+		await render_preview(dialog, state, data, request_id);
+		if (request_id !== state.request_id) return;
+		if (state.has_blocking_warnings) {
+			set_status(dialog, __("请先处理预览中的警告，再开始导入。"), "warning");
+			dialog.disable_primary_action();
+		} else {
+			set_status(dialog, __("文件已解析，可以开始导入。"), "success");
+			dialog.enable_primary_action();
+		}
+	};
+
+	const request_preview = (dialog, state, get_preview) => {
+		const request_id = ++state.request_id;
+		state.has_blocking_warnings = true;
+		dialog.disable_primary_action();
+		set_status(dialog, __("正在解析文件并生成预览…"), "info");
+		// Preview and column mapping both update the same Data Import task.
+		state.preview_request = state.preview_request.then(async () => {
+			if (request_id !== state.request_id) return;
+			try {
+				const response = await get_preview(request_id);
+				if (response) await apply_preview(dialog, state, response.message, request_id);
+			} catch (error) {
+				show_preview_error(dialog, state, request_id, error);
+			}
+		});
+		return state.preview_request;
 	};
 
 	const render_flat_bom_preview = (dialog, state, preview_data) => {
@@ -189,7 +260,15 @@
 		state.has_blocking_warnings = warnings.length > 0;
 	};
 
-	const poll_status = (dialog, state, list_view) => {
+	const set_running = (dialog, state, running) => {
+		state.running = running;
+		dialog.set_df_property("import_file", "read_only", running ? 1 : 0);
+		dialog.fields_dict.preview_html.$wrapper
+			.find('[data-action="show_column_mapper"]')
+			.prop("disabled", running);
+	};
+
+	const poll_status = (dialog, state, list_view, start_import) => {
 		clearInterval(state.poll_timer);
 		state.poll_timer = window.setInterval(async () => {
 			try {
@@ -197,11 +276,22 @@
 				const status = response.message || {};
 				const total = status.total || 0;
 				const counts = __("成功 {0} / {1}，失败 {2}", [status.success || 0, total, status.failed || 0]);
-				if (["Success", "Partial Success", "Error", "Timed Out"].includes(status.status)) {
+				if (!status.running && ["Success", "Partial Success", "Error", "Timed Out"].includes(status.status)) {
 					clearInterval(state.poll_timer);
-					state.running = false;
+					set_running(dialog, state, false);
 					const indicator = status.status === "Success" ? "success" : "warning";
-					set_status(dialog, `${format_status(status.status)}：${counts}`, indicator);
+					const warnings = status.warnings || [];
+					const details = warnings.length ? `<ul class="mb-0">${warning_items(warnings).join("")}</ul>` : "";
+					set_status(dialog, `${format_status(status.status)}：${counts}${details}`, indicator);
+					if (state.sales_import && status.status !== "Success") {
+						state.has_blocking_warnings = warnings.length > 0 && !status.retryable;
+						dialog.set_primary_action(__("Retry Failed Rows"), start_import);
+						if (state.has_blocking_warnings) dialog.disable_primary_action();
+						else dialog.enable_primary_action();
+						return;
+					}
+					state.finished = true;
+					dialog.set_df_property("import_file", "read_only", 1);
 					dialog.set_primary_action(__("关闭"), () => {
 						dialog.hide();
 						list_view?.refresh?.();
@@ -212,7 +302,7 @@
 				set_status(dialog, `${__("正在后台导入")}：${counts}`, "info");
 			} catch (error) {
 				clearInterval(state.poll_timer);
-				state.running = false;
+				set_running(dialog, state, false);
 				set_status(dialog, __("读取导入进度失败，请到导入日志中确认任务状态。"), "warning");
 				dialog.enable_primary_action();
 			}
@@ -230,10 +320,12 @@
 			doctype,
 			task_name: null,
 			file_url: null,
-			template_options: "",
 			preview_data: null,
 			running: false,
+			finished: false,
+			sales_import: ["Sales Order", "Delivery Note"].includes(doctype),
 			request_id: 0,
+			preview_request: Promise.resolve(),
 			poll_timer: null,
 			template_tables: [],
 			template_groups: [],
@@ -349,40 +441,52 @@
 			wrapper.find('[data-role="advanced-toggle"]').on("click", () => set_advanced_visible(!state.advanced_visible));
 		};
 
-		const prepare_preview = async (file_url) => {
-			const request_id = ++state.request_id;
+		const prepare_preview = (file_url) => {
+			if (state.running || state.finished) return;
 			state.file_url = file_url;
 			state.preview_data = null;
-			state.has_blocking_warnings = false;
-			dialog.disable_primary_action();
-			set_status(dialog, __("正在解析文件并生成预览…"), "info");
-			try {
+			dialog.fields_dict.preview_html.$wrapper.empty();
+			return request_preview(dialog, state, async (request_id) => {
 				if (!state.task_name) {
 					const created = await call("create_inline_import", {
 						doctype,
 						...get_values(dialog),
 					});
+					if (request_id !== state.request_id) {
+						call("discard_inline_import", {data_import: created.message.name}).catch(() => {});
+						return;
+					}
 					state.task_name = created.message.name;
 					set_options_locked(dialog, true, doctype);
 				}
-				const response = await call("preview_inline_import", {
+				return call("preview_inline_import", {
 					data_import: state.task_name,
 					import_file: file_url,
 					...get_values(dialog),
 				});
-				if (request_id !== state.request_id) return;
-				await render_preview(dialog, state, response.message);
-				if (!state.has_blocking_warnings) {
-					set_status(dialog, __("文件已解析，可以开始导入。"), "success");
-					dialog.enable_primary_action();
-				} else {
-					set_status(dialog, __("请先处理预览中的警告，再开始导入。"), "warning");
-				}
+			});
+		};
+
+		const start_import = async () => {
+			if (state.running || state.finished || !state.task_name || !state.file_url || !state.preview_data) return;
+			if (state.has_blocking_warnings) {
+				frappe.msgprint(__("请先处理导入警告。"));
+				return;
+			}
+			set_running(dialog, state, true);
+			dialog.disable_primary_action();
+			set_status(dialog, __("正在提交后台导入任务…"), "info");
+			try {
+				await call("start_inline_import", {
+					data_import: state.task_name,
+					preview_revision: state.preview_data.preview_revision,
+				});
+				set_status(dialog, __("任务已提交，正在等待处理…"), "info");
+				poll_status(dialog, state, list_view, start_import);
 			} catch (error) {
-				if (request_id !== state.request_id) return;
-				dialog.disable_primary_action();
-				set_status(dialog, __("文件解析失败，请检查模板、字段名和文件格式。"), "danger");
-				frappe.msgprint({message: error.message || __("导入文件解析失败"), indicator: "red"});
+				set_running(dialog, state, false);
+				dialog.enable_primary_action();
+				set_status(dialog, message_html(preview_error_message(error, __("导入任务启动失败。"))), "danger");
 			}
 		};
 
@@ -397,17 +501,21 @@
 					description: __("支持 CSV、XLS、XLSX；直接上传文件即可开始智能预览。"),
 					options: {restrictions: {allowed_file_types: [".csv", ".xls", ".xlsx"]}},
 					onchange() {
+						if (state.running || state.finished) return;
 						const value = this.get_value();
 						if (value && value !== state.file_url) {
 							prepare_preview(value);
-						} else if (!value && state.task_name) {
+						} else if (!value && state.file_url) {
 							const discarded_task = state.task_name;
 							state.task_name = null;
 							state.file_url = null;
 							state.preview_data = null;
-							state.template_options = "";
+							state.request_id++;
+							dialog.disable_primary_action();
 							set_options_locked(dialog, false, doctype);
-							call("discard_inline_import", {data_import: discarded_task}).catch(() => {});
+							if (discarded_task) {
+								state.preview_request.then(() => call("discard_inline_import", {data_import: discarded_task})).catch(() => {});
+							}
 							set_status(dialog, __("请上传文件开始预览。"), "info");
 							dialog.fields_dict.preview_html.$wrapper.empty();
 						}
@@ -471,32 +579,16 @@
 					: []),
 			],
 			primary_action_label: __("开始导入"),
-			primary_action: async () => {
-				if (state.running || !state.task_name || !state.file_url || !state.preview_data) return;
-				if (state.has_blocking_warnings) {
-					frappe.msgprint(__("请先处理导入警告。"));
-					return;
-				}
-				state.running = true;
-				dialog.disable_primary_action();
-				set_status(dialog, __("正在提交后台导入任务…"), "info");
-				try {
-					await call("start_inline_import", {data_import: state.task_name});
-					set_status(dialog, __("任务已提交，正在等待处理…"), "info");
-					poll_status(dialog, state, list_view);
-				} catch (error) {
-					state.running = false;
-					dialog.enable_primary_action();
-					set_status(dialog, __("导入任务启动失败。"), "danger");
-					frappe.msgprint({message: error.message || __("导入任务启动失败"), indicator: "red"});
-				}
-			},
+			primary_action: start_import,
 			secondary_action_label: __("下载模板"),
 			secondary_action: download_selected_template,
 		});
 
+		// Reload the saved attachment even when Frappe reuses the same URL.
+		dialog.fields_dict.import_file.reload_attachment = () => state.file_url && prepare_preview(state.file_url);
 		dialog.$wrapper.addClass("client-inline-import-dialog");
 		dialog.onhide = () => {
+			state.request_id++;
 			clearInterval(state.poll_timer);
 			active_dialog = null;
 			window.client_akivision.inline_import_dialog = null;
