@@ -1,0 +1,17 @@
+.aki-order-entry {
+	width: 100%;
+}
+.aki-order-entry .aki-entry-notice {
+	padding: 10px 16px;
+	margin: 0;
+}
+.aki-order-entry iframe {
+	width: 100%;
+	height: max(640px, calc(100dvh - 180px));
+	border: 0;
+	display: block;
+	background: var(--card-bg, white);
+}
+.aki-order-entry .aki-entry-status {
+	padding: 30px 16px;
+}

@@ -1,0 +1,250 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+function button() {
+	return {
+		visible: true,
+		disabled: false,
+		toggle(visible) {
+			this.visible = visible;
+			return this;
+		},
+		prop(name, value) {
+			this[name] = value;
+			return this;
+		},
+	};
+}
+
+function setup() {
+	const gui = { messages: [], confirmations: [], saved: [], resets: [] };
+	const context = {
+		Promise,
+		Date,
+		setTimeout,
+		__: value => value,
+		frappe: {
+			pages: { "sales-order-entry": {} },
+			confirm: (message, yes) => gui.confirmations.push({ message, yes }),
+			msgprint: message => gui.messages.push(message),
+			show_alert: ({ message }) => gui.messages.push(message),
+		},
+	};
+	const source = fs.readFileSync(
+		path.join(__dirname, "../../../client_akivision/page/sales_order_entry/sales_order_entry.js"), "utf8"
+	);
+	vm.runInNewContext(source + "\nglobalThis.Entry = SalesOrderEntry;", context);
+	const entry = Object.create(context.Entry.prototype);
+	let route = ["Form", "Sales Order", "new-order"];
+	const calls = { requests: [], validations: 0, before_save: async () => {}, write: () => {} };
+	const doc = { name: "new-order", company: "QA", po_no: "KEEP", __islocal: 1 };
+	const forms = {
+		is_saving: false,
+		save(frm, action, callback) {
+			calls.write(frm, action, callback);
+		},
+	};
+	const form = {
+		wrapper: {},
+		doc,
+		is_new() { return this.doc.__islocal; },
+		is_dirty() { return true; },
+		async save(action, _callback, _btn, on_error) {
+			calls.validations++;
+			try {
+				await calls.before_save();
+				await new Promise(resolve => forms.save(this, action, resolve));
+			} catch {
+				on_error?.();
+			}
+		},
+	};
+	const desk = {
+		ui: { form: forms },
+		get_route: () => route,
+		set_route: async (...next) => { route = next; },
+		route_flags: {},
+		after_ajax: async () => {},
+		model: { new_names: {} },
+		get_doc: (_doctype, name) => ({ name, docstatus: 0, company: doc.company }),
+	};
+	const win = {
+		cur_frm: form,
+		frappe: desk,
+		document: {
+			querySelector: () => null,
+			body: { classList: { toggle: (_name, enabled) => { gui.draft_style = enabled; } } },
+			activeElement: { blur: () => { gui.blurred = true; } },
+		},
+	};
+	Object.assign(entry, {
+		ready: true,
+		edited_controls: new Map(),
+		win,
+		frm: form,
+		draft_name: doc.name,
+		page: { btn_primary: button(), btn_secondary: button() },
+		$return: button(),
+		show_saved_order: name => gui.saved.push(name),
+		new_draft: async company => gui.resets.push(company),
+	});
+	entry.bind_order_form(form);
+	entry.guard_native_save(forms);
+	return { entry, gui, calls, form, win, desk, forms };
+}
+
+function deferred() {
+	let release;
+	const promise = new Promise(resolve => { release = resolve; });
+	return { promise, release };
+}
+
+test("a pending native input must be confirmed before clearing and is committed before saving", async () => {
+	const { entry, calls, form, gui } = setup();
+	form.is_dirty = () => false;
+	const control = {
+		constructor: { trigger_change_on_input_event: true },
+		frm: form,
+		docname: form.doc.name,
+		get_status: () => "Write",
+		get_input_value: () => "LAST-PO",
+		async parse_validate_and_set_in_model(value) {
+			form.doc.po_no = value;
+		},
+	};
+	control.input = { isConnected: true, closest: () => ({ fieldobj: control }) };
+	entry.remember_input({ target: control.input });
+	assert.equal(form.doc.po_no, "KEEP");
+	entry.clear();
+	assert.equal(gui.confirmations.length, 1);
+	assert.deepEqual(gui.resets, []);
+	calls.write = frm => calls.requests.push(frm.doc.po_no);
+	await entry.save();
+	assert.deepEqual(calls.requests, ["LAST-PO"]);
+});
+
+test("associated forms keep their native controls and cannot trigger a background order save", async () => {
+	const { entry, gui, calls, win, form, desk } = setup();
+	const related = { doc: { name: "QA Customer" }, is_dirty: () => false };
+	win.cur_frm = related;
+	await desk.set_route("Form", "Customer", related.doc.name);
+	entry.update_actions();
+	assert.equal(gui.draft_style, false);
+	assert.equal(entry.page.btn_primary.visible, false);
+	assert.equal(entry.$return.visible, true);
+	await entry.save();
+	entry.clear();
+	assert.equal(calls.validations, 0);
+	assert.equal(gui.confirmations.length, 0);
+	assert.equal(win.cur_frm, related);
+	entry.return_to_order();
+	assert.equal(desk.get_route()[2], form.doc.name);
+});
+
+test("clear and repeat save stay locked while asynchronous native validation runs", async () => {
+	const { entry, gui, calls } = setup();
+	const pending = deferred();
+	const started = deferred();
+	calls.before_save = () => {
+		started.release();
+		return pending.promise;
+	};
+	const saving = entry.save();
+	await started.promise;
+	assert(gui.blurred);
+	assert.equal(calls.validations, 1);
+	assert(entry.page.btn_primary.disabled && entry.page.btn_secondary.disabled);
+	entry.clear();
+	await entry.save();
+	assert.equal(gui.confirmations.length, 0);
+	assert.equal(calls.validations, 1);
+	pending.release();
+	await saving;
+	assert.equal(entry.page.btn_primary.disabled, false);
+});
+
+test("a native save started on an old draft cannot write a replacement draft", async () => {
+	const { entry, calls, form, desk } = setup();
+	const pending = deferred();
+	const started = deferred();
+	calls.before_save = () => {
+		started.release();
+		return pending.promise;
+	};
+	calls.write = () => assert.fail("The original save must stop before issuing a request");
+	const saving = entry.save();
+	await started.promise;
+	form.doc = { name: "new-replacement", __islocal: 1 };
+	await desk.set_route("Form", "Sales Order", form.doc.name);
+	pending.release();
+	await saving;
+	assert.equal(entry.save_attempt, null);
+});
+
+test("mandatory checks and failed server calls both allow retry without resetting the draft", async () => {
+	const { entry, gui, calls, form, forms } = setup();
+	await entry.save(); // Mandatory validation returns without a request or callback.
+	assert.equal(entry.page.btn_primary.disabled, false);
+	calls.write = (frm, action, callback) => {
+		calls.requests.push({ name: frm.doc.name, action });
+		forms.is_saving = true;
+		setImmediate(() => {
+			forms.is_saving = false;
+			callback({ exc: true });
+		});
+	};
+	await entry.save();
+	assert.equal(calls.requests.length, 1);
+	assert.equal(entry.page.btn_primary.disabled, false);
+	assert.equal(form.doc.po_no, "KEEP");
+	assert.deepEqual(gui.resets, []);
+});
+
+test("a response handled without a native save callback releases the lock", async () => {
+	const { entry, gui, calls, form, desk, forms } = setup();
+	const queued = deferred();
+	desk.after_ajax = async callback => {
+		if (callback) queued.release(callback);
+	};
+	calls.write = () => { forms.is_saving = true; };
+	const saving = entry.save();
+	const after_request = await queued.promise;
+	assert.equal(entry.page.btn_primary.disabled, true);
+	forms.is_saving = false;
+	after_request();
+	await saving;
+	assert.equal(entry.page.btn_primary.disabled, false);
+	assert.equal(form.doc.po_no, "KEEP");
+	assert.deepEqual(gui.resets, []);
+});
+
+test("only a confirmed native save opens the next draft and retains the company", async () => {
+	const { entry, gui, calls, form, desk, forms } = setup();
+	await form.save("Submit");
+	assert.equal(calls.validations, 0);
+	assert.equal(gui.messages.length, 1);
+
+	const response = deferred();
+	calls.write = (frm, action, callback) => {
+		calls.requests.push({ name: frm.doc.name, action });
+		forms.is_saving = true;
+		response.promise.then(() => {
+			desk.model.new_names[frm.doc.name] = "SO-001";
+			forms.is_saving = false;
+			callback({});
+		});
+	};
+	const saving = form.save("Save");
+	await new Promise(resolve => setImmediate(resolve));
+	entry.clear();
+	await entry.save();
+	assert.equal(gui.confirmations.length, 0);
+	assert.deepEqual(calls.requests, [{ name: "new-order", action: "Save" }]);
+	response.release();
+	await saving;
+	assert.deepEqual(gui.saved, ["SO-001"]);
+	assert.deepEqual(gui.resets, ["QA"]);
+});

@@ -12,6 +12,7 @@ def hide_selling_pos_and_non_delivery_reports(bootinfo):
         ensure_business_form_overview_page,
         ensure_restricted_page_roles,
     )
+    from client_akivision.utils.sales_order_entry import configure_boot_entry
     ensure_restricted_page_roles()
     ensure_business_form_overview_page()
     sidebars = bootinfo.get("workspace_sidebar_item", {})
@@ -53,6 +54,7 @@ def hide_selling_pos_and_non_delivery_reports(bootinfo):
         {"Setup", "Master", "Masters", "主数据", "设置"},
         {"Campaign", "Monthly Distribution", "Terms and Conditions", "UTM Source"},
     )
+    configure_boot_entry(bootinfo)
     group_selling_sidebar(sidebars.get("selling"))
     hide_sidebar_links_in_sections(
         sidebars.get("erpnext settings"),
@@ -196,7 +198,7 @@ def group_selling_sidebar(sidebar):
                     used.add(index)
 
     add_links([
-        "Selling", "Customer", "Sales Order", "Sample Loan Out", "Sample Loan In", "Delivery Note", "Sales Invoice", "sales-commission-orders",
+        "Selling", "Customer", "Sales Order", "sales-order-entry", "Sample Loan Out", "Sample Loan In", "Delivery Note", "Sales Invoice", "sales-commission-orders",
         "China Reconciliation Statement",
     ], 0)
     section_types = {"Section Break", "Card Break", "Sidebar Item Group"}

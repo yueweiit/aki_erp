@@ -1,0 +1,23 @@
+{
+ "content": null,
+ "creation": "2026-12-03 13:58:52.762880",
+ "docstatus": 0,
+ "doctype": "Page",
+ "idx": 0,
+ "modified": "2026-12-03 13:58:52.807230",
+ "modified_by": "Administrator",
+ "module": "Client Akivision",
+ "name": "sales-order-entry",
+ "owner": "Administrator",
+ "page_name": "sales-order-entry",
+ "roles": [
+  {
+   "role": "Desk User"
+  }
+ ],
+ "script": null,
+ "standard": "Yes",
+ "style": null,
+ "system_page": 0,
+ "title": "Sales Order Entry"
+}

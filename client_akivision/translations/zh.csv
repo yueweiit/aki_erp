@@ -1362,6 +1362,20 @@ No AC numbering baseline exists. Confirm the customer numbering baseline before 
 Customer AC numbering conflicts with the current Customer document naming rule.,AC 自动编号与当前客户单据命名规则冲突。
 Choose Customer Name or Auto Name before enabling AC customer numbering.,启用 AC 自动编号前，请把原生客户命名方式设为客户名称或自动命名。
 The {0} numbering sequence has reached its limit.,{0} 编号序列已达到上限。
+Sales Order Entry,新增销售订单
+Save and New,保存并继续新增
+Clear and Start New,清空并重新填写
+Save creates a draft and prepares the next order. Open the saved order to review and submit it.,保存后生成订单草稿并准备下一单；请打开已保存订单进行审核和提交。
+Loading order entry...,正在加载订单录入页…
+You do not have permission to create Sales Orders.,你没有新增销售订单的权限。
+This entry page only creates drafts. Open the saved order to submit or edit it.,此页面仅用于新增草稿。请打开已保存的订单进行提交或修改。
+Order {0} saved as a draft.,订单 {0} 已保存为草稿。
+Open Saved Order,打开已保存订单
+Return to Order Entry,返回订单录入
+Return to the order without saving this document?,当前关联单据未保存，确定返回订单录入吗？
+Unable to finish saving the order. Please try again.,订单保存未完成，请重试。
+Discard the current order input and start a new order?,放弃当前填写的内容，重新录入一张订单？
+Unable to open order entry. Reload this page and try again.,订单录入页加载失败，请刷新页面后重试。
 Wait for the progress template to finish loading before saving.,请等待进度模板加载完成后再保存。
 This project has linked documents. Use Apply Progress Template to preserve linked nodes.,项目已有绑定单据，请使用“应用进度模板”入口，以保留已关联的节点。
 Replace the current unstarted nodes with all nodes from this template? Unsaved node details will be replaced.,确定使用此模板的全部节点替换当前未开始的节点吗？当前填写的节点信息将被替换。

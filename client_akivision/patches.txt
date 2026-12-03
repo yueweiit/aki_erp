@@ -6,6 +6,7 @@ client_akivision.patches.v0_0_1.ensure_product_cost_roles
 client_akivision.patches.v0_0_1.setup_project_lifecycle
 
 [post_model_sync]
+client_akivision.patches.v0_0_1.add_sales_order_entry
 # Patches added in this section will be executed after doctypes are migrated
 client_akivision.patches.v0_0_1.add_sample_management_custom_fields
 client_akivision.patches.v0_0_1.add_sample_loan_workspace_links

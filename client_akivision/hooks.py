@@ -608,6 +608,7 @@ scheduler_events = {
 # }
 extend_doctype_class = {
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
+	"Page": ["client_akivision.utils.sales_order_entry.SalesOrderEntryPageMixin"],
 	"Project": ["client_akivision.overrides.project.ProjectInvitationMixin"],
 	"BOM": ["client_akivision.utils.bom.AkivisionBOMMixin"],
 }
@@ -779,6 +780,8 @@ override_whitelisted_methods.update({
 after_migrate.append("client_akivision.utils.erp_rollout.ensure_schema")
 after_migrate.append("client_akivision.utils.customer_numbering.ensure_schema")
 after_install.append("client_akivision.utils.customer_numbering.ensure_schema")
+after_migrate.append("client_akivision.utils.sales_order_entry.ensure_schema")
+after_install.append("client_akivision.utils.sales_order_entry.ensure_schema")
 doctype_js["Project"].append("public/js/project_purchasing.js")
 doc_events["Project"]["validate"].append("client_akivision.utils.project_purchasing.validate_links")
 

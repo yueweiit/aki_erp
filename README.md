@@ -30,6 +30,8 @@ akivision
 
 回归入口为 `client_akivision/utils/test_sales_order_layout.py`，应在隔离 QA 站点运行，覆盖旧布局修复、字段属性与历史值保留及重复执行不改写布局。
 
+销售侧栏另提供“新增销售订单”独立录入入口。它复用原生订单表单及保存校验，保存草稿后留在录入页并准备下一单，仅沿用公司；原销售订单列表和详情流程保持原样。使用说明与代码入口见 [销售订单独立录入页](docs/销售订单独立录入页.md)。
+
 浏览器回归入口为 `docs/playwright_sales_order_header.mjs`，使用 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD` 登录，或通过 `ERP_SESSION_ID` 提供临时测试会话；工具路径选择与 Desk 布局脚本相同，`ERP_HEADER_RESULT_PATH` 可指定结果文件。脚本分别用当前元数据和浏览器内存中的旧元数据初始化新表单，覆盖原生布局归属、正反向 Tab、字段定位、键盘输入、粘贴和重复刷新，不保存单据或修改站点元数据。
 
 ### 新增用户

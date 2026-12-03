@@ -1,0 +1,286 @@
+frappe.pages["sales-order-entry"].on_page_load = function (wrapper) {
+	wrapper.order_entry = new SalesOrderEntry(wrapper);
+};
+
+class SalesOrderEntry {
+	constructor(wrapper) {
+		this.wrapper = wrapper;
+		this.page = frappe.ui.make_app_page({parent: wrapper, title: __("Sales Order Entry"), single_column: true});
+		this.$body = $('<section class="aki-order-entry"></section>').appendTo(this.page.main);
+		this.$notice = $('<div class="aki-entry-notice text-muted"></div>').text(
+			__("Save creates a draft and prepares the next order. Open the saved order to review and submit it.")
+		).appendTo(this.$body);
+		this.$status = $('<div class="aki-entry-status text-muted" role="status"></div>').appendTo(this.$body);
+		this.$saved = $('<div class="aki-entry-notice text-success" role="status"></div>').hide().appendTo(this.$body);
+		this.page.set_primary_action(__("Save and New"), () => { this.save(); }, "save");
+		this.page.set_secondary_action(__("Clear and Start New"), () => this.clear());
+		this.$return = $('<button type="button" class="btn btn-default btn-sm"></button>')
+			.text(__("Return to Order Entry")).hide().on("click", () => this.return_to_order());
+		this.page.btn_secondary.after(this.$return);
+		this.edited_controls = new Map();
+		this.ready = false;
+		this.set_ready(false);
+		this.start().catch(() => this.fail());
+	}
+
+	set_ready(ready) {
+		this.ready = ready;
+		this.update_actions();
+	}
+
+	async start() {
+		this.$status.text(__("Loading order entry..."));
+		await frappe.call("client_akivision.client_akivision.page.sales_order_entry.sales_order_entry.get_context");
+		// An isolated same-origin Desk context keeps native form controllers,
+		// globals and scripts from being registered twice in the parent Desk.
+		// It uses the original Sales Order form and native savedocs endpoint.
+		this.$frame = $('<iframe data-frappe-embedded-desk></iframe>')
+			.attr({ title: __("Sales Order Entry"), src: "/desk/sales-order/new-sales-order-entry" })
+			.css("visibility", "hidden")
+			.on("load", () => this.connect().catch(() => this.fail()))
+			.appendTo(this.$body);
+	}
+
+	async wait_for(condition, timeout = 60000) {
+		const started = Date.now();
+		while (!condition()) {
+			if (Date.now() - started > timeout) throw new Error("Order entry timed out");
+			await new Promise(resolve => setTimeout(resolve, 50));
+		}
+	}
+
+	async connect() {
+		const win = this.$frame[0].contentWindow;
+		if (win.location.origin !== window.location.origin) throw new Error("Unexpected frame origin");
+		await this.wait_for(() => win.frappe?.new_doc && win.frappe?.boot?.user);
+		await this.wait_for(() => win.cur_frm?.doctype === "Sales Order" && win.cur_frm.is_new() && win.cur_frm.setup_done);
+		if (win.__aki_order_entry_connected) return;
+		win.__aki_order_entry_connected = true;
+		this.win = win;
+		const style = win.document.createElement("style");
+		style.textContent = `
+			.body-sidebar-container,.desktop-navbar,#custom-filters-desk-tabs-bar,
+			.custom-filters-right-sidebar-container,.custom-filters-right-sidebar-flyout {display:none!important}
+			body,.main-section {padding-top:0!important;margin-left:0!important;--body-sidebar-width:0px}
+			.main-section {width:100%!important;min-width:0!important}
+			.page-head {top:0!important;position:relative!important}
+			.aki-entry-draft .page-head .page-title,.aki-entry-draft .page-head .standard-actions {display:none!important}
+			.page-head .container {padding-top:0!important}
+			.page-container {padding-top:0!important}
+		`;
+		win.document.head.appendChild(style);
+		win.document.addEventListener("input", event => this.remember_input(event), true);
+		this.guard_native_save(win.frappe.ui.form);
+		win.frappe.router.on("change", () => this.update_actions());
+		win.$(win.document).on("page-change shown.bs.modal hidden.bs.modal", () => {
+			queueMicrotask(() => this.update_actions());
+		});
+		await this.attach_draft();
+	}
+
+	async new_draft(company) {
+		this.set_ready(false);
+		const previous = this.frm?.doc.name;
+		const desk = this.win.frappe;
+		// Each saved draft replaces the embedded route rather than adding a
+		// second entry to the browser's history.
+		desk.route_flags.replace_route = true;
+		try {
+			await desk.new_doc("Sales Order", company ? {company} : {});
+		} finally {
+			delete desk.route_flags.replace_route;
+		}
+		await this.attach_draft(previous);
+	}
+
+	async attach_draft(previous) {
+		await this.wait_for(() => {
+			const frm = this.win.cur_frm;
+			return frm?.doctype === "Sales Order" && frm.is_new() && frm.doc.name !== previous && frm.fields_dict.items?.grid && frm.setup_done;
+		});
+		await new Promise(resolve => this.win.frappe.after_ajax(resolve));
+		const frm = this.win.cur_frm;
+		this.win.frappe.container.change_to(frm.wrapper);
+		frm.fields_dict.customer?.tab?.set_active();
+		this.draft_name = frm.doc.name;
+		if (frm !== this.frm) this.bind_order_form(frm);
+		this.frm = frm;
+		this.edited_controls.clear();
+		this.$status.hide();
+		this.$frame.css("visibility", "visible");
+		this.win.scrollTo(0, 0);
+		this.set_ready(true);
+	}
+
+	bind_order_form(frm) {
+		const save = frm.save.bind(frm);
+		this.native_order_save = save;
+		frm.save = (action, ...args) => {
+			if (frm.doc.name !== this.draft_name && this.save_attempt?.frm !== frm) {
+				return save(action, ...args);
+			}
+			if (action && action !== "Save") {
+				frappe.msgprint(__("This entry page only creates drafts. Open the saved order to submit or edit it."));
+				return Promise.resolve();
+			}
+			return this.save();
+		};
+		frm.wrapper.save_action = () => this.save();
+	}
+
+	guard_native_save(form_api) {
+		const save = form_api.save;
+		form_api.save = (frm, action, callback, btn) => {
+			const attempt = this.save_attempt;
+			if (attempt?.frm !== frm) return save(frm, action, callback, btn);
+			// Native validation is asynchronous and the same Form instance is
+			// reused across orders. Recheck the draft at the request boundary.
+			if (action !== "Save" || !this.is_current_draft(attempt)) {
+				attempt.finish();
+				return;
+			}
+			const result = save(frm, action, callback, btn);
+			// The native mandatory check can show an error without settling
+			// Form.save's promise or sending a request.
+			if (!form_api.is_saving) {
+				attempt.finish();
+			} else {
+				// Some native error handlers only show a message. The Ajax
+				// cleanup still clears is_saving for those responses.
+				this.win.frappe.after_ajax(() => {
+					if (!form_api.is_saving) attempt.finish();
+				});
+			}
+			return result;
+		};
+	}
+
+	is_order_route(name = this.draft_name) {
+		const route = this.win?.frappe.get_route() || [];
+		return route[0] === "Form" && route[1] === "Sales Order" && route[2] === name;
+	}
+
+	is_current_draft({ frm = this.frm, name = this.draft_name } = {}) {
+		return this.is_order_route(name) && this.win.cur_frm === frm && frm?.doc.name === name && frm.is_new();
+	}
+
+	desk_busy() {
+		return Boolean(this.win?.frappe.ui.form.is_saving || this.win?.document.querySelector(".modal.show"));
+	}
+
+	can_edit_draft(draft) {
+		return this.ready && !this.save_attempt && this.is_current_draft(draft) && !this.desk_busy();
+	}
+
+	update_actions() {
+		const related = this.ready && !this.save_attempt && !this.is_order_route();
+		const can_edit = this.can_edit_draft();
+		const is_order = this.win?.frappe.get_route()?.[1] === "Sales Order";
+		this.win?.document.body.classList.toggle(
+			"aki-entry-draft", this.is_order_route() || (is_order && (!this.ready || Boolean(this.save_attempt)))
+		);
+		this.page.btn_primary.toggle(!related).prop("disabled", !can_edit);
+		this.page.btn_secondary.toggle(!related).prop("disabled", !can_edit);
+		this.$return.toggle(related).prop("disabled", this.desk_busy());
+	}
+
+	remember_input(event) {
+		if (!this.is_current_draft()) return;
+		const input = event.target;
+		const control = input.closest(".frappe-control")?.fieldobj;
+		if (control?.frm === this.frm && control.input === input &&
+			control.constructor.trigger_change_on_input_event && !control.change) {
+			this.edited_controls.set(control, { input, docname: control.docname });
+		}
+	}
+
+	async flush_inputs(attempt) {
+		// Data controls debounce their input handlers. Clicking a button in
+		// the outer Desk can leave those handlers pending even after a blur.
+		for (const [control, edit] of this.edited_controls) {
+			if (!this.is_current_draft(attempt)) return;
+			const { input, docname } = edit;
+			if (control.input === input && input.isConnected && control.docname === docname &&
+				control.get_status() === "Write") {
+				await control.parse_validate_and_set_in_model(control.get_input_value());
+			}
+			if (this.edited_controls.get(control) === edit) this.edited_controls.delete(control);
+		}
+		this.win.document.activeElement?.blur();
+		await this.win.frappe.after_ajax();
+	}
+
+	async save() {
+		if (!this.can_edit_draft()) return;
+		const attempt = { frm: this.frm, name: this.draft_name };
+		this.save_attempt = attempt;
+		this.update_actions();
+		try {
+			const desk = this.win.frappe;
+			await this.flush_inputs(attempt);
+			if (!this.is_current_draft(attempt) || this.desk_busy()) return;
+			await new Promise((resolve, reject) => {
+				attempt.finish = resolve;
+				this.native_order_save("Save", null, null, resolve).then(resolve, reject);
+			});
+			await this.wait_for(() => !desk.ui.form.is_saving);
+
+			const name = desk.model.new_names[attempt.name];
+			const saved = name && desk.get_doc("Sales Order", name);
+			if (!saved || saved.docstatus !== 0 || saved.__islocal) return;
+			this.show_saved_order(name);
+			await this.new_draft(saved.company);
+		} catch (error) {
+			if (!this.ready) this.fail();
+			else frappe.show_alert({ message: __("Unable to finish saving the order. Please try again."), indicator: "red" });
+		} finally {
+			this.save_attempt = null;
+			this.update_actions();
+		}
+	}
+
+	show_saved_order(name) {
+		this.$saved.empty().show().append(document.createTextNode(__("Order {0} saved as a draft.", [name]) + " "));
+		$('<a href="#"></a>').text(__("Open Saved Order")).on("click", event => {
+			event.preventDefault();
+			frappe.set_route("Form", "Sales Order", name);
+		}).appendTo(this.$saved);
+	}
+
+	clear() {
+		if (!this.can_edit_draft()) return;
+		const draft = { frm: this.frm, name: this.draft_name };
+		const action = () => {
+			if (this.can_edit_draft(draft)) this.new_draft(draft.frm.doc.company).catch(() => this.fail());
+		};
+		if (draft.frm.is_dirty() || this.edited_controls.size) {
+			frappe.confirm(__("Discard the current order input and start a new order?"), action);
+		} else {
+			action();
+		}
+	}
+
+	return_to_order() {
+		if (!this.ready || this.is_order_route() || this.save_attempt || this.desk_busy()) return;
+		const { frappe: desk, cur_frm: frm } = this.win;
+		const name = this.draft_name;
+		const back = () => {
+			if (!this.ready || this.draft_name !== name || this.is_order_route() || this.save_attempt || this.desk_busy()) return;
+			if (desk._from_link?.set_route_args?.[2] === name) delete desk._from_link;
+			desk.route_flags.replace_route = true;
+			desk.set_route("Form", "Sales Order", name)
+				.catch(() => this.fail())
+				.finally(() => { delete desk.route_flags.replace_route; });
+		};
+		if (frm?.doc.name !== name && frm?.is_dirty?.()) {
+			frappe.confirm(__("Return to the order without saving this document?"), back);
+		} else {
+			back();
+		}
+	}
+
+	fail() {
+		this.set_ready(false);
+		this.$status.show().text(__("Unable to open order entry. Reload this page and try again."));
+	}
+}
