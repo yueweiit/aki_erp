@@ -5,6 +5,13 @@ from erpnext.stock.doctype.purchase_receipt.purchase_receipt import PurchaseRece
 
 
 class QualityCheckedPurchaseReceipt(PurchaseReceipt):
+	def validate_inspection(self):
+		from client_akivision.utils.quality_release import quarantine_receipt, validate_receipt
+		if quarantine_receipt(self):
+			validate_receipt(self)
+			return
+		return super().validate_inspection()
+
 	def validate_items_quality_inspection(self):
 		if self.get("is_return") and self.get("return_against"):
 			validate_return_quality_sources(self)

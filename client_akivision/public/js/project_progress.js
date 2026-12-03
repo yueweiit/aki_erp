@@ -299,12 +299,31 @@ function complete_project(frm) {
 }
 
 function apply_progress_template(frm) {
-	frappe.prompt([
-		{ fieldtype: "HTML", options: `<p class="text-muted">${__("For templates scheduled by stage, set the project planned start and end dates first. Template settings apply when the project has no nodes.")}</p>` },
-		{ fieldname: "template", fieldtype: "Link", options: "Project Progress Template", label: __("进度模板"), reqd: 1, get_query: () => ({ filters: { enabled: 1 } }) },
-		{ fieldname: "mode", fieldtype: "Select", label: __("应用方式"), options: "append\nreplace_unlinked", default: "append", reqd: 1 },
-		{ fieldname: "responsible_user", fieldtype: "Link", options: "User", label: __("Initial Assignee (adjust each node after applying)"), default: frappe.session.user, reqd: frm.doc.custom_progress_mode === "业务完成模式", get_query: () => ({filters: {enabled: 1, user_type: "System User"}}) },
-	], (values) => invoke_progress(frm, "apply_progress_template", values), __("应用进度模板"));
+	let request = 0;
+	const dialog = new frappe.ui.Dialog({title: __("应用进度模板"), size: "large", fields: [
+		{fieldname: "template", fieldtype: "Link", options: "Project Progress Template", label: __("进度模板"), reqd: 1, get_query: () => ({filters: {enabled: 1}}), onchange: async () => {
+			const seq = ++request, template = dialog.get_value("template");
+			dialog.fields_dict.tasks.df.data = []; dialog.fields_dict.tasks.grid.refresh();
+			if (!template) return;
+			const {message} = await frappe.call({method: "frappe.client.get", args: {doctype: "Project Progress Template", name: template}});
+			if (seq !== request) return;
+			dialog.fields_dict.tasks.df.data = message.items.map(r => ({selected: 1, milestone_code: r.milestone_code, subject: r.subject, progress_category: r.progress_category}));
+			dialog.fields_dict.tasks.grid.refresh();
+		}},
+		{fieldname: "mode", fieldtype: "Select", label: __("应用方式"), options: "append\nreplace_unlinked", default: "append", reqd: 1},
+		{fieldname: "responsible_user", fieldtype: "Link", options: "User", label: __("Initial Assignee (adjust each node after applying)"), default: frappe.session.user, reqd: frm.doc.custom_progress_mode === "业务完成模式", get_query: () => ({filters: {enabled: 1, user_type: "System User"}})},
+		{fieldname: "tasks", fieldtype: "Table", label: __("Selected Tasks"), cannot_add_rows: true, cannot_delete_rows: true, fields: [
+			{fieldname: "selected", fieldtype: "Check", label: __("Select"), in_list_view: 1},
+			{fieldname: "milestone_code", fieldtype: "Data", label: __("Milestone Code"), read_only: 1, in_list_view: 1},
+			{fieldname: "subject", fieldtype: "Data", label: __("Subject"), read_only: 1, in_list_view: 1},
+			{fieldname: "progress_category", fieldtype: "Data", label: __("Stage"), read_only: 1, in_list_view: 1}
+		]}
+	], primary_action_label: __("Apply"), primary_action: async values => {
+		const selected_codes = (values.tasks || []).filter(r => r.selected).map(r => r.milestone_code);
+		await invoke_progress(frm, "apply_progress_template", {template: values.template, mode: values.mode, responsible_user: values.responsible_user, selected_codes});
+		dialog.hide();
+	}});
+	dialog.show();
 }
 
 function save_progress_template(frm) {
@@ -329,3 +348,28 @@ function update_manual_progress(frm) {
 		{ fieldname: "reason", fieldtype: "Small Text", label: __("撤销原因"), depends_on: "eval:!doc.completed", mandatory_depends_on: "eval:!doc.completed" },
 	], (values) => invoke_progress(frm, "set_manual_progress_complete", values), __("手工更新节点"));
 }
+
+frappe.ui.form.on("Project", {
+	refresh(frm) {
+		const nodes = frm.doc.custom_project_progress_items || [];
+		if (!frm.has_perm("write") || !nodes.length || nodes.some(r => r.actual_started_on || !["", "待开始"].includes(r.status || ""))) return;
+		frm.add_custom_button(__("Configure Task Predecessors"), () => {
+			const dialog = new frappe.ui.Dialog({title: __("Configure Task Predecessors"), fields: [
+				{fieldname: "node", fieldtype: "Select", label: __("Task"), reqd: 1,
+					options: nodes.map(r => ({value: r.name, label: r.subject})), onchange: () => {
+						const row = nodes.find(r => r.name === dialog.get_value("node"));
+						dialog.set_value("predecessors", (row?.predecessor_codes || "").split(/[,;\n]/).map(x => x.trim()).filter(Boolean));
+					}},
+				{fieldname: "predecessors", fieldtype: "MultiSelectList", label: __("Predecessor Tasks"), get_data: txt => {
+					const selected = nodes.find(r => r.name === dialog.get_value("node"));
+					return nodes.filter(r => selected && r.name !== selected.name && r.progress_category === selected.progress_category && `${r.subject} ${r.milestone_code}`.toLowerCase().includes((txt || "").toLowerCase()))
+						.map(r => ({value: r.milestone_code, description: r.subject}));
+				}}
+			], primary_action_label: __("Save"), primary_action: async values => {
+				await frappe.model.set_value("Project Progress Item", values.node, "predecessor_codes", (values.predecessors || []).join(","));
+				await frm.save(); dialog.hide();
+			}});
+			dialog.show();
+		}, __("进度"));
+	}
+});

@@ -151,7 +151,9 @@
 		document.querySelectorAll(".sidebar-item-icon[item-icon='list']").forEach((node) => {
 			const label = node.closest(".sidebar-item-container")?.getAttribute("item-name");
 			const icon = icons[label] || translated_labels[label];
-			if (!icon) return;
+			// Keep the fallback list icon unchanged; replacing its children with
+			// another list icon would recursively trigger this observer.
+			if (!icon || icon === node.getAttribute("item-icon")) return;
 			node.setAttribute("item-icon", icon);
 			node.innerHTML = frappe.utils.icon(icon, "sm", "", "", "text-ink-gray-7 current-color", true);
 		});

@@ -9,6 +9,7 @@ FINANCE_ROLES = {"Accounts User", "Accounts Manager"}
 ADMIN_ROLES = {"System Manager"}
 PROJECT_COLLABORATOR_ROLES = {"Projects User"}
 PROJECT_FINANCE_FIELDS = {
+	"custom_purchase_links",
 	"estimated_costing", "total_costing_amount", "total_purchase_cost", "total_sales_amount",
 	"total_billable_amount", "total_billed_amount", "total_consumed_material_cost",
 	"gross_margin", "per_gross_margin", "custom_project_budget_total", "custom_project_budget_details",

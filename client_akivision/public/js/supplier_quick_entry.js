@@ -15,7 +15,7 @@
 			this.docfields = this.docfields.filter((field) => !extra_fields.has(field.fieldname));
 			this.docfields.push(
 				{ fieldname: "custom_party_quick_entry_section", label: __("供应商信息"), fieldtype: "Section Break" },
-				{ fieldname: "custom_supplier_code", label: __("供应商编号"), fieldtype: "Data", reqd: 1 },
+				{ fieldname: "custom_supplier_code", label: __("供应商编号"), fieldtype: "Data", read_only: 1, description: __("Assigned on save from the latest AKS number.") },
 				{ fieldname: "custom_quick_contact_name", label: __("联系人"), fieldtype: "Data" },
 				{ fieldname: "custom_quick_contact_phone", label: __("联系电话"), fieldtype: "Data" },
 				{ fieldname: "custom_quick_address", label: __("地址"), fieldtype: "Small Text" },

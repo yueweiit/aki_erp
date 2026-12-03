@@ -79,7 +79,10 @@
         "label": "供应商编号",
         "fieldtype": "Data",
         "insert_after": "supplier_name",
-        "reqd": 1,
+        "reqd": 0,
+        "read_only": 1,
+        "description": "Assigned on save from the latest AKS number.",
+        "no_copy": 1,
         "unique": 1,
         "in_list_view": 0,
         "in_standard_filter": 0

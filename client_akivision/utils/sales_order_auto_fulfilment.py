@@ -27,6 +27,7 @@ def enqueue_on_submit(doc, method=None):
 def recalculate_sales_order_fulfilment(sales_order):
 	"""Queue an explicit manual re-plan for an already submitted Sales Order."""
 	doc = frappe.get_doc("Sales Order", sales_order)
+	doc.check_permission("write")
 	if doc.docstatus != 1:
 		frappe.throw(_("只能对已提交的销售订单重新生成草稿。"))
 	frappe.enqueue(
@@ -42,7 +43,10 @@ def recalculate_sales_order_fulfilment(sales_order):
 
 
 def create_draft_fulfilment_documents(sales_order, notify_user=None):
-	"""Idempotently create a draft Pick List and draft Work Orders."""
+	"""Use opt-in automatic delivery, preserving the previous draft-only flow."""
+	from client_akivision.utils.automatic_delivery import enabled, process
+	if enabled(frappe.db.get_value("Sales Order", sales_order, "company")):
+		return process(sales_order, notify_user)
 	frappe.db.sql("select name from `tabSales Order` where name = %s for update", sales_order)
 	doc = frappe.get_doc("Sales Order", sales_order)
 	if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled"):
@@ -165,7 +169,7 @@ def _create_draft_delivery_note(sales_order_doc):
 	return delivery_note
 
 
-def _create_draft_work_order(sales_order_doc, item_row, qty, bom_no):
+def _create_draft_work_order(sales_order_doc, item_row, qty, bom_no, ignore_permissions=True):
 	work_order = frappe.new_doc("Work Order")
 	work_order.update(
 		{
@@ -197,7 +201,7 @@ def _create_draft_work_order(sales_order_doc, item_row, qty, bom_no):
 		work_order.custom_expected_loss_qty = flt(qty) * work_order.custom_order_loss_rate_snapshot / 100
 	work_order.set_work_order_operations()
 	work_order.set_required_items()
-	work_order.insert(ignore_permissions=True)
+	work_order.insert(ignore_permissions=ignore_permissions)
 	return work_order
 
 

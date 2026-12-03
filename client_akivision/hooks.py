@@ -771,3 +771,52 @@ override_whitelisted_methods.update({
 	"erpnext.stock.utils.get_latest_stock_qty": "client_akivision.utils.access_policy_inventory.latest_stock_qty",
 	"erpnext.stock.dashboard.item_dashboard.get_data": "client_akivision.utils.access_policy_inventory.stock_dashboard",
 })
+
+# Phased ERP rollout: additive schema and server-side association validation.
+after_migrate.append("client_akivision.utils.erp_rollout.ensure_schema")
+doctype_js["Project"].append("public/js/project_purchasing.js")
+doc_events["Project"]["validate"].append("client_akivision.utils.project_purchasing.validate_links")
+
+# Preserve existing handlers; quality holds apply to all native entry channels.
+def _aki_add_event(doctype, event, handler):
+	mapping = doc_events.setdefault(doctype, {})
+	previous = mapping.get(event, [])
+	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
+
+for _dt in ("Purchase Receipt", "Stock Entry"):
+	_aki_add_event(_dt, "before_validate", "client_akivision.utils.quality_release.prepare_receipt")
+	_aki_add_event(_dt, "validate", "client_akivision.utils.quality_release.validate_receipt")
+	_aki_add_event(_dt, "before_cancel", "client_akivision.utils.quality_release.before_cancel")
+for _dt in ("Stock Entry", "Delivery Note", "Sales Invoice", "Stock Reservation Entry", "Purchase Invoice"):
+	_aki_add_event(_dt, "validate", "client_akivision.utils.quality_release.validate_transfer")
+	_aki_add_event(_dt, "before_submit", "client_akivision.utils.quality_release.validate_transfer")
+_aki_add_event("Quality Inspection", "validate", "client_akivision.utils.quality_release.validate_inspection")
+_aki_add_event("Quality Inspection", "before_cancel", "client_akivision.utils.quality_release.before_cancel")
+override_doctype_class["Stock Entry"] = "client_akivision.overrides.stock_entry.QuarantineStockEntry"
+
+_aki_add_event("Company", "validate", "client_akivision.utils.automatic_delivery.validate_company")
+_aki_add_event("Sales Order", "before_submit", "client_akivision.utils.automatic_delivery.validate_order")
+_aki_add_event("Delivery Note", "on_cancel", "client_akivision.utils.automatic_delivery.delivery_cancelled")
+for _dt in ("Stock Entry", "Purchase Receipt"):
+	_aki_add_event(_dt, "on_submit", "client_akivision.utils.automatic_delivery.stock_changed")
+for _dt in ("Purchase Receipt", "Stock Entry", "Quality Inspection", "Delivery Note", "Sales Order"):
+	_previous_js = doctype_js.get(_dt, [])
+	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + ["public/js/erp_rollout.js"]
+
+for _dt in ("Project", "Sales Order"):
+	_aki_add_event(_dt, "validate", "client_akivision.utils.rollout_selling.validate_project_order")
+for _dt in ("Sales Order", "Delivery Note"):
+	_aki_add_event(_dt, "validate", "client_akivision.utils.rollout_selling.protect_states")
+	_aki_add_event(_dt, "before_update_after_submit", "client_akivision.utils.rollout_selling.protect_states")
+_aki_add_event("Warehouse", "validate", "client_akivision.utils.quality_release.validate_warehouse")
+_aki_add_event("Purchase Receipt", "before_submit", "client_akivision.utils.quality_release.guard_return")
+_aki_add_event("Delivery Note", "on_submit", "client_akivision.utils.automatic_delivery.pause_on_return")
+_aki_add_event("Sales Order", "on_update_after_submit", "client_akivision.utils.automatic_delivery.order_status_changed")
+_aki_add_event("Sales Order", "on_change", "client_akivision.utils.automatic_delivery.order_status_changed")
+_aki_add_event("Sales Order", "on_cancel", "client_akivision.utils.automatic_delivery.order_status_changed")
+
+_aki_add_event("Purchase Receipt", "validate", "client_akivision.utils.quality_release.validate_notice_receipt")
+_aki_add_event("Purchase Receipt", "before_submit", "client_akivision.utils.quality_release.validate_notice_receipt")
+for _dt in ("Purchase Order", "Purchase Receiving Notice"):
+	_previous_js = doctype_js.get(_dt, [])
+	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + ["public/js/erp_rollout.js"]

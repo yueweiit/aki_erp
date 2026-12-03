@@ -151,6 +151,9 @@ def create_receiving_notice(purchase_order):
 			where notice.docstatus = 1 and notice.purchase_order = %s and item.purchase_order_item = %s""",
 			(po.name, row.name),
 		)[0][0])
+		from client_akivision.utils.quality_release import enabled, outstanding_notice_qty
+		if enabled(po.company):
+			previously_notified = outstanding_notice_qty(po.name, row.name)
 		remaining = flt(row.qty) - flt(row.received_qty) - previously_notified
 		if remaining <= 0 or row.get("delivered_by_supplier"):
 			continue
@@ -170,6 +173,9 @@ def create_receiving_notice(purchase_order):
 def create_quality_inspections_from_notice(receiving_notice):
 	notice = frappe.get_doc("Purchase Receiving Notice", receiving_notice)
 	notice.check_permission("read")
+	from client_akivision.utils.quality_release import enabled
+	if enabled(notice.company):
+		frappe.throw(_("Receive into quarantine first, then inspect the receipt items."))
 	frappe.has_permission("Quality Inspection", ptype="create", throw=True)
 	if notice.docstatus != 1:
 		frappe.throw(_("收料通知单提交后才能创建质量检验"))
@@ -510,5 +516,11 @@ def _make_historical_rejected_receipt(qi, source, quality_rows):
 def update_receiving_notice_status(doc, method=None):
 	if doc.get("is_return") or not doc.get("custom_receiving_notice"):
 		return
-	status = "Received" if doc.docstatus == 1 else "Inspected"
+	from client_akivision.utils.quality_release import enabled, outstanding_notice_qty
+	if enabled(doc.company):
+		notice = frappe.get_doc("Purchase Receiving Notice", doc.custom_receiving_notice)
+		pending = sum(outstanding_notice_qty(notice.purchase_order, r.purchase_order_item, notice=notice.name) for r in notice.items)
+		status = "Received" if pending <= 0 else "Pending Inspection"
+	else:
+		status = "Received" if doc.docstatus == 1 else "Inspected"
 	frappe.db.set_value("Purchase Receiving Notice", doc.custom_receiving_notice, "status", status)

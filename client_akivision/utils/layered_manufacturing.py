@@ -93,6 +93,10 @@ def validate_stock_entry(doc, method=None):
         frappe.throw("分层组装库存单不能展开下层 BOM")
     if not is_layered(doc.get("work_order")) or doc.purpose != "Manufacture" or not doc.get("inspection_required"):
         return
+    from client_akivision.utils.quality_release import quarantine_receipt, validate_receipt
+    if quarantine_receipt(doc):
+        validate_receipt(doc)
+        return
     inspection = doc.get("custom_quality_inspection")
     if not inspection:
         frappe.throw("此分层工单要求完工质检，请选择已提交的完工质检单")

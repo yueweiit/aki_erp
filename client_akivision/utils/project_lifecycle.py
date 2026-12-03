@@ -1,6 +1,7 @@
 """Shared project stage sequencing and the reusable full-lifecycle template."""
 
 from decimal import Decimal, ROUND_DOWN
+import re
 
 import frappe
 from frappe import _
@@ -48,6 +49,10 @@ def validate_started_sequence(project, previous):
 		return
 	if (previous.get("custom_progress_sequence_mode") or SEQUENTIAL) != (project.get("custom_progress_sequence_mode") or SEQUENTIAL):
 		frappe.throw(_("Project sequencing cannot change after nodes have started."))
+	old_graph = {r.name: (r.milestone_code, tuple(predecessor_codes(r))) for r in previous.custom_project_progress_items}
+	new_graph = {r.name: (r.milestone_code, tuple(predecessor_codes(r))) for r in project.custom_project_progress_items}
+	if old_graph != new_graph:
+		frappe.throw(_("Node selection and dependencies cannot change after nodes have started."))
 	if parallel_stages(previous):
 		# Keep the stage graph stable, while allowing reordering within one stage
 		# and changes to owners, dates, weights, or other planning details.
@@ -55,9 +60,37 @@ def validate_started_sequence(project, previous):
 		new_members = {row.name: row.progress_category for row in project.custom_project_progress_items}
 		if old_members != new_members or stage_order(previous.custom_project_progress_items) != stage_order(project.custom_project_progress_items):
 			frappe.throw(_("Stage membership and stage order cannot change after nodes have started."))
+	elif [r.name for r in previous.custom_project_progress_items] != [r.name for r in project.custom_project_progress_items]:
+		frappe.throw(_("Sequential node order cannot change after nodes have started."))
+
+
+def predecessor_codes(row):
+	return sorted(set(code.strip() for code in re.split(r"[,;\n]", row.get("predecessor_codes") or "") if code.strip()))
+
+
+def validate_dependencies(rows, mode):
+	by_code = {r.get("milestone_code"): r for r in rows if r.get("milestone_code")}
+	graph = {code: predecessor_codes(row) for code, row in by_code.items()}
+	for code, dependencies in graph.items():
+		for dependency in dependencies:
+			if dependency == code or dependency not in by_code:
+				frappe.throw(_("Predecessors must reference other selected milestone codes."))
+			if by_code[dependency].progress_category != by_code[code].progress_category:
+				frappe.throw(_("Explicit predecessors must belong to the same business stage."))
+			if mode != STAGE_PARALLEL and (by_code[dependency].idx or 0) >= (by_code[code].idx or 0):
+				frappe.throw(_("Sequential projects require predecessors to appear earlier."))
+	visiting, visited = set(), set()
+	def visit(code):
+		if code in visiting: frappe.throw(_("Project dependencies contain a cycle."))
+		if code in visited: return
+		visiting.add(code)
+		for dep in graph[code]: visit(dep)
+		visiting.remove(code); visited.add(code)
+	for code in graph: visit(code)
 
 
 def validate_sequence(rows, mode):
+	validate_dependencies(rows, mode)
 	if mode not in (None, "", SEQUENTIAL, STAGE_PARALLEL):
 		frappe.throw(_("Invalid project sequencing mode."))
 	if mode != STAGE_PARALLEL:
@@ -84,6 +117,10 @@ def node_is_unlocked(project, row):
 		predecessors = [item for item in rows if item.progress_category in preceding]
 	else:
 		predecessors = [item for item in rows if (item.idx or 0) < (row.idx or 0)]
+	dependencies = set(predecessor_codes(row))
+	predecessors.extend(item for item in rows if item.get("milestone_code") in dependencies)
+	if len({item.get("milestone_code") for item in rows} & dependencies) != len(dependencies):
+		return False
 	return all(item.status == "已完成" and (not checks_enabled(project) or not item.business_exception)
 		for item in predecessors)
 
@@ -135,3 +172,14 @@ def ensure_default_template():
 		"description": _("Eight business stages and 38 activities. Stages have equal weights and use the project planned dates. Activities are manually completed; configure evidence rules before enabling condition checks.", lang=frappe.get_system_settings("language") or "en"),
 		"items": lifecycle_template_items(),
 	}).insert(ignore_permissions=True)
+
+
+def normalize_selected_weights(rows):
+	if not rows or any(Decimal(str(r.weight or 0)) <= 0 for r in rows):
+		frappe.throw(_("Select tasks with positive weights."))
+	total = sum(Decimal(str(r.weight)) for r in rows)
+	assigned = Decimal(0)
+	for index, row in enumerate(rows):
+		weight = (Decimal(str(row.weight)) * 100 / total).quantize(Decimal("0.000001"), rounding=ROUND_DOWN)
+		if index == len(rows) - 1: weight = Decimal(100) - assigned
+		row.weight = float(weight); assigned += weight

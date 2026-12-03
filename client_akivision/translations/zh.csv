@@ -1189,3 +1189,151 @@ Completion Note,完成说明
 Confirm Completion,确认完成
 Stage membership and stage order cannot change after nodes have started.,节点已开始执行，不能增删节点、跨阶段移动节点或改变阶段顺序；仍可调整负责人、计划日期和同阶段内的排序。
 This template requires Business Completion Mode. Switch the project progress mode before applying it.,此模板需要“业务完成模式”。请先切换并保存项目的节点推进模式，再应用模板；已执行的旧项目请先核实历史节点。
+A purchase order item can only be linked once.,同一采购明细只能关联一次。
+A quality release must originate in quarantine.,质检放行必须从待检仓发出。
+A reason is required to correct a purchase association.,更正采购关联时必须填写原因。
+A rejection reason is required.,必须填写不合格原因。
+AKI Fulfilment,AKI 自动履约
+Accepted Qty,合格数量
+Accepted Warehouse,合格品仓库
+Another order uses this customer purchase order number. Split orders are allowed.,其他订单已使用此客户订单号；允许拆单，请核对。
+Assigned on save from the latest AKS number.,保存时根据现有最大 AKS 编号自动续编。
+Associate,关联
+Associate Historical Purchases,补关联历史采购
+Automatic Fulfilment Paused,自动履约已暂停
+Automatic delivery provenance is assigned by the fulfilment service.,自动送货来源由履约服务设置。
+Automatic delivery requires negative stock to be disabled.,自动送货要求关闭允许负库存。
+Automatic delivery requires quarantine processing and non-negative stock.,自动送货要求启用待检流程并禁止负库存。
+Automatic fulfilment was explicitly resumed.,已由操作人员明确恢复自动履约。
+Automatically Submit Available Deliveries,有货时自动提交送货单
+Awaiting replenishment,等待补货
+Cancel inspections before cancelling their quarantine receipt.,取消待检收货前，请先取消关联质检单。
+Cancel or resolve submitted inspections before returning their quarantine receipt.,退回待检收货前，请先取消或处理已提交的质检单。
+Cancel quality releases before cancelling their inspection.,取消质检前，请先取消对应放行调拨。
+Classify all inspected quantities before submitting the inspection.,提交质检前，必须将全部报检数量判定为合格或不合格。
+Configure Task Predecessors,配置任务前置依赖
+Configure an enabled fulfilment service user.,请配置已启用的履约服务用户。
+Configure the company quarantine warehouse first.,请先配置公司的待检仓库。
+Confirm Physical Dispatch,确认实物发运
+Confirm that these goods have physically left the warehouse. Stock has already been posted.,请确认货物已实际发出。系统库存已经记账，本操作不会再次扣库。
+Customer Purchase Order is required before submission.,提交前必须填写客户订单号。
+Default Quarantine Warehouse,默认待检仓库
+Default Rejected Warehouse,默认不合格仓库
+Dispatched By,实物发运确认人
+Dispatched On,实物发运确认时间
+Do not reclassify a warehouse with stock history. Create a separate quality warehouse.,已有库存流水的仓库不能改变质量分类，请建立独立的质量仓库。
+Draft Orders,草稿订单数
+Enable quarantine receipt processing before automatic delivery.,启用自动送货前，请先启用待检收货流程。
+Enable stock reservation and partial reservation first.,请先启用库存预留和部分预留。
+Enter a positive release quantity.,请输入大于零的放行数量。
+Existing reservations exceed outstanding demand. Review them before retrying.,现有预留超过未交付需求，请核对后重试。
+Existing sales orders conflict with the project's company or customer.,已关联销售订单与项目的公司或客户不一致。
+Explicit predecessors must belong to the same business stage.,显式前置任务必须属于同一业务阶段。
+Fulfilment Progress,履约进度
+Fulfilment Service User,履约服务用户
+Fully Billed Orders,已全部开票订单数
+Fully Delivered Orders,系统已全部出库订单数
+Held stock can only leave quarantine through an inspected quality release.,受限库存只能通过有质检依据的放行调拨离开待检仓。
+Historical Purchase Associations,历史采购关联
+Inspect Quarantine Stock,创建待检库存质检
+Inspection quantities must be positive and accepted plus rejected cannot exceed inspected quantity.,报检数量须大于零，合格与不合格数量不得为负且合计不能超过报检数量。
+Inspection quantity exceeds the uninspected receipt balance.,报检数量超过该收货明细剩余未检数量。
+Item {0} is short by {1} and has no active submitted BOM.,物料 {0} 缺货 {1}，且没有有效的已提交 BOM。
+Linked By,关联操作人
+Linked On,关联时间
+Milestone Code,节点编码
+New Purchase Order,新建采购订单
+No AKS numbering baseline exists. Verify and import the existing supplier codes first.,尚无可用的 AKS 编号基准，请先核对并导入已有供应商编码。
+Node selection and dependencies cannot change after nodes have started.,节点开始执行后，不能修改任务选择和前置依赖。
+Not recorded,未记录
+Only a submitted automatic delivery can be confirmed as dispatched.,只有已提交的自动送货单可以确认实物发运。
+Only an active submitted order can resume fulfilment.,只有有效的已提交订单可以恢复履约。
+Physical dispatch confirmed; no additional stock posting.,已确认实物发运，未新增库存记账。
+Predecessor Tasks,前置任务
+Predecessor Codes,前置任务编码
+"Same-stage milestone codes, separated by commas. All predecessors must complete before this node starts.",填写同阶段节点编码，以逗号分隔。全部前置任务完成后才可开始本节点。
+Predecessors must reference other selected milestone codes.,前置依赖必须引用已选的其他节点编码。
+Project dependencies contain a cycle.,项目任务依赖存在循环。
+Purchase Commitments,项目采购金额
+Purchase Items,采购明细
+Purchase Order Item,采购订单明细
+Purchase Order Net Amount,采购订单未税金额
+Purchase association not found.,未找到该采购关联。
+Purchasing,采购
+Quality Release Type,质检放行类型
+Quality Stock State,库存质量分类
+Quarantine Receipt,待检收货
+Quarantine Receipt Item,待检收货明细
+Quarantine and rejected stock cannot be sold.,待检及不合格库存不能销售出库。
+Receipt Item,收货明细
+Receipt item not found.,未找到收货明细。
+Receive all quantities into quarantine; record rejection during inspection.,请将到货数量全部收至待检仓，不合格数量在质检时记录。
+Receive into Quarantine before Inspection,先收至待检仓再检验
+Rejected Qty,不合格数量
+Rejected Warehouse,不合格仓库
+Rejected inspection readings cannot release accepted quantities.,检验参数不合格时不能放行合格数量。
+Release Inspected Stock,质检放行调拨
+Release quantity cannot be negative.,放行数量不能为负数。
+Release quantity exceeds the remaining inspection allowance.,放行数量超过质检单剩余允许数量。
+"Release source, item and inspection must match.",放行来源、物料和质检单必须一致。
+Remove Association,解除关联
+Resume Automatic Fulfilment,恢复自动履约
+Review existing delivery drafts before automatic fulfilment.,请先核对现有送货草稿，再执行自动履约。
+Sales Orders,销售订单
+Sales Summary,销售统计
+Select a submitted purchase order from the project's company.,请选择与项目同公司的已提交采购订单。
+Select a submitted purchase order item from the project's company.,请选择与项目同公司的已提交采购订单明细。
+Select a submitted quality inspection from this company.,请选择本公司已提交的质检单。
+Select an enabled leaf warehouse with the required company and quality state.,请选择同公司、已启用且质量分类正确的末级仓库。
+Select batches from the inspected receipt item.,请选择被检收货明细中的批次。
+Select between 1 and 200 purchase items.,请选择 1 至 200 条采购明细。
+Select serial numbers from the inspected receipt item.,请选择被检收货明细中的序列号。
+Select tasks with positive weights.,请选择权重大于零的任务。
+Select the exact quarantine receipt item.,请选择准确的待检收货明细。
+Select valid template milestone codes.,请选择有效的模板节点编码。
+Selected Tasks,选用任务
+Sequential projects require predecessors to appear earlier.,顺序执行项目的前置任务必须排在当前任务之前。
+Start date cannot follow end date.,开始日期不能晚于结束日期。
+Submitted Orders,已提交订单数
+Tax-inclusive Order Amount,订单含税金额
+The delivery mapping did not cover all planned quantities; review the order.,送货映射未覆盖全部计划数量，请核对订单。
+The inspection must reference a submitted quarantine receipt item in the same company.,质检必须引用同公司已提交的待检收货明细。
+The sales order and project must have matching company and customer.,销售订单与项目的公司和客户必须一致。
+The source item is not in a quarantine warehouse.,来源明细不在待检仓库中。
+This purchase item already has a native project assignment.,该采购明细已填写原生项目归属。
+This purchase item is already linked to another project.,该采购明细已关联其他项目。
+Unsupported quality receipt type.,不支持此质检收货类型。
+Use a quarantine Purchase Receipt before invoicing in this company.,本公司请先通过采购收货单收至待检仓，再处理采购发票。
+Use the audited purchase association actions to change historical links.,请通过可审计的采购关联操作修改历史关联。
+Use the warehouse or fulfilment actions to change execution status.,请通过仓库或履约操作变更执行状态。
+Visible subtotal only; some purchase records are restricted.,以下仅为可见记录小计，部分采购记录无查看权限。
+Warehouse Dispatch Status,仓库发运状态
+Warehouse Task,仓库待办
+Warehouse dispatch confirmation,仓库实物发运确认
+Available,可用
+Quarantine,待检
+Accepted,合格
+Awaiting Stock,等待补货
+Awaiting Dispatch,等待实物发运
+Blocked,处理受阻
+Dispatched,已实物发运
+Native,原生项目关联
+Historical,历史补关联
+Association Source,关联来源
+System Delivered Qty,系统出库数量
+Physically Dispatched Qty,实物发运数量
+Net Amount,未税净额
+Base Net Amount,本位币未税净额
+Submit the receiving notice first.,请先提交收料通知单。
+Quarantine receipt processing is not enabled for this company.,本公司尚未启用待检收货流程。
+No unreceived notice quantities remain.,收料通知单已无剩余待收数量。
+The receiving notice must match the submitted receipt's company and supplier.,收料通知单须已提交，且公司、供应商与收货单一致。
+Receipt items must belong to the receiving notice.,收货明细必须属于该收料通知单。
+Receipt quantity exceeds the receiving notice balance.,收货数量超过收料通知单剩余数量。
+"Receive into quarantine first, then inspect the receipt items.",请先收至待检仓，再按收货明细创建质检。
+Create Quarantine Receipt,创建待检收货单
+Enable multiple sales orders against a customer's purchase order before automatic delivery.,启用自动送货前，请在销售设置中允许同一客户订单号拆分为多个销售订单。
+Automatic delivery needs review,自动送货需要人工处理
+This receipt item has no uninspected quantity remaining.,该收货明细已没有待检数量。
+Sequential node order cannot change after nodes have started.,节点启动后不能更改串行任务的执行顺序。
+Warehouse dispatch tracking is not enabled on this site.,本站点尚未启用仓库发运跟踪。

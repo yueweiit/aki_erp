@@ -31,7 +31,7 @@ COST_DOCUMENTS = {"GL Entry", "Payment Ledger Entry", "Journal Entry", "Payment 
 	"Project Cost Detail", "Project Development Budget Detail", "Purchase Comparison"}
 INTERNAL_LEDGERS = {"GL Entry", "Payment Ledger Entry"}
 SCOPED = SALES | PURCHASE | set(STOCK) | {"Customer", "Supplier", "Project", "Task", "Item Price", "Pricing Rule",
-	"Bin", "Stock Ledger Entry", "Warehouse", "Work Order", "Job Card", "Quality Inspection", "Item", "Project Progress Reference"}
+	"Bin", "Stock Ledger Entry", "Stock Reservation Entry", "Warehouse", "Work Order", "Job Card", "Quality Inspection", "Item", "Project Progress Reference"}
 
 
 def settings():
@@ -115,6 +115,10 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		return supplier_condition(a, user)
 	if doctype == "Item Supplier":
 		return f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
+	if doctype == "Stock Reservation Entry":
+		return warehouse_condition(a, user, "warehouse")
+	if doctype == "Delivery Note" and ptype in READ and WAREHOUSE_SCOPE in roles(user) and roles(user) & {"Stock User", "Stock Manager"}:
+		return f"NOT EXISTS (SELECT 1 FROM `tabDelivery Note Item` wi WHERE wi.parent={a}.name AND NOT ({warehouse_condition('wi', user, 'warehouse')}))"
 	if doctype in SALES:
 		if doctype == "Sales Order" and ptype in READ and SALES_READER in roles(user):
 			return ""

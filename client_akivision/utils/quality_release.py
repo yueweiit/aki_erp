@@ -1,0 +1,324 @@
+"""Quarantine receipts and quantity-bounded native Material Transfer releases."""
+import frappe
+from frappe import _
+from frappe.utils import flt
+
+EPSILON = 0.000001
+
+
+def enabled(company):
+	return bool(company and frappe.get_meta("Company").has_field("custom_aki_quality_hold")
+		and frappe.get_cached_value("Company", company, "custom_aki_quality_hold"))
+
+
+def state(warehouse):
+	if not warehouse or not frappe.get_meta("Warehouse").has_field("custom_aki_stock_state"):
+		return "Available"
+	return frappe.get_cached_value("Warehouse", warehouse, "custom_aki_stock_state") or "Available"
+
+
+def warehouse_allowed(warehouse, company, expected=None):
+	wh = frappe.get_doc("Warehouse", warehouse)
+	wh.check_permission("read")
+	if wh.company != company or wh.is_group or wh.disabled or (expected and state(warehouse) != expected):
+		frappe.throw(_("Select an enabled leaf warehouse with the required company and quality state."))
+	from client_akivision.utils import access_policy
+	if not access_policy.matches("Warehouse", warehouse):
+		frappe.throw(_("You do not have permission to operate in this warehouse."), frappe.PermissionError)
+
+
+def quarantine_receipt(doc):
+	return enabled(doc.company) and not doc.get("is_return") and (
+		doc.doctype == "Purchase Receipt" or (doc.doctype == "Stock Entry" and doc.purpose in ("Manufacture", "Material Receipt")))
+
+
+def validate_receipt(doc, method=None):
+	if not quarantine_receipt(doc):
+		return
+	count = 0
+	for row in doc.items:
+		if not frappe.get_cached_value("Item", row.item_code, "is_stock_item"):
+			continue
+		if doc.doctype == "Stock Entry" and not row.t_warehouse:
+			continue
+		if doc.doctype == "Stock Entry" and doc.purpose == "Manufacture" and not row.is_finished_item:
+			# Scrap/by-products must also remain quarantined, but are inspected separately.
+			pass
+		warehouse = row.warehouse if doc.doctype == "Purchase Receipt" else row.t_warehouse
+		warehouse_allowed(warehouse, doc.company, "Quarantine")
+		if doc.doctype == "Purchase Receipt" and flt(row.get("rejected_qty")):
+			frappe.throw(_("Receive all quantities into quarantine; record rejection during inspection."))
+		count += 1
+	doc.custom_aki_quarantine_receipt = int(bool(count))
+
+
+def prepare_receipt(doc, method=None):
+	if not quarantine_receipt(doc):
+		return
+	default = frappe.get_cached_value("Company", doc.company, "custom_aki_quarantine_warehouse")
+	if not default:
+		frappe.throw(_("Configure the company quarantine warehouse first."))
+	for row in doc.items or []:
+		if not frappe.get_cached_value("Item", row.item_code, "is_stock_item"):
+			continue
+		if doc.doctype == "Purchase Receipt":
+			if not row.warehouse or state(row.warehouse) == "Available": row.warehouse = default
+		elif row.t_warehouse and state(row.t_warehouse) == "Available":
+			row.t_warehouse = default
+
+
+def source_details(qi, lock=False):
+	if qi.reference_type not in ("Purchase Receipt", "Stock Entry") or not qi.get("custom_aki_source_row"):
+		frappe.throw(_("Select the exact quarantine receipt item."))
+	if lock:
+		frappe.db.sql(f"SELECT name FROM `tab{qi.reference_type}` WHERE name=%s FOR UPDATE", qi.reference_name)
+	source = frappe.get_doc(qi.reference_type, qi.reference_name, for_update=lock)
+	row = next((r for r in source.items if r.name == qi.custom_aki_source_row), None)
+	if source.docstatus != 1 or not source.get("custom_aki_quarantine_receipt") or not row or source.company != qi.company or row.item_code != qi.item_code:
+		frappe.throw(_("The inspection must reference a submitted quarantine receipt item in the same company."))
+	warehouse = row.warehouse if source.doctype == "Purchase Receipt" else row.t_warehouse
+	if not warehouse or state(warehouse) != "Quarantine":
+		frappe.throw(_("The source item is not in a quarantine warehouse."))
+	qty = flt(row.stock_qty if source.doctype == "Purchase Receipt" else row.transfer_qty)
+	if source.doctype == "Purchase Receipt":
+		returned = frappe.db.sql("""SELECT COALESCE(SUM(ABS(i.stock_qty)),0) FROM `tabPurchase Receipt Item` i
+			JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus=1 AND p.is_return=1
+			AND p.return_against=%s AND i.purchase_receipt_item=%s""", (source.name, row.name))[0][0]
+		qty -= flt(returned)
+	return source, row, warehouse, qty
+
+
+def validate_inspection(doc, method=None):
+	if not doc.get("custom_aki_source_row"):
+		return
+	source, row, warehouse, qty = source_details(doc, lock=True)
+	source.check_permission("read")
+	warehouse_allowed(warehouse, source.company, "Quarantine")
+	inspected, accepted, rejected = (flt(doc.get(f)) for f in ("custom_inspection_qty", "custom_accepted_qty", "custom_rejected_qty"))
+	if inspected <= 0 or accepted < 0 or rejected < 0 or accepted + rejected > inspected + EPSILON:
+		frappe.throw(_("Inspection quantities must be positive and accepted plus rejected cannot exceed inspected quantity."))
+	previous = frappe.db.sql("""SELECT COALESCE(SUM(custom_inspection_qty),0) FROM `tabQuality Inspection`
+		WHERE docstatus=1 AND reference_type=%s AND reference_name=%s AND custom_aki_source_row=%s AND name!=%s FOR UPDATE""",
+		(doc.reference_type, doc.reference_name, row.name, doc.name or ""))[0][0]
+	if flt(previous) + inspected > qty + EPSILON:
+		frappe.throw(_("Inspection quantity exceeds the uninspected receipt balance."))
+	if doc.docstatus == 1 and abs(accepted + rejected - inspected) > EPSILON:
+		frappe.throw(_("Classify all inspected quantities before submitting the inspection."))
+	if rejected and not doc.get("custom_rejection_reason"):
+		frappe.throw(_("A rejection reason is required."))
+	if accepted and any(r.status == "Rejected" for r in doc.get("readings", [])):
+		frappe.throw(_("Rejected inspection readings cannot release accepted quantities."))
+	doc.child_row_reference = row.name
+	doc.status = "Pending" if accepted + rejected < inspected else "Accepted" if accepted else "Rejected"
+
+
+def used_release(qi, kind, exclude=""):
+	return flt(frappe.db.sql("""SELECT COALESCE(SUM(i.transfer_qty),0) FROM `tabStock Entry Detail` i
+		JOIN `tabStock Entry` s ON s.name=i.parent WHERE s.docstatus=1 AND s.custom_quality_inspection=%s
+		AND i.custom_aki_release_kind=%s AND s.name!=%s FOR UPDATE""", (qi, kind, exclude))[0][0])
+
+
+def validate_transfer(doc, method=None):
+	if doc.doctype == "Stock Entry":
+		validate_receipt(doc)
+		used = {"Accepted": 0.0, "Rejected": 0.0}
+		qi = None
+		for row in doc.items:
+			if not row.s_warehouse or state(row.s_warehouse) == "Available":
+				if row.get("custom_aki_release_kind"):
+					frappe.throw(_("A quality release must originate in quarantine."))
+				continue
+			if state(row.s_warehouse) != "Quarantine" or doc.purpose != "Material Transfer" or not doc.get("custom_quality_inspection"):
+				frappe.throw(_("Held stock can only leave quarantine through an inspected quality release."))
+			if qi is None:
+				qi = frappe.get_doc("Quality Inspection", doc.custom_quality_inspection)
+				qi.check_permission("read")
+				source, source_row, warehouse, source_qty = source_details(qi, lock=True)
+				qi = frappe.get_doc("Quality Inspection", qi.name, for_update=True)
+				if qi.docstatus != 1 or qi.company != doc.company:
+					frappe.throw(_("Select a submitted quality inspection from this company."))
+			kind = row.get("custom_aki_release_kind")
+			if kind not in used or row.item_code != qi.item_code or row.s_warehouse != warehouse or row.get("custom_aki_source_row") != source_row.name:
+				frappe.throw(_("Release source, item and inspection must match."))
+			warehouse_allowed(row.s_warehouse, doc.company, "Quarantine")
+			warehouse_allowed(row.t_warehouse, doc.company, "Available" if kind == "Accepted" else "Rejected")
+			if not frappe.flags.aki_building_quality_release:
+				validate_serial_batch_source(row, source_row, doc)
+			used[kind] += flt(row.transfer_qty)
+			limit = flt(qi.get("custom_accepted_qty" if kind == "Accepted" else "custom_rejected_qty"))
+			if used[kind] <= 0 or used[kind] + used_release(qi.name, kind, doc.name) > limit + EPSILON:
+				frappe.throw(_("Release quantity exceeds the remaining inspection allowance."))
+	elif doc.doctype in ("Delivery Note", "Sales Invoice"):
+		if doc.get("is_return"):
+			return
+		for row in doc.get("items", []) + doc.get("packed_items", []):
+			if row.get("warehouse") and state(row.warehouse) != "Available":
+				frappe.throw(_("Quarantine and rejected stock cannot be sold."))
+	elif doc.doctype == "Stock Reservation Entry":
+		warehouse_allowed(doc.warehouse, doc.company, "Available")
+	elif doc.doctype == "Purchase Invoice" and enabled(doc.company) and doc.get("update_stock"):
+		frappe.throw(_("Use a quarantine Purchase Receipt before invoicing in this company."))
+
+
+def before_cancel(doc, method=None):
+	if doc.doctype == "Quality Inspection" and doc.get("custom_aki_source_row"):
+		if used_release(doc.name, "Accepted") or used_release(doc.name, "Rejected"):
+			frappe.throw(_("Cancel quality releases before cancelling their inspection."))
+	elif doc.get("custom_aki_quarantine_receipt"):
+		if frappe.db.exists("Quality Inspection", {"reference_type": doc.doctype, "reference_name": doc.name, "docstatus": 1}):
+			frappe.throw(_("Cancel inspections before cancelling their quarantine receipt."))
+
+
+@frappe.whitelist()
+def make_inspection(source_type, source_name, source_row):
+	if source_type not in ("Purchase Receipt", "Stock Entry"):
+		frappe.throw(_("Unsupported quality receipt type."))
+	source = frappe.get_doc(source_type, source_name); source.check_permission("read")
+	frappe.has_permission("Quality Inspection", "create", throw=True)
+	row = next((r for r in source.items if r.name == source_row), None)
+	if not row: frappe.throw(_("Receipt item not found."))
+	qi = frappe.new_doc("Quality Inspection")
+	qi.update({"reference_type": source_type, "reference_name": source_name, "item_code": row.item_code,
+		"company": source.company, "custom_aki_source_row": row.name, "child_row_reference": row.name,
+		"inspection_type": "Incoming" if source_type == "Purchase Receipt" else "In Process", "inspected_by": frappe.session.user})
+	receipt, receipt_row, warehouse, quantity = source_details(qi)
+	warehouse_allowed(warehouse, source.company, "Quarantine")
+	inspected = frappe.db.sql("""SELECT COALESCE(SUM(custom_inspection_qty),0) FROM `tabQuality Inspection`
+		WHERE reference_type=%s AND reference_name=%s AND custom_aki_source_row=%s AND docstatus=1""", (source_type, source_name, row.name))[0][0]
+	qi.custom_inspection_qty = max(quantity - flt(inspected), 0)
+	if qi.custom_inspection_qty <= EPSILON:
+		frappe.throw(_("This receipt item has no uninspected quantity remaining."))
+	qi.sample_size = qi.custom_inspection_qty
+	return qi.as_dict()
+
+
+@frappe.whitelist()
+def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=None, rejected_warehouse=None):
+	qi = frappe.get_doc("Quality Inspection", inspection); qi.check_permission("read")
+	frappe.has_permission("Stock Entry", "create", throw=True)
+	source, row, warehouse, source_qty = source_details(qi)
+	entry = frappe.new_doc("Stock Entry")
+	entry.update({"stock_entry_type": "Material Transfer", "purpose": "Material Transfer", "company": qi.company, "custom_quality_inspection": qi.name})
+	for kind, qty, target in (("Accepted", accepted_qty, accepted_warehouse), ("Rejected", rejected_qty, rejected_warehouse)):
+		qty = flt(qty)
+		if qty < 0: frappe.throw(_("Release quantity cannot be negative."))
+		if not qty: continue
+		entry.append("items", {"item_code": qi.item_code, "s_warehouse": warehouse, "t_warehouse": target,
+			"qty": qty, "transfer_qty": qty, "uom": row.stock_uom, "stock_uom": row.stock_uom, "conversion_factor": 1,
+			"custom_aki_source_row": row.name, "custom_aki_release_kind": kind})
+	if not entry.items: frappe.throw(_("Enter a positive release quantity."))
+	previous = frappe.flags.aki_building_quality_release
+	try:
+		frappe.flags.aki_building_quality_release = True
+		validate_transfer(entry)
+	finally:
+		frappe.flags.aki_building_quality_release = previous
+	return entry.as_dict()
+
+
+def validate_warehouse(doc, method=None):
+	old = doc.get_doc_before_save()
+	if old and (old.get("custom_aki_stock_state") or "Available") != (doc.get("custom_aki_stock_state") or "Available"):
+		frappe.only_for("System Manager")
+		if frappe.db.exists("Stock Ledger Entry", {"warehouse": doc.name}):
+			frappe.throw(_("Do not reclassify a warehouse with stock history. Create a separate quality warehouse."))
+
+
+def guard_return(doc, method=None):
+	if doc.doctype != "Purchase Receipt" or not doc.get("is_return") or not doc.get("return_against"):
+		return
+	frappe.db.sql("SELECT name FROM `tabPurchase Receipt` WHERE name=%s FOR UPDATE", doc.return_against)
+	for row in doc.items:
+		if row.get("warehouse") and state(row.warehouse) == "Quarantine":
+			# Do not return quantities already committed to submitted inspections.
+			inspected = frappe.db.sql("""SELECT COALESCE(SUM(custom_inspection_qty),0) FROM `tabQuality Inspection`
+				WHERE docstatus=1 AND reference_type='Purchase Receipt' AND reference_name=%s AND custom_aki_source_row=%s FOR UPDATE""",
+				(doc.return_against, row.purchase_receipt_item))[0][0]
+			if inspected:
+				frappe.throw(_("Cancel or resolve submitted inspections before returning their quarantine receipt."))
+
+
+def validate_serial_batch_source(row, source_row, doc):
+	props = frappe.get_cached_value("Item", row.item_code, ["has_serial_no", "has_batch_no"], as_dict=True)
+	if not props.has_serial_no and not props.has_batch_no: return
+	def identities(item):
+		if item.get("serial_and_batch_bundle"):
+			return frappe.get_all("Serial and Batch Entry", filters={"parent": item.serial_and_batch_bundle},
+				fields=["serial_no", "batch_no", "qty"])
+		serials = (item.get("serial_no") or "").splitlines()
+		return [frappe._dict(serial_no=sn, batch_no=item.get("batch_no"), qty=1) for sn in serials] if serials else [frappe._dict(batch_no=item.get("batch_no"), qty=item.get("transfer_qty") or item.get("stock_qty"))]
+	allowed = identities(source_row)
+	selected = identities(row)
+	if props.has_serial_no:
+		serials = {r.serial_no for r in allowed if r.get("serial_no")}
+		if any(not r.get("serial_no") or r.serial_no not in serials for r in selected):
+			frappe.throw(_("Select serial numbers from the inspected receipt item."))
+	if props.has_batch_no:
+		batches = {r.batch_no for r in allowed if r.get("batch_no")}
+		if any(not r.get("batch_no") or r.batch_no not in batches for r in selected):
+			frappe.throw(_("Select batches from the inspected receipt item."))
+
+
+@frappe.whitelist()
+def company_quality_mode(company):
+	frappe.get_doc("Company", company).check_permission("read")
+	return {"quarantine": enabled(company)}
+
+
+def outstanding_notice_qty(purchase_order, purchase_order_item, exclude="", notice=""):
+	return flt(frappe.db.sql("""SELECT COALESCE(SUM(GREATEST(i.received_qty-COALESCE(
+		(SELECT SUM(r.stock_qty / COALESCE(NULLIF(poi.conversion_factor,0),1)) FROM `tabPurchase Receipt Item` r
+		JOIN `tabPurchase Receipt` p ON p.name=r.parent JOIN `tabPurchase Order Item` poi ON poi.name=r.purchase_order_item
+		WHERE p.docstatus=1 AND p.is_return=0 AND p.custom_receiving_notice=n.name AND r.purchase_order_item=i.purchase_order_item),0),0)),0)
+		FROM `tabPurchase Receiving Notice Item` i JOIN `tabPurchase Receiving Notice` n ON n.name=i.parent
+		WHERE n.docstatus=1 AND n.purchase_order=%s AND i.purchase_order_item=%s AND n.name!=%s AND (%s='' OR n.name=%s)""",
+		(purchase_order, purchase_order_item, exclude, notice, notice))[0][0])
+
+
+@frappe.whitelist()
+def make_quarantine_receipt(purchase_order=None, receiving_notice=None):
+	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+	frappe.has_permission("Purchase Receipt", "create", throw=True)
+	notice = frappe.get_doc("Purchase Receiving Notice", receiving_notice) if receiving_notice else None
+	if notice:
+		notice.check_permission("read")
+		if notice.docstatus != 1: frappe.throw(_("Submit the receiving notice first."))
+		purchase_order = notice.purchase_order
+	po = frappe.get_doc("Purchase Order", purchase_order); po.check_permission("read")
+	if not enabled(po.company): frappe.throw(_("Quarantine receipt processing is not enabled for this company."))
+	doc = make_purchase_receipt(po.name)
+	if notice:
+		limits = {r.purchase_order_item: flt(r.received_qty) for r in notice.items}
+		doc.custom_receiving_notice = notice.name
+		for row in list(doc.items):
+			used = flt(frappe.db.sql("""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
+				JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus<2 AND p.is_return=0
+				AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s""", (notice.name,row.purchase_order_item))[0][0])
+			remaining = limits.get(row.purchase_order_item,0) - used / (flt(row.conversion_factor) or 1)
+			row.qty = min(flt(row.qty), remaining)
+			if row.qty <= 0: doc.remove(row)
+	if not doc.items: frappe.throw(_("No unreceived notice quantities remain."))
+	prepare_receipt(doc)
+	return doc.as_dict()
+
+
+def validate_notice_receipt(doc, method=None):
+	if not quarantine_receipt(doc) or doc.doctype != "Purchase Receipt" or not doc.get("custom_receiving_notice"): return
+	frappe.db.sql("SELECT name FROM `tabPurchase Receiving Notice` WHERE name=%s FOR UPDATE", doc.custom_receiving_notice)
+	notice = frappe.get_doc("Purchase Receiving Notice", doc.custom_receiving_notice, for_update=True)
+	notice.check_permission("read")
+	if notice.docstatus != 1 or notice.company != doc.company or notice.supplier != doc.supplier:
+		frappe.throw(_("The receiving notice must match the submitted receipt's company and supplier."))
+	limits = {r.purchase_order_item: flt(r.received_qty) for r in notice.items}
+	consumed = {}
+	for row in doc.items:
+		if row.purchase_order != notice.purchase_order or row.purchase_order_item not in limits:
+			frappe.throw(_("Receipt items must belong to the receiving notice."))
+		factor = flt(frappe.db.get_value("Purchase Order Item", row.purchase_order_item, "conversion_factor")) or 1
+		consumed[row.purchase_order_item] = consumed.get(row.purchase_order_item, 0) + flt(row.stock_qty) / factor
+		used = flt(frappe.db.sql("""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
+			JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus<2 AND p.is_return=0
+			AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s AND p.name!=%s""",
+			(notice.name,row.purchase_order_item,doc.name))[0][0]) / factor
+		if used + consumed[row.purchase_order_item] > limits[row.purchase_order_item] + EPSILON:
+			frappe.throw(_("Receipt quantity exceeds the receiving notice balance."))

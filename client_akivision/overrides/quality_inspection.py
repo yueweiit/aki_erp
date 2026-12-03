@@ -4,6 +4,13 @@ from erpnext.stock.doctype.quality_inspection.quality_inspection import QualityI
 
 
 class WorkOrderQualityInspection(QualityInspection):
+	def validate_inspection_required(self):
+		if self.get("custom_aki_source_row"):
+			from client_akivision.utils.quality_release import source_details
+			source_details(self)
+			return
+		return super().validate_inspection_required()
+
 	def validate(self):
 		if self.reference_type == "Work Order" and self.reference_name:
 			order = frappe.get_doc("Work Order", self.reference_name)

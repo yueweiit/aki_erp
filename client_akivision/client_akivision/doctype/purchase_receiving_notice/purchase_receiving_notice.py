@@ -26,6 +26,9 @@ class PurchaseReceivingNotice(Document):
 					and item.purchase_order_item = %s and notice.name != %s""",
 				(self.purchase_order, row.purchase_order_item, self.name or ""),
 			)[0][0])
+			from client_akivision.utils.quality_release import enabled, outstanding_notice_qty
+			if enabled(self.company):
+				previously_notified = outstanding_notice_qty(self.purchase_order, row.purchase_order_item, self.name or "")
 			row.previously_notified_qty = previously_notified
 			remaining = flt(source.qty) - flt(source.received_qty) - previously_notified
 			if flt(row.received_qty) <= 0 or flt(row.received_qty) > remaining:

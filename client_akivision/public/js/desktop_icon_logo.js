@@ -26,7 +26,11 @@ if (frappe?.utils?.get_desktop_icon) {
 			const replacement = frappe.utils.akivision_desktop_icons?.[path]
 				|| (path === dlp ? "/assets/client_akivision/images/aki_sidebar_icon.svg?v=2026110401" : null)
 				|| (path === kpi ? "/assets/client_akivision/images/company_desktop_icons/kpi_logo.png?v=2026110202" : null);
-			if (replacement) image.src = replacement;
+				// A mapping may already point to the displayed image. Writing the
+				// same src again would retrigger this attribute observer forever.
+				if (replacement && image.src !== new URL(replacement, location.href).href) {
+					image.src = replacement;
+				}
 		});
 		document.querySelectorAll("link[rel~='icon'], link[rel='shortcut icon'], link[rel='apple-touch-icon']")
 			.forEach((link) => {

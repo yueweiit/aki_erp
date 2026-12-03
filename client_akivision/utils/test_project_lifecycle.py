@@ -75,3 +75,32 @@ class TestProjectLifecycle(unittest.TestCase):
 			validate_sequence(rows, SEQUENTIAL)
 		with self.assertRaises(frappe.ValidationError):
 			validate_sequence([], "unexpected-mode")
+
+	def test_explicit_dependencies_block_same_stage_and_reject_cycles(self):
+		from client_akivision.utils.project_lifecycle import validate_dependencies
+		rows = [frappe._dict(idx=1, milestone_code="A", progress_category="R&D Design", status="待开始", predecessor_codes=""),
+			frappe._dict(idx=2, milestone_code="B", progress_category="R&D Design", status="待开始", predecessor_codes="A")]
+		project = frappe._dict(custom_project_progress_items=rows, custom_progress_sequence_mode=STAGE_PARALLEL, custom_check_progress_conditions=0)
+		validate_dependencies(rows, STAGE_PARALLEL)
+		self.assertFalse(node_is_unlocked(project, rows[1]))
+		rows[0].status = "已完成"
+		self.assertTrue(node_is_unlocked(project, rows[1]))
+		rows[0].predecessor_codes = "B"
+		with self.assertRaises(frappe.ValidationError): validate_dependencies(rows, STAGE_PARALLEL)
+		rows[0].predecessor_codes = "missing"
+		with self.assertRaises(frappe.ValidationError): validate_dependencies(rows, STAGE_PARALLEL)
+
+	def test_selected_weights_and_started_graph_are_stable(self):
+		from client_akivision.utils.project_lifecycle import normalize_selected_weights, validate_started_sequence
+		rows = [frappe._dict(name="one", idx=1, milestone_code="A", progress_category="R&D Design", status="进行中", weight=3),
+			frappe._dict(name="two", idx=2, milestone_code="B", progress_category="R&D Design", status="待开始", weight=7)]
+		normalize_selected_weights(rows)
+		self.assertEqual([r.weight for r in rows], [30, 70])
+		old = frappe._dict(custom_project_progress_items=rows, custom_progress_sequence_mode=STAGE_PARALLEL)
+		new = frappe._dict(custom_project_progress_items=[frappe._dict(r.copy()) for r in rows], custom_progress_sequence_mode=STAGE_PARALLEL)
+		new.custom_project_progress_items[1].predecessor_codes = "A"
+		with self.assertRaises(frappe.ValidationError): validate_started_sequence(new, old)
+		old.custom_progress_sequence_mode = SEQUENTIAL
+		new.custom_progress_sequence_mode = SEQUENTIAL
+		new.custom_project_progress_items = list(reversed(rows))
+		with self.assertRaises(frappe.ValidationError): validate_started_sequence(new, old)

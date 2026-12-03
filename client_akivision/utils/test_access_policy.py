@@ -523,6 +523,45 @@ class TestAccessPolicy(unittest.TestCase):
 				self.rpc(cmd, doctype="Sales Order", export_records="all")
 
 
+	def test_project_purchase_summary_requires_cost_and_hides_incomplete_total(self):
+		from client_akivision.utils.project_purchasing import get_overview
+		user = frappe.get_doc("User", self.users["buyer"])
+		user.add_roles("Projects User")
+		project = PREFIX + "PROJECT"
+		frappe.db.set_value("Project", project, {"company": PREFIX + "COMPANY", "custom_project_leader": user.name})
+		for number in (1, 2):
+			po = PREFIX + f"PO{number}"
+			frappe.db.set_value("Purchase Order", po, {"company": PREFIX + "COMPANY", "docstatus": 1, "project": project, "currency": "CNY"})
+			record("Purchase Order Item", PREFIX + f"PI{number}", parent=po, parenttype="Purchase Order", parentfield="items", item_code=PREFIX + "ITEM", qty=1, net_amount=number * 100, base_net_amount=number * 100)
+		frappe.set_user(user.name)
+		with self.assertRaises(frappe.PermissionError):
+			get_overview(project)
+		frappe.set_user("Administrator")
+		# This rollback-only profile has no existing users to update asynchronously.
+		with patch("frappe.core.doctype.role_profile.role_profile.RoleProfile.queue_action"):
+			profile = frappe.get_doc({"doctype": "Role Profile", "role_profile": PREFIX + "COST-ONLY", "roles": [{"role": policy.COST}]}).insert()
+		user.append("role_profiles", {"role_profile": profile.name})
+		user.save(ignore_permissions=True)
+		frappe.set_user(user.name)
+		result = get_overview(project)
+		self.assertTrue(result["restricted"])
+		self.assertIsNone(result["total"])
+		self.assertEqual(result["visible_subtotal"], 100)
+		self.assertEqual([row.purchase_order for row in result["rows"]], [PREFIX + "PO1"])
+
+	def test_warehouse_confirmation_checks_entire_delivery_scope(self):
+		from client_akivision.utils.automatic_delivery import confirm_dispatch
+		for number in (1, 2):
+			dn = record("Delivery Note", PREFIX + f"DN{number}", company=PREFIX + "COMPANY", customer=PREFIX + "CUSTOMER1", docstatus=1, custom_auto_fulfilment=1, custom_aki_dispatch_status="Awaiting Dispatch")
+			record("Delivery Note Item", PREFIX + f"DNI{number}", parent=dn.name, parenttype=dn.doctype, parentfield="items", item_code=PREFIX + "ITEM", warehouse=PREFIX + f"W{number}", qty=1)
+		frappe.set_user(self.users["warehouse"])
+		confirm_dispatch(PREFIX + "DN1")
+		confirm_dispatch(PREFIX + "DN1")
+		self.assertEqual(frappe.db.get_value("Delivery Note", PREFIX + "DN1", "custom_aki_dispatched_by"), self.users["warehouse"])
+		with self.assertRaises(frappe.PermissionError): confirm_dispatch(PREFIX + "DN2")
+		self.assertEqual(frappe.db.get_value("Bin", PREFIX + "BIN1", "actual_qty"), 19)
+
+
 def run():
 	suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAccessPolicy)
 	result = unittest.TextTestRunner(verbosity=2).run(suite)

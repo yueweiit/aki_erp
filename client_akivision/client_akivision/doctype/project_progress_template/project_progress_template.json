@@ -11,7 +11,7 @@
   {"fieldname":"project_type","fieldtype":"Link","label":"项目类型","options":"Project Type","in_list_view":1},
   {"default":"1","fieldname":"enabled","fieldtype":"Check","label":"启用","in_list_view":1},
   {"default":"1","fieldname":"version","fieldtype":"Int","label":"版本","reqd":1},
-  {"fieldname":"sequence_mode","fieldtype":"Select","label":"Progress Sequencing","options":"Sequential Nodes\nParallel Within Stage","default":"Sequential Nodes","reqd":1},
+  {"fieldname":"sequence_mode","fieldtype":"Select","label":"Progress Sequencing","options":"Sequential Nodes\nParallel Within Stage","default":"Parallel Within Stage","reqd":1},
   {"fieldname":"check_completion_conditions","fieldtype":"Check","label":"Check Completion Conditions","default":"1","description":"When disabled, the assignee completes nodes manually without checking linked business documents."},
   {"fieldname":"schedule_from_project_dates","fieldtype":"Check","label":"Schedule Using Project Dates","default":"0","description":"Distribute stage dates across the project planned start and end dates; otherwise use the node day offsets."},
   {"fieldname":"description","fieldtype":"Small Text","label":"说明"},

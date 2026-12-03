@@ -74,7 +74,7 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	elif responsible_user:
 		filters["responsible_user"] = responsible_user
 	# Scope and project permission are applied before totals or pagination.
-	rows = frappe.get_all("Project Progress Item", filters=filters, fields=["name", "parent", "subject", "progress_category", "responsible_user", "status", "expected_end_date", "business_summary", "business_details", "business_exception", "last_synced_on", "idx"], order_by="expected_end_date asc, parent asc, idx asc")
+	rows = frappe.get_all("Project Progress Item", filters=filters, fields=["name", "parent", "milestone_code", "predecessor_codes", "subject", "progress_category", "responsible_user", "status", "expected_end_date", "business_summary", "business_details", "business_exception", "last_synced_on", "idx"], order_by="expected_end_date asc, parent asc, idx asc")
 	visible = []
 	projects = {}
 	for row in rows:

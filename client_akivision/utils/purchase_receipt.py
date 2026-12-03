@@ -27,6 +27,10 @@ def validate_purchase_receipt_gate(doc):
 	if not doc.get("items"):
 		return
 
+	from client_akivision.utils.quality_release import quarantine_receipt, validate_receipt
+	held = quarantine_receipt(doc)
+	if held:
+		validate_receipt(doc)
 	for row in doc.get("items"):
 		purchase_order = row.get("purchase_order")
 		if not purchase_order:
@@ -42,6 +46,8 @@ def validate_purchase_receipt_gate(doc):
 				title=_("采购订单不可用"),
 			)
 
+		if held:
+			continue  # QC gates release from quarantine, while PO validation still applies.
 		inspection = row.get("quality_inspection")
 		if not inspection:
 			frappe.throw(
