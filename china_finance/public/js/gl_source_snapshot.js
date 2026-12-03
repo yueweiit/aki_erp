@@ -1,6 +1,5 @@
 const china_finance_source_snapshot = {
 	refresh(frm) {
-		setup_cash_flow_suggestion(frm);
 		// Form refresh can run more than once while the desk restores a route.
 		// Remove only our own indicator so repeated refreshes cannot duplicate it
 		// or alter native ERPNext dashboard statistics.
@@ -12,6 +11,11 @@ const china_finance_source_snapshot = {
 			"China Accounting Voucher",
 			"China Cash Flow Assignment",
 		]));
+		// AKI operational users cannot query financial snapshots or cash-flow data.
+		// Keep the server policy authoritative; avoid forbidden background requests.
+		const policy = frappe.boot?.aki_permission_policy;
+		if (policy?.enabled && !policy.can_view_costs) return;
+		setup_cash_flow_suggestion(frm);
 		if (frm.is_new() || frm.doc.docstatus !== 1) return;
 		frappe.call({
 			method: "china_finance.services.voucher.get_source_snapshot_status",
