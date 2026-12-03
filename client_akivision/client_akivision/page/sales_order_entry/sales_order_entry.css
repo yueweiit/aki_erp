@@ -1,4 +1,22 @@
-.aki-order-entry {
+body[data-route="sales-order-entry"] .main-section {
+	display: flex;
+	flex-direction: column;
+}
+
+/* Fill the space below Desk's tabs, the page toolbar, and the entry notices. */
+body[data-route="sales-order-entry"] #body,
+#page-sales-order-entry,
+#page-sales-order-entry :is(
+	.page-body, .page-wrapper, .page-content, .layout-main,
+	.layout-main-section-wrapper, .layout-main-section, .aki-order-entry
+) {
+	display: flex;
+	flex-direction: column;
+	flex: 1 1 0;
+	min-height: 0;
+}
+
+#page-sales-order-entry .layout-main-section-wrapper {
 	width: 100%;
 }
 .aki-order-entry .aki-entry-notice {
@@ -7,7 +25,9 @@
 }
 .aki-order-entry iframe {
 	width: 100%;
-	height: max(640px, calc(100dvh - 180px));
+	height: 0;
+	min-height: 0;
+	flex: 1 1 0;
 	border: 0;
 	display: block;
 	background: var(--card-bg, white);

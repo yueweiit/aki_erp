@@ -102,6 +102,46 @@ function deferred() {
 	return { promise, release };
 }
 
+test("keyboard focus is brought below sticky tabs inside the form scroll area", () => {
+	const { entry, form, win } = setup();
+	const pane = { scrollTop: 268 };
+	const field = { closest: () => null, getBoundingClientRect: () => ({ top: 7 }) };
+	form.layout = { tabs_content: [{
+		contains: node => node === field,
+		closest: () => pane,
+		previousElementSibling: {
+			matches: selector => selector === ".form-tabs-list",
+			getBoundingClientRect: () => ({ bottom: 42, height: 42 }),
+		},
+	}] };
+	let frame;
+	win.requestAnimationFrame = callback => { frame = callback; };
+	win.document.activeElement = field;
+	entry.reveal_focused_field(field);
+	frame();
+	assert.equal(pane.scrollTop, 233);
+
+	entry.reveal_focused_field(field);
+	win.document.activeElement = {};
+	frame();
+	assert.equal(pane.scrollTop, 233);
+});
+
+test("preparing a draft returns the native form scroll area to the top", async () => {
+	const { entry, form, desk } = setup();
+	const pane = { scrollTop: 557 };
+	form.doctype = "Sales Order";
+	form.setup_done = true;
+	form.fields_dict = { items: { grid: {} } };
+	desk.container = { change_to: () => {} };
+	desk.after_ajax = callback => callback();
+	desk.utils = { scroll_page_to_top: () => { pane.scrollTop = 0; } };
+	entry.$status = { hide: () => {} };
+	entry.$frame = { css: () => {} };
+	await entry.attach_draft();
+	assert.equal(pane.scrollTop, 0);
+});
+
 test("a pending native input must be confirmed before clearing and is committed before saving", async () => {
 	const { entry, calls, form, gui } = setup();
 	form.is_dirty = () => false;

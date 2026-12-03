@@ -67,15 +67,36 @@ class SalesOrderEntry {
 			.aki-entry-draft .page-head .page-title,.aki-entry-draft .page-head .standard-actions {display:none!important}
 			.page-head .container {padding-top:0!important}
 			.page-container {padding-top:0!important}
+			/* The embedded Desk has no fixed navigation above the form. */
+			.form-tabs-list {top:0!important}
+			.form-tab-content {--navbar-height:0px}
 		`;
 		win.document.head.appendChild(style);
 		win.document.addEventListener("input", event => this.remember_input(event), true);
+		win.document.addEventListener("focusin", event => this.reveal_focused_field(event.target));
 		this.guard_native_save(win.frappe.ui.form);
 		win.frappe.router.on("change", () => this.update_actions());
 		win.$(win.document).on("page-change shown.bs.modal hidden.bs.modal", () => {
 			queueMicrotask(() => this.update_actions());
 		});
 		await this.attach_draft();
+	}
+
+	reveal_focused_field(field) {
+		const win = this.win;
+		const content = win.cur_frm?.layout?.tabs_content?.[0];
+		if (!content?.contains(field) || field.closest(".form-in-grid, .modal")) return;
+		const tabs = content.previousElementSibling;
+		const scroll_area = content.closest(".main-section");
+		if (!tabs?.matches(".form-tabs-list") || !scroll_area) return;
+
+		// Measure after the browser has finished scrolling the newly focused field into view.
+		win.requestAnimationFrame(() => {
+			if (win.document.activeElement !== field) return;
+			const tab_bounds = tabs.getBoundingClientRect();
+			const overlap = tab_bounds.bottom - field.getBoundingClientRect().top;
+			if (tab_bounds.height > 0 && overlap > 0) scroll_area.scrollTop -= Math.ceil(overlap);
+		});
 	}
 
 	async new_draft(company) {
@@ -108,7 +129,7 @@ class SalesOrderEntry {
 		this.edited_controls.clear();
 		this.$status.hide();
 		this.$frame.css("visibility", "visible");
-		this.win.scrollTo(0, 0);
+		this.win.frappe.utils.scroll_page_to_top();
 		this.set_ready(true);
 	}
 
