@@ -2,7 +2,7 @@
 	if (window.__custom_filters_desk_tabs_loaded) return;
 	window.__custom_filters_desk_tabs_loaded = true;
 
-	const DESK_TABS_VERSION = "2026.07.21.2";
+	const DESK_TABS_VERSION = "2026.12.03.1";
 	const AUTO_PIN_MIGRATION_VERSION = 2;
 	const MAX_TABS = 20;
 	const VISIBLE_TAB_LIMIT = 7;
@@ -172,6 +172,19 @@
 			? frm.is_new()
 			: !!(frm.doc && frm.doc.__islocal);
 		return !is_new || !!frm[USER_EDITED_FORM];
+	}
+
+	function warn_before_unload(event) {
+		if (!current_form_dirty()) return;
+		event.preventDefault();
+		event.returnValue = "";
+	}
+
+	// An embedded form still warns about unsaved changes. Its routes
+	// should not be added to the outer Desk's tabs.
+	if (window.frameElement?.hasAttribute("data-frappe-embedded-desk")) {
+		window.addEventListener("beforeunload", warn_before_unload);
+		return;
 	}
 
 	function confirm_leave_if_dirty() {
@@ -484,11 +497,7 @@
 		}
 
 		bind_beforeunload() {
-			window.addEventListener("beforeunload", function (event) {
-				if (!current_form_dirty()) return;
-				event.preventDefault();
-				event.returnValue = "";
-			});
+			window.addEventListener("beforeunload", warn_before_unload);
 		}
 
 		on_route_change() {

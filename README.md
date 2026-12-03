@@ -16,6 +16,8 @@ custom filters
 
 已适配路由不再读取旧版 `sidebar_item_map`：旧记录没有账号和站点归属，无法可靠迁入当前用户的偏好；旧数据保持原样，新记忆只从当前站点、当前用户的独立键读取。没有有效偏好时，按原生规则先按 App 过滤候选，再回退到当前模块；过滤后的候选为空时不选用其他 App 的入口。损坏或不可用的浏览器存储不会阻止导航。记录最多保留 128 条，不新增业务权限、数据库字段或 Frappe 核心补丁。脚本由 `hooks.py:app_include_js` 在导航栏资源前加载；回归入口为 `node custom_filters/public/js/tests/sidebar_navigation.test.js`。
 
+使用 `data-frappe-embedded-desk` 标记的同源内嵌 Desk 保留表单操作，外层 Desk 负责持久化工作标签和最近使用的侧栏。
+
 ### Installation
 
 You can install this app using the [bench](https://github.com/frappe/bench) CLI:

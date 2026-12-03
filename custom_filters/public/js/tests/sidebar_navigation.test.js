@@ -14,7 +14,7 @@ const fixture = () => ({
 });
 
 function environment({storage = new Map(), sidebars = fixture(), user = "qa-a", site = "qa.localhost",
-	route = ["List", "Item", "List"], url = "http://qa.test/desk/item", unavailable = false} = {}) {
+	route = ["List", "Item", "List"], url = "http://qa.test/desk/item", unavailable = false, embedded = false} = {}) {
 	class Sidebar {
 		resolve_sidebar() { return "Home"; }
 		store_last_show_sidebar_for_item() { throw new Error("Legacy writer must be replaced"); }
@@ -28,7 +28,10 @@ function environment({storage = new Map(), sidebars = fixture(), user = "qa-a", 
 		getItem(key) { if (unavailable) throw new Error("Storage denied"); return storage.get(key) || null; },
 		setItem(key, value) { if (unavailable) throw new Error("Storage denied"); storage.set(key, value); },
 	}};
-	context.window = {...context};
+	context.window = {
+		...context,
+		frameElement: embedded ? { hasAttribute: name => name === "data-frappe-embedded-desk" } : null,
+	};
 	vm.runInNewContext(source, context);
 	return {sidebar: new Sidebar(), frappe, storage, sidebars,
 		key: `custom_filters:sidebar_routes:v1:${site}:${user}`};
@@ -66,6 +69,18 @@ test("New memories are isolated between users and sites", () => {
 	const first = environment(); first.sidebar.sidebar_title = "基础资料"; first.sidebar.store_last_show_sidebar_for_item();
 	assert.equal(environment({storage: first.storage, user: "qa-b"}).sidebar.resolve_sidebar("Item", "Stock"), "Home");
 	assert.equal(environment({storage: first.storage, site: "other.localhost"}).sidebar.resolve_sidebar("Item", "Stock"), "Home");
+});
+
+test("An embedded Desk cannot replace the outer Desk sidebar memory", () => {
+	const top = environment();
+	top.sidebar.sidebar_title = "基础资料";
+	top.sidebar.store_last_show_sidebar_for_item();
+	const original = top.storage.get(top.key);
+	const inner = environment({ storage: top.storage, embedded: true });
+	assert.equal(inner.sidebar.resolve_sidebar("Item", "Stock"), "Home");
+	inner.sidebar.sidebar_title = "Home";
+	inner.sidebar.store_last_show_sidebar_for_item();
+	assert.equal(top.storage.get(top.key), original);
 });
 
 test("Removed or no longer permitted sidebars cannot be restored", () => {

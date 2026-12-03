@@ -1,5 +1,6 @@
 (function () {
 	const MAX_ROUTES = 128;
+	const embedded_desk = window.frameElement?.hasAttribute("data-frappe-embedded-desk");
 
 	function route_identity() {
 		const route = frappe.get_route?.() || [];
@@ -59,7 +60,7 @@
 	}
 
 	function remember(identity, title, candidates) {
-		if (!identity || !candidates.includes(title)) return;
+		if (embedded_desk || !identity || !candidates.includes(title)) return;
 		try {
 			const key = storage_key();
 			const choices = read_map(key);
@@ -83,7 +84,7 @@
 			if (!identity) return original_resolve.call(this, entity, module);
 			const candidates = candidates_for(identity);
 			this.preferred_sidebars = candidates;
-			const saved = read_map(storage_key())[identity.key];
+			const saved = embedded_desk ? undefined : read_map(storage_key())[identity.key];
 			let target = candidates.includes(this.sidebar_title) ? this.sidebar_title : null;
 			if (!target && candidates.includes(saved)) target = saved;
 			// The legacy sidebar_item_map has no owner, so it cannot be migrated
