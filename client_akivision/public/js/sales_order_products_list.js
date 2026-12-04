@@ -50,6 +50,7 @@
 		}
 
 		settings._client_akivision_sales_order_listview = listview;
+		setup_list_actions(listview);
 		install_columns(listview);
 		bind_product_popover(listview);
 		listview.render_header(true);
@@ -65,6 +66,21 @@
 			load_product_summaries(listview);
 		}
 	};
+
+	function setup_list_actions(listview) {
+		if (listview.view_name !== "List") return;
+		const { page } = listview;
+		const actions_button = page.actions_btn_group.children("button");
+		listview.toggle_actions_menu_button = function (has_selection) {
+			if (!has_selection && page.actions_btn_group.hasClass("show")) {
+				actions_button.dropdown("toggle");
+			}
+			actions_button.prop("disabled", !has_selection);
+			page.show_actions_menu();
+			page.clear_primary_action();
+		};
+		listview.toggle_actions_menu_button(listview.get_checked_items(true).length > 0);
+	}
 
 	function install_columns(listview) {
 		if (!listview || listview._client_akivision_sales_product_columns) {
@@ -96,10 +112,15 @@
 		columns.push({ type: "Field", df: { label, fieldname, fieldtype: "Data", width } });
 	}
 
+	function remove_column(columns, fieldname) {
+		const index = columns.findIndex((column) => column.df?.fieldname === fieldname);
+		if (index < 0) return;
+		return columns.splice(index, 1)[0];
+	}
+
 	function move_column_after(columns, fieldname, anchor_fieldname) {
-		const column = columns.find((item) => item.df?.fieldname === fieldname);
+		const column = remove_column(columns, fieldname);
 		if (!column) return;
-		remove_column(columns, fieldname);
 		const anchor_index = columns.findIndex((item) => item.df?.fieldname === anchor_fieldname);
 		const status_index = columns.findIndex((item) => item.type === "Status");
 		const insert_index = anchor_index !== -1 ? anchor_index + 1 : status_index !== -1 ? status_index : columns.length;
@@ -107,9 +128,8 @@
 	}
 
 	function move_column_to_end(columns, fieldname) {
-		const column = columns.find((item) => item.df?.fieldname === fieldname);
+		const column = remove_column(columns, fieldname);
 		if (!column) return;
-		remove_column(columns, fieldname);
 		columns.push(column);
 	}
 

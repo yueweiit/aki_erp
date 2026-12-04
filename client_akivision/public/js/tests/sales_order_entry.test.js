@@ -93,7 +93,7 @@ function setup() {
 	});
 	entry.bind_order_form(form);
 	entry.guard_native_save(forms);
-	return { entry, gui, calls, form, win, desk, forms };
+	return { entry, gui, calls, form, win, desk, forms, context };
 }
 
 function deferred() {
@@ -101,6 +101,76 @@ function deferred() {
 	const promise = new Promise(resolve => { release = resolve; });
 	return { promise, release };
 }
+
+test("the saved order appears in a three-second Desk alert with a detail action", () => {
+	const { entry, context } = setup();
+	delete entry.show_saved_order;
+	const name = "SO-<001>";
+	let alert;
+	let opened;
+	context.__ = (text, args) => args ? text.replace("{0}", args[0]) : text;
+	context.frappe.utils = { escape_html: text => text.replaceAll("<", "&lt;").replaceAll(">", "&gt;") };
+	context.frappe.show_alert = (...args) => { alert = args; };
+	context.frappe.set_route = (...route) => { opened = route; };
+
+	entry.show_saved_order(name);
+	const [content, duration, actions] = alert;
+	assert.equal(duration, 3);
+	assert.equal(content.indicator, "green");
+	assert.equal(content.message, "Order SO-&lt;001&gt; saved as a draft.");
+	assert.match(content.body, /data-action="open_order">Open Saved Order<\/button>/);
+	assert.equal(opened, undefined);
+	actions.open_order();
+	assert.deepEqual(opened, ["Form", "Sales Order", name]);
+});
+
+test("an expired alert restores focus only when its action still had focus", async () => {
+	const { entry, context } = setup();
+	delete entry.show_saved_order;
+	const body = {};
+	const action = {};
+	const notice = { parentNode: {}, contains: element => element === action };
+	const events = {};
+	let on_removal;
+	context.document = { body };
+	context.queueMicrotask = queueMicrotask;
+	context.MutationObserver = class {
+		constructor(callback) { on_removal = callback; }
+		observe() {}
+		disconnect() {}
+	};
+	context.frappe.utils = { escape_html: text => text };
+	context.frappe.get_route = () => ["sales-order-entry"];
+	context.frappe.show_alert = () => ({
+		0: notice,
+		on(event, callback) {
+			events[event] = callback;
+			return this;
+		},
+	});
+	const save_button = {
+		getClientRects: () => [{}],
+		focus: () => { context.document.activeElement = save_button; },
+	};
+	entry.wrapper = { getClientRects: () => [{}] };
+	entry.page.btn_primary[0] = save_button;
+
+	for (const focus_left of [false, true]) {
+		notice.isConnected = true;
+		entry.show_saved_order("SO-001");
+		context.document.activeElement = action;
+		events.focusin();
+		if (focus_left) {
+			context.document.activeElement = body;
+			events.focusout();
+			await Promise.resolve();
+		}
+		notice.isConnected = false;
+		context.document.activeElement = body;
+		on_removal();
+		assert.equal(context.document.activeElement, focus_left ? body : save_button);
+	}
+});
 
 test("keyboard focus is brought below sticky tabs inside the form scroll area", () => {
 	const { entry, form, win } = setup();

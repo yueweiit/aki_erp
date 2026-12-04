@@ -5,13 +5,31 @@ frappe.pages["sales-order-entry"].on_page_load = function (wrapper) {
 class SalesOrderEntry {
 	constructor(wrapper) {
 		this.wrapper = wrapper;
+		wrapper.tabIndex = -1;
 		this.page = frappe.ui.make_app_page({parent: wrapper, title: __("Sales Order Entry"), single_column: true});
+		const $help = $('<button type="button" class="btn btn-default btn-sm icon-btn aki-entry-help"></button>')
+			.attr("aria-label", __("Help"))
+			.html(frappe.utils.icon("info", "sm"))
+			.insertAfter(this.page.get_title_area())
+			.tooltip({
+				title: __("Save creates a draft and prepares the next order. Open the saved order to review and submit it."),
+				trigger: "manual",
+				placement: "bottom",
+				container: "body",
+				animation: false,
+			});
+		const show_help = () => $help.tooltip("show");
+		const hide_help = () => $help.tooltip("hide");
+		$help.on("mouseenter", show_help).on("mouseleave blur", hide_help).on("focus", () => {
+			if ($help[0].matches(":focus-visible")) show_help();
+		});
+		$(wrapper).on("hide", hide_help);
+		this.dismiss_help_on_escape = event => {
+			if (event.key === "Escape" && $help.attr("aria-describedby")) hide_help();
+		};
+		document.addEventListener("keydown", this.dismiss_help_on_escape, true);
 		this.$body = $('<section class="aki-order-entry"></section>').appendTo(this.page.main);
-		this.$notice = $('<div class="aki-entry-notice text-muted"></div>').text(
-			__("Save creates a draft and prepares the next order. Open the saved order to review and submit it.")
-		).appendTo(this.$body);
 		this.$status = $('<div class="aki-entry-status text-muted" role="status"></div>').appendTo(this.$body);
-		this.$saved = $('<div class="aki-entry-notice text-success" role="status"></div>').hide().appendTo(this.$body);
 		this.page.set_primary_action(__("Save and New"), () => { this.save(); }, "save");
 		this.page.set_secondary_action(__("Clear and Start New"), () => this.clear());
 		this.$return = $('<button type="button" class="btn btn-default btn-sm"></button>')
@@ -57,6 +75,7 @@ class SalesOrderEntry {
 		if (win.__aki_order_entry_connected) return;
 		win.__aki_order_entry_connected = true;
 		this.win = win;
+		win.document.addEventListener("keydown", this.dismiss_help_on_escape, true);
 		const style = win.document.createElement("style");
 		style.textContent = `
 			.body-sidebar-container,.desktop-navbar,#custom-filters-desk-tabs-bar,
@@ -261,11 +280,40 @@ class SalesOrderEntry {
 	}
 
 	show_saved_order(name) {
-		this.$saved.empty().show().append(document.createTextNode(__("Order {0} saved as a draft.", [name]) + " "));
-		$('<a href="#"></a>').text(__("Open Saved Order")).on("click", event => {
-			event.preventDefault();
+		const message = frappe.utils.escape_html(__("Order {0} saved as a draft.", [name]));
+		const label = frappe.utils.escape_html(__("Open Saved Order"));
+		let opening_order = false;
+		const $alert = frappe.show_alert({
+			message,
+			indicator: "green",
+			body: `<div class="next-action-container">
+				<button type="button" class="next-action" data-action="open_order">${label}</button>
+			</div>`,
+		}, 3, { open_order: () => {
+			opening_order = true;
 			frappe.set_route("Form", "Sales Order", name);
-		}).appendTo(this.$saved);
+		} });
+		const alert = $alert?.[0];
+		if (!alert?.parentNode) return;
+
+		let had_focus = false;
+		$alert.on("focusin", () => { had_focus = true; }).on("focusout", () => {
+			queueMicrotask(() => {
+				if (alert.isConnected) had_focus = alert.contains(document.activeElement);
+			});
+		});
+		// Wait for Desk to remove the alert, including its exit animation.
+		const observer = new MutationObserver(() => {
+			if (alert.isConnected) return;
+			observer.disconnect();
+			if (!had_focus || opening_order || frappe.get_route()[0] !== "sales-order-entry" ||
+				document.activeElement !== document.body || !this.wrapper.getClientRects().length) return;
+			const save_button = this.page.btn_primary[0];
+			const target = save_button && !save_button.disabled && save_button.getClientRects().length
+				? save_button : this.wrapper;
+			target.focus({ preventScroll: true });
+		});
+		observer.observe(alert.parentNode, { childList: true });
 	}
 
 	clear() {

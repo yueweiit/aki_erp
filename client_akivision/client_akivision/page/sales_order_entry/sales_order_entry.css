@@ -3,7 +3,7 @@ body[data-route="sales-order-entry"] .main-section {
 	flex-direction: column;
 }
 
-/* Fill the space below Desk's tabs, the page toolbar, and the entry notices. */
+/* Fill the space below Desk's tabs and page toolbar. */
 body[data-route="sales-order-entry"] #body,
 #page-sales-order-entry,
 #page-sales-order-entry :is(
@@ -19,9 +19,9 @@ body[data-route="sales-order-entry"] #body,
 #page-sales-order-entry .layout-main-section-wrapper {
 	width: 100%;
 }
-.aki-order-entry .aki-entry-notice {
-	padding: 10px 16px;
-	margin: 0;
+.aki-entry-help {
+	flex: none;
+	margin-inline-start: var(--margin-xs);
 }
 .aki-order-entry iframe {
 	width: 100%;
