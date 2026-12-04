@@ -189,7 +189,20 @@
 			},
 		};
 
-		state.preview_component = new frappe.data_import.ImportPreview({
+		const mappable_columns = preview_data.columns.filter(column => !column.generated && !column.lookup_only);
+		class InlineImportPreview extends frappe.data_import.ImportPreview {
+			show_column_mapper() {
+				const preview = this.preview_data;
+				this.preview_data = { ...preview, columns: mappable_columns };
+				try {
+					super.show_column_mapper();
+				} finally {
+					this.preview_data = preview;
+				}
+			}
+		}
+
+		state.preview_component = new InlineImportPreview({
 			wrapper,
 			doctype: state.doctype,
 			preview_data,
@@ -198,9 +211,13 @@
 			events: {
 				remap_column(changed_map) {
 					if (state.running || state.finished || state.preview_data !== preview_data) return;
+					// Desk emits positions in the mapper. Persist the corresponding Excel column indexes.
+					const column_map = Object.fromEntries(Object.entries(changed_map).map(([index, fieldname]) => [
+						mappable_columns[Number(index) + 1]?.index ?? index, fieldname,
+					]));
 					return request_preview(dialog, state, () => call("update_inline_import_template_options", {
 						data_import: state.task_name,
-						template_options: JSON.stringify({column_to_field_map: changed_map}),
+						template_options: JSON.stringify({column_to_field_map: column_map}),
 					}));
 				},
 			},

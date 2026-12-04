@@ -265,8 +265,11 @@ class TestSalesDocumentImport(TestCase):
 		self.enterContext(patch.object(File, "get_content", get_content))
 		return file.file_url
 
-	def add_item(self, code, label):
-		item = frappe.get_doc({"doctype": "Item", "name": code, "item_code": code, "item_name": label, "disabled": 0})
+	def add_item(self, code, label, *, internal_model=None, item_group=data_import.FINISHED_GOODS_ITEM_GROUP, disabled=0):
+		item = frappe.get_doc({
+			"doctype": "Item", "name": code, "item_code": code, "item_name": label,
+			"custom_internal_model": internal_model, "item_group": item_group, "disabled": disabled,
+		})
 		item.db_insert()
 		return item.name
 
@@ -294,21 +297,24 @@ class TestSalesDocumentImport(TestCase):
 		return result, [call.args[0] for call in process.call_args_list]
 
 	def test_order_preview_and_worker_use_the_same_canonical_values(self):
-		code = self.add_item(f"001-{self.prefix}", f"{self.prefix} name")
+		model = f"MODEL-{self.prefix}"
+		code = self.add_item(f"001-{self.prefix}", "Finished", internal_model=model)
+		self.add_item(f"PART-{self.prefix}", "Component", internal_model=model, item_group="镜片")
 		numeric_code = str(899_000_000_000 + int(self.prefix.rsplit("-", 1)[-1], 16))
 		self.add_item(numeric_code, f"{self.prefix} numeric")
 		rows = [
-			["订单类型", "客户订单号", "产品代码", "items.qty"],
-			[" SO ", "TEST-PO-1", code, 1],
-			[None, None, f"{self.prefix} name", 2],
-			[None, None, int(numeric_code), 3],
-			["Maintenance", "TEST-PO-2", code, 3],
+			["订单类型", "客户订单号", "产品代码", "内部机种", "型号", "items.qty"],
+			[" SO ", "TEST-PO-1", numeric_code, model, "External model", 1],
+			[None, None, None, model, None, 2],
+			[None, None, int(numeric_code), "  ", "External model", 3],
+			["Maintenance", "TEST-PO-2", code, None, None, 3],
 		]
 		url = self.attachment(self.workbook(rows), "orders")
 		task = data_import.create_inline_import("Sales Order")
 		preview = data_import.preview_inline_import(task["name"], url)
 		self.assertEqual([r[1] for r in preview.data], ["Sales", None, None, "Maintenance"])
 		self.assertEqual([r[3] for r in preview.data], [code, code, numeric_code, code])
+		self.assertTrue(preview.columns[4].lookup_only)
 		self.assertFalse([w for w in preview.warnings if w.get("type") != "info"])
 		with patch.object(frappe, "enqueue") as enqueue:
 			self.assertTrue(data_import.start_inline_import(task["name"])["queued"])
@@ -319,20 +325,128 @@ class TestSalesDocumentImport(TestCase):
 		orders = [call.args[0] for call in process.call_args_list]
 		self.assertEqual([order.order_type for order in orders], ["Sales", "Maintenance"])
 		self.assertEqual([row.item_code for row in orders[0]["items"]], [code, code, numeric_code])
+		self.assertEqual(orders[0]["items"][0].custom_excel_model, "External model")
 
-	def test_missing_and_duplicate_item_names_block_import_and_identify_rows(self):
-		label = f"Warehouse {self.prefix}"
-		self.add_item(f"A-{self.prefix}", label)
-		self.add_item(f"B-{self.prefix}", label)
+	def test_order_can_resolve_items_from_an_internal_model_column_without_item_codes(self):
+		model = f"MODEL-{self.prefix}"
+		code = self.add_item(f"A-{self.prefix}", "Finished", internal_model=model)
 		url = self.attachment(self.workbook([
-			["order_type", "po_no", "items.item_code"],
-			["SO", "TEST-MISSING", label],
-			["Customer unknown type", "TEST-INVALID", f"Missing {self.prefix}"],
+			["order_type", "po_no", "内部机种"],
+			["SO", "MODEL-ONLY", model],
+		]), "model-only")
+		task = data_import.create_inline_import("Sales Order")["name"]
+		preview = data_import.preview_inline_import(task, url)
+		self.assertTrue(preview.preview_revision)
+		self.assertTrue(preview.columns[-1].generated)
+		self.assertEqual(preview.data[0][-1], code)
+		result, orders = self.run_worker(task, preview.preview_revision, lambda _: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual(orders[0]["items"][0].item_code, code)
+
+	def test_legacy_model_is_preserved_and_cannot_replace_the_item_code(self):
+		external_model = f"EXTERNAL-{self.prefix}"
+		code = self.add_item(f"A-{self.prefix}", "Original", internal_model=f"ORIGINAL-{self.prefix}")
+		self.add_item(f"B-{self.prefix}", "Cross match", internal_model=external_model)
+		frappe.db.set_value("Item", code, "custom_external_model", external_model)
+		task = data_import.create_inline_import("Sales Order")["name"]
+		url = self.attachment(self.workbook([
+			["order_type", "po_no", "产品代码", "型号", "items.qty"],
+			["SO", "LEGACY", code, external_model, 1],
+		]), "legacy-order-model")
+		preview = data_import.preview_inline_import(task, url)
+		self.assertTrue(preview.preview_revision)
+		self.assertEqual(preview.data[0][3], code)
+		result, orders = self.run_worker(task, preview.preview_revision, lambda _: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual(orders[0]["items"][0].item_code, code)
+		self.assertEqual(orders[0]["items"][0].custom_excel_model, external_model)
+
+	def test_reload_preserves_the_exported_model_field_and_uses_the_internal_model_header(self):
+		model = f"MODEL-{self.prefix}"
+		code = self.add_item(f"A-{self.prefix}", "Finished", internal_model=model)
+		url = self.attachment(self.workbook([
+			["order_type", "po_no", "内部机种", "型号 (Items)", "items.qty"],
+			["SO", "RELOAD", model, "External model", 1],
+		]), "old-order-mapping")
+		fresh = data_import.preview_inline_import(data_import.create_inline_import("Sales Order")["name"], url)
+		self.assertTrue(fresh.preview_revision)
+		self.assertEqual(fresh.data[0][-1], code)
+		task = data_import.create_inline_import("Sales Order")["name"]
+		frappe.db.set_value("Data Import", task, {
+			"import_file": url,
+			"template_options": json.dumps({"column_to_field_map": {
+				"2": "items.custom_excel_model", "3": "items.custom_excel_model",
+			}}),
+		})
+		preview = data_import.preview_inline_import(task, url)
+		self.assertTrue(preview.preview_revision)
+		self.assertTrue(preview.columns[3].lookup_only)
+		self.assertFalse(preview.columns[4].get("lookup_only"))
+		self.assertEqual(preview.data[0][-1], code)
+		result, orders = self.run_worker(task, preview.preview_revision, lambda _: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual(orders[0]["items"][0].custom_excel_model, "External model")
+
+	def test_order_update_blocks_item_replacement_and_allows_updating_the_same_item(self):
+		model = f"MODEL-{self.prefix}"
+		code = self.add_item(f"A-{self.prefix}", "Existing", internal_model=model)
+		other_model = f"OTHER-{self.prefix}"
+		self.add_item(f"B-{self.prefix}", "Other", internal_model=other_model)
+		warehouse = frappe.db.get_value("Warehouse", {"is_group": 0}, "name")
+		order = frappe.get_doc({"doctype": "Sales Order", "name": f"SO-{self.prefix}"})
+		order.db_insert()
+		line = order.append("items", {
+			"name": f"SOI-{self.prefix}", "item_code": code, "qty": 1,
+			"delivery_date": date(2026, 12, 7), "warehouse": warehouse,
+		})
+		line.db_insert()
+		task = data_import.create_inline_import("Sales Order", import_type="Update Existing Records")["name"]
+		for suffix, source_model in (("replace", other_model), ("quantity", model)):
+			url = self.attachment(self.workbook([
+				["name", "items.name", "内部机种", "items.qty"],
+				[order.name, line.name, source_model, 2],
+			]), suffix)
+			preview = data_import.preview_inline_import(task, url, import_type="Update Existing Records")
+			if suffix == "replace":
+				self.assertIsNone(preview.preview_revision)
+				self.assertTrue(any("changes the item on an existing Sales Order line" in w["message"] for w in preview.warnings))
+			else:
+				self.assertTrue(preview.preview_revision)
+				result, orders = self.run_worker(task, preview.preview_revision, lambda _: order)
+				self.assertEqual(result["status"], "Success")
+				self.assertEqual((orders[0]["items"][0].item_code, orders[0]["items"][0].qty), (code, 2))
+
+	def test_order_checks_each_items_current_group_before_saving_the_order(self):
+		first = self.add_item(f"A-{self.prefix}", "Finished A")
+		second = self.add_item(f"B-{self.prefix}", "Finished B")
+		task = data_import.create_inline_import("Sales Order")["name"]
+		url = self.orders([["SO", "FIRST", first, 1], ["SO", "SECOND", second, 1]], "reclassified")
+		preview = data_import.preview_inline_import(task, url)
+		self.assertTrue(preview.preview_revision)
+
+		def save_first(_):
+			frappe.db.set_value("Item", second, "item_group", "镜片")
+			return frappe._dict(name=self.prefix)
+
+		result, orders = self.run_worker(task, preview.preview_revision, save_first)
+		self.assertEqual(result["status"], "Partial Success")
+		self.assertEqual([order.po_no for order in orders], ["FIRST"])
+		messages = frappe.db.get_value("Data Import Log", {"data_import": task, "success": 0}, "messages")
+		self.assertIn("no longer an enabled finished good", messages)
+
+	def test_missing_or_duplicate_finished_models_block_even_with_a_valid_item_code(self):
+		model = f"MODEL-{self.prefix}"
+		code = self.add_item(f"A-{self.prefix}", "First", internal_model=model)
+		self.add_item(f"B-{self.prefix}", "Second", internal_model=model)
+		url = self.attachment(self.workbook([
+			["order_type", "po_no", "items.item_code", "Internal Model"],
+			["SO", "TEST-DUPLICATE", code, model],
+			["Customer unknown type", "TEST-MISSING", code, f"Missing {self.prefix}"],
 		]), "blocked")
 		task = data_import.create_inline_import("Sales Order")
 		preview = data_import.preview_inline_import(task["name"], url)
 		warnings = [w for w in preview.warnings if w.get("type") != "info"]
-		self.assertEqual({w.get("row") for w in warnings if w.get("row")}, {2, 3})
+		self.assertEqual({(w.get("row"), w.get("col")) for w in warnings if w.get("row")}, {(2, 4), (3, 4)})
 		self.assertTrue(any("Customer unknown type" in w["message"] for w in warnings))
 		with patch.object(frappe, "enqueue") as enqueue:
 			with self.assertRaises(frappe.ValidationError):
@@ -342,6 +456,33 @@ class TestSalesDocumentImport(TestCase):
 			result = data_import.run_inline_import(task["name"])
 			self.assertEqual(result["status"], "Error")
 			process.assert_not_called()
+
+	def test_order_code_fallback_requires_enabled_readable_finished_items(self):
+		component = self.add_item(f"PART-{self.prefix}", "Component", item_group="镜片")
+		disabled = self.add_item(f"DISABLED-{self.prefix}", "Disabled", disabled=1)
+		restricted = self.add_item(f"RESTRICTED-{self.prefix}", f"Name {self.prefix}")
+		task = data_import.create_inline_import("Sales Order")["name"]
+		url = self.orders([
+			["SO", "PART", component, 1],
+			["SO", "DISABLED", disabled, 1],
+			["SO", "NAME", f"Name {self.prefix}", 1],
+			["SO", "RESTRICTED", restricted, 1],
+		], "finished-codes")
+		preview = data_import.preview_inline_import(task, url)
+		self.assertEqual({w["row"] for w in preview.warnings if w.get("row")}, {2, 3, 4})
+		get_list = frappe.get_list
+
+		def restrict_item_access(doctype, *args, **kwargs):
+			if doctype == "Item" and not kwargs.get("ignore_permissions"):
+				return []
+			return get_list(doctype, *args, **kwargs)
+
+		with patch.object(frappe, "get_list", side_effect=restrict_item_access):
+			preview = data_import.preview_inline_import(task, url)
+		self.assertIsNone(preview.preview_revision)
+		self.assertEqual({(w["row"], w["col"]) for w in preview.warnings if w.get("row")}, {
+			(2, 3), (3, 3), (4, 3), (5, 3),
+		})
 
 	def test_item_names_respect_item_read_scope(self):
 		code = self.add_item(f"A-{self.prefix}", f"{self.prefix} label")
@@ -397,17 +538,21 @@ class TestSalesDocumentImport(TestCase):
 			data_import.preview_inline_import(task["name"], url)
 
 	def test_changed_item_resolution_blocks_the_confirmed_batch_and_returns_the_reason(self):
-		label = f"Label {self.prefix}"
-		first = self.add_item(f"A-{self.prefix}", label)
+		model = f"MODEL-{self.prefix}"
+		first = self.add_item(f"A-{self.prefix}", "Original", internal_model=model)
 		second = self.add_item(f"B-{self.prefix}", "Replacement")
 		task = data_import.create_inline_import("Sales Order")["name"]
-		preview = data_import.preview_inline_import(task, self.orders([["SO", "APPROVED", label, 1]], "drift"))
+		url = self.attachment(self.workbook([
+			["order_type", "po_no", "items.item_code", "内部机种", "items.qty"],
+			["SO", "APPROVED", None, model, 1],
+		]), "drift")
+		preview = data_import.preview_inline_import(task, url)
 		self.assertEqual(preview.data[0][3], first)
 		with patch.object(frappe, "enqueue") as enqueue:
 			data_import.start_inline_import(task, preview.preview_revision)
 			revision = enqueue.call_args.kwargs["sales_preview_revision"]
-		frappe.db.set_value("Item", first, "item_name", "Old label")
-		frappe.db.set_value("Item", second, "item_name", label)
+		frappe.db.set_value("Item", first, "custom_internal_model", None)
+		frappe.db.set_value("Item", second, "custom_internal_model", model)
 		with patch.object(frappe, "enqueue") as enqueue:
 			with self.assertRaisesRegex(frappe.ValidationError, "changed since the preview"):
 				data_import.start_inline_import(task, revision)
@@ -481,7 +626,7 @@ class TestSalesDocumentImport(TestCase):
 		warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
 		self.assertEqual({warning["row"] for warning in warnings}, {2, 3})
 		with patch.object(frappe, "enqueue") as enqueue:
-			with self.assertRaisesRegex(frappe.ValidationError, "Enter an item code"):
+			with self.assertRaisesRegex(frappe.ValidationError, "Enter an internal model or a finished goods item code"):
 				data_import.start_inline_import(task)
 			enqueue.assert_not_called()
 

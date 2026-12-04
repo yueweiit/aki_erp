@@ -25,11 +25,13 @@ from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, from_excel
 
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
 SALES_IMPORT_DOCTYPES = ("Sales Order", "Delivery Note")
 SALES_PREVIEW_KEY = "inline_sales_preview"
 SALES_LOG_FROM_KEY = "inline_sales_log_from"
+SALES_ORDER_INTERNAL_MODEL_HEADERS = {"内部机种", "内部型号", "internal model", "items.custom_internal_model"}
 
 
 def read_xlsx_file_from_attached_file(*args, **kwargs):
@@ -373,6 +375,8 @@ def _source_column_map(doctype, import_file):
 		field = sales_fields.get(key)
 		if doctype == "Asset" and re.sub(r"[\s\u3000\n]+", "", key).startswith("国标分类编号"):
 			mapped[str(index)] = "custom_national_asset_classification_code"
+		elif doctype == "Sales Order" and key.lower() in SALES_ORDER_INTERNAL_MODEL_HEADERS:
+			mapped[str(index)] = "Don't Import"
 		elif doctype == "Delivery Note" and key == "客户" and field and field.fieldname == "customer":
 			mapped[str(index)] = "customer"
 		elif key in aliases:
@@ -797,48 +801,151 @@ def _sales_import_warning(message, **location):
 	return {"type": "warning", "code": "sales_import_input", "message": message, **location}
 
 
-def _normalize_sales_import_items(importer):
+def _resolve_finished_goods(values, fieldname):
+	if not values or not frappe.has_permission("Item", "read"):
+		return {}
+	key = str.lower if frappe.db.db_type == "mariadb" else str
+	resolved = {}
+	for batch in create_batch(sorted(values), 500):
+		items = frappe.get_all(
+			"Item",
+			filters={fieldname: ["in", batch], "item_group": FINISHED_GOODS_ITEM_GROUP, "disabled": 0},
+			fields=["name", fieldname],
+		)
+		by_value = defaultdict(list)
+		for item in items:
+			by_value[key(item[fieldname].strip())].append(item.name)
+		# An internal model must identify one finished good before applying read scope.
+		matches = {
+			value: candidates[0]
+			for value in batch if len(candidates := by_value.get(key(value), ())) == 1
+		}
+		if matches:
+			readable = set(frappe.get_list(
+				"Item", filters={"name": ["in", sorted(set(matches.values()))]}, pluck="name", limit_page_length=0,
+			))
+			resolved.update({value: name for value, name in matches.items() if name in readable})
+	return resolved
+
+
+def _sales_order_model_columns(import_file):
+	columns = [
+		column for column in import_file.columns
+		if str(column.header_title or "").strip().lower() in SALES_ORDER_INTERNAL_MODEL_HEADERS
+	]
+	for column in columns:
+		# The header identifies a lookup input. Older tasks may map it to an order field.
+		column.skip_import = True
+		column.warnings.clear()
+	return columns
+
+
+def _existing_sales_order_item_codes(importer, detail_columns):
+	id_field = _frappe_importer.get_id_field("Sales Order Item").fieldname
+	id_column = next((column for column in detail_columns if column.df.fieldname == id_field), None)
+	if not id_column:
+		return {}, None
+	ids = {_excel_text(row.get(id_column.index)) for row in importer.import_file.data}
+	ids.discard(None)
+	ids.discard("")
+	existing = {}
+	for batch in create_batch(sorted(ids), 500):
+		existing.update({
+			item.name: item.item_code for item in frappe.get_all(
+				"Sales Order Item", filters={"name": ["in", batch]}, fields=["name", "item_code"],
+			)
+		})
+	return existing, id_column
+
+
+def _normalize_sales_import_items(importer, model_columns):
 	import_file = importer.import_file
 	item_doctype = frappe.get_meta(importer.doctype).get_field("items").options
 	item_indexes = import_file.header.get_column_indexes(item_doctype)
+	detail_columns = import_file.header.get_columns(item_indexes)
 	item_columns = [
-		column for column in import_file.header.get_columns(item_indexes)
+		column for column in detail_columns
 		if column.df.fieldname == "item_code" and column.df.options == "Item"
 	]
+	is_order = importer.doctype == "Sales Order"
+	if len(model_columns) > 1:
+		import_file.warnings.append(_sales_import_warning(_("Use only one internal model column in the Sales Order file.")))
+		return
+	model_column = model_columns[0] if model_columns else None
 	inserting = importer.import_type == "Insert New Records"
-	if len(item_columns) != 1:
-		if item_columns or inserting:
-			import_file.warnings.append(_sales_import_warning(
-				_("Map exactly one column to Item Code (Items) before importing sales documents.")
-			))
+	if len(item_columns) > 1 or (inserting and not item_columns and not model_column):
+		message = (
+			_("Use an Internal Model column or map a single Item Code (Items) column before importing Sales Orders.")
+			if is_order else _("Map exactly one column to Item Code (Items) before importing sales documents.")
+		)
+		import_file.warnings.append(_sales_import_warning(message))
+		return
+	if not item_columns and not model_column:
 		return
 
-	column = item_columns[0]
-	source_values = [(row, row.get_values([column.index])[0]) for row in import_file.data]
-	codes = _resolve_sales_import_item_codes(sorted({
-		text for _, raw in source_values if (text := _excel_text(raw))
-	}))
+	if item_columns:
+		column = item_columns[0]
+	else:
+		# A model-only workbook still needs the resolved Item link in the preview and payload.
+		column = _frappe_importer.Column(
+			len(import_file.columns), _("Resolved Item Code"), importer.doctype, [], "items.item_code",
+		)
+		import_file.columns.append(column)
+		import_file.derived_item_code_column = column
+		item_table = (item_doctype, column.df.child_table_df)
+		if item_table not in import_file.header.doctypes:
+			import_file.header.doctypes.append(item_table)
+		for row in import_file.data:
+			row.data.append(None)
+
+	source_values = [
+		(row, _excel_text(row.get(model_column.index)) if model_column else None, row.get(column.index))
+		for row in import_file.data
+	]
+	values = {text for _, model, raw in source_values if not model and (text := _excel_text(raw))}
+	codes = _resolve_finished_goods(values, "item_code") if is_order else _resolve_sales_import_item_codes(sorted(values))
+	models = _resolve_finished_goods({model for _, model, _ in source_values if model}, "custom_internal_model")
+	existing, id_column = {}, None
+	if is_order and importer.import_type == _frappe_importer.UPDATE:
+		existing, id_column = _existing_sales_order_item_codes(importer, detail_columns)
 	missing = 0
-	for row, raw in source_values:
+	for row, model, raw in source_values:
 		value = _excel_text(raw)
-		if code := codes.get(value):
-			row.data[column.index] = code
+		source_column = model_column if model or not item_columns else column
+		if code := (models.get(model) if model else codes.get(value)):
+			existing_code = existing.get(_excel_text(row.get(id_column.index))) if id_column else None
+			if not existing_code or existing_code == code:
+				row.data[column.index] = code
+				if is_order:
+					row.resolved_item_code = code
+				continue
+			message = _("Row {0} changes the item on an existing Sales Order line. Replace the item in the order form first.")
+		elif not model and raw in (None, "") and not (inserting and any(_excel_text(cell) for cell in row.get_values(item_indexes))):
 			continue
-		if raw in (None, "") and not (inserting and any(_excel_text(cell) for cell in row.get_values(item_indexes))):
-			continue
-		if value:
-			message = _("No unique item you can access matches the value in row {0} ({1}). Enter an existing item code.").format(
-				row.row_number, escape_html(value)
+		elif model:
+			message = _("No unique enabled finished goods item you can access matches the internal model in row {0} ({1}).")
+		elif value:
+			message = (
+				_("No enabled finished goods item you can access matches the item code in row {0} ({1}).")
+				if is_order else _("No unique item you can access matches the value in row {0} ({1}). Enter an existing item code.")
 			)
 		else:
-			message = _("Enter an item code in row {0}.").format(row.row_number)
+			message = (
+				_("Enter an internal model or a finished goods item code in row {0}.")
+				if is_order else _("Enter an item code in row {0}.")
+			)
 		missing += 1
 		if missing <= 20:
-			row.warnings.append(_sales_import_warning(message, row=row.row_number, col=column.column_number))
+			row.warnings.append(_sales_import_warning(
+				message.format(row.row_number, escape_html(model or value or "")),
+				row=row.row_number, col=source_column.column_number,
+			))
 	if missing > 20:
-		import_file.warnings.append(_sales_import_warning(
-			_("{0} more rows have unmatched item values. Check the item code column.").format(missing - 20)
-		))
+		message = (
+			_("{0} more rows have item errors. Check the internal model and item code columns.")
+			if is_order else _("{0} more rows have unmatched item values. Check the item code column.")
+		)
+		import_file.warnings.append(_sales_import_warning(message.format(missing - 20)))
 	# Keep field mapping notes. The row messages replace the native grouped
 	# missing-value warning for this column and keep its original row numbers.
 	column.warnings = [warning for warning in column.warnings if warning.get("type") == "info"]
@@ -940,6 +1047,7 @@ def _prepare_sales_import(doc):
 	if import_file.excel_epoch != WINDOWS_EPOCH:
 		source_data = [import_file.excel_epoch, source_data]
 	source = _import_fingerprint(source_data)
+	model_columns = _sales_order_model_columns(import_file) if doc.reference_doctype == "Sales Order" else []
 	parent_indexes = import_file.header.get_column_indexes(doc.reference_doctype)
 	first_row = import_file.data[0]
 	if not any(_excel_text(value) for value in first_row.get_values(parent_indexes)):
@@ -949,7 +1057,7 @@ def _prepare_sales_import(doc):
 	parent_columns = import_file.header.get_columns(parent_indexes)
 	if doc.reference_doctype == "Sales Order":
 		_normalize_sales_order_type(parent_columns, import_file.data)
-	_normalize_sales_import_items(importer)
+	_normalize_sales_import_items(importer, model_columns)
 	warnings = _sales_import_warnings(importer)
 	payloads = []
 	revision = None
@@ -973,12 +1081,23 @@ def _prepare_sales_import(doc):
 				for payload in payloads
 			],
 		])
-	return frappe._dict(importer=importer, payloads=payloads, warnings=warnings, revision=revision)
+	return frappe._dict(
+		importer=importer, payloads=payloads, warnings=warnings, revision=revision, model_columns=model_columns,
+	)
 
 
 def _get_inline_import_preview(doc, plan=None):
 	if plan:
 		preview = plan.importer.get_data_for_import_preview()
+		for column in plan.model_columns:
+			preview.columns[column.column_number].update({
+				"lookup_only": True, "skip_import": False,
+				"df": {
+					"fieldname": f"internal_model_source_{column.index}", "fieldtype": "Data", "label": _("Internal Model"),
+				},
+			})
+		if column := getattr(plan.importer.import_file, "derived_item_code_column", None):
+			preview.columns[column.column_number].generated = True
 		preview.preview_revision = plan.revision
 	else:
 		preview = doc.get_preview_from_template()
@@ -2054,6 +2173,35 @@ def _fail_sales_import(doc, warnings):
 	return {"name": doc.name, "status": "Error"}
 
 
+def _validate_sales_order_items_before_save(importer, payload):
+	row_number = payload.rows[0].row_number
+	order_name = payload.doc.get("name")
+	items = payload.doc.get("items") or []
+	if items and order_name and importer.import_type == _frappe_importer.UPDATE:
+		order = frappe.get_doc("Sales Order", order_name, for_update=True)
+		order.check_permission("write")
+		existing = {item.name: item.item_code for item in order.items}
+		if any(existing.get(item.get("name")) not in (None, item.get("item_code")) for item in items):
+			frappe.throw(_("The items on the Sales Order at row {0} have changed. Reload the import preview.").format(row_number))
+
+	codes = sorted({code for row in payload.rows if (code := getattr(row, "resolved_item_code", None))})
+	if not codes:
+		return
+	# Check the current Item records and hold their locks until this order and its import log commit.
+	matched_items = []
+	if frappe.has_permission("Item", "read"):
+		matched_items = frappe.qb.get_query(
+			"Item", fields=["name", "item_group", "disabled"], filters={"name": ["in", codes]},
+			order_by="name asc", ignore_permissions=False, for_update=True,
+		).run(as_dict=True)
+	if len(matched_items) != len(codes) or any(
+		item.disabled or item.item_group != FINISHED_GOODS_ITEM_GROUP for item in matched_items
+	):
+		frappe.throw(_(
+			"The Sales Order at row {0} contains an item that is no longer an enabled finished good you can access."
+		).format(row_number))
+
+
 def run_inline_import(data_import, sales_preview_revision=None):
 	"""Run the standard importer with Excel-specific defaults and idempotent masters."""
 	from frappe.core.doctype.data_import.importer import Importer, create_import_log
@@ -2146,6 +2294,8 @@ def run_inline_import(data_import, sales_preview_revision=None):
 			if doc.reference_doctype == "Customer":
 				created = _import_customer_row(importer, payload)
 			else:
+				if sales_import and doc.reference_doctype == "Sales Order":
+					_validate_sales_order_items_before_save(importer, payload)
 				created = importer.process_doc(payload.doc)
 			create_import_log(doc.name, index, {"success": True, "docname": created.name, "row_indexes": row_indexes})
 			logs.append(True)

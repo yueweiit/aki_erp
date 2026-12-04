@@ -1393,6 +1393,16 @@ Select a template to load all stages and nodes. Save the project after filling i
 The import sheet has a header but no data rows. Enter at least one row and upload the file again.,当前工作表只有表头。请至少填写一行数据，再重新上传。
 The import attachment could not be found. Upload the file again.,找不到导入附件，请重新上传文件。
 Map exactly one column to Item Code (Items) before importing sales documents.,请将一列产品编码映射为明细的物料编码，再导入单据。
+Use only one internal model column in the Sales Order file.,销售订单导入文件请只保留一列内部机种。
+Use an Internal Model column or map a single Item Code (Items) column before importing Sales Orders.,请使用「内部机种」列或为销售订单明细映射一列物料编码。
+Resolved Item Code,匹配后的物料编码
+No unique enabled finished goods item you can access matches the internal model in row {0} ({1}).,第 {0} 行的内部机种（{1}）无法匹配到唯一、启用且可读取的成品物料。
+No enabled finished goods item you can access matches the item code in row {0} ({1}).,第 {0} 行的物料编码（{1}）无法匹配到启用且可读取的成品物料。
+Enter an internal model or a finished goods item code in row {0}.,请填写第 {0} 行的内部机种或成品物料编码。
+{0} more rows have item errors. Check the internal model and item code columns.,另有 {0} 行存在物料问题，请检查内部机种和物料编码列。
+Row {0} changes the item on an existing Sales Order line. Replace the item in the order form first.,第 {0} 行将更换已有明细的物料，请先在销售订单详情中换料。
+The items on the Sales Order at row {0} have changed. Reload the import preview.,第 {0} 行开始的销售订单明细已变更，请重新加载导入预览。
+The Sales Order at row {0} contains an item that is no longer an enabled finished good you can access.,第 {0} 行开始的销售订单包含当前不可读取、已停用或不再属于成品组的物料，请重新预览。
 No unique item you can access matches the value in row {0} ({1}). Enter an existing item code.,第 {0} 行的物料（{1}）无法匹配到唯一且可读取的物料。请填写系统已有的物料编码。
 {0} more rows have unmatched item values. Check the item code column.,另有 {0} 行的物料无法匹配，请检查物料编码列。
 The import preview could not be generated. Check the error log or upload the file again.,未能生成导入预览，请查看错误日志或重新上传文件。
