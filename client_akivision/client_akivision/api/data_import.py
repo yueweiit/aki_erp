@@ -2,19 +2,27 @@ import hashlib
 import json
 import re
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from contextlib import closing
+from datetime import date, datetime, time, timedelta
+from io import BytesIO
 from pathlib import Path
 from zipfile import BadZipFile
 
 import frappe
+import xlrd
 from frappe import _
+from frappe.core.doctype.data_import import importer as _frappe_importer
 from frappe.core.doctype.data_import.data_import import BLOCKED_DOCTYPES
 from frappe.core.doctype.data_import.importer import Row as _DataImportRow
-from frappe.core.doctype.data_import.importer import build_fields_dict_for_column_matching
-from frappe.utils import cint, create_batch, escape_html, now
+from frappe.core.doctype.data_import.importer import build_fields_dict_for_column_matching, df_as_json
+from frappe.utils import cint, create_batch, escape_html, guess_date_format, now
 from frappe.utils.background_jobs import get_job_status, is_job_enqueued
 from frappe.utils.csvutils import read_csv_content
 from frappe.utils.xlsxutils import read_xls_file_from_attached_file, read_xlsx_file_from_attached_file as _read_xlsx_file
+from openpyxl import load_workbook
+from openpyxl.styles.numbers import is_timedelta_format
+from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, from_excel
+
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
 
@@ -32,14 +40,106 @@ def read_xlsx_file_from_attached_file(*args, **kwargs):
 		frappe.throw(_("无法读取 Excel 文件：文件内容不是有效的 XLSX 工作簿，可能格式与扩展名不一致、已加密或文件已损坏。请用 Excel 或 WPS 打开文件，取消密码保护后，另存为“Excel 工作簿（.xlsx）”并重新上传；不要仅修改文件后缀。"), title=_("导入文件格式错误"))
 
 
-# Frappe's importer assumes date cells are strings. Excel commonly stores
-# dates as serial numbers, so normalize those values before its strptime call.
+def _xls_cell_value(cell, duration_styles):
+	if cell.ctype == xlrd.XL_CELL_BOOLEAN:
+		return bool(cell.value)
+	if cell.ctype == xlrd.XL_CELL_ERROR:
+		return xlrd.error_text_from_code.get(cell.value, "#VALUE!")
+	if cell.ctype in (xlrd.XL_CELL_NUMBER, xlrd.XL_CELL_DATE) and cell.xf_index in duration_styles:
+		try:
+			return from_excel(cell.value, timedelta=True)
+		except (OverflowError, ValueError):
+			pass
+	return cell.value
+
+
+class _SalesExcelImportFile(_frappe_importer.ImportFile):
+	"""Keep the Excel date system with the source rows read by Frappe."""
+
+	excel_epoch = WINDOWS_EPOCH
+
+	def read_content(self, content, extension):
+		if self.doctype in SALES_IMPORT_DOCTYPES:
+			if extension == "xlsx":
+				with closing(load_workbook(BytesIO(content), data_only=True, read_only=True)) as workbook:
+					self.excel_epoch = workbook.epoch
+					return [list(row) for row in workbook.active.values]
+			if extension == "xls":
+				with xlrd.open_workbook(file_contents=content, formatting_info=True) as workbook:
+					self.excel_epoch = MAC_EPOCH if workbook.datemode else WINDOWS_EPOCH
+					sheet = workbook.sheet_by_index(0)
+					duration_styles = {
+						index for index, style in enumerate(workbook.xf_list)
+						if style.format_key in workbook.format_map
+						and is_timedelta_format(workbook.format_map[style.format_key].format_str)
+					}
+					return [
+						[_xls_cell_value(cell, duration_styles) for cell in sheet.row(index)]
+						for index in range(sheet.nrows)
+					]
+		return super().read_content(content, extension)
+
+	def parse_data_from_template(self):
+		super().parse_data_from_template()
+		if self.doctype not in SALES_IMPORT_DOCTYPES or self.google_sheets_url:
+			return
+		self.header.excel_epoch = self.excel_epoch
+		for column in self.columns:
+			if (
+				column.df and column.df.fieldtype == "Date" and column.date_format
+				and not _is_calendar_date_format(column.date_format)
+			):
+				column.date_format = "%Y-%m-%d"
+
+
+_frappe_importer.ImportFile = _SalesExcelImportFile
 _original_row_get_date = _DataImportRow.get_date
 
+
+def _is_calendar_date_format(date_format):
+	return bool(date_format and "%d" in date_format and ("%Y" in date_format or "%y" in date_format))
+
+
+def _get_sales_import_date(row, value, column):
+	if isinstance(value, date):
+		return value
+	time_only = isinstance(value, time)
+	if isinstance(value, str):
+		value = value.strip()
+		if _is_calendar_date_format(column.date_format):
+			parsed = _original_row_get_date(row, value, column)
+			if isinstance(parsed, date):
+				return parsed
+		inferred_format = guess_date_format(value)
+		if _is_calendar_date_format(inferred_format):
+			return datetime.strptime(value, inferred_format).date()
+		time_only = bool(inferred_format)
+	elif isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 1:
+		try:
+			return from_excel(value, epoch=row.header.excel_epoch).date()
+		except (OverflowError, ValueError):
+			pass
+
+	row_number, col_number = row.row_number, column.column_number
+	if time_only:
+		message = _("Row {0}, column {1} contains only a time ({2}). Enter a full date (yyyy-mm-dd).").format(
+			row_number, col_number, str(value),
+		)
+	else:
+		message = _("Row {0}, column {1} has an invalid date. Enter a full date (yyyy-mm-dd).").format(
+			row_number, col_number,
+		)
+	row.warnings.append(_sales_import_warning(message, row=row_number, col=col_number, field=df_as_json(column.df)))
+	return None
+
+
 def _get_date_with_excel_serial_support(self, value, column):
+	if self.doctype in SALES_IMPORT_DOCTYPES and hasattr(self.header, "excel_epoch"):
+		return _get_sales_import_date(self, value, column)
 	if isinstance(value, (int, float)) and not isinstance(value, bool):
 		value = (date(1899, 12, 30) + timedelta(days=float(value))).isoformat()
 	return _original_row_get_date(self, value, column)
+
 
 _DataImportRow.get_date = _get_date_with_excel_serial_support
 
@@ -762,6 +862,7 @@ def _normalize_sales_order_type(columns, rows):
 def _normalize_delivery_notes(importer, payloads, columns):
 	"""Resolve the legacy customer columns and defaults on the mapped document."""
 	customer_indexes = [column.index for column in columns if column.df.fieldname == "customer"]
+	posting_indexes = [column.index for column in columns if column.df.fieldname in ("posting_date", "posting_time")]
 	customers = {}
 	uoms = {}
 	inserting = importer.import_type == "Insert New Records"
@@ -769,6 +870,9 @@ def _normalize_delivery_notes(importer, payloads, columns):
 	for payload in payloads:
 		note = payload.doc
 		row = payload.rows[0]
+		if any(_excel_text(value) for value in row.get_values(posting_indexes)):
+			# ERPNext preserves explicit posting values when this option is enabled.
+			note.set_posting_time = 1
 		source = next((text for value in row.get_values(customer_indexes) if (text := _excel_text(value))), None)
 		code = _excel_text(note.get("custom_excel_customer_code"))
 		label = _excel_text(note.get("custom_excel_customer_name"))
@@ -832,7 +936,10 @@ def _prepare_sales_import(doc):
 		frappe.throw(_("Row {0} has a different number of cells than the header. Check the file and upload it again.").format(
 			uneven.row_number
 		))
-	source = _import_fingerprint(import_file.raw_data)
+	source_data = import_file.raw_data
+	if import_file.excel_epoch != WINDOWS_EPOCH:
+		source_data = [import_file.excel_epoch, source_data]
+	source = _import_fingerprint(source_data)
 	parent_indexes = import_file.header.get_column_indexes(doc.reference_doctype)
 	first_row = import_file.data[0]
 	if not any(_excel_text(value) for value in first_row.get_values(parent_indexes)):

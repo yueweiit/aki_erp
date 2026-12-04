@@ -1,5 +1,5 @@
 import json
-from datetime import date
+from datetime import date, time, timedelta
 from io import BytesIO
 from unittest import TestCase
 from unittest.mock import patch
@@ -11,6 +11,7 @@ from frappe.core.doctype.data_import.importer import Importer
 from frappe.tests import IntegrationTestCase
 from frappe.utils import getdate
 from openpyxl import Workbook
+from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, to_excel
 
 from client_akivision.client_akivision.api import data_import
 
@@ -237,8 +238,9 @@ class TestSalesDocumentImport(TestCase):
 		self.addCleanup(frappe.db.rollback, save_point="sales_document_import_test")
 		self.prefix = "IMPORT-QA-" + uuid4().hex[:10]
 
-	def workbook(self, rows, *, other_tab=False):
+	def workbook(self, rows, *, other_tab=False, epoch=WINDOWS_EPOCH):
 		book = Workbook()
+		book.epoch = epoch
 		sheet = book.create_sheet("Data") if other_tab else book.active
 		for row in rows:
 			sheet.append(row)
@@ -525,7 +527,7 @@ class TestSalesDocumentImport(TestCase):
 		code = self.add_item(f"D-{self.prefix}", "Item")
 		file = self.attachment(self.workbook([
 			["客户 代码", "日期 (yyyy-mm-dd)", "客户订单号", "items.item_code", "items.qty"],
-			[customer.custom_customer_code, date(2026, 12, 1), "LEGACY-PO", code, 1],
+			[customer.custom_customer_code, to_excel(date(2026, 12, 1)), "LEGACY-PO", code, 1],
 		]), "legacy")
 		task = data_import.create_inline_import("Delivery Note")["name"]
 		preview = data_import.preview_inline_import(task, file)
@@ -536,3 +538,87 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual((notes[0].customer, notes[0].po_no, getdate(notes[0].posting_date)), (
 			customer.name, "LEGACY-PO", date(2026, 12, 1),
 		))
+		self.assertEqual(notes[0].set_posting_time, 1)
+
+	def test_delivery_note_time_only_date_reports_its_cell_and_blocks_import(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		file = self.attachment(self.workbook([
+			["客户 代码", "日期 (yyyy-mm-dd)", "items.item_code", "items.qty"],
+			[customer.custom_customer_code, date(2026, 12, 1), code, 1],
+			[customer.custom_customer_code, time(0, 0), code, 2],
+		]), "date-with-time-only-cell")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertIsNone(preview.preview_revision)
+		warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
+		self.assertEqual(len(warnings), 1)
+		self.assertEqual((warnings[0]["row"], warnings[0]["col"]), (3, 2))
+		self.assertEqual(
+			warnings[0]["message"],
+			"Row 3, column 2 contains only a time (00:00:00). Enter a full date (yyyy-mm-dd).",
+		)
+		with patch.object(frappe, "enqueue") as enqueue:
+			with self.assertRaisesRegex(frappe.ValidationError, "Row 3, column 2"):
+				data_import.start_inline_import(task)
+			enqueue.assert_not_called()
+
+	def test_delivery_note_invalid_dates_block_the_batch_with_row_and_column(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		headers = ["customer", "posting_date", "items.item_code", "items.qty"]
+		for label, values, warning_rows in (
+			("time-text", ["00:00:00"], [2]),
+			("all-zero", [0], [2]),
+			("mixed", [date(2026, 12, 1), 0, 0.5, -1, timedelta(hours=25), True, False, 1e30], list(range(3, 10))),
+		):
+			with self.subTest(label=label):
+				rows = [[customer.name, value, code, 1] for value in values]
+				file = self.attachment(self.workbook([headers, *rows]), label)
+				task = data_import.create_inline_import("Delivery Note")["name"]
+				preview = data_import.preview_inline_import(task, file)
+				self.assertIsNone(preview.preview_revision)
+				self.assertNotIn("%H", preview.columns[2].get("date_format") or "")
+				warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
+				self.assertEqual([(warning["row"], warning["col"]) for warning in warnings], [
+					(row_number, 2) for row_number in warning_rows
+				])
+				with patch.object(frappe, "enqueue") as enqueue:
+					with self.assertRaisesRegex(frappe.ValidationError, "Enter a full date"):
+						data_import.start_inline_import(task)
+					enqueue.assert_not_called()
+				result, notes = self.run_worker(task, preview.preview_revision, None)
+				self.assertEqual(result["status"], "Error")
+				self.assertEqual(notes, [])
+
+	def test_delivery_note_uses_and_rechecks_the_workbook_date_system(self):
+		from frappe.core.doctype.file.file import File
+
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		posting_date = date(2026, 12, 1)
+		rows = [
+			["customer", "posting_date", "items.item_code", "items.qty"],
+			[customer.name, to_excel(posting_date, epoch=MAC_EPOCH), code, 1],
+		]
+		file = self.attachment(self.workbook(rows, epoch=MAC_EPOCH), "mac-date")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertTrue(preview.preview_revision)
+		with patch.object(frappe, "enqueue") as enqueue:
+			data_import.start_inline_import(task, preview.preview_revision)
+			enqueue.assert_called_once()
+
+		with patch.object(File, "get_content", return_value=self.workbook(rows, epoch=WINDOWS_EPOCH)):
+			with patch.object(frappe, "enqueue") as enqueue:
+				with self.assertRaisesRegex(frappe.ValidationError, "changed since the preview"):
+					data_import.start_inline_import(task, preview.preview_revision)
+				enqueue.assert_not_called()
+			result, notes = self.run_worker(task, preview.preview_revision, None)
+			self.assertEqual(result["status"], "Error")
+			self.assertEqual(notes, [])
+			self.assertIn("changed since the preview", data_import.get_inline_import_status(task)["warnings"][0]["message"])
+
+		result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual([getdate(note.posting_date) for note in notes], [posting_date])
