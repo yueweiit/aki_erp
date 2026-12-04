@@ -13,6 +13,7 @@ frappe.ui.form.on("Sales Order Item", {
 		});
 		const requestId = (row.__cost_quote_request || 0) + 1;
 		row.__cost_quote_request = requestId;
+		if (frappe.boot.aki_permission_policy?.enabled && !frappe.boot.aki_permission_policy.can_view_costs) return;
 		let response;
 		try {
 			response = await frappe.call({

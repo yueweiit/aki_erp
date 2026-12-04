@@ -2,7 +2,9 @@
 
 import frappe
 from frappe import _
+from frappe.core.doctype.user_permission.user_permission import get_user_permissions
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+from frappe.permissions import get_allowed_docs_for_doctype, has_user_permission
 from frappe.utils import add_days, date_diff, flt, getdate, now_datetime, today
 
 
@@ -12,9 +14,10 @@ SUPPORTED_REFERENCE_DOCTYPES = (
 )
 
 PROGRESS_REFERENCE_FIELDS = [
-	{"fieldname": "custom_progress_milestone_code", "label": "关联步骤", "fieldtype": "Autocomplete", "insert_after": "project"},
-	{"fieldname": "custom_progress_step_name", "label": "步骤名称", "fieldtype": "Data", "read_only": 1, "insert_after": "custom_progress_milestone_code"},
-	{"fieldname": "custom_progress_actual_completed_on", "label": "实际完成时间", "fieldtype": "Datetime", "read_only": 1, "insert_after": "custom_progress_step_name"},
+	# A mapped document selects its own milestone for the inherited project.
+	{"fieldname": "custom_progress_milestone_code", "label": "关联步骤", "fieldtype": "Autocomplete", "no_copy": 1, "insert_after": "project"},
+	{"fieldname": "custom_progress_step_name", "label": "步骤名称", "fieldtype": "Data", "read_only": 1, "no_copy": 1, "insert_after": "custom_progress_milestone_code"},
+	{"fieldname": "custom_progress_actual_completed_on", "label": "实际完成时间", "fieldtype": "Datetime", "read_only": 1, "no_copy": 1, "insert_after": "custom_progress_step_name"},
 ]
 
 MATERIAL_REQUEST_PROGRESS_FIELDS = [
@@ -96,11 +99,50 @@ def _normalize_milestone_code(milestone_code):
 	return str(milestone_code).split(" - ", 1)[0].strip()
 
 
+def _can_select_progress_step(project, reference_doctype, company=None):
+	project_company = frappe.db.get_value("Project", project, "company")
+	if not project_company or (company and company != project_company):
+		return False
+	if reference_doctype:
+		if reference_doctype not in SUPPORTED_REFERENCE_DOCTYPES:
+			return False
+		companies = get_allowed_docs_for_doctype(get_user_permissions().get("Company", []), reference_doctype)
+		if companies and project_company not in companies:
+			return False
+
+	if frappe.has_permission("Project", "read", doc=project):
+		return True
+
+	from client_akivision.utils import access_policy
+
+	operator_role = {
+		"Work Order": "AKI Production Operator",
+		"Purchase Receipt": "AKI Warehouse Operator",
+	}.get(reference_doctype)
+	if (
+		not operator_role
+		or not access_policy.enabled()
+		or operator_role not in access_policy.roles()
+		or not access_policy.matches("Project", project)
+	):
+		return False
+
+	project_doc = frappe.get_doc("Project", project)
+	# Limit milestone selection to the operator's project, company and document scope.
+	return (
+		has_user_permission(project_doc, user=frappe.session.user, ptype="read")
+		and (
+			frappe.has_permission(reference_doctype, "create")
+			or frappe.has_permission(reference_doctype, "write")
+		)
+	)
+
+
 @frappe.whitelist()
 def get_project_progress_steps(project, reference_doctype=None, txt=None, only_open=0):
 	if not project or not frappe.db.exists("Project", project):
 		return []
-	if not frappe.has_permission("Project", "read", doc=project):
+	if not _can_select_progress_step(project, reference_doctype):
 		frappe.throw(_("没有权限查看项目 {0}").format(project), frappe.PermissionError)
 	filters = {"parent": project, "parenttype": "Project", "completion_rule": "Document Submitted"}
 	rows = frappe.get_all(
@@ -132,7 +174,7 @@ def validate_progress_selection(doc, method=None):
 		doc.custom_progress_step_name = None
 		return
 	doc.custom_progress_milestone_code = milestone_code
-	if not frappe.has_permission("Project", "read", doc=project):
+	if not _can_select_progress_step(project, doc.doctype, doc.get("company")):
 		frappe.throw(_("没有权限关联项目 {0}").format(project), frappe.PermissionError)
 	row = _get_progress_item(project, milestone_code)
 	if not row:
@@ -375,7 +417,9 @@ def validate_project_progress(doc, method=None):
 		)
 		if missing := set(linked_rows) - current_rows:
 			frappe.throw(_("进度节点已有关联单据，请先解除关联后再删除节点：{0}").format(", ".join(sorted(missing))))
-	calculate_project_progress(doc)
+	totals = calculate_project_progress(doc)
+	if doc.custom_progress_mode == "业务完成模式" and doc.custom_project_progress_items:
+		doc.percent_complete = totals["actual"]
 
 
 def _update_row_status(row, submitted, user=None, completed_on=None):
@@ -493,7 +537,7 @@ def _persist_project_totals(project):
 		project_stage = "已完成"
 	elif project_stage == "已完成" and doc.get("custom_progress_mode") != "业务完成模式":
 		project_stage = "进行中"
-	frappe.db.set_value("Project", project, {
+	values = {
 		"percent_complete": result["actual"],
 		"custom_expected_progress": result["expected"],
 		"custom_actual_process_progress": result["actual"],
@@ -503,7 +547,12 @@ def _persist_project_totals(project):
 		"custom_current_progress_duration": doc.get("custom_current_progress_duration") or "-",
 		"custom_progress_last_synced_on": now_datetime(),
 		"custom_project_stage": project_stage,
-	}, update_modified=False)
+	}
+	if project_stage == "已完成" and doc.status == "Open":
+		values["status"] = "Completed"
+	elif doc.custom_project_stage == "已完成" and project_stage == "进行中" and doc.status == "Completed":
+		values["status"] = "Open"
+	frappe.db.set_value("Project", project, values, update_modified=False)
 	return result
 
 

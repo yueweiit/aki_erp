@@ -1,6 +1,9 @@
 """Propagate downstream stock, inspection and invoicing changes after commit."""
 import frappe
 
+from client_akivision.utils.project_business_progress import MODE
+from client_akivision.utils.project_lifecycle import checks_enabled
+
 
 def on_business_change(doc, method=None):
 	targets = {(doc.doctype, doc.name)}
@@ -20,12 +23,20 @@ def on_business_change(doc, method=None):
 		projects.update(frappe.get_all("Project Progress Reference", filters={"reference_doctype": doctype, "reference_name": name}, pluck="project"))
 		projects.update(frappe.get_all("Project Progress Item", filters={"reference_doctype": doctype, "reference_name": name, "parenttype": "Project"}, pluck="parent"))
 	for project in projects:
-		if frappe.db.get_value("Project", project, "custom_progress_mode") == "业务完成模式":
+		progress = frappe.db.get_value(
+			"Project", project, ["custom_progress_mode", "custom_check_progress_conditions"], as_dict=True
+		)
+		if progress and progress.custom_progress_mode == MODE and checks_enabled(progress):
 			frappe.enqueue("client_akivision.utils.project_business_progress.refresh_project", project=project, enqueue_after_commit=True)
 
 
 def after_project_update(doc, method=None):
-	if doc.get("custom_progress_mode") == "业务完成模式":
+	if doc.get("custom_progress_mode") != MODE:
+		return
+
+	previous = doc.get_doc_before_save()
+	# A switch to manual completion still needs to clear the old evidence results.
+	if checks_enabled(doc) or (previous and checks_enabled(previous)):
 		frappe.enqueue("client_akivision.utils.project_business_progress.refresh_project", project=doc.name, enqueue_after_commit=True)
 
 

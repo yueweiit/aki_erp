@@ -182,8 +182,15 @@ def close_project(project):
 		frappe.throw("只有项目管理人员可确认结项", frappe.PermissionError)
 	refresh_project(project)
 	doc.reload()
-	if doc.custom_project_stage != "进行中" or not doc.custom_project_progress_items or any(r.status != "已完成" or (checks_enabled(doc) and r.business_exception) for r in doc.custom_project_progress_items):
+	rows = doc.custom_project_progress_items
+	check_conditions = checks_enabled(doc)
+	if (
+		doc.status == "Cancelled"
+		or doc.custom_project_stage != "进行中"
+		or not rows
+		or any(row.status != "已完成" or (check_conditions and row.business_exception) for row in rows)
+	):
 		frappe.throw("全部节点完成且无业务异常后才能结项")
-	doc.db_set("custom_project_stage", "已完成")
+	doc.db_set({"custom_project_stage": "已完成", "status": "Completed"})
 	doc.add_comment("Info", "项目全部业务节点完成，管理人员确认结项")
 	return {"ok": True}

@@ -5,10 +5,11 @@ from unittest.mock import patch
 import frappe
 from frappe.utils import now_datetime
 from client_akivision.utils.project_business_progress import refresh_project
+from client_akivision.utils.project_progress_events import on_business_change
 from client_akivision.utils.project_workbench import act_on_node, get_node_details, get_nodes, close_project
 from client_akivision.utils.project_business_progress import evaluate, reached
 from client_akivision.utils.project_lifecycle import DEFAULT_TEMPLATE, STAGE_PARALLEL, SEQUENTIAL, ensure_default_template
-from client_akivision.utils.project_progress import apply_progress_template, save_project_progress_as_template, start_project
+from client_akivision.utils.project_progress import _update_row_status, apply_progress_template, complete_project_from_last_step, save_project_progress_as_template, start_project
 
 
 class TestProjectWorkbench(unittest.TestCase):
@@ -27,6 +28,43 @@ class TestProjectWorkbench(unittest.TestCase):
 		frappe.set_user("Administrator")
 		frappe.db.rollback(save_point="project_workbench_tests")
 
+	def test_only_projects_with_condition_checks_refresh_after_business_changes(self):
+		purchase_order = frappe._dict(doctype="Purchase Order", name="TEST-SOURCE")
+		with patch("client_akivision.utils.project_progress_events.frappe.enqueue") as enqueue:
+			frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+			on_business_change(purchase_order)
+			enqueue.assert_not_called()
+			frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 1)
+			on_business_change(purchase_order)
+			enqueue.assert_called_once_with(
+				"client_akivision.utils.project_business_progress.refresh_project",
+				project=self.project.name,
+				enqueue_after_commit=True,
+			)
+
+	def test_legacy_completion_persists_native_status_on_recalculation(self):
+		project = frappe.get_doc({
+			"doctype": "Project",
+			"project_name": "Legacy close " + frappe.generate_hash(length=8),
+			"company": self.project.company,
+			"custom_progress_mode": "旧交接模式",
+			"custom_project_progress_items": [{
+				"subject": "Handoff", "weight": 100, "expected_end_date": "2026-12-31",
+				"completion_rule": "Document Submitted",
+			}],
+		})
+		project.flags.keep_legacy_progress = True
+		project.insert()
+		start_project(project.name)
+		project.reload()
+		_update_row_status(project.custom_project_progress_items[0], True)
+		complete_project_from_last_step(project.name)
+		project.reload()
+		self.assertEqual((project.custom_project_stage, project.status, project.percent_complete), ("已完成", "Completed", 100))
+		project.update_project()
+		project.reload()
+		self.assertEqual((project.status, project.percent_complete), ("Completed", 100))
+
 	def test_full_sequence_and_cancellation_preserves_history(self):
 		with patch("client_akivision.utils.project_business_progress.evaluate", return_value={"doctype": "Purchase Order", "name": "TEST-SOURCE", "complete": False, "summary": "入库80%", "exception": ""}):
 			refresh_project(self.project.name)
@@ -41,7 +79,12 @@ class TestProjectWorkbench(unittest.TestCase):
 			self.assertEqual(self.first.status, "已完成")
 			act_on_node(self.second.name, "complete", "资料已交付")
 			self.assertEqual(frappe.db.get_value("Project", self.project.name, "custom_project_stage"), "进行中")
+			self.assertEqual(frappe.db.get_value("Project", self.project.name, "status"), "Open")
 			close_project(self.project.name)
+			self.project.reload()
+			self.project.update_project()
+			self.project.reload()
+			self.assertEqual((self.project.status, self.project.percent_complete), ("Completed", 100))
 		with patch("client_akivision.utils.project_business_progress.evaluate", return_value={"doctype": "Purchase Order", "name": "TEST-SOURCE", "complete": False, "summary": "退货", "exception": ""}):
 			refresh_project(self.project.name)
 		self.first.reload()

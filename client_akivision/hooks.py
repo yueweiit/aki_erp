@@ -609,7 +609,10 @@ scheduler_events = {
 extend_doctype_class = {
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
 	"Page": ["client_akivision.utils.sales_order_entry.SalesOrderEntryPageMixin"],
-	"Project": ["client_akivision.overrides.project.ProjectInvitationMixin"],
+	"Project": [
+		"client_akivision.overrides.project.ProjectInvitationMixin",
+		"client_akivision.overrides.project.ProjectProgressMixin",
+	],
 	"BOM": ["client_akivision.utils.bom.AkivisionBOMMixin"],
 }
 

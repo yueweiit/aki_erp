@@ -1,7 +1,8 @@
-"""Keep collaboration usable before an outgoing email account is configured."""
+"""Project invitations and business progress integration."""
 import frappe
 from frappe import _
 from frappe.email.doctype.email_account.email_account import EmailAccount
+from frappe.utils import flt
 
 from client_akivision.utils import access_policy
 
@@ -13,3 +14,17 @@ class ProjectInvitationMixin:
 				frappe.msgprint(_("Project saved without sending invitations. Configure outgoing email and save again to send pending invitations."), alert=True, indicator="orange")
 				return
 		return super().send_welcome_email()
+
+
+class ProjectProgressMixin:
+	def update_percent_complete(self):
+		from client_akivision.utils.project_business_progress import MODE
+
+		if not self.get("custom_project_progress_items") or (
+			self.get("custom_progress_mode") != MODE and self.get("custom_project_stage") != "已完成"
+		):
+			return super().update_percent_complete()
+
+		self.percent_complete = flt(self.custom_actual_process_progress)
+		if self.status != "Cancelled":
+			self.status = "Completed" if self.custom_project_stage == "已完成" else "Open"

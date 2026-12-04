@@ -1,7 +1,9 @@
 import frappe
+from frappe.model.mapper import map_fields
 from frappe.tests import IntegrationTestCase
+from unittest.mock import patch
 
-from client_akivision.utils.project_progress import _ensure_milestone_codes, _get_reference_completion, calculate_project_progress
+from client_akivision.utils.project_progress import _can_select_progress_step, _ensure_milestone_codes, _get_reference_completion, calculate_project_progress
 
 
 def make_project(rows):
@@ -12,6 +14,34 @@ def make_project(rows):
 
 
 class TestProjectProgress(IntegrationTestCase):
+	def test_company_permission_applies_to_the_destination_doctype(self):
+		with (
+			patch.object(frappe.db, "get_value", return_value="Company B"),
+			patch("client_akivision.utils.project_progress.get_user_permissions",
+				return_value={"Company": [{"doc": "Company A", "applicable_for": "Work Order"}]}),
+			patch.object(frappe, "has_permission", return_value=True),
+		):
+			self.assertFalse(_can_select_progress_step("PROJECT-B", "Work Order"))
+			self.assertFalse(_can_select_progress_step("PROJECT-B", "Purchase Receipt", "Company A"))
+			self.assertTrue(_can_select_progress_step("PROJECT-B", "Purchase Receipt", "Company B"))
+
+	def test_downstream_mapping_keeps_project_without_the_source_milestone(self):
+		for source_doctype, target_doctype in (("Sales Order", "Delivery Note"), ("Purchase Order", "Purchase Receipt")):
+			with self.subTest(source=source_doctype, target=target_doctype):
+				source = frappe.get_doc({
+					"doctype": source_doctype,
+					"project": "TEST-PROJECT",
+					"custom_progress_milestone_code": "SOURCE-STEP",
+					"custom_progress_step_name": "Source milestone",
+					"custom_progress_actual_completed_on": "2026-12-04 10:00:00",
+				})
+				target = frappe.new_doc(target_doctype)
+				map_fields(source, target, {}, None)
+				self.assertEqual(target.project, source.project)
+				self.assertFalse(target.custom_progress_milestone_code)
+				self.assertFalse(target.custom_progress_step_name)
+				self.assertFalse(target.custom_progress_actual_completed_on)
+
 	def test_generates_missing_milestone_codes(self):
 		rows = [
 			frappe._dict(milestone_code="STEP-001"),
