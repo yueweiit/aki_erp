@@ -4,6 +4,7 @@
 		if (!names.length) return frappe.msgprint(__("请先选择需要导出的物料。"));
 		open_url_post("/api/method/client_akivision.utils.item_information_export.download_item_information", {
 			item_codes: JSON.stringify(names),
+			product_table: listview._sales_product_view ? 1 : 0,
 		});
 	}
 
