@@ -205,3 +205,13 @@ Materials To Be Transferred,待发委外原材料
 Items To Be Received,待入库委外成品
 Sales Order Finance Editor,销售订单财务编辑员
 Sales Order Finance Reader,销售订单财务查看员
+Leave blank to use the applicable customer settlement rule or company setting.,留空时按生效的客户结算规则或公司设置确定。
+A settlement invoice requires a separate source delivery line for each item row.,结算发票的每一行必须对应独立的送货明细。
+The invoice must include all delivery lines selected for settlement.,发票必须包含所有选入本次结算的送货明细。
+Settlement Mode Source,结算模式来源
+Delivery Note {0} has no usable item-wise tax breakdown.,送货单 {0} 缺少可用的分项税额明细。
+Delivery Note {0} does not balance to its posted item amounts.,送货单 {0} 的金额合计与已提交的明细金额不符。
+Confirmed reconciliation line {0} differs from the posted delivery amount. Reconcile the delivery again before settlement.,已确认对账单第 {0} 行与送货金额不一致，请重新对账后再结算。
+Enter a reason for the partial settlement of item {0}.,请填写物料 {0} 的部分结算原因。
+Delivery notes in one settlement invoice must have matching tax and charge rows.,同一张结算发票的送货单必须使用一致的税费明细。
+"The invoice net amount, taxes or total differ from the confirmed settlement.",发票的不含税金额、税额或合计与已确认的结算金额不一致。

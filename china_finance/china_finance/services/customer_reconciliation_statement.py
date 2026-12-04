@@ -363,6 +363,8 @@ def preview_customer_account_statement(company, customer, from_date, to_date):
 
 
 def get_customer_delivery_rows(company, customer, from_date, to_date):
+	from china_finance.services.delivery_settlement_amounts import delivery_settlement_amounts
+
 	_validate_filters(company, customer, from_date, to_date)
 	docs = frappe.get_all(
 		"Delivery Note",
@@ -384,8 +386,9 @@ def get_customer_delivery_rows(company, customer, from_date, to_date):
 			continue
 		doc = frappe.get_doc("Delivery Note", header.name)
 		currencies.add(doc.currency)
+		amounts = delivery_settlement_amounts(doc)
 		for item in doc.items:
-			amount = flt(item.amount)
+			amount = amounts[item.name].amount
 			rows.append({
 				"line_source": "Ledger",
 				"match_status": "Matched",

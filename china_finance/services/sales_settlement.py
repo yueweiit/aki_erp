@@ -4,11 +4,20 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate, now_datetime, today
 
+from china_finance.services.delivery_settlement_amounts import delivery_settlement_amounts, prorated_amount
+
 
 MODE_DIRECT = "直接确认应收"
 MODE_SETTLEMENT = "对账结算后确认应收"
 CONFIRM_EXTERNAL = "外部客户确认"
 CONFIRM_INTERNAL = "内部复核"
+SOURCE_AUTOMATIC = "Automatic"
+SOURCE_MANUAL = "Manual"
+OVERRIDE_FIELDS = (
+	"custom_china_settlement_override_reason",
+	"custom_china_settlement_override_by",
+	"custom_china_settlement_override_on",
+)
 STATUS_DRAFT = "草稿"
 STATUS_PENDING_CUSTOMER = "待客户确认"
 STATUS_PENDING_INTERNAL = "待内部复核"
@@ -69,10 +78,31 @@ def resolve_sales_settlement_mode(company, customer, transaction_date, override_
 def apply_sales_order_settlement_mode(doc, method=None):
 	if doc.doctype != "Sales Order" or not doc.company or not doc.customer:
 		return
-	if doc.get("custom_china_settlement_mode"):
-		if not doc.get("custom_china_settlement_confirmation_method"):
-			doc.custom_china_settlement_confirmation_method = CONFIRM_EXTERNAL
+	previous = doc.get_doc_before_save()
+	if previous and previous.docstatus != 0:
 		return
+
+	mode = doc.get("custom_china_settlement_mode")
+	same_mode = previous and mode == previous.get("custom_china_settlement_mode")
+	previous_override = bool(same_mode and previous.get("custom_china_settlement_override"))
+	source = previous.get("custom_china_settlement_mode_source") if same_mode else SOURCE_MANUAL
+	if same_mode and not source:
+		# A legacy direct value with no audit record may be the old field default.
+		manual = previous_override or (mode == MODE_SETTLEMENT and not previous.get("custom_china_settlement_rule"))
+		source = SOURCE_MANUAL if manual else SOURCE_AUTOMATIC
+
+	doc.custom_china_settlement_override = int(bool(mode and previous_override))
+	for field in OVERRIDE_FIELDS:
+		doc.set(field, previous.get(field) if doc.custom_china_settlement_override else None)
+
+	if mode and (source == SOURCE_MANUAL or previous_override):
+		doc.custom_china_settlement_mode_source = SOURCE_MANUAL
+		doc.custom_china_settlement_rule = None
+		doc.custom_china_settlement_confirmation_method = (
+			previous.get("custom_china_settlement_confirmation_method") if same_mode else None
+		) or CONFIRM_EXTERNAL
+		return
+
 	resolved = resolve_sales_settlement_mode(
 		doc.company,
 		doc.customer,
@@ -81,6 +111,7 @@ def apply_sales_order_settlement_mode(doc, method=None):
 	doc.custom_china_settlement_mode = resolved["mode"]
 	doc.custom_china_settlement_rule = resolved["rule"]
 	doc.custom_china_settlement_confirmation_method = resolved["confirmation_method"]
+	doc.custom_china_settlement_mode_source = SOURCE_AUTOMATIC
 
 
 @frappe.whitelist()
@@ -90,17 +121,21 @@ def set_sales_order_settlement_override(sales_order, settlement_mode, reason):
 		frappe.throw(_("无效的销售结算模式"))
 	if not (reason or "").strip():
 		frappe.throw(_("修改订单结算模式必须填写原因"))
-	doc = frappe.get_doc("Sales Order", sales_order)
+	doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
+	doc.check_permission("read")
 	if doc.docstatus != 0:
 		frappe.throw(_("仅草稿销售订单可覆盖结算模式"))
 	if frappe.db.exists("Delivery Note Item", {"against_sales_order": sales_order, "docstatus": 1}):
 		frappe.throw(_("销售订单已有已提交出库，不能修改结算模式"))
-	doc.db_set("custom_china_settlement_mode", settlement_mode)
-	doc.db_set("custom_china_settlement_rule", None)
-	doc.db_set("custom_china_settlement_override", 1)
-	doc.db_set("custom_china_settlement_override_reason", reason.strip())
-	doc.db_set("custom_china_settlement_override_by", frappe.session.user)
-	doc.db_set("custom_china_settlement_override_on", now_datetime())
+	doc.db_set({
+		"custom_china_settlement_mode": settlement_mode,
+		"custom_china_settlement_mode_source": SOURCE_MANUAL,
+		"custom_china_settlement_rule": None,
+		"custom_china_settlement_override": 1,
+		"custom_china_settlement_override_reason": reason.strip(),
+		"custom_china_settlement_override_by": frappe.session.user,
+		"custom_china_settlement_override_on": now_datetime(),
+	})
 	return {"name": doc.name, "mode": settlement_mode}
 
 
@@ -139,7 +174,7 @@ def _active_settled_quantity(delivery_note_item, exclude_settlement=None):
 	)[0][0])
 
 
-def _delivery_item_snapshot(delivery_note_item):
+def _delivery_item_snapshot(delivery_note_item, delivery_amounts=None):
 	item = frappe.db.get_value(
 		"Delivery Note Item", delivery_note_item,
 		["name", "parent", "against_sales_order", "item_code", "item_name", "uom", "qty", "rate", "amount", "returned_qty"],
@@ -158,21 +193,37 @@ def _delivery_item_snapshot(delivery_note_item):
 	if delivery.company != delivery_doc.company:
 		frappe.throw(_("销售出库公司不一致"))
 	item.update(delivery)
+	if delivery_amounts is None:
+		delivery_amounts = {}
+	if item.parent not in delivery_amounts:
+		delivery_amounts[item.parent] = delivery_settlement_amounts(delivery_doc)
+	item.posted_amounts = delivery_amounts[item.parent][item.name]
+	item.amount_precision = delivery_doc.precision("grand_total")
 	item.already_settled_qty = _active_settled_quantity(item.name)
 	item.remaining_qty = max(0, flt(item.qty) - flt(item.returned_qty) - item.already_settled_qty)
 	return item
 
 
-def _tax_rate_from_delivery(delivery_note, net_amount):
-	if not net_amount:
-		return 0
-	rows = frappe.get_all("Sales Taxes and Charges", filters={"parent": delivery_note, "parenttype": "Delivery Note"}, fields=["rate", "charge_type"])
-	return sum(flt(row.rate) for row in rows if row.charge_type == "On Net Total")
+def _amounts_for_qty(snapshot, qty):
+	source = snapshot.posted_amounts
+	precision = snapshot.amount_precision
+	allocation = (flt(snapshot.qty), snapshot.already_settled_qty, qty, precision)
+	net_amount = prorated_amount(source.net_amount, *allocation)
+	taxes = {idx: prorated_amount(amount, *allocation) for idx, amount in source.taxes.items()}
+	tax_amount = flt(sum(taxes.values()), precision)
+	discount = prorated_amount(source.discount_amount, *allocation)
+	return frappe._dict(
+		net_amount=net_amount,
+		tax_amount=tax_amount,
+		taxes=taxes,
+		discount_amount=discount,
+		settlement_amount=flt(net_amount + tax_amount - discount, precision),
+	)
 
 
 def _load_settlement_item(snapshot, settlement_qty=None):
 	qty = flt(settlement_qty if settlement_qty is not None else snapshot.remaining_qty)
-	tax_rate = _tax_rate_from_delivery(snapshot.parent, flt(snapshot.amount))
+	amounts = _amounts_for_qty(snapshot, qty)
 	return {
 		"delivery_note": snapshot.parent,
 		"delivery_note_item": snapshot.name,
@@ -186,9 +237,12 @@ def _load_settlement_item(snapshot, settlement_qty=None):
 		"remaining_qty": snapshot.remaining_qty,
 		"settlement_qty": qty,
 		"original_rate": snapshot.rate,
-		"settlement_rate": snapshot.rate,
-		"discount_amount": 0,
-		"tax_rate": tax_rate,
+		"settlement_rate": amounts.net_amount / qty if qty else 0,
+		"discount_amount": amounts.discount_amount,
+		"net_amount": amounts.net_amount,
+		"tax_amount": amounts.tax_amount,
+		"tax_rate": (100 * amounts.tax_amount / amounts.net_amount) if amounts.net_amount else 0,
+		"settlement_amount": amounts.settlement_amount,
 	}
 
 
@@ -197,9 +251,10 @@ def get_settleable_delivery_items(delivery_notes):
 	_require_roles(PREPARER_ROLES)
 	names = frappe.parse_json(delivery_notes) if isinstance(delivery_notes, str) else delivery_notes
 	result = []
+	delivery_amounts = {}
 	for name in names or []:
 		for item in frappe.get_all("Delivery Note Item", {"parent": name}, pluck="name"):
-			snapshot = _delivery_item_snapshot(item)
+			snapshot = _delivery_item_snapshot(item, delivery_amounts)
 			mode = frappe.db.get_value("Delivery Note", name, "custom_china_settlement_mode")
 			if mode == MODE_SETTLEMENT and snapshot.remaining_qty > 0:
 				result.append(_load_settlement_item(snapshot))
@@ -264,16 +319,23 @@ def _settled_qty_for_reconciliation_line(line_name, exclude_settlement=None):
 	)[0][0])
 
 
-def _reconciliation_item(statement, line, exclude_settlement=None):
+def _reconciliation_item(statement, line, exclude_settlement=None, snapshot=None):
 	if line.voucher_type != "Delivery Note" or not line.source_detail_name:
 		frappe.throw(_("对账明细 {0} 缺少有效的销售出库明细").format(line.idx))
-	snapshot = _delivery_item_snapshot(line.source_detail_name)
+	snapshot = snapshot or _delivery_item_snapshot(line.source_detail_name)
 	if snapshot.parent != line.voucher_no:
 		frappe.throw(_("对账明细 {0} 与销售出库明细不一致").format(line.idx))
 	if snapshot.company != statement.company or snapshot.customer != statement.party or snapshot.currency != statement.currency:
 		frappe.throw(_("对账明细 {0} 与对账单公司、客户或币种不一致").format(line.idx))
 	if frappe.db.get_value("Delivery Note", snapshot.parent, "custom_china_settlement_mode") != MODE_SETTLEMENT:
 		frappe.throw(_("销售出库单 {0} 未启用对账结算模式").format(snapshot.parent))
+	precision = snapshot.amount_precision
+	if (
+		flt(line.qty) != flt(snapshot.qty)
+		or flt(line.amount, precision) != snapshot.posted_amounts.amount
+		or flt(line.balance, precision) != snapshot.posted_amounts.amount
+	):
+		frappe.throw(_("Confirmed reconciliation line {0} differs from the posted delivery amount. Reconcile the delivery again before settlement.").format(line.idx))
 	confirmed_qty = flt(line.qty)
 	already_settled = _settled_qty_for_reconciliation_line(line.name, exclude_settlement)
 	remaining_qty = max(0, min(confirmed_qty - already_settled, snapshot.remaining_qty))
@@ -282,7 +344,6 @@ def _reconciliation_item(statement, line, exclude_settlement=None):
 		"reconciliation_line": line.name,
 		"already_settled_qty": already_settled,
 		"remaining_qty": remaining_qty,
-		"settlement_rate": flt(line.rate),
 	})
 	return item
 
@@ -292,8 +353,10 @@ def get_reconciliation_settleable_items(reconciliation_statement):
 	_require_roles(PREPARER_ROLES)
 	statement = _confirmed_reconciliation(reconciliation_statement)
 	items = []
+	delivery_amounts = {}
 	for line in statement.lines:
-		item = _reconciliation_item(statement, line)
+		snapshot = _delivery_item_snapshot(line.source_detail_name, delivery_amounts) if line.source_detail_name else None
+		item = _reconciliation_item(statement, line, snapshot=snapshot)
 		if item["remaining_qty"] > 0:
 			items.append(item)
 	return {
@@ -356,54 +419,35 @@ def _validate_header(doc):
 
 def validate_sales_settlement(doc):
 	_validate_header(doc)
-	if doc.reconciliation_statement:
-		statement = _confirmed_reconciliation(doc.reconciliation_statement)
-		if (doc.company, doc.customer, doc.currency) != (statement.company, statement.party, statement.currency):
-			frappe.throw(_("销售结算单与关联对账单的公司、客户或币种不一致"))
-		lines = {line.name: line for line in statement.lines}
-		if len({row.reconciliation_line for row in doc.items}) != len(doc.items):
-			frappe.throw(_("同一对账明细不能在一张结算单中重复"))
-	else:
-		lines = {}
+	statement = _confirmed_reconciliation(doc.reconciliation_statement)
+	if (doc.company, doc.customer, doc.currency) != (statement.company, statement.party, statement.currency):
+		frappe.throw(_("销售结算单与关联对账单的公司、客户或币种不一致"))
+	lines = {line.name: line for line in statement.lines}
+	if len({row.reconciliation_line for row in doc.items}) != len(doc.items):
+		frappe.throw(_("同一对账明细不能在一张结算单中重复"))
 	# Derive the display status from the confirmation method while the document is a draft.
 	if doc.docstatus == 0:
 		doc.status = STATUS_PENDING_CUSTOMER if doc.confirmation_method == CONFIRM_EXTERNAL else STATUS_PENDING_INTERNAL
-	qty_precision, rate_precision = _precision(doc.company)
+	qty_precision, _ = _precision(doc.company)
 	dates = []
 	adjustment_count = 0
+	delivery_amounts = {}
 	for row in doc.items:
-		settlement_rate = row.settlement_rate
-		discount_amount = row.discount_amount
-		adjustment_reason = row.adjustment_reason
-		snapshot = _delivery_item_snapshot(row.delivery_note_item)
-		if doc.reconciliation_statement:
-			line = lines.get(row.reconciliation_line)
-			if not line or line.source_detail_name != row.delivery_note_item:
-				frappe.throw(_("结算明细必须来自关联对账单"))
-			reconciled = _reconciliation_item(statement, line, doc.name)
-			if flt(row.settlement_qty, qty_precision) > flt(reconciled["remaining_qty"], qty_precision):
-				frappe.throw(_("物料 {0} 的结算数量超过对账剩余额度").format(row.item_code))
-			settlement_rate = line.rate
-			discount_amount = 0
-		if snapshot.company != doc.company or snapshot.customer != doc.customer or snapshot.currency != doc.currency:
-			frappe.throw(_("结算明细必须来自同一公司、客户和币种的销售出库单"))
-		if frappe.db.get_value("Delivery Note", snapshot.parent, "custom_china_settlement_mode") != MODE_SETTLEMENT:
-			frappe.throw(_("销售出库单 {0} 未启用对账结算模式").format(snapshot.parent))
-		if flt(row.settlement_qty, qty_precision) <= 0 or flt(row.settlement_qty, qty_precision) > flt(snapshot.remaining_qty, qty_precision):
-			frappe.throw(_("物料 {0} 的结算数量超过剩余可结算数量").format(row.item_code))
-		row.update(_load_settlement_item(snapshot, row.settlement_qty))
-		row.settlement_rate = flt(settlement_rate if settlement_rate is not None else snapshot.rate, rate_precision)
-		row.discount_amount = flt(discount_amount, rate_precision)
-		row.adjustment_reason = adjustment_reason
-		row.net_amount = flt(row.settlement_qty * row.settlement_rate - row.discount_amount, rate_precision)
+		line = lines.get(row.reconciliation_line)
+		if not line or line.source_detail_name != row.delivery_note_item:
+			frappe.throw(_("结算明细必须来自关联对账单"))
+		snapshot = _delivery_item_snapshot(row.delivery_note_item, delivery_amounts)
+		reconciled = _reconciliation_item(statement, line, doc.name, snapshot)
+		qty = flt(row.settlement_qty, qty_precision)
+		if qty <= 0 or qty > flt(reconciled["remaining_qty"], qty_precision):
+			frappe.throw(_("物料 {0} 的结算数量超过对账剩余额度").format(row.item_code))
+		row.update(_load_settlement_item(snapshot, qty))
 		if row.net_amount < 0:
 			frappe.throw(_("物料 {0} 的折扣/扣款不能超过结算金额").format(row.item_code))
-		row.tax_amount = flt(row.net_amount * flt(row.tax_rate) / 100, rate_precision)
-		row.settlement_amount = flt(row.net_amount + row.tax_amount, rate_precision)
-		if any((flt(row.settlement_qty) != flt(snapshot.remaining_qty), flt(row.settlement_rate) != flt(snapshot.rate), flt(row.discount_amount))):
+		if qty != flt(reconciled["remaining_qty"], qty_precision):
 			adjustment_count += 1
 			if not (row.adjustment_reason or "").strip():
-				frappe.throw(_("物料 {0} 的数量、单价或扣款调整必须填写原因").format(row.item_code))
+				frappe.throw(_("Enter a reason for the partial settlement of item {0}.").format(row.item_code))
 		dates.append(getdate(snapshot.posting_date))
 	doc.adjustment_count = adjustment_count
 	doc.from_date = min(dates) if dates else None
@@ -502,35 +546,78 @@ def _make_sales_invoice(doc):
 
 	_validate_combination_compatibility(doc)
 	invoice = None
+	tax_signature = None
+	actual_charges = defaultdict(float)
+	delivery_amounts = {}
 	grouped_rows = defaultdict(list)
 	for row in doc.items:
 		grouped_rows[row.delivery_note].append(row)
 	for delivery_note, rows in grouped_rows.items():
 		mapped = make_sales_invoice(delivery_note, args={"filtered_children": [row.delivery_note_item for row in rows]})
+		signature = [
+			(tax.charge_type, tax.account_head, tax.row_id, flt(tax.rate) if tax.charge_type != "Actual" else 0,
+			 tax.cost_center, tax.included_in_print_rate)
+			for tax in mapped.taxes
+		]
 		if invoice is None:
 			invoice = mapped
+			tax_signature = signature
 		else:
+			if signature != tax_signature:
+				frappe.throw(_("Delivery notes in one settlement invoice must have matching tax and charge rows."))
 			for item in mapped.items:
 				invoice.append("items", item.as_dict())
+		for row in rows:
+			snapshot = _delivery_item_snapshot(row.delivery_note_item, delivery_amounts)
+			for idx, amount in _amounts_for_qty(snapshot, flt(row.settlement_qty)).taxes.items():
+				actual_charges[idx] += amount
 	if not invoice:
 		frappe.throw(_("无法由销售出库单生成正式销售发票"))
 	invoice.posting_date = doc.posting_date
 	invoice.set_posting_time = 0
 	invoice.custom_china_sales_settlement = doc.name
+	invoice.flags.use_settlement_rate_precision = True
+	invoice.discount_amount = sum(flt(row.discount_amount) for row in doc.items)
+	invoice.additional_discount_percentage = 0
+	invoice.apply_discount_on = "Grand Total"
+	invoice.is_cash_or_non_trade_discount = bool(invoice.discount_amount)
+	invoice.ignore_pricing_rule = 1
+	invoice.shipping_rule = None
+	invoice.disable_rounded_total = 1
+	for tax in invoice.taxes:
+		tax.included_in_print_rate = 0
+		if tax.charge_type == "Actual":
+			tax.tax_amount = actual_charges[tax.idx]
 	by_delivery_item = {row.delivery_note_item: row for row in doc.items}
+	if len(invoice.items) != len(doc.items) or {item.dn_detail for item in invoice.items} != set(by_delivery_item):
+		frappe.throw(_("The invoice must include all delivery lines selected for settlement."))
 	for item in invoice.items:
-		row = by_delivery_item.get(item.dn_detail)
-		if not row:
-			continue
+		row = by_delivery_item[item.dn_detail]
 		item.qty = row.settlement_qty
-		item.rate = row.settlement_rate
-		item.discount_amount = row.discount_amount
+		item.rate = row.net_amount / row.settlement_qty
+		item.price_list_rate = item.rate
+		item.pricing_rules = None
+		item.margin_type = None
+		item.margin_rate_or_amount = 0
+		item.discount_amount = 0
 		item.discount_percentage = 0
-		item.amount = flt(item.qty * item.rate - item.discount_amount)
-		item.base_amount = flt(item.amount * flt(invoice.conversion_rate or 1))
 	invoice.run_method("set_missing_values")
 	invoice.calculate_taxes_and_totals()
+	_validate_invoice_amounts(doc, invoice)
 	return invoice
+
+
+def _validate_invoice_amounts(settlement, invoice):
+	precision = invoice.precision("grand_total")
+	expected_total = flt(sum(row.settlement_amount for row in settlement.items), precision)
+	expected_net = {row.delivery_note_item: flt(row.net_amount, precision) for row in settlement.items}
+	invoice_net = {row.dn_detail: flt(row.net_amount, precision) for row in invoice.items}
+	if (
+		expected_net != invoice_net
+		or expected_total != flt(invoice.grand_total, precision)
+		or flt(sum(row.tax_amount for row in settlement.items), precision) != flt(invoice.total_taxes_and_charges, precision)
+	):
+		frappe.throw(_("The invoice net amount, taxes or total differ from the confirmed settlement."))
 
 
 def create_receivable_for_settlement(doc):
@@ -539,12 +626,14 @@ def create_receivable_for_settlement(doc):
 		frappe.throw(_("当前用户没有创建和提交 ERPNext 销售发票的权限"), frappe.PermissionError)
 	_lock_and_validate_balance(doc)
 	invoice = _make_sales_invoice(doc)
-	invoice.insert()
+	previous_approval = frappe.flags.get("china_sales_settlement_approval")
+	frappe.flags.china_sales_settlement_approval = doc.name
 	try:
-		frappe.flags.china_sales_settlement_approval = doc.name
+		invoice.insert()
 		invoice.submit()
+		_validate_invoice_amounts(doc, invoice)
 	finally:
-		frappe.flags.china_sales_settlement_approval = None
+		frappe.flags.china_sales_settlement_approval = previous_approval
 	doc.sales_invoice = invoice.name
 	doc.status = STATUS_INVOICED
 	doc.customer_confirmed_by = frappe.session.user

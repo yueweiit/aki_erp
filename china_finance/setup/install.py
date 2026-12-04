@@ -442,13 +442,22 @@ def sync_sales_settlement_custom_fields():
 		],
 		"Sales Order": [
 			{"fieldname": "custom_china_settlement_section", "label": "中国财务结算", "fieldtype": "Section Break", "insert_after": "customer_name"},
-			{"fieldname": "custom_china_settlement_mode", "label": "销售结算模式", "fieldtype": "Select", "options": "直接确认应收\n对账结算后确认应收", "default": "直接确认应收", "insert_after": "custom_china_settlement_section"},
+			{
+				"fieldname": "custom_china_settlement_mode",
+				"label": "销售结算模式",
+				"fieldtype": "Select",
+				"options": "\n直接确认应收\n对账结算后确认应收",
+				"default": "",
+				"description": "Leave blank to use the applicable customer settlement rule or company setting.",
+				"insert_after": "custom_china_settlement_section",
+			},
 			{"fieldname": "custom_china_settlement_rule", "label": "销售结算规则", "fieldtype": "Link", "options": "China Sales Settlement Rule", "read_only": 1, "insert_after": "custom_china_settlement_mode"},
 			{"fieldname": "custom_china_settlement_confirmation_method", "label": "确认方式", "fieldtype": "Data", "read_only": 1, "insert_after": "custom_china_settlement_rule"},
 			{"fieldname": "custom_china_settlement_override", "label": "已覆盖结算模式", "fieldtype": "Check", "read_only": 1, "insert_after": "custom_china_settlement_confirmation_method"},
 			{"fieldname": "custom_china_settlement_override_reason", "label": "覆盖原因", "fieldtype": "Small Text", "read_only": 1, "insert_after": "custom_china_settlement_override"},
 			{"fieldname": "custom_china_settlement_override_by", "label": "覆盖操作人", "fieldtype": "Link", "options": "User", "read_only": 1, "insert_after": "custom_china_settlement_override_reason"},
 			{"fieldname": "custom_china_settlement_override_on", "label": "覆盖时间", "fieldtype": "Datetime", "read_only": 1, "insert_after": "custom_china_settlement_override_by"},
+			{"fieldname": "custom_china_settlement_mode_source", "label": "Settlement Mode Source", "fieldtype": "Data", "read_only": 1, "hidden": 1, "no_copy": 1, "insert_after": "custom_china_settlement_override_on"},
 			{"fieldname": "custom_china_settled_amount", "label": "已结算金额", "fieldtype": "Currency", "read_only": 1, "insert_after": "custom_china_settlement_override_on"},
 		],
 		"Delivery Note": [
@@ -890,6 +899,7 @@ def validate_deployment_schema():
 		missing.append("China Sales Settlement.items")
 	for doctype, fieldname in (
 		("Sales Order", "custom_china_settlement_mode"),
+		("Sales Order", "custom_china_settlement_mode_source"),
 		("Delivery Note", "custom_china_settlement_mode"),
 		("Sales Invoice", "custom_china_sales_settlement"),
 	):

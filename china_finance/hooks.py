@@ -120,6 +120,9 @@ override_whitelisted_methods = {
 override_doctype_class = {
 	"Bank Statement Import": "china_finance.overrides.bank_statement_import.ChinaFinanceBankStatementImport",
 }
+extend_doctype_class = {
+	"Sales Invoice": ["china_finance.overrides.sales_invoice.SalesSettlementInvoiceMixin"],
+}
 
 # Svg Icons
 # ------------------
@@ -263,7 +266,7 @@ doc_events["China Finance Settings"] = {"on_update": "china_finance.api.sync_set
 doc_events["Payment Request"] = {
 	"before_validate": "china_finance.services.payment_request_message.prepare_payment_request_message",
 }
-doc_events["Sales Order"] = {"before_insert": "china_finance.services.sales_settlement.apply_sales_order_settlement_mode"}
+doc_events["Sales Order"] = {"before_validate": "china_finance.services.sales_settlement.apply_sales_order_settlement_mode"}
 doc_events["Delivery Note"] = {
 	"before_submit": [
 		"china_finance.services.voucher.validate_source_approval",

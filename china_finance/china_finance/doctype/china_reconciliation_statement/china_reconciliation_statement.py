@@ -22,6 +22,9 @@ class ChinaReconciliationStatement(Document):
 			if self.statement_type == "Customer" and self.statement_basis == "Ledger":
 				self._validate_customer_ledger_snapshot()
 			elif self.statement_type == "Customer" and self.lines:
+				from china_finance.services.delivery_settlement_amounts import delivery_settlement_amounts
+
+				delivery_amounts = {}
 				for row in self.lines:
 					if row.voucher_type and row.voucher_type != "Delivery Note":
 						frappe.throw(_("客户对账明细必须来自送货单"))
@@ -45,15 +48,25 @@ class ChinaReconciliationStatement(Document):
 						frappe.throw(_("送货单 {0} 的对账明细缺少来源行").format(row.voucher_no))
 					source_row = frappe.db.get_value(
 						"Delivery Note Item", row.source_detail_name,
-						["parent", "item_code", "qty", "rate", "amount"], as_dict=True,
+						["parent", "item_code", "qty", "rate"], as_dict=True,
 					)
 					if not source_row or source_row.parent != row.voucher_no:
 						frappe.throw(_("送货单 {0} 的来源明细已不存在").format(row.voucher_no))
-					if source_row.item_code != row.item_code or any(
-						abs(flt(source_row.get(field)) - flt(row.get(field))) > 0.000001
-						for field in ("qty", "rate", "amount")
+					if row.voucher_no not in delivery_amounts:
+						delivery = frappe.get_doc("Delivery Note", row.voucher_no)
+						delivery.check_permission("read")
+						delivery_amounts[row.voucher_no] = delivery_settlement_amounts(delivery)
+					amount = delivery_amounts[row.voucher_no][row.source_detail_name].amount
+					if (
+						source_row.item_code != row.item_code
+						or any(abs(flt(source_row.get(field)) - flt(row.get(field))) > 0.000001 for field in ("qty", "rate"))
+						or any(abs(amount - flt(row.get(field))) > 0.000001 for field in ("amount", "balance"))
 					):
 						frappe.throw(_("送货单 {0} 的明细已变化，请重新加载对账数据").format(row.voucher_no))
+					row.debit = max(amount, 0)
+					row.credit = max(-amount, 0)
+					row.reconciling_amount = amount
+				self.closing_balance = sum(flt(row.balance) for row in self.lines)
 		elif not self.bank_account or not self.account:
 			frappe.throw(_("银行对账必须选择银行账户及其会计科目"))
 		if self.scope:
