@@ -4,6 +4,8 @@ from uuid import uuid4
 import frappe
 from frappe.tests.utils import FrappeTestCase
 
+from client_akivision.utils.access_policy_output import download_product_table_template
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP, product_table_filters
 from client_akivision.utils.item_product_identity import (
 	create_sales_product,
 	update_sales_product,
@@ -143,6 +145,44 @@ class TestSalesProductNativeList(FrappeTestCase):
 		self.assertEqual(frappe.db.get_value("Item", code, "is_sales_item"), 1)
 		self.assertEqual(frappe.get_list("Item", filters={"name": code}, pluck="name"), [code])
 		self.assertIn(code, [row.item_code for row in get_sales_products(search=code)])
+
+	def test_product_table_creation_stays_in_list_scope(self):
+		group = frappe.db.get_value("Item Group", FINISHED_GOODS_ITEM_GROUP, "is_group")
+		other_group = frappe.db.get_value(
+			"Item Group", {"is_group": 0, "name": ["!=", FINISHED_GOODS_ITEM_GROUP]}, "name"
+		)
+		uom = frappe.db.get_value("UOM", {}, "name")
+		if group != 0 or not other_group or not uom:
+			self.skipTest("Finished and non-finished leaf Item Groups and a UOM are required")
+		code = "TEST-PRODUCT-TABLE-" + uuid4().hex[:12]
+		args = {
+			"item_code": code,
+			"item_name": "Product Table test",
+			"stock_uom": uom,
+			"custom_internal_model": code + "-internal",
+			"custom_external_model": code + "-external",
+			"product_table": 1,
+		}
+		with self.assertRaises(frappe.ValidationError):
+			create_sales_product(item_group=other_group, **args)
+		self.assertFalse(frappe.db.exists("Item", code))
+
+		create_sales_product(item_group=FINISHED_GOODS_ITEM_GROUP, **args)
+		filters = [*product_table_filters(), ["Item", "name", "=", code]]
+		self.assertEqual(frappe.get_list("Item", filters=filters, pluck="name"), [code])
+
+	@patch("client_akivision.utils.access_policy_output.download_template")
+	def test_native_product_export_always_applies_scope(self, download):
+		fields = {"Item": ["name", "item_group"]}
+		selected = [["Item", "name", "in", ["TEST-PRODUCT"]]]
+		for mode in ("all", "by_filter", "5_records", "blank_template"):
+			with self.subTest(mode=mode):
+				download_product_table_template(fields, mode, frappe.as_json(selected))
+				filters = product_table_filters()
+				if mode == "by_filter":
+					filters.extend(selected)
+				download.assert_called_once_with("Item", fields, mode, filters, "CSV")
+				download.reset_mock()
 
 	@patch("frappe.get_roles", return_value=["Sales User"])
 	def test_sales_only_user_cannot_remove_sales_filter(self, get_roles):

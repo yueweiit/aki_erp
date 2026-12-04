@@ -1,7 +1,83 @@
 frappe.pages["sales-products"].on_page_load = function (wrapper) {
+	const item_group = "成品";
+	const product_filters = [
+		["Item", "item_group", "=", item_group],
+		["Item", "is_sales_item", "=", 1],
+		["Item", "disabled", "=", 0],
+	];
+
+	class SalesProductListView extends frappe.views.ListView {
+		get_filters_for_args() {
+			return [...super.get_filters_for_args(), ...product_filters];
+		}
+
+		set_primary_action() {
+			super.set_primary_action();
+			if (this.can_create && !frappe.boot.read_only) {
+				const label = __("添加产品");
+				this.page.btn_primary.attr("data-label", label).find("span").text(label);
+			}
+		}
+
+		make_new_doc() {
+			if (this.can_create && !frappe.boot.read_only) {
+				window.client_akivision_create_sales_product(this, item_group);
+			}
+		}
+
+		get_actions_menu_items() {
+			const actions = super.get_actions_menu_items();
+			if (this._item_information_export_installed) return actions;
+			const export_label = __("Export", null, "Button in list view actions menu");
+			const export_action = actions.find(item => item.standard && item.label === export_label);
+			if (export_action) {
+				export_action.action = () => export_products(this.get_checked_items(true));
+			}
+			return actions;
+		}
+	}
+
+	function export_products(names) {
+		frappe.require("data_import_tools.bundle.js", () => {
+			class ProductTableExporter extends frappe.data_import.DataExporter {
+				async update_record_count_message() {
+					const mode = this.dialog?.get_value("export_records");
+					if (!mode) return;
+					const request = (this.count_request || 0) + 1;
+					this.count_request = request;
+					const filters = mode === "by_filter" ? this.get_filters() : [];
+					const limit = mode === "5_records" ? 5 : undefined;
+					const count = mode === "blank_template" ? 0 : await frappe.db.count("Item", {
+						filters: [...product_filters, ...filters],
+						limit,
+					});
+					if (request !== this.count_request || count == null) return;
+					let message = __("No records will be exported");
+					if (count === 1) message = __("1 record will be exported");
+					if (count > 1) message = __("{0} records will be exported", [count]);
+					this.dialog.set_df_property("export_records", "description", message);
+					this.update_primary_action(count);
+				}
+
+				export_records(values) {
+					const fields = this.dialog.fields.filter(df => df.fieldtype === "MultiCheck");
+					open_url_post("/api/method/client_akivision.utils.access_policy_output.download_product_table_template", {
+						file_type: values.file_type,
+						export_records: values.export_records,
+						export_fields: Object.fromEntries(fields.map(df => [df.fieldname, values[df.fieldname]])),
+						export_filters: values.export_records === "by_filter" ? this.get_filters() : [],
+					});
+				}
+			}
+
+			const exporter = new ProductTableExporter("Item", "Insert New Records");
+			exporter.dialog.set_value("export_records", "by_filter");
+			exporter.filter_group.add_filters_to_filter_group([["Item", "name", "in", names, false]]);
+		});
+	}
+
 	frappe.ui.make_app_page({ parent: wrapper, single_column: true, disable_sidebar_toggle: true });
-	const listview = new frappe.views.ListView({ doctype: "Item", parent: wrapper });
-	listview._sales_product_view = true;
+	const listview = new SalesProductListView({ doctype: "Item", parent: wrapper, _sales_product_view: true });
 	wrapper.addEventListener("click", (event) => {
 		const row = event.target.closest(".list-row");
 		if (!row || event.target.closest("input, button, .filterable, .list-row-like") || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -22,7 +98,6 @@ frappe.pages["sales-products"].on_page_show = function (wrapper) {
 	const listview = wrapper.sales_product_listview;
 	if (!listview) return;
 	window.cur_list = listview;
-	listview._sales_product_view = true;
 	if (wrapper.sales_product_first_show) {
 		wrapper.sales_product_first_show = false;
 		return;

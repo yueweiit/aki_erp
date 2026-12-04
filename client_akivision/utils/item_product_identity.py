@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
+
 
 PRODUCT_TYPES = ("销售产品", "Sales Product")
 SALES_ROLES = {"Sales User", "Sales Manager", "System Manager"}
@@ -298,9 +300,13 @@ def create_sales_product(item_code, item_name, item_group, stock_uom, descriptio
 		custom_product_name=None, custom_product_category=None, custom_product_status=None,
 		custom_remarks=None, price_list=None, price=None, currency=None,
 		custom_internal_model=None, custom_external_model=None, brand=None, image=None,
-		is_stock_item=1):
+		is_stock_item=1, product_table=0):
 	"""Create one Item and its optional selling price atomically."""
 	_require_sales_role()
+	if frappe.utils.cint(product_table) and item_group != FINISHED_GOODS_ITEM_GROUP:
+		frappe.throw(
+			_("Products added from the Product List must use the {0} item group.").format(FINISHED_GOODS_ITEM_GROUP)
+		)
 	if not item_code or not item_name or not item_group or not stock_uom:
 		frappe.throw(_("产品编码、名称、分类和单位均为必填。"))
 	if (price_list is None) != (price is None):

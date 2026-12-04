@@ -115,27 +115,11 @@
 		});
 		dialog.show();
 	};
-	const native_onload = settings.onload;
-	settings.onload = function (listview) {
-		if (native_onload) native_onload(listview);
-		const native_get_filters = listview.get_filters_for_args.bind(listview);
-		listview.get_filters_for_args = function () {
-			const filters = native_get_filters();
-			if (listview._sales_product_view || frappe.get_route()[0] === "sales-products") {
-				return [...filters, ["Item", "is_sales_item", "=", 1], ["Item", "disabled", "=", 0]];
-			}
-			return filters;
-		};
-	};
 	const native_refresh = settings.refresh;
 	settings.refresh = function (listview) {
 		if (native_refresh) native_refresh(listview);
-		if (frappe.get_route()[0] === "sales-products") {
-			listview._sales_product_view = true;
-		}
 		if (!listview._sales_product_view) return;
 		listview.page.set_title(__("产品表"));
-		listview.page.set_primary_action(__("添加产品"), () => create_product(listview), "add");
 		if (!listview._sales_product_click_bound && listview.$result) {
 			listview._sales_product_click_bound = true;
 			listview.$result.on("click.sales_product", ".list-row", function (event) {
@@ -148,24 +132,14 @@
 			});
 		}
 	};
-	// Explicit navigation to the original Item entry must not inherit product mode.
-	document.addEventListener("click", event => {
-		const link = event.target.closest("a[href]");
-		if (!link || !/\/(?:app|desk)\/item(?:\/view\/list)?\/?$/.test(new URL(link.href, location.origin).pathname)) return;
-		if (window.cur_list?.doctype !== "Item") return;
-		cur_list._sales_product_view = false;
-		cur_list.page.set_title(__("Item"));
-		cur_list.page.set_primary_action(__("Add Item"), () => cur_list.make_new_doc(), "add");
-	});
-
-	function create_product(listview) {
+	window.client_akivision_create_sales_product = function (listview, item_group) {
 		const dialog = new frappe.ui.Dialog({
 			title: __("新增产品"), size: "large",
 			fields: [
 				{ fieldtype: "Section Break", label: __("物料详情") },
 				{ fieldname: "item_code", fieldtype: "Data", label: __("产品编码"), reqd: 1 },
 				{ fieldname: "item_name", fieldtype: "Data", label: __("物料名称"), reqd: 1 },
-				{ fieldname: "item_group", fieldtype: "Link", options: "Item Group", label: __("物料组"), reqd: 1, get_query: () => ({ filters: { is_group: 0 } }) },
+				{ fieldname: "item_group", fieldtype: "Link", options: "Item Group", label: __("物料组"), default: item_group, read_only: 1 },
 				{ fieldname: "stock_uom", fieldtype: "Link", options: "UOM", label: __("库存单位"), reqd: 1 },
 				{ fieldname: "brand", fieldtype: "Link", options: "Brand", label: __("品牌") },
 				{ fieldname: "is_stock_item", fieldtype: "Check", label: __("维护库存"), default: 1 },
@@ -200,8 +174,14 @@
 						delete values.price;
 						delete values.currency;
 					}
-					const result = await frappe.call({ method: "client_akivision.utils.item_product_identity.create_sales_product", args: values, freeze: true });
+					const result = await frappe.call({
+						method: "client_akivision.utils.item_product_identity.create_sales_product",
+						args: { ...values, item_group, product_table: 1 },
+						freeze: true,
+					});
 					dialog.hide();
+					// Saving changes the result even when the previous list query used the same filters.
+					listview.last_args = null;
 					await listview.refresh();
 					frappe.set_route("Form", "Item", result.message.item_code);
 				} finally {
@@ -210,5 +190,5 @@
 			},
 		});
 		dialog.show();
-	}
+	};
 })();

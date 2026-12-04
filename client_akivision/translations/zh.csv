@@ -1127,6 +1127,7 @@ This aggregate endpoint requires business administrator access.,该汇总接口�
 Assign an enabled master data maintainer before centralizing creation.,请先为启用的系统用户分配主数据维护员角色，再集中维护新增。
 Select the finished goods item groups before enabling the policy.,启用权限前请选择成品物料组。
 Invalid export field selection.,导出字段选择无效。
+Products added from the Product List must use the {0} item group.,从产品表新增的产品必须使用“{0}”物料组。
 Export the parent document to preserve responsibility checks.,请从主单据导出，以保留负责范围检查。
 Use the permission-aware document export for existing records.,导出现有记录请使用遵循权限的单据导出功能。
 Invalid price parameters.,价格参数无效。

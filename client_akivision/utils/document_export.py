@@ -6,9 +6,11 @@ from io import BytesIO
 import frappe
 import xlsxwriter
 from frappe import _
-from frappe.utils import now_datetime
+from frappe.utils import cint, now_datetime
 from frappe.utils.xlsxutils import make_xlsx
 from frappe.desk.utils import provide_binary_file
+
+from client_akivision.utils.item_categories import product_table_filters
 
 MAX_DOCUMENTS = 500
 MAX_ROWS = 10000
@@ -46,9 +48,9 @@ def _response(rows, sheet, prefix, notes):
 	provide_binary_file(f"{prefix}-{datetime.now():%Y%m%d%H%M%S}", "xlsx", out.getvalue())
 
 @frappe.whitelist()
-def download_document_export(document_type, document_names=None, filters=None):
+def download_document_export(document_type, document_names=None, filters=None, product_table=0):
 	if document_type == "Item":
-		return _download_item_export(document_names, filters)
+		return _download_item_export(document_names, filters, product_table)
 	if document_type not in CONFIG: frappe.throw(_("暂不支持该单据类型导出。"))
 	names = _names(document_names) if document_names else None
 	if not names:
@@ -80,7 +82,7 @@ def download_document_export(document_type, document_names=None, filters=None):
 	_response(rows, "数据明细", document_type, notes)
 
 
-def _download_item_export(document_names=None, filters=None):
+def _download_item_export(document_names=None, filters=None, product_table=0):
 	frappe.has_permission("Item", "read", throw=True)
 	fields = ["name", "item_name", "item_group", "brand", "stock_uom", "description",
 		"custom_product_name", "custom_internal_model", "custom_external_model"]
@@ -90,6 +92,10 @@ def _download_item_export(document_names=None, filters=None):
 	names = _names(document_names) if document_names else None
 	if names:
 		conditions = [["Item", "name", "in", names]]
+	if cint(product_table):
+		if not isinstance(conditions, list):
+			frappe.throw(_("筛选条件无效。"))
+		conditions = [*conditions, *product_table_filters()]
 	items = frappe.get_list("Item", filters=conditions, fields=fields, limit_page_length=MAX_DOCUMENTS + 1)
 	if len(items) > MAX_DOCUMENTS:
 		frappe.throw(_("导出记录过多，请缩小筛选范围。"))

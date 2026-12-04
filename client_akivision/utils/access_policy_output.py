@@ -5,6 +5,7 @@ from frappe import _
 
 from client_akivision.utils import access_policy as policy
 from client_akivision.utils.access_policy_setup import operation_doctypes, protected_fields as base_protected_fields
+from client_akivision.utils.item_categories import product_table_filters
 
 
 def protected_fields(doctype, parenttype=None):
@@ -108,3 +109,15 @@ def download_template(doctype, export_fields=None, export_records=None, export_f
 	from client_akivision.utils.bom_cost_permissions import download_template as original
 
 	return original(doctype, export_fields, export_records, export_filters, file_type)
+
+
+@frappe.whitelist()
+def download_product_table_template(export_fields, export_records="all", export_filters=None, file_type="CSV"):
+	filters = []
+	if export_records == "by_filter" and export_filters:
+		filters = frappe.parse_json(export_filters)
+		if not isinstance(filters, list):
+			frappe.throw(_("筛选条件无效。"))
+	return download_template(
+		"Item", export_fields, export_records or "all", [*product_table_filters(), *filters], file_type
+	)

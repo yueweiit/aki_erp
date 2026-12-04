@@ -46,6 +46,7 @@
 				document_type: doctype,
 				document_names: filters ? "" : JSON.stringify(listview.get_checked_items(true)),
 				filters: filters ? JSON.stringify(filters) : "",
+				product_table: listview._sales_product_view ? 1 : 0,
 			});
 		};
 		listview.page.add_action_item(__("导出已选数据"), () => {
@@ -54,9 +55,14 @@
 			frappe.confirm(__("导出已选的 {0} 条记录？", [names.length]), () => download());
 		});
 		listview.page.add_action_item(__("导出筛选结果"), () => {
-			const filters = listview._sales_product_view ? listview.get_filters_for_args() : listview.filter_area && listview.filter_area.get();
-			if (!filters || !Object.keys(filters).length) return frappe.msgprint(__("请先设置筛选条件。"));
-			frappe.confirm(__("导出当前筛选条件下的全部结果？", []), () => download(filters));
+			const filters = listview.filter_area?.get();
+			if (!listview._sales_product_view && (!filters || !Object.keys(filters).length)) {
+				return frappe.msgprint(__("请先设置筛选条件。"));
+			}
+			const query_filters = listview._sales_product_view
+				? (filters || []).map(filter => filter.slice(0, 4))
+				: filters;
+			frappe.confirm(__("导出当前筛选条件下的全部结果？", []), () => download(query_filters));
 		});
 		if (doctype === "Project") {
 			listview.page.add_action_item(__("导出项目开发申请表 PDF"), () => {

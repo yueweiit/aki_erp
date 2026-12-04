@@ -10,6 +10,14 @@ ITEM_CATEGORIES = (
 )
 
 
+def product_table_filters():
+	return [
+		["Item", "item_group", "=", FINISHED_GOODS_ITEM_GROUP],
+		["Item", "is_sales_item", "=", 1],
+		["Item", "disabled", "=", 0],
+	]
+
+
 def sync_item_categories():
 	root = frappe.db.get_value("Item Group", {"is_group": 1, "parent_item_group": ["in", ["", None]]}, "name")
 	if not root:

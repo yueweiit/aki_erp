@@ -5,12 +5,13 @@ from io import BytesIO
 import frappe
 import xlsxwriter
 from frappe.desk.utils import provide_binary_file
-from frappe.utils import flt, now_datetime
+from frappe.utils import cint, flt, now_datetime
 
 from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
+from client_akivision.utils.item_categories import product_table_filters
 
 
-def build_item_information_rows(item_codes):
+def build_item_information_rows(item_codes, product_table=0):
 	if isinstance(item_codes, str):
 		item_codes = frappe.parse_json(item_codes)
 	if not isinstance(item_codes, list) or not item_codes or any(not isinstance(code, str) or not code.strip() for code in item_codes):
@@ -25,7 +26,10 @@ def build_item_information_rows(item_codes):
 	readable = set(meta.get_permitted_fieldnames(user=frappe.session.user, permission_type="read"))
 	if not set(fields[1:]).issubset(readable):
 		frappe.throw("没有权限导出所需物料字段。", frappe.PermissionError)
-	items = frappe.get_list("Item", filters={"name": ["in", codes]}, fields=fields, limit_page_length=0)
+	filters = [["Item", "name", "in", codes]]
+	if cint(product_table):
+		filters.extend(product_table_filters())
+	items = frappe.get_list("Item", filters=filters, fields=fields, limit_page_length=0)
 	by_code = {item.name: item for item in items}
 	if set(codes) != set(by_code):
 		frappe.throw("部分所选物料不存在或无查看权限，请重新选择。", frappe.PermissionError)
@@ -49,8 +53,8 @@ def build_item_information_rows(item_codes):
 
 
 @frappe.whitelist()
-def download_item_information(item_codes):
-	summary, details = build_item_information_rows(item_codes)
+def download_item_information(item_codes, product_table=0):
+	summary, details = build_item_information_rows(item_codes, product_table)
 	exported_at = now_datetime()
 	output = BytesIO()
 	workbook = xlsxwriter.Workbook(output, {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False})
