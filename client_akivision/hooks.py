@@ -613,6 +613,7 @@ extend_doctype_class = {
 		"client_akivision.overrides.project.ProjectInvitationMixin",
 		"client_akivision.overrides.project.ProjectProgressMixin",
 	],
+	"Timesheet": ["client_akivision.overrides.project.TimesheetProjectUpdateMixin"],
 	"BOM": ["client_akivision.utils.bom.AkivisionBOMMixin"],
 }
 

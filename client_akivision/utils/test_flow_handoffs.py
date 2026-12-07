@@ -1,6 +1,6 @@
 """Regression for operational handoffs under the enabled responsibility policy."""
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import frappe
 
@@ -120,6 +120,78 @@ class TestFlowHandoffs(unittest.TestCase):
 			Project().send_welcome_email()
 			message.assert_called_once()
 			self.assertEqual(Project.users[0].welcome_email_sent, 0)
+
+	@patch("frappe.sendmail")
+	def test_timesheet_updates_project_without_sending_invitations(self, sendmail):
+		company = PREFIX + "COMPANY"
+		project = frappe.get_doc({
+			"doctype": "Project",
+			"project_name": PREFIX + "TIMESHEET-PROJECT",
+			"custom_project_code": PREFIX + "TIMESHEET-PROJECT",
+			"company": company,
+		}).insert()
+		member = record(
+			"Project User", PREFIX + "TIMESHEET-PROJECT-MEMBER",
+			parent=project.name, parenttype="Project", parentfield="users", idx=1,
+			user=self.users["engineer"], welcome_email_sent=0,
+		)
+		timesheet = frappe.get_doc({
+			"doctype": "Timesheet",
+			"company": company,
+			"parent_project": project.name,
+			"time_logs": [{
+				"project": project.name,
+				"from_time": "2026-12-01 09:00:00",
+				"to_time": "2026-12-01 11:00:00",
+				"hours": 2,
+			}],
+		}).insert()
+
+		with patch("client_akivision.overrides.project.EmailAccount.find_outgoing", return_value=object()) as account:
+			timesheet = frappe.get_doc("Timesheet", timesheet.name)
+			timesheet.submit()
+			sendmail.assert_not_called()
+			self.assertEqual(frappe.db.get_value("Timesheet", timesheet.name, "docstatus"), 1)
+			self.assertEqual(frappe.db.get_value("Project", project.name, "actual_time"), 2)
+
+			timesheet.reload().save()
+			self.assertEqual(frappe.db.get_value("Project", project.name, "actual_time"), 2)
+
+			timesheet.reload().cancel()
+			self.assertEqual(frappe.db.get_value("Timesheet", timesheet.name, "docstatus"), 2)
+			self.assertEqual(frappe.utils.flt(frappe.db.get_value("Project", project.name, "actual_time")), 0)
+			self.assertEqual(frappe.db.get_value("Project User", member.name, "welcome_email_sent"), 0)
+			account.assert_not_called()
+			sendmail.assert_not_called()
+
+	def test_timesheet_project_update_restores_invitation_context_on_error(self):
+		from client_akivision.overrides.project import ProjectInvitationMixin, TimesheetProjectUpdateMixin
+
+		class NativeProject:
+			send_welcome_email = Mock()
+
+		class Project(ProjectInvitationMixin, NativeProject):
+			users = [frappe._dict(welcome_email_sent=0)]
+
+		project = Project()
+
+		class NativeTimesheet:
+			def update_task_and_project(self):
+				project.send_welcome_email()
+				raise frappe.ValidationError
+
+		class Timesheet(TimesheetProjectUpdateMixin, NativeTimesheet):
+			pass
+
+		with patch("client_akivision.overrides.project.EmailAccount.find_outgoing", return_value=object()) as account:
+			with self.assertRaises(frappe.ValidationError):
+				Timesheet().update_task_and_project()
+			account.assert_not_called()
+			NativeProject.send_welcome_email.assert_not_called()
+			self.assertEqual(project.users[0].welcome_email_sent, 0)
+
+			project.send_welcome_email()
+			NativeProject.send_welcome_email.assert_called_once()
 
 	def test_project_guard_normalizes_zero_but_rejects_direct_cost_and_budget_edits(self):
 		old = frappe._dict(total_costing_amount=0, total_consumed_material_cost=0, estimated_costing=100)

@@ -1,4 +1,6 @@
 """Project invitations and business progress integration."""
+from contextvars import ContextVar
+
 import frappe
 from frappe import _
 from frappe.email.doctype.email_account.email_account import EmailAccount
@@ -7,13 +9,27 @@ from frappe.utils import flt
 from client_akivision.utils import access_policy
 
 
+_timesheet_project_update = ContextVar("aki_timesheet_project_update", default=False)
+
+
 class ProjectInvitationMixin:
 	def send_welcome_email(self):
+		if _timesheet_project_update.get():
+			return
 		if access_policy.enabled() and any(not row.welcome_email_sent for row in self.users):
 			if not EmailAccount.find_outgoing():
 				frappe.msgprint(_("Project saved without sending invitations. Configure outgoing email and save again to send pending invitations."), alert=True, indicator="orange")
 				return
 		return super().send_welcome_email()
+
+
+class TimesheetProjectUpdateMixin:
+	def update_task_and_project(self):
+		token = _timesheet_project_update.set(True)
+		try:
+			return super().update_task_and_project()
+		finally:
+			_timesheet_project_update.reset(token)
 
 
 class ProjectProgressMixin:
