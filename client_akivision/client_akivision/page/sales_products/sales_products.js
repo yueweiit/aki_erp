@@ -11,6 +11,21 @@ frappe.pages["sales-products"].on_page_load = function (wrapper) {
 			return [...super.get_filters_for_args(), ...product_filters];
 		}
 
+		setup_columns() {
+			super.setup_columns();
+			const is_code_column = ({ df }) => ["name", "item_code"].includes(df?.fieldname);
+			const code_columns = this.columns.filter(is_code_column);
+			// Item uses its code as the document name. Preserve the subject link if it shows the code.
+			const code_column = code_columns.find(column => column.type === "Subject")
+				?? code_columns.find(column => column.df.fieldname === "item_code")
+				?? code_columns[0];
+			if (!code_column) return;
+			code_column.df = { ...code_column.df, label: __("Item Code") };
+			// Saved column settings can contain the same column object more than once.
+			const code_index = this.columns.indexOf(code_column);
+			this.columns = this.columns.filter((column, index) => index === code_index || !is_code_column(column));
+		}
+
 		set_primary_action() {
 			super.set_primary_action();
 			if (this.can_create && !frappe.boot.read_only) {
