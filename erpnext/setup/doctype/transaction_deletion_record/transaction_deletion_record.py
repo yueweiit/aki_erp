@@ -466,6 +466,10 @@ class TransactionDeletionRecord(Document):
 				"error": _("Unable to fetch DocType details. Please contact system administrator."),
 			}
 
+	def _deletion_template_columns(self):
+		meta = frappe.get_meta(self.meta.get_field("doctypes_to_delete").options)
+		return {key: meta.get_field(key).label for key in ("doctype_name", "company_field", "child_doctypes")}
+
 	def export_to_delete_template_method(self):
 		"""Export To Delete list as CSV template"""
 		if not self.doctypes_to_delete:
@@ -476,7 +480,7 @@ class TransactionDeletionRecord(Document):
 
 		output = StringIO()
 		writer = csv.writer(output)
-		writer.writerow(["doctype_name", "company_field", "child_doctypes"])
+		writer.writerow([_(label) for label in self._deletion_template_columns().values()])
 
 		for item in self.doctypes_to_delete:
 			writer.writerow([item.doctype_name, item.company_field or "", item.child_doctypes or ""])
@@ -493,6 +497,13 @@ class TransactionDeletionRecord(Document):
 		from io import StringIO
 
 		reader = csv.DictReader(StringIO(csv_content))
+		aliases = {
+			display: fieldname
+			for fieldname, label in self._deletion_template_columns().items()
+			for display in (_(label), _(label, lang="zh"))
+		}
+		if reader.fieldnames:
+			reader.fieldnames = [aliases.get(header, header) for header in reader.fieldnames]
 
 		if "doctype_name" not in (reader.fieldnames or []):
 			frappe.throw(_("Invalid CSV format. Expected column: doctype_name"))

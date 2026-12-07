@@ -1770,7 +1770,7 @@ def download_blank_csv_template(content):
 	if isinstance(content, str):
 		content = parse_json(content)
 
-	csv_data.append(content)
+	csv_data.append([_(label) for label in content])
 	csv_data.append([])
 	csv_data.append([])
 
@@ -1835,10 +1835,10 @@ def parse_csv_file_to_get_serial_batch(reader):
 
 	for index, row in enumerate(reader):
 		if index == 0:
-			has_serial_no = row[0] == "Serial No"
-			has_batch_no = row[0] == "Batch No"
-			if not has_batch_no and len(row) > 1:
-				has_batch_no = row[1] == "Batch No"
+			serial_labels = {"Serial No", _("Serial No"), _("Serial No", lang="zh")}
+			batch_labels = {"Batch No", _("Batch No"), _("Batch No", lang="zh")}
+			has_serial_no = row[0] in serial_labels
+			has_batch_no = any(header in batch_labels for header in row[:2])
 
 			continue
 

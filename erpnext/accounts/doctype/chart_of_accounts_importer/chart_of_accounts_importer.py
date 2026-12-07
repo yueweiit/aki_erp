@@ -22,6 +22,26 @@ from erpnext.accounts.doctype.account.chart_of_accounts.chart_of_accounts import
 	create_charts,
 )
 
+ACCOUNT_TEMPLATE_COLUMNS = {
+	"Account Name": "Account Name",
+	"Parent Account": "Parent Account",
+	"Account Number": "Account Number",
+	"Parent Account Number": "Parent Account Number",
+	"Is Group": "Is Group",
+	"Account Type": "Account Type",
+	"Root Type": "Root Type",
+	"Account Currency": "Currency",
+}
+
+
+def account_template_keys(headers):
+	aliases = {
+		display: frappe.scrub(key)
+		for key, label in ACCOUNT_TEMPLATE_COLUMNS.items()
+		for display in (key, label, _(label, context="Account"), _(label, lang="zh", context="Account"))
+	}
+	return [aliases.get(header, frappe.scrub(header)) for header in headers]
+
 
 class ChartofAccountsImporter(Document):
 	# begin: auto-generated types
@@ -118,12 +138,12 @@ def generate_data_from_csv(file_doc, as_dict=False):
 	data = []
 	with open(file_path) as in_file:
 		csv_reader = list(csv.reader(in_file))
-		headers = csv_reader[0]
+		headers = account_template_keys(csv_reader[0])
 		del csv_reader[0]  # delete top row and headers row
 
 		for row in csv_reader:
 			if as_dict:
-				data.append({frappe.scrub(header): row[index] for index, header in enumerate(headers)})
+				data.append({header: row[index] for index, header in enumerate(headers)})
 			else:
 				if not row[1] and len(row) > 1:
 					row[1] = row[0]
@@ -143,12 +163,12 @@ def generate_data_from_excel(file_doc, extension, as_dict=False):
 		rows = read_xls_file_from_attached_file(content)
 
 	data = []
-	headers = rows[0]
+	headers = account_template_keys(rows[0])
 	del rows[0]
 
 	for row in rows:
 		if as_dict:
-			data.append({frappe.scrub(header): row[index] for index, header in enumerate(headers)})
+			data.append({header: row[index] for index, header in enumerate(headers)})
 		else:
 			if not row[1]:
 				row[1] = row[0]
@@ -320,18 +340,8 @@ def download_template(file_type, template_type, company):
 
 
 def get_template(template_type, company):
-	fields = [
-		"Account Name",
-		"Parent Account",
-		"Account Number",
-		"Parent Account Number",
-		"Is Group",
-		"Account Type",
-		"Root Type",
-		"Account Currency",
-	]
 	writer = UnicodeWriter()
-	writer.writerow(fields)
+	writer.writerow([_(label, context="Account") for label in ACCOUNT_TEMPLATE_COLUMNS.values()])
 
 	if template_type == "Blank Template":
 		for root_type in get_root_types():
