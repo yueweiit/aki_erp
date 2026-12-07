@@ -2,7 +2,7 @@
 	if (window.__custom_filters_right_sidebar_loaded) return;
 	window.__custom_filters_right_sidebar_loaded = true;
 
-	const RIGHT_SIDEBAR_VERSION = "2026.08.07.3";
+	const RIGHT_SIDEBAR_VERSION = "2026.12.07.2";
 	const BAR_ID = "custom-filters-right-sidebar";
 	const FLYOUT_ID = "custom-filters-right-sidebar-flyout";
 	const FLYOUT_CLOSE_DELAY = 200;
@@ -79,14 +79,6 @@
 			});
 		}
 
-		is_folder(icon) {
-			// 显式 Folder，或带子图标的 App 类图标（如 DLP Framework）——桌面首页同样按文件夹展开
-			return (
-				icon.icon_type === "Folder" ||
-				(this.children_by_label[icon.label] || []).length > 0
-			);
-		}
-
 		build_container() {
 			const container = document.createElement("div");
 			container.className = "custom-filters-right-sidebar-container";
@@ -116,7 +108,9 @@
 		}
 
 		make_item(icon) {
-			const is_folder = this.is_folder(icon);
+			const has_children = Boolean(this.children_by_label[icon.label]?.length);
+			const is_folder = icon.icon_type === "Folder" || has_children;
+			const home_child = this.find_home_child(icon);
 			const item = document.createElement("button");
 			item.type = "button";
 			item.className = "custom-filters-right-sidebar-item";
@@ -134,32 +128,42 @@
 			label.textContent = translate(icon.label || "");
 			item.appendChild(label);
 
-			item.title = translate(icon.label || "");
-			item.setAttribute("data-toggle", "tooltip");
-			item.setAttribute("data-placement", "left");
+			if (!has_children) {
+				item.title = translate(icon.label || "");
+				item.setAttribute("data-toggle", "tooltip");
+				item.setAttribute("data-placement", "left");
+			}
 
-			item.addEventListener("click", () => {
-				item.blur();
-				if (is_folder) {
-					const is_open = this.flyout_folder === icon.label && this.flyout.classList.contains("show");
-					if (is_open) {
+			item.addEventListener("click", (event) => {
+				const mouse_click = event.detail > 0 && (
+					event.pointerType === "mouse" || (!event.pointerType && window.matchMedia("(any-hover: hover)").matches)
+				);
+				if (is_folder && !(home_child && mouse_click)) {
+					this.cancel_close();
+					if (!has_children) {
 						this.close_flyout();
-					} else {
-						this.cancel_close();
-						this.open_flyout(icon, item);
+						frappe.show_alert(translate("No entries are available in this folder."));
+						return;
+					}
+					this.open_flyout(icon, item, { home_child, show_hint: mouse_click });
+					if (event.detail === 0) {
+						this.flyout.querySelector('[role="menuitem"]')?.focus();
 					}
 					return;
 				}
+				item.blur();
 				if (this.flyout_folder) this.close_flyout();
 				this.navigate_icon(icon);
 			});
 
-			if (is_folder) {
+			if (has_children) {
 				item.setAttribute("aria-haspopup", "menu");
 				item.setAttribute("aria-expanded", "false");
+				item.setAttribute("aria-controls", FLYOUT_ID);
 				item.addEventListener("mouseenter", () => {
+					if (this.flyout.contains(document.activeElement)) return;
 					this.cancel_close();
-					this.open_flyout(icon, item);
+					this.open_flyout(icon, item, { home_child });
 				});
 				item.addEventListener("mouseleave", () => this.schedule_close());
 			}
@@ -167,13 +171,25 @@
 			return item;
 		}
 
-		make_flyout_item(icon) {
+		find_home_child(icon) {
+			if (icon.icon_type !== "App" || icon.link_type !== "External") return null;
+			const children = this.children_by_label[icon.label] || [];
+			return children.find((child) =>
+				child.link_type === "Workspace Sidebar" && child.link_to &&
+				icon.link === `/desk/${frappe.router.slug(child.link_to)}`
+			);
+		}
+
+		make_flyout_item(icon, app_home) {
+			const label = translate(icon.label || "");
+			const title_text = app_home ? translate("{0} Home", [label]) : label;
 			const item = document.createElement("button");
 			item.type = "button";
+			item.tabIndex = -1;
 			item.className = "custom-filters-right-sidebar-flyout-item";
 			item.dataset.iconLabel = icon.label;
 			item.setAttribute("role", "menuitem");
-			item.title = translate(icon.label || "");
+			item.title = title_text;
 
 			const visual = document.createElement("span");
 			visual.setAttribute("aria-hidden", "true");
@@ -183,12 +199,12 @@
 
 			const title = document.createElement("span");
 			title.className = "custom-filters-right-sidebar-flyout-title";
-			title.textContent = translate(icon.label || "");
+			title.textContent = title_text;
 			item.appendChild(title);
 
 			item.addEventListener("click", () => {
 				this.close_flyout();
-				this.navigate_icon(icon);
+				this.navigate_icon(app_home || icon);
 			});
 			return item;
 		}
@@ -247,7 +263,7 @@
 			frappe.set_route(route.replace(/^\/+/, ""));
 		}
 
-		open_flyout(folder_icon, trigger) {
+		open_flyout(folder_icon, trigger, { home_child, show_hint = false } = {}) {
 			const children = this.children_by_label[folder_icon.label] || [];
 			if (!children.length) return;
 
@@ -259,9 +275,22 @@
 			trigger.setAttribute("aria-expanded", "true");
 
 			this.flyout.replaceChildren();
-			children.forEach((child) => this.flyout.appendChild(this.make_flyout_item(child)));
+			if (show_hint) {
+				const hint = document.createElement("div");
+				hint.className = "custom-filters-right-sidebar-flyout-hint";
+				hint.setAttribute("role", "presentation");
+				hint.textContent = translate("You can also hover over the icon to open this menu.");
+				this.flyout.appendChild(hint);
+			}
+			if (home_child) {
+				this.flyout.appendChild(this.make_flyout_item(home_child, folder_icon));
+			}
+			children.filter((child) => child !== home_child).forEach((child) => {
+				this.flyout.appendChild(this.make_flyout_item(child));
+			});
 
 			this.flyout.classList.add("show");
+			this.flyout.scrollTop = 0;
 			const rect = trigger.getBoundingClientRect();
 			const top = Math.max(8, Math.min(rect.top, window.innerHeight - this.flyout.offsetHeight - 8));
 			Object.assign(this.flyout.style, {
@@ -271,20 +300,25 @@
 			});
 		}
 
-		close_flyout(restore_focus) {
+		close_flyout(restore_focus = this.flyout?.contains(document.activeElement)) {
 			if (!this.flyout) return;
+			this.cancel_close();
+			const trigger = this.flyout_trigger;
 			this.flyout.classList.remove("show");
-			if (this.flyout_trigger) this.flyout_trigger.setAttribute("aria-expanded", "false");
-			if (restore_focus && this.flyout_trigger && document.contains(this.flyout_trigger)) {
-				this.flyout_trigger.focus();
-			}
 			this.flyout_folder = null;
 			this.flyout_trigger = null;
+			trigger?.setAttribute("aria-expanded", "false");
+			if (restore_focus && trigger?.isConnected) {
+				trigger.focus({ preventScroll: true });
+			}
 		}
 
 		schedule_close() {
 			this.cancel_close();
-			this.close_timer = window.setTimeout(() => this.close_flyout(), FLYOUT_CLOSE_DELAY);
+			this.close_timer = window.setTimeout(() => {
+				this.close_timer = null;
+				if (!this.flyout.contains(document.activeElement)) this.close_flyout();
+			}, FLYOUT_CLOSE_DELAY);
 		}
 
 		cancel_close() {
@@ -301,8 +335,18 @@
 		bind_events() {
 			this.flyout.addEventListener("mouseenter", () => this.cancel_close());
 			this.flyout.addEventListener("mouseleave", () => this.schedule_close());
+			this.flyout.addEventListener("focusout", (event) => {
+				if (this.flyout.classList.contains("show") && !this.flyout.contains(event.relatedTarget)) {
+					this.close_flyout(false);
+				}
+			});
 
 			this.flyout.addEventListener("keydown", (event) => {
+				if (event.key === "Tab") {
+					// Continue the native Tab order from the menu button.
+					this.close_flyout(true);
+					return;
+				}
 				if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
 				const items = [...this.flyout.querySelectorAll('[role="menuitem"]')];
 				if (!items.length) return;
@@ -319,8 +363,13 @@
 			document.addEventListener("keydown", (event) => {
 				if (event.key !== "Escape") return;
 				if (!this.flyout.classList.contains("show")) return;
-				event.preventDefault();
-				this.close_flyout(true);
+				const restore_focus =
+					this.flyout.contains(event.target) || this.flyout_trigger?.contains(event.target);
+				if (restore_focus) {
+					event.preventDefault();
+					event.stopPropagation();
+				}
+				this.close_flyout(restore_focus);
 			});
 
 			document.addEventListener("click", (event) => {

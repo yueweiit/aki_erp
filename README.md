@@ -18,6 +18,12 @@ custom filters
 
 使用 `data-frappe-embedded-desk` 标记的同源内嵌 Desk 保留表单操作，外层 Desk 负责持久化工作标签和最近使用的侧栏。
 
+### 左侧图标文件夹
+
+`public/js/right_sidebar.js` 使用当前用户可见的桌面图标和子入口。悬停或点击会计等文件夹均可展开菜单，鼠标点击时在菜单顶部显示悬停提示。菜单超出窗口可在内部滚动。应用图标的配置首页与可见的子工作区匹配时，鼠标点击图标直接进入首页，菜单内也会展示该首页入口，例如 DLP 的「构建首页」。
+
+使用键盘打开菜单时焦点进入首个子项。按 Tab 或 Shift+Tab 会收起菜单并继续图标栏的焦点顺序，按 Esc 返回触发菜单的图标。焦点位于菜单内时，鼠标离开仍可继续使用键盘。
+
 ### Installation
 
 You can install this app using the [bench](https://github.com/frappe/bench) CLI:
