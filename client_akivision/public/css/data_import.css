@@ -360,6 +360,72 @@
 	margin: 8px 0;
 }
 
+.client-inline-import-dialog .data-import-field-picker {
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+	gap: 4px 12px;
+}
+
+.client-inline-import-dialog .client-inline-template-option {
+	display: flex;
+	min-width: 0;
+	border-radius: 4px;
+}
+
+.client-inline-import-dialog .client-inline-template-option:is(:hover, :focus-within) {
+	background: var(--bg-light-gray);
+}
+
+.client-inline-import-dialog .client-inline-template-option label {
+	flex: 1;
+	min-height: 34px;
+	margin: 0;
+	padding: 6px 8px;
+	cursor: pointer;
+}
+
+.client-inline-import-dialog .client-inline-template-option label:has(input:disabled) {
+	cursor: default;
+}
+
+.client-inline-import-dialog .client-inline-template-option input[type="checkbox"] {
+	flex: none;
+	margin: 0;
+}
+
+.client-inline-template-field-label {
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.client-inline-template-field-help {
+	display: grid;
+	flex: 0 0 26px;
+	place-items: center;
+	margin: 2px;
+	padding: 0;
+	border: 0;
+	border-radius: 4px;
+	background: transparent;
+	color: var(--text-muted);
+	opacity: 0;
+}
+
+.client-inline-template-option:is(:hover, :focus-within) .client-inline-template-field-help {
+	opacity: 1;
+}
+
+@media (hover: none) {
+	.client-inline-template-field-help {
+		opacity: 1;
+	}
+}
+
+.client-inline-template-tooltip .tooltip-inner {
+	max-width: min(300px, calc(100vw - 24px));
+	overflow-wrap: anywhere;
+	text-align: start;
+}
+
 .client-flat-bom-summary {
 	display: flex;
 	flex-wrap: wrap;
