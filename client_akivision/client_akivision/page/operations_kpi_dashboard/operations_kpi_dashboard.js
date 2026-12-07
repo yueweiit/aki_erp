@@ -438,11 +438,14 @@ class OperationsKPIDashboard {
 
 	render_receivable_control(data) {
 		const receivable = data.receivable || {};
-		const total = receivable.total_receivable_balance?.value || 0;
+		const total = receivable.gross_receivable_balance?.value || 0;
 		const ratio = (metric) => (total ? (metric?.value || 0) / total : 0);
 		this.metric_table(__("Receivable Core Control Indicators"), __("Receivable Core Indicators"), [
-			{ label: __("Receivable Balance"), metric: receivable.total_receivable_balance, ratio: 1 },
+			{ label: __("Receivable Balance"), metric: receivable.total_receivable_balance, ratio: null },
+			{ label: __("Gross Receivables"), metric: receivable.gross_receivable_balance, ratio: ratio(receivable.gross_receivable_balance) },
+			{ label: __("Unallocated Credit"), metric: receivable.unallocated_credits, ratio: null },
 			{ label: __("Due Within 30 Days"), metric: receivable.aging_0_30, ratio: ratio(receivable.aging_0_30) },
+			{ label: __("1-30 Days Overdue"), metric: receivable.aging_overdue_1_30, ratio: ratio(receivable.aging_overdue_1_30) },
 			{ label: __("31-90 Days Overdue"), metric: receivable.aging_31_90, ratio: ratio(receivable.aging_31_90) },
 			{ label: __("Over 90 Days Overdue"), metric: receivable.aging_over_90, ratio: ratio(receivable.aging_over_90) },
 			{ label: __("Monthly Collection Target Completion"), metric: receivable.monthly_collection_completion, ratio: receivable.monthly_collection_completion?.achievement },
@@ -450,7 +453,8 @@ class OperationsKPIDashboard {
 		this.pair_section(
 			($left) => {
 				this.chart($left[0], __("Receivable Aging Distribution"), data.aging?.distribution || [], "label", [{ name: __("Amount"), values: (data.aging?.distribution || []).map((row) => row.amount) }], "bar");
-				this.table($left, __("Receivable Aging Distribution Details"), data.aging?.distribution || [], ["label", "amount", "ratio"]);
+				this.table($left, __("Receivable Aging Distribution Details"), data.aging?.distribution || [],
+					["label", "amount", "ratio"], null, { ratio: __("Share of Gross Receivables") });
 			},
 			($right) => this.table($right, __("Top 10 Overdue Customers"), data.aging?.top_customers || [], ["customer_name", "overdue_amount", "overdue_days", "risk_level"], {
 				permission: "receivable_aging_analysis", report: "Receivable Aging Analysis", filter: "customer",
@@ -525,7 +529,7 @@ class OperationsKPIDashboard {
 			const drilldown = row.key ? drilldowns[row.key] : null;
 			const values = headers.length === 3
 				? [this.format(metric), this.format({ value: row.ratio, datatype: "Percent" }), this.metric_status(metric)]
-				: [row.featured ? this.metric_value_with_progress(metric) : this.format(metric), metric.target == null ? "—" : this.format({ value: metric.target, datatype: metric.datatype }), metric.achievement == null ? "—" : this.format({ value: metric.achievement, datatype: "Percent" }), this.metric_status(metric)];
+				: [row.featured ? this.metric_value_with_progress(metric) : this.format(metric), metric.target == null ? "—" : this.format({ ...metric, value: metric.target }), metric.achievement == null ? "—" : this.format({ value: metric.achievement, datatype: "Percent" }), this.metric_status(metric)];
 			const classes = [row.featured ? "kpi-featured-row" : "", drilldown ? "kpi-drilldown-row" : ""].filter(Boolean).join(" ");
 			const attributes = drilldown
 				? ` class='${classes}' role='link' tabindex='0' data-metric-key='${frappe.utils.escape_html(row.key)}' title='${frappe.utils.escape_html(__("Click to view details"))}'`
@@ -569,12 +573,12 @@ class OperationsKPIDashboard {
 		new frappe.Chart(canvas, { type, height: 200, data: { labels: rows.map((row) => row[label_field]), datasets }, colors: ["#2490ef", "#52ba8a"] });
 	}
 
-	table($container, title, rows, fields, drilldown = null) {
+	table($container, title, rows, fields, drilldown = null, column_labels = {}) {
 		const labels = { label: __("Aging Period"), period: __("Period"), year: __("Year"), customer_name: __("Customer"), supplier_name: __("Supplier"), project: __("项目编号"), project_name: __("项目名称"), step_name: __("节点名称"), expected_end_date: __("计划完成日期"), actual_completed_on: __("实际完成时间"), remarks: __("备注"), sales_person: __("Sales Person"), amount: __("Amount"), planned_qty: __("计划生产数量"), actual_qty: __("实际生产数量"), overdue_amount: __("Overdue Amount"), overdue_days: __("Overdue Days"), risk_level: __("Risk Level"), delayed_order_count: __("Delayed Orders"), average_delay_days: __("Average Delay Days"), high_tech_revenue: __("High-tech Revenue Amount"), total_revenue: __("Total Revenue"), high_tech_ratio: __("High-tech Revenue Ratio"), ratio: __("Ratio"), completion_rate: __("Completion Rate"), delivery_count: __("Delivery Count"), delivery_amount: __("Delivery Amount"), personal_received: __("Personal Collection"), personal_receivable: __("Personal Receivable"), delivery_rate: __("Delivery Rate"), collection_rate: __("Collection Rate") };
 		const $table = $("<div class='kpi-table-card'><h5></h5><div class='table-responsive'><table><thead></thead><tbody></tbody></table></div></div>").appendTo($container);
 		const can_drilldown = drilldown && this.data?.drilldown_permissions?.[drilldown.permission];
 		$table.find("h5").text(title);
-		$table.find("thead").html(`<tr>${fields.map((field) => `<th class='${this.table_column_class(field)}'>${frappe.utils.escape_html(labels[field] || field)}</th>`).join("")}</tr>`);
+		$table.find("thead").html(`<tr>${fields.map((field) => `<th class='${this.table_column_class(field)}'>${frappe.utils.escape_html(column_labels[field] || labels[field] || field)}</th>`).join("")}</tr>`);
 		if (!rows.length) {
 			$table.find("tbody").html(`<tr><td colspan='${fields.length}'>${this.empty_state_markup(__("No data matching the current filters."))}</td></tr>`);
 			return;
@@ -586,7 +590,7 @@ class OperationsKPIDashboard {
 			const row_attributes = is_clickable
 				? ` class='kpi-drilldown-row' role='link' tabindex='0' data-drill-value='${frappe.utils.escape_html(String(drill_value))}' title='${frappe.utils.escape_html(__("Click to view details"))}'`
 				: "";
-			return `<tr${row_attributes}>${fields.map((field) => `<td class='${this.table_column_class(field)}'>${this.table_cell_value(row[field], field)}</td>`).join("")}</tr>`;
+			return `<tr${row_attributes}>${fields.map((field) => `<td class='${this.table_column_class(field)}'>${this.table_cell_value(row[field], field, row.currency)}</td>`).join("")}</tr>`;
 		}).join(""));
 
 		if (can_drilldown) {
@@ -617,20 +621,21 @@ class OperationsKPIDashboard {
 
 	format(metric = {}) {
 		if (metric.value == null) return "—";
-		if (metric.datatype === "Currency") return format_currency(metric.value);
+		if (metric.datatype === "Currency") return format_currency(metric.value, metric.currency);
 		if (metric.datatype === "Percent") return format_number(metric.value * 100, null, 1) + "%";
 		return format_number(metric.value, null, metric.datatype === "Int" ? 0 : 2);
 	}
 
-	table_value(value, field) {
-		if (["amount", "overdue_amount", "high_tech_revenue", "total_revenue", "delivery_amount", "personal_received", "personal_receivable"].includes(field)) return format_currency(value || 0);
+	table_value(value, field, currency) {
+		if (["amount", "overdue_amount", "high_tech_revenue", "total_revenue", "delivery_amount", "personal_received", "personal_receivable"].includes(field)) return format_currency(value || 0, currency);
+		if (field === "ratio" && value == null) return "—";
 		if (["completion_rate", "high_tech_ratio", "delivery_rate", "collection_rate", "ratio"].includes(field)) return format_number((value || 0) * 100, null, 1) + "%";
 		if (["planned_qty", "actual_qty", "average_delay_days", "overdue_days", "delayed_order_count", "delivery_count"].includes(field)) return format_number(value || 0, null, 2);
 		return value == null ? "" : String(value);
 	}
 
-	table_cell_value(value, field) {
-		const text = frappe.utils.escape_html(this.table_value(value, field));
+	table_cell_value(value, field, currency) {
+		const text = frappe.utils.escape_html(this.table_value(value, field, currency));
 		if (field === "project" && value) return `<a href="/app/project/${encodeURIComponent(value)}" class="kpi-project-link">${text}</a>`;
 		if (field === "remarks") return `<span class="kpi-timeout-remarks ellipsis" title="${text}">${text || "-"}</span>`;
 		if (field === "risk_level") {

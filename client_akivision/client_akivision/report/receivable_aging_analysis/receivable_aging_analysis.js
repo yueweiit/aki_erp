@@ -11,7 +11,7 @@ frappe.query_reports["Receivable Aging Analysis"] = {
 			return formatted;
 		}
 
-		if (column.fieldname === "risk_level") {
+		if (column.fieldname === "risk_level" && data.risk_level) {
 			const color = { "低风险": "green", "中风险": "orange", "高风险": "red" }[data.risk_level] || "gray";
 			return `<span class="indicator-pill ${color}">${frappe.utils.escape_html(data.risk_level || "")}</span>`;
 		}

@@ -2,7 +2,7 @@
 
 ## 1. 实施结论
 
-已根据 `ERP表格模板(2)(1)_各项指标汇总或看板数据.xlsx` 对运营指标看板进行接入补齐。看板仍然只保留 Excel 中的 9 个分区和原有指标，不导入 Excel 示例值，也没有新增 Excel 之外的业务指标。
+运营指标看板按 `ERP表格模板(2)(1)_各项指标汇总或看板数据.xlsx` 保留 9 个分区，指标使用系统单据计算。应收账龄的分档口径见下文。
 
 页面和导出均复用 `get_kpi_dashboard_data` 的系统实时计算结果：用户选择公司、起止日期和业务员行数后，服务端查询已提交业务单据，页面显示当前指标；红框位置的“看板”下拉框仅切换当前显示的指标分区，不作为业务数据筛选条件；导出 Excel 使用相同的业务筛选条件和计算接口。
 
@@ -38,7 +38,7 @@ KPI Target、Aging Period Rule、Purchase Delay Risk Rule 提供目标和规则
 
 - 订单交付：Sales Order Item 的数量与已交数量判定整单完成、交货中和未交货。
 - 回款：Payment Entry Reference 关联 Sales Invoice，按已提交 Receive 类型收款统计。
-- 应收：Sales Invoice 的 outstanding_amount 和 due_date 计算余额、账龄、逾期和周转天数。
+- 应收：Payment Ledger Entry 的有效分录提供截止日余额，Sales Invoice 和付款计划提供发票与各期的到期日。
 - 采购及时率：Purchase Order Item 与 Purchase Receipt Item 通过明细关联，按承诺日期和收货日期判断。
 - 生产趋势：Work Order 的 planned_start_date、qty、produced_qty 按月份聚合。
 - 高新趋势：Sales Order 的高新标记、金额和交易年度聚合；项目 TOP10 通过 Sales Order.project 关联 Project。
@@ -46,6 +46,17 @@ KPI Target、Aging Period Rule、Purchase Delay Risk Rule 提供目标和规则
 销售与采购的标准首页及数据面板默认按用户默认公司、当前财年与下单日期统计已提交且未关闭的订单。采购汇总沿用普通采购订单范围，委外订单走独立统计。服务端为卡片和趋势图解析公司及财年，并按公司本位币汇总含税订单总额 `base_grand_total`。金额卡片和趋势图受订单金额字段的读取权限控制。趋势图可单独选择公司、财年，以及是否包含已关闭订单，当前范围显示在图表标题下方。查询和卡片配置见 [order_dashboard_metrics.py](../client_akivision/utils/order_dashboard_metrics.py)。
 
 Desk 金额卡片沿用币种、小数位数与千分位设置，图表坐标轴显示完整数字。共用格式见 [desk_amount_format.js](../client_akivision/public/js/desk_amount_format.js)。
+
+### 应收账龄分档
+
+应收明细、经营看板和 Excel 导出使用发票可见范围内的有效收付台账，以过账日计算截止日余额。期初仍有余额的发票会纳入区间，期间结清时显示「已结清」。期内收款金额按所选收款过账日期统计。
+
+- 分期发票按保存的各期到期日展示剩余余额。截止日前已生效且指定付款条款的核销先抵对应期次，其余核销按到期日从早到晚分配。各期金额合计按公司本位币与发票台账余额核对。
+- 负余额列为「未核销贷项」，在应收净额中抵减，逾期金额、占比、平均逾期天数和客户榜单使用正应收余额。缺少台账时显示「缺少应收台账」，缺少到期日的正余额在分布中单列。
+- 到期当天归为「未到期」，次日起按启用的账龄规则分档。「30 天内到期应收」汇总截止日起 0–30 天内到期的正余额。逾期客户 TOP10 按超过 30 天的逾期余额排名。
+- 账龄分布按系统分类和规则编号聚合。旧「30天内到期」的 0–30 天默认规则在计算时兼容为逾期 1–30 天。旧规则与系统名称同名时用天数区间展示，维护规则时校验系统保留名称。
+
+余额和分期核销入口见 [receivable_aging.py](../client_akivision/utils/receivable_aging.py)。报表、看板和导出共用 [operations_kpi.py](../client_akivision/client_akivision/api/operations_kpi.py) 的账龄分档。
 
 ## 3. 变更文件
 

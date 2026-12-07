@@ -653,6 +653,18 @@ Receivable Core Control Indicators,应收款核心管控指标
 Receivable Core Indicators,应收核心指标
 Receivable Balance,应收总余额
 Due Within 30 Days,30天内到期应收
+Not Yet Due,未到期
+Missing Due Date,缺少到期日
+1-30 Days Overdue,1-30天逾期
+Unallocated Credit,未核销贷项
+Unclassified,未分类
+Missing Payment Ledger,缺少应收台账
+Payment Installment,收款期次
+Gross Receivables,正应收合计
+Share of Gross Receivables,占正应收比例
+Overdue {0}-{1} Days,逾期 {0}-{1} 天
+Overdue {0}+ Days,逾期 {0} 天及以上
+The aging label {0} is reserved for a system category.,账龄名称 {0} 已用于系统分类。
 31-90 Days Overdue,31-90天逾期应收
 Metric,指标
 Amount,金额

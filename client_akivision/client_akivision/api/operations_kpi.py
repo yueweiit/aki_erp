@@ -4,10 +4,16 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, add_months, cint, date_diff, flt, get_first_day, getdate, nowdate
+from frappe.utils import add_days, add_months, cint, create_batch, date_diff, flt, get_first_day, getdate, nowdate
 
-from client_akivision.utils.sales_order_completion import get_sales_order_invoice_payment_details
 from client_akivision.utils.kpi_page_permissions import check_project_timeout_access
+from client_akivision.utils.receivable_aging import (
+	AGING_CATEGORY_LABELS,
+	get_receivable_invoice_balances,
+	reserved_aging_labels,
+	split_receivable_installments,
+)
+from client_akivision.utils.sales_order_completion import get_sales_order_invoice_payment_details
 
 
 KPI_ROLES = {
@@ -24,7 +30,7 @@ KPI_ROLES = {
 	"Manufacturing User",
 }
 DEFAULT_AGING_RULES = [
-	{"label": "30天内到期", "from_days": 0, "to_days": 30, "risk_level": "低风险"},
+	{"label": "1-30 Days Overdue", "from_days": 1, "to_days": 30, "risk_level": "低风险"},
 	{"label": "31-60天逾期", "from_days": 31, "to_days": 60, "risk_level": "低风险"},
 	{"label": "61-90天逾期", "from_days": 61, "to_days": 90, "risk_level": "中风险"},
 	{"label": "91-180天逾期", "from_days": 91, "to_days": 180, "risk_level": "高风险"},
@@ -143,7 +149,8 @@ def check_dashboard_access():
 def get_kpi_dashboard_data(filters=None):
 	check_dashboard_access()
 	filters = normalise_filters(filters)
-	aging_rows = get_receivable_aging_rows(filters)
+	invoice_balances = get_receivable_invoice_balances(filters)
+	aging_rows = get_receivable_aging_rows(filters, invoice_balances)
 	purchase_delay_rows = get_purchase_delay_rows(filters)
 	salesperson_limit = None if str(filters.get("salesperson_limit") or "top10").lower() in {"all", "全部"} else 10
 	return {
@@ -159,9 +166,9 @@ def get_kpi_dashboard_data(filters=None):
 		"sales": get_sales_kpis(filters),
 		"delivery": get_delivery_kpis(filters),
 		"receivable": get_receivable_kpis(filters, aging_rows),
-		"salesperson": get_salesperson_kpis(filters, limit=salesperson_limit),
+		"salesperson": get_salesperson_kpis(filters, limit=salesperson_limit, invoice_balances=invoice_balances),
 		"salesperson_limit": "all" if salesperson_limit is None else salesperson_limit,
-		"year_over_year": get_year_over_year_kpis(filters),
+		"year_over_year": get_year_over_year_kpis(filters, invoice_balances),
 		"reconciliation": get_reconciliation_kpis(filters),
 		"aging": {"distribution": get_aging_distribution(aging_rows), "top_customers": get_overdue_customers(aging_rows)},
 		"operations": get_operations_kpis(filters, purchase_delay_rows),
@@ -380,25 +387,45 @@ def get_delivery_kpis(filters):
 	}
 
 
-def get_receivable_aging_rows(filters):
-	person_clause = sales_person_exists_clause("si", filters)
-	rows = frappe.db.sql(
-		f"""
-		SELECT si.name AS sales_invoice, si.customer, si.customer_name, si.posting_date,
-			si.due_date, si.grand_total, si.outstanding_amount
-		FROM `tabSales Invoice` si
-		WHERE si.docstatus = 1 AND si.company = %(company)s
-			AND si.posting_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}
-		""",
-		filters,
-		as_dict=True,
-	)
+def get_receivable_aging_rows(filters, invoice_balances=None):
+	if invoice_balances is None:
+		invoice_balances = get_receivable_invoice_balances(filters)
 	rules = get_aging_rules()
-	for row in rows:
-		row.outstanding_amount = flt(row.outstanding_amount)
-		row.receivable_days = max(0, date_diff(filters.to_date, row.due_date)) if row.due_date else 0
-		row.aging_label, row.risk_level = resolve_aging_rule(row.receivable_days, rules)
-		row.status = "已结清" if not row.outstanding_amount else "未结清"
+	fields = (
+		"sales_invoice", "customer", "customer_name", "posting_date", "currency",
+		"due_date", "installment_number", "grand_total", "outstanding_amount",
+	)
+	rows = []
+	for installment in split_receivable_installments(invoice_balances, filters.to_date):
+		row = frappe._dict({field: installment.get(field) for field in fields})
+		rows.append(row)
+		row.days_until_due = None
+		row.receivable_days = 0
+		row.aging_key = None
+		row.aging_label = None
+		row.risk_level = None
+		if row.outstanding_amount is None:
+			row.status = _("Missing Payment Ledger")
+			continue
+		if row.outstanding_amount == 0:
+			row.status = "已结清"
+			continue
+		if row.outstanding_amount < 0:
+			row.status = _("Unallocated Credit")
+			row.aging_key = "credit"
+		else:
+			row.status = "未结清"
+			if not row.due_date:
+				row.aging_key = "missing_due_date"
+			else:
+				row.days_until_due = date_diff(row.due_date, filters.to_date)
+				if row.days_until_due >= 0:
+					row.aging_key = "not_due"
+				else:
+					row.receivable_days = -row.days_until_due
+					row.aging_key, row.aging_label, row.risk_level = resolve_aging_rule(row.receivable_days, rules)
+		if row.aging_key in AGING_CATEGORY_LABELS:
+			row.aging_label = _(AGING_CATEGORY_LABELS[row.aging_key])
 	return rows
 
 
@@ -417,8 +444,16 @@ def get_receivable_kpis(filters, aging_rows):
 		filters,
 		as_dict=True,
 	)[0]
-	open_rows = [row for row in aging_rows if row.outstanding_amount]
-	open_balance = sum(row.outstanding_amount for row in open_rows)
+	open_rows = [row for row in aging_rows if flt(row.outstanding_amount) > 0]
+	gross_balance = sum(row.outstanding_amount for row in open_rows)
+	credit_balance = sum(row.outstanding_amount for row in aging_rows if row.aging_key == "credit")
+	open_balance = gross_balance + credit_balance
+	due_within_30 = sum(
+		row.outstanding_amount
+		for row in open_rows
+		if row.days_until_due is not None and 0 <= row.days_until_due <= 30
+	)
+	overdue_1_30 = sum(row.outstanding_amount for row in open_rows if 1 <= row.receivable_days <= 30)
 	overdue_90 = sum(row.outstanding_amount for row in open_rows if row.receivable_days > 90)
 	weighted_days = sum(row.outstanding_amount * row.receivable_days for row in open_rows)
 	month_filters = frappe._dict(filters.copy())
@@ -432,18 +467,26 @@ def get_receivable_kpis(filters, aging_rows):
 				AND pe.company = %(company)s AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}""",
 		month_filters,
 	)[0][0]
+	currency = frappe.get_cached_value("Company", filters.company, "default_currency")
+
+	def balance_metric(amount, target=None):
+		return dict(metric(amount, "Currency", target), currency=currency)
+
 	return {
 		"received_amount": metric(collections.received_amount, "Currency", get_target("received_amount", filters)),
-		"receivable_amount": metric(open_balance, "Currency", get_target("receivable_amount", filters)),
-		"settled_documents": metric(sum(row.status == "已结清" for row in aging_rows), "Int", get_target("settled_documents", filters)),
-		"unsettled_documents": metric(len(open_rows), "Int", get_target("unsettled_documents", filters)),
-		"average_receivable_days": metric(percent(weighted_days, open_balance), "Float", get_target("average_receivable_days", filters)),
-		"overdue_over_90": metric(overdue_90, "Currency", get_target("overdue_over_90", filters)),
-		"receivable_turnover_days": metric(percent(weighted_days, open_balance), "Float", get_target("receivable_turnover_days", filters)),
-		"total_receivable_balance": metric(open_balance, "Currency", get_target("receivable_amount", filters)),
-		"aging_0_30": metric(sum(r.outstanding_amount for r in open_rows if r.receivable_days <= 30), "Currency"),
-		"aging_31_90": metric(sum(r.outstanding_amount for r in open_rows if 31 <= r.receivable_days <= 90), "Currency"),
-		"aging_over_90": metric(overdue_90, "Currency", get_target("overdue_over_90", filters)),
+		"receivable_amount": balance_metric(open_balance, get_target("receivable_amount", filters)),
+		"settled_documents": metric(len({row.sales_invoice for row in aging_rows if row.status == "已结清"}), "Int", get_target("settled_documents", filters)),
+		"unsettled_documents": metric(len({row.sales_invoice for row in open_rows}), "Int", get_target("unsettled_documents", filters)),
+		"average_receivable_days": metric(percent(weighted_days, gross_balance), "Float", get_target("average_receivable_days", filters)),
+		"overdue_over_90": balance_metric(overdue_90, get_target("overdue_over_90", filters)),
+		"receivable_turnover_days": metric(percent(weighted_days, gross_balance), "Float", get_target("receivable_turnover_days", filters)),
+		"total_receivable_balance": balance_metric(open_balance, get_target("receivable_amount", filters)),
+		"gross_receivable_balance": balance_metric(gross_balance),
+		"unallocated_credits": balance_metric(credit_balance),
+		"aging_0_30": balance_metric(due_within_30),
+		"aging_overdue_1_30": balance_metric(overdue_1_30),
+		"aging_31_90": balance_metric(sum(r.outstanding_amount for r in open_rows if 31 <= r.receivable_days <= 90)),
+		"aging_over_90": balance_metric(overdue_90, get_target("overdue_over_90", filters)),
 		"monthly_collection_completion": get_monthly_collection_completion(month_received, target),
 	}
 
@@ -483,7 +526,7 @@ def get_operations_drilldowns(filters):
 	return result
 
 
-def get_salesperson_kpis(filters, limit=10):
+def get_salesperson_kpis(filters, limit=10, invoice_balances=None):
 	person_clause = " AND st.sales_person = %(sales_person)s" if filters.get("sales_person") else ""
 	from client_akivision.utils.order_record_permissions import is_scoped_user
 	if is_scoped_user("Sales Order"):
@@ -520,7 +563,6 @@ def get_salesperson_kpis(filters, limit=10):
 	)
 	financial_rows = frappe.db.sql(
 		f"""SELECT st.sales_person,
-			COALESCE(SUM(si.outstanding_amount * COALESCE(st.allocated_percentage, 0) / 100), 0) AS personal_receivable,
 			COALESCE(SUM(COALESCE(receipts.received_amount, 0) * COALESCE(st.allocated_percentage, 0) / 100), 0) AS personal_received
 		FROM `tabSales Invoice` si INNER JOIN `tabSales Team` st ON st.parent = si.name
 		LEFT JOIN (
@@ -535,7 +577,18 @@ def get_salesperson_kpis(filters, limit=10):
 		filters,
 		as_dict=True,
 	)
-	for row in order_rows + financial_rows:
+	if invoice_balances is None:
+		invoice_balances = get_receivable_invoice_balances(filters)
+	open_balances = {invoice.sales_invoice: invoice.outstanding_amount for invoice in invoice_balances if invoice.outstanding_amount}
+	salesperson_balances = defaultdict(float)
+	for batch in create_batch(list(open_balances), 500):
+		team_filters = {"parenttype": "Sales Invoice", "parentfield": "sales_team", "parent": ["in", batch]}
+		if filters.get("sales_person"):
+			team_filters["sales_person"] = filters.sales_person
+		for member in frappe.get_all("Sales Team", filters=team_filters, fields=["parent", "sales_person", "allocated_percentage"]):
+			salesperson_balances[member.sales_person] += open_balances[member.parent] * flt(member.allocated_percentage) / 100
+	balance_rows = [frappe._dict(sales_person=person, personal_receivable=amount) for person, amount in salesperson_balances.items()]
+	for row in order_rows + financial_rows + balance_rows:
 		if not row.sales_person:
 			continue
 		entry = data.setdefault(row.sales_person, frappe._dict({"sales_person": row.sales_person, "delivery_count": 0, "delivery_amount": 0, "personal_received": 0, "personal_receivable": 0, "order_amount": 0}))
@@ -549,7 +602,7 @@ def get_salesperson_kpis(filters, limit=10):
 	return rows if limit is None else rows[: max(1, min(int(limit), 500))]
 
 
-def get_year_over_year_kpis(filters):
+def get_year_over_year_kpis(filters, invoice_balances=None):
 	previous = frappe._dict(filters.copy())
 	# Compare the same calendar period instead of subtracting 365 days, which
 	# shifts leap-year and month boundaries.
@@ -557,8 +610,10 @@ def get_year_over_year_kpis(filters):
 	previous.to_date = add_months(filters.to_date, -12)
 	current_sales = get_sales_kpis(filters)["total_sales_amount"]["value"]
 	previous_sales = get_sales_kpis(previous)["total_sales_amount"]["value"]
-	current_ar = sum(row.outstanding_amount for row in get_receivable_aging_rows(filters))
-	previous_ar = sum(row.outstanding_amount for row in get_receivable_aging_rows(previous))
+	if invoice_balances is None:
+		invoice_balances = get_receivable_invoice_balances(filters)
+	current_ar = sum(flt(row.outstanding_amount) for row in invoice_balances)
+	previous_ar = sum(flt(row.outstanding_amount) for row in get_receivable_invoice_balances(previous))
 	return {
 		"prior_sales_amount": metric(previous_sales, "Currency", get_target("prior_sales_amount", filters)),
 		"sales_growth_rate": metric(percent(current_sales - previous_sales, previous_sales), "Percent", get_target("sales_growth_rate", filters)),
@@ -592,27 +647,31 @@ def get_reconciliation_kpis(filters):
 
 
 def get_aging_distribution(rows):
-	result = []
-	for rule in get_aging_rules():
-		amount = sum(row.outstanding_amount for row in rows if row.outstanding_amount and row.aging_label == rule.label)
-		result.append({"label": rule.label, "amount": amount})
-	total = sum(row["amount"] for row in result)
-	for row in result:
-		row["ratio"] = percent(row["amount"], total)
-	return result
+	buckets = {"not_due": {"label": _(AGING_CATEGORY_LABELS["not_due"]), "amount": 0}}
+	buckets.update({rule.key: {"label": rule.label, "amount": 0} for rule in get_aging_rules()})
+	for row in rows:
+		if row.outstanding_amount:
+			bucket = buckets.setdefault(row.aging_key, {"label": row.aging_label, "amount": 0})
+			bucket["amount"] += row.outstanding_amount
+	gross_balance = sum(bucket["amount"] for key, bucket in buckets.items() if key != "credit")
+	currency = rows[0].currency if rows else None
+	return [
+		{"key": key, **bucket, "currency": currency, "ratio": None if key == "credit" else percent(bucket["amount"], gross_balance)}
+		for key, bucket in buckets.items()
+	]
 
 
 def get_overdue_customers(rows):
 	customers = defaultdict(lambda: {"overdue_amount": 0, "overdue_days": 0})
 	for row in rows:
-		if row.outstanding_amount and row.receivable_days > 30:
-			customers[row.customer].update({"customer": row.customer, "customer_name": row.customer_name})
-			customers[row.customer]["overdue_amount"] += row.outstanding_amount
-			customers[row.customer]["overdue_days"] = max(customers[row.customer]["overdue_days"], row.receivable_days)
-	result = list(customers.values())
-	for row in result:
-		_, row["risk_level"] = resolve_aging_rule(row["overdue_days"], get_aging_rules())
-	return sorted(result, key=lambda row: (row["overdue_amount"], row["overdue_days"]), reverse=True)[:10]
+		if flt(row.outstanding_amount) > 0 and row.receivable_days > 30:
+			customer = customers[row.customer]
+			customer.update({"customer": row.customer, "customer_name": row.customer_name, "currency": row.currency})
+			customer["overdue_amount"] += row.outstanding_amount
+			if row.receivable_days > customer["overdue_days"]:
+				customer["overdue_days"] = row.receivable_days
+				customer["risk_level"] = row.risk_level
+	return sorted(customers.values(), key=lambda row: (row["overdue_amount"], row["overdue_days"]), reverse=True)[:10]
 
 
 def get_operations_kpis(filters, po_rows=None):
@@ -976,10 +1035,31 @@ def get_high_tech_project_rows(filters):
 
 
 def get_aging_rules():
-	if not frappe.db.exists("DocType", "Aging Period Rule"):
-		return [frappe._dict(row) for row in DEFAULT_AGING_RULES]
-	rules = frappe.get_all("Aging Period Rule", filters={"enabled": 1}, fields=["label", "from_days", "to_days", "risk_level"], order_by="from_days")
-	return rules or [frappe._dict(row) for row in DEFAULT_AGING_RULES]
+	rules = []
+	if frappe.db.exists("DocType", "Aging Period Rule"):
+		rules = frappe.get_all(
+			"Aging Period Rule",
+			filters={"enabled": 1},
+			fields=["name", "label", "from_days", "to_days", "risk_level"],
+			order_by="from_days, name",
+		)
+	rules = rules or [frappe._dict(rule) for rule in DEFAULT_AGING_RULES]
+	reserved_labels = reserved_aging_labels()
+	for rule in rules:
+		# Older sites included invoices at or before their due date in the first range.
+		if rule.label == "30天内到期" and rule.from_days == 0 and rule.to_days == 30:
+			rule.label = "1-30 Days Overdue"
+			rule.from_days = 1
+		rule.key = f"rule:{rule.name}" if rule.name else f"default:{rule.from_days}:{rule.to_days}"
+		label = _(rule.label).strip()
+		if label.casefold() in reserved_labels or rule.label.strip().casefold() in reserved_labels:
+			first_day = max(1, rule.from_days)
+			label = (
+				_("Overdue {0}-{1} Days").format(first_day, rule.to_days)
+				if rule.to_days else _("Overdue {0}+ Days").format(first_day)
+			)
+		rule.label = label
+	return rules
 
 
 def get_purchase_delay_risk_rules():
@@ -1004,8 +1084,8 @@ def resolve_purchase_delay_risk_rule(days, rules):
 def resolve_aging_rule(days, rules):
 	for rule in rules:
 		if days >= flt(rule.from_days) and (not rule.to_days or days <= flt(rule.to_days)):
-			return rule.label, rule.risk_level
-	return _("未分类"), _("低风险")
+			return rule.key, rule.label, rule.risk_level
+	return "unclassified", _(AGING_CATEGORY_LABELS["unclassified"]), _("低风险")
 
 
 def get_target(kpi_code, filters):

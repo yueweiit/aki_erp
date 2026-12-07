@@ -152,7 +152,10 @@ def _write_overview_sheet(workbook, formats, data):
 		]),
 		(_("Receivable Core Control Indicators"), data.get("receivable"), [
 			("total_receivable_balance", _("Receivable Balance")),
+			("gross_receivable_balance", _("Gross Receivables")),
+			("unallocated_credits", _("Unallocated Credit")),
 			("aging_0_30", _("Due Within 30 Days")),
+			("aging_overdue_1_30", _("1-30 Days Overdue")),
 			("aging_31_90", _("31-90 Days Overdue")),
 			("aging_over_90", _("Over 90 Days Overdue")),
 			("receivable_turnover_days", _("Receivable Turnover Days")),
@@ -219,7 +222,7 @@ def _write_receivable_sheet(workbook, formats, data):
 		row,
 		_("Receivable Aging Distribution"),
 		(data.get("aging") or {}).get("distribution") or [],
-		[(_("Aging Period"), "label", "text"), (_("Amount"), "amount", "currency"), (_("Ratio"), "ratio", "percent")],
+		[(_("Aging Period"), "label", "text"), (_("Amount"), "amount", "currency"), (_("Share of Gross Receivables"), "ratio", "percent")],
 	)
 	_write_table(
 		worksheet,
