@@ -59,7 +59,7 @@
       {"link_type": "DocType", "link_to": "Item Group", "label": "物料组"},
       {"link_type": "DocType", "link_to": "Warehouse", "label": "仓库"},
       {"link_type": "DocType", "link_to": "UOM", "label": "单位"},
-      {"link_type": "DocType", "link_to": "Stock Entry", "label": "库存凭证"},
+      {"link_type": "DocType", "link_to": "Stock Entry", "label": "Stock Movements"},
       {"link_type": "Report", "link_to": "Outbound List", "label": "出库清单"},
       {"link_type": "DocType", "link_to": "Purchase Receipt", "label": "采购入库"},
       {"link_type": "DocType", "link_to": "Delivery Note", "label": "销售出库"}
@@ -132,7 +132,7 @@
       {"link_type": "DocType", "link_to": "BOM", "label": "BOM汇总"},
       {"link_type": "DocType", "link_to": "Work Order", "label": "生产工单"},
       {"link_type": "DocType", "link_to": "Job Card", "label": "工序作业卡"},
-      {"link_type": "DocType", "link_to": "Stock Entry", "label": "库存凭证"},
+      {"link_type": "DocType", "link_to": "Stock Entry", "label": "Stock Movements"},
       {"link_type": "DocType", "link_to": "Timesheet", "label": "工时记录"},
       {"link_type": "DocType", "link_to": "Plant Floor", "label": "车间"}
     ],

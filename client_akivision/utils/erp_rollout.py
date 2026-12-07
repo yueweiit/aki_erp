@@ -30,7 +30,8 @@ def ensure_schema():
 			{"fieldname": "custom_aki_dispatched_on", "label": "Dispatched On", "fieldtype": "Datetime", "read_only": 1, "allow_on_submit": 1},
 		],
 		"ToDo": [{"fieldname": "custom_aki_warehouse_task", "label": "Warehouse Task", "fieldtype": "Check", "read_only": 1, "default": "0"}],
-		"Stock Entry": [{"fieldname": "custom_aki_quarantine_receipt", "label": "Quarantine Receipt", "fieldtype": "Check", "read_only": 1, "default": "0"}],
+		"Stock Entry": [{"fieldname": "custom_aki_quarantine_receipt", "label": "Quarantine Receipt", "fieldtype": "Check",
+			"read_only": 1, "default": "0", "insert_after": "inspection_required"}],
 		"Quality Inspection": [{"fieldname": "custom_aki_source_row", "label": "Quarantine Receipt Item", "fieldtype": "Data", "read_only": 1, "insert_after": "reference_name"}],
 		"Stock Entry Detail": [
 			{"fieldname": "custom_aki_source_row", "label": "Quarantine Receipt Item", "fieldtype": "Data", "read_only": 1},

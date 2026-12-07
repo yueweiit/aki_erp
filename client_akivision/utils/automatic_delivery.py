@@ -339,11 +339,18 @@ def _process(sales_order, notify_user=None):
 
 
 def stock_changed(doc, method=None):
-	if not enabled(doc.company) or doc.docstatus != 1: return
-	items = sorted({r.item_code for r in doc.items if (r.get("t_warehouse") or r.get("warehouse"))
-		and state(r.get("t_warehouse") or r.get("warehouse")) == "Available"})
+	if not enabled(doc.company) or doc.docstatus != 1:
+		return
+	is_reconciliation = doc.doctype == "Stock Reconciliation"
+	items = set()
+	for row in doc.items:
+		if is_reconciliation and flt(row.quantity_difference) <= 0:
+			continue
+		warehouse = row.get("t_warehouse") or row.get("warehouse")
+		if warehouse and state(warehouse) == "Available":
+			items.add(row.item_code)
 	if items:
-		frappe.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=doc.company, items=items,
+		frappe.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=doc.company, items=sorted(items),
 			enqueue_after_commit=True, queue="short")
 
 

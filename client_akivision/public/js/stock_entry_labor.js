@@ -20,20 +20,21 @@ frappe.ui.form.on("Stock Entry", {
 		}
 		set_stock_reason_options(frm);
 	},
-	custom_stock_reason(frm) {
+	async custom_stock_reason(frm) {
 		const reason = frm.doc.custom_stock_reason;
 		if (reason === PURCHASE_RECEIPT_REASON) {
 			open_purchase_receipt(frm);
 			return;
 		}
 		const mapping = STOCK_ENTRY_REASONS[reason];
-		if (!mapping) return;
-		if (frm.doc.custom_stock_direction !== mapping.direction) {
-			frappe.model.set_value(frm.doctype, frm.docname, "custom_stock_direction", mapping.direction);
+		if (mapping) {
+			await frm.set_value({
+				custom_stock_direction: mapping.direction,
+				purpose: mapping.purpose,
+				stock_entry_type: mapping.stock_entry_type,
+			});
 		}
-		frappe.model
-			.set_value(frm.doctype, frm.docname, "stock_entry_type", mapping.stock_entry_type)
-			.then(() => apply_stock_movement_layout(frm));
+		apply_stock_movement_layout(frm);
 	},
 	stock_entry_type(frm) {
 		if (frm.is_new()) {
@@ -43,14 +44,16 @@ frappe.ui.form.on("Stock Entry", {
 });
 
 const PURCHASE_RECEIPT_REASON = "采购入库";
+const OTHER_RECEIPT_REASON = "Other Receipt";
 const STOCK_ENTRY_REASONS = {
-	"生产领料": { direction: "出库", stock_entry_type: "组装领料" },
-	"生产补料": { direction: "出库", stock_entry_type: "生产补料" },
-	"外发领料": { direction: "出库", stock_entry_type: "外发领料" },
-	"产线借用": { direction: "出库", stock_entry_type: "产线借用" },
-	"其它领用": { direction: "出库", stock_entry_type: "其它领用" },
-	"生产退料": { direction: "入库", stock_entry_type: "组装退料" },
-	"生产入库": { direction: "入库", stock_entry_type: "生产制造" },
+	"生产领料": { direction: "出库", stock_entry_type: "组装领料", purpose: "Material Transfer for Manufacture" },
+	"生产补料": { direction: "出库", stock_entry_type: "生产补料", purpose: "Material Transfer for Manufacture" },
+	"外发领料": { direction: "出库", stock_entry_type: "外发领料", purpose: "Send to Subcontractor" },
+	"产线借用": { direction: "出库", stock_entry_type: "产线借用", purpose: "Material Issue" },
+	"其它领用": { direction: "出库", stock_entry_type: "其它领用", purpose: "Material Issue" },
+	"生产退料": { direction: "入库", stock_entry_type: "组装退料", purpose: "Material Receipt" },
+	"生产入库": { direction: "入库", stock_entry_type: "生产制造", purpose: "Manufacture" },
+	[OTHER_RECEIPT_REASON]: { direction: "入库", stock_entry_type: OTHER_RECEIPT_REASON, purpose: "Material Receipt" },
 };
 
 const STOCK_HISTORY_FIELDS = [
@@ -93,21 +96,31 @@ function set_stock_movement_defaults(frm) {
 }
 
 function apply_stock_movement_layout(frm) {
-	const isNewManualEntry = frm.is_new() && !frm.doc.custom_excel_source_row;
+	const isQualityRelease = frm.doc.purpose === "Material Transfer" && frm.doc.custom_quality_inspection
+		&& frm.doc.items?.some((row) => row.custom_aki_release_kind);
+	const isNewManualEntry = frm.is_new() && !frm.doc.custom_excel_source_row && !isQualityRelease;
 	const requiresWorkOrder = ["生产领料", "生产补料", "生产退料", "生产入库"].includes(
 		frm.doc.custom_stock_reason,
 	);
 	frm.set_df_property("custom_stock_direction", "reqd", isNewManualEntry ? 1 : 0);
 	frm.set_df_property("custom_stock_reason", "reqd", isNewManualEntry ? 1 : 0);
+	frm.toggle_display(["custom_stock_direction", "custom_stock_reason"], !isQualityRelease);
 	frm.set_df_property("work_order", "reqd", requiresWorkOrder ? 1 : 0);
 	frm.toggle_display("work_order", requiresWorkOrder || Boolean(frm.doc.work_order));
+	const remarks = frm.fields_dict.remarks;
+	if (remarks) {
+		remarks.stock_entry_defaults ??= { label: remarks.df.label, reqd: remarks.df.reqd };
+		const otherReceipt = frm.doc.custom_stock_reason === OTHER_RECEIPT_REASON;
+		frm.set_df_property("remarks", "label", otherReceipt ? "Receipt Source" : remarks.stock_entry_defaults.label);
+		frm.set_df_property("remarks", "reqd", otherReceipt ? 1 : remarks.stock_entry_defaults.reqd);
+	}
 	STOCK_HISTORY_FIELDS.forEach((fieldname) => {
 		frm.toggle_display(fieldname, !isNewManualEntry && Boolean(frm.doc[fieldname]));
 	});
 	frm.toggle_display("custom_stock_history_section", !isNewManualEntry && STOCK_HISTORY_FIELDS.some((fieldname) => Boolean(frm.doc[fieldname])));
 	frm.toggle_display("stock_entry_type", !isNewManualEntry);
 	frm.toggle_display("naming_series", !isNewManualEntry);
-	frm.set_df_property("stock_entry_type", "read_only", isNewManualEntry ? 1 : 0);
+	frm.set_df_property("stock_entry_type", "read_only", isNewManualEntry || isQualityRelease ? 1 : 0);
 	arrange_stock_entry_header(frm);
 	arrange_stock_entry_sales_source(frm);
 }
@@ -152,6 +165,7 @@ function arrange_stock_entry_header(frm) {
 		const wrapper = frm.fields_dict[fieldname]?.$wrapper;
 		if (wrapper?.length) wrapper.detach().addClass("akv-stock-entry-header-field").appendTo(grid);
 	}
+	place_other_receipt_source(frm, grid, section);
 	let timezone = grid.children(".akv-stock-entry-timezone");
 	if (!timezone.length) {
 		timezone = $('<div class="akv-stock-entry-header-field akv-stock-entry-timezone"><label class="control-label"></label><div class="control-value like-disabled-input"></div></div>').appendTo(grid);
@@ -173,6 +187,31 @@ function arrange_stock_entry_header(frm) {
 		candidate?.find(".section-body > .row, .section-body > .form-column").each(function () {
 			$(this).toggleClass("akv-stock-entry-empty-layout", !$(this).find(".frappe-control:visible").length);
 		});
+	}
+}
+
+function place_other_receipt_source(frm, grid, section) {
+	const remarks = frm.fields_dict.remarks;
+	if (!remarks?.$wrapper?.length) return;
+	const fields = frm.layout.fields_list;
+	const position = remarks.stock_entry_position;
+	if (frm.doc.custom_stock_reason === OTHER_RECEIPT_REASON && !position) {
+		const anchor = document.createComment("Stock Entry remarks");
+		const index = fields.indexOf(remarks);
+		remarks.stock_entry_position = { anchor, index, section: remarks.section, tab: remarks.tab };
+		remarks.$wrapper.before(anchor).insertAfter(grid);
+		remarks.section = section;
+		remarks.tab = frm.fields_dict.custom_stock_reason.tab;
+		fields.splice(index, 1);
+		const after = Math.max(fields.indexOf(frm.fields_dict.posting_time), fields.indexOf(frm.fields_dict.custom_stock_reason));
+		fields.splice(after + 1, 0, remarks);
+	} else if (frm.doc.custom_stock_reason !== OTHER_RECEIPT_REASON && position) {
+		position.anchor.replaceWith(remarks.$wrapper[0]);
+		remarks.section = position.section;
+		remarks.tab = position.tab;
+		fields.splice(fields.indexOf(remarks), 1);
+		fields.splice(position.index, 0, remarks);
+		delete remarks.stock_entry_position;
 	}
 }
 

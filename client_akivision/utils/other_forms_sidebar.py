@@ -5,6 +5,8 @@ from pathlib import Path
 
 import frappe
 
+from client_akivision.utils.workspace_sidebar import _sidebar_link_route_key
+
 
 SECTION_TYPES = {"Section Break", "Card Break", "Sidebar Item Group"}
 SECTION_LABELS = {"其他表单", "Other Forms"}
@@ -63,23 +65,23 @@ def _select_sidebar(definition):
 
 def _sync_sidebar(sidebar_name, common_link_definitions, other_link_definitions):
 	items = _get_items(sidebar_name)
-	common_targets = {(item["link_type"], item["link_to"]) for item in common_link_definitions}
-	other_targets = {(item["link_type"], item["link_to"]) for item in other_link_definitions}
-	if not common_targets and not other_targets and not _find_common_sections(items):
+	common_routes = {_sidebar_link_route_key(item) for item in common_link_definitions}
+	other_routes = {_sidebar_link_route_key(item) for item in other_link_definitions}
+	if not common_routes and not other_routes and not _find_common_sections(items):
 		return False
 
 	changed = False
 	common_links, common_changed = _ensure_links(
-		sidebar_name, items, common_link_definitions, common_targets, child=0
+		sidebar_name, items, common_link_definitions, common_routes, child=0
 	)
 	other_links, other_changed = _ensure_links(
-		sidebar_name, items, other_link_definitions, other_targets, child=1
+		sidebar_name, items, other_link_definitions, other_routes, child=1
 	)
 	changed = common_changed or other_changed
 	items = _get_items(sidebar_name)
 	common_sections = _find_common_sections(items)
 	if common_sections:
-		_remove_common_sections(items, common_targets)
+		_remove_common_sections(items, common_routes)
 		changed = True
 		items = _get_items(sidebar_name)
 
@@ -115,7 +117,7 @@ def _find_common_sections(items):
 	return [item for item in items if item.type in SECTION_TYPES and item.label in COMMON_SECTION_LABELS]
 
 
-def _remove_common_sections(items, common_targets):
+def _remove_common_sections(items, common_routes):
 	"""Remove legacy Common Forms headings without deleting links below them."""
 	sections = _find_common_sections(items)
 	section_names = {section.name for section in sections}
@@ -137,7 +139,7 @@ def _remove_common_sections(items, common_targets):
 			item for item in items[index + 1 : end_index] if item.type == "Link" and item.child
 		]
 		undeclared_links = [
-			item for item in section_links if (item.link_type, item.link_to) not in common_targets
+			item for item in section_links if _sidebar_link_route_key(item) not in common_routes
 		]
 		if undeclared_links:
 			orphaned_links.extend(undeclared_links)
@@ -150,36 +152,40 @@ def _remove_common_sections(items, common_targets):
 	return orphaned_links
 
 
-def _ensure_links(sidebar_name, items, definitions, targets, child):
-	"""Return the first existing link per target, creating missing valid DocTypes."""
-	by_target = {}
+def _ensure_links(sidebar_name, items, definitions, routes, child):
+	"""Synchronize declared routes without renaming or deleting scoped shortcuts."""
+	by_route = {}
 	duplicate_names = []
 	for item in items:
-		key = (item.link_type, item.link_to)
-		if item.type == "Link" and key in targets and key not in by_target:
-			by_target[key] = item
-		elif item.type == "Link" and key in targets:
+		if item.type != "Link":
+			continue
+		key = _sidebar_link_route_key(item)
+		if key not in routes:
+			continue
+		if key in by_route:
 			duplicate_names.append(item.name)
+		else:
+			by_route[key] = item
 
 	for item_name in duplicate_names:
 		_delete_sidebar_item(item_name)
 
 	changed = False
 	for definition in definitions:
-		key = (definition["link_type"], definition["link_to"])
-		if key in by_target:
+		key = _sidebar_link_route_key(definition)
+		if key in by_route:
+			item = by_route[key]
 			label = definition.get("label")
 			updates = {}
-			if label and by_target[key].label != label:
+			if label and item.label != label:
 				updates["label"] = label
-			if by_target[key].child != child:
+			if item.child != child:
 				updates["child"] = child
 			if updates:
 				frappe.db.set_value(
-					"Workspace Sidebar Item", by_target[key].name, updates, update_modified=False
+					"Workspace Sidebar Item", item.name, updates, update_modified=False
 				)
-				for field, value in updates.items():
-					setattr(by_target[key], field, value)
+				item.update(updates)
 				changed = True
 			continue
 		if definition["link_type"] == "DocType" and not frappe.db.exists("DocType", definition["link_to"]):
@@ -196,13 +202,11 @@ def _ensure_links(sidebar_name, items, definitions, targets, child):
 				"child": child,
 			},
 		)
-		by_target[key] = item
+		by_route[key] = item
 		changed = True
 
 	return [
-		by_target[(definition["link_type"], definition["link_to"])]
-		for definition in definitions
-		if (definition["link_type"], definition["link_to"]) in by_target
+		by_route[key] for key in map(_sidebar_link_route_key, definitions) if key in by_route
 	], changed or bool(duplicate_names)
 
 
@@ -247,7 +251,8 @@ def _get_items(sidebar_name):
 	return frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": sidebar_name},
-		fields=["name", "idx", "label", "type", "link_type", "link_to", "icon", "child"],
+		fields=["name", "idx", "label", "type", "link_type", "link_to", "icon", "child",
+			"url", "filters", "route_options", "navigate_to_tab"],
 		order_by="idx, creation",
 	)
 

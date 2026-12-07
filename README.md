@@ -14,6 +14,12 @@ akivision
 
 相关客户端文件由 `custom_filters`、本 App 的 `hooks.py:doctype_js/doctype_list_js` 加载，无新增业务表或字段。库存读取沿用 Frappe 的 Bin、Warehouse、公司和报表权限；无 Bin 读取权限的用户不显示“查看库存”。本分支的中文资源位于 `translations/zh.csv`，英文采用源文案；列表相关西班牙语沿用 `custom_filters/translations/es.csv`。
 
+### 手工出入库与期初库存
+
+库存侧栏的「出入库单」打开原生 `Stock Entry`。临时收货等场景可以选择「入库 → 其他入库」，填写入库来源说明、物料、数量和目标库位。明细可以使用表头的默认目标仓。来源说明保存到原生备注，其他入库在提交时记入库存。启用公司待检规则时，收货先进入待检仓，质检完成后从质检单打开并提交放行调拨单。类型和原因由 `utils/stock_entry_types.py` 校验，待检和放行由 `utils/quality_release.py` 校验。
+
+侧栏的「期初库存与调整」打开原生 `Stock Reconciliation`。首次录入库存余额时选择「期初库存」，日常盘点差异使用库存调整。两个入口使用原生单据操作权限。对启用自动履约的公司，库存调整增加可用库位库存后，`utils/automatic_delivery.py` 在事务提交后触发缺货订单重算。
+
 ### Desk 页面宽度
 
 `client_akivision/public/css/desk_layout.css` 通过 `hooks.py:app_include_css` 加载，统一将 Desk 页面容器的 `--page-max-width` 设为 `100%`，让表单正文、工作区和树形页面使用侧栏之间的可用空间。布局容器允许收缩，列表、报表和子表继续使用 Frappe 自带的内部滚动；DataTable 滚动视口使用全宽规则覆盖固定布局写入的内联像素宽度，同时适应窗口放大、缩小和侧栏变化，列宽及表头/汇总行滚动仍由原生组件控制。

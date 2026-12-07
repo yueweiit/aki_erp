@@ -7,6 +7,7 @@ from frappe.utils import today, add_days, getdate
 
 from client_akivision.utils import automatic_delivery as auto
 from client_akivision.utils import quality_release as quality
+from client_akivision.utils.stock_entry_types import OTHER_RECEIPT_REASON
 
 
 def setup_company():
@@ -136,6 +137,40 @@ class TestNativeRollout(unittest.TestCase):
 		frappe.clear_document_cache("Item", self.item.name)
 		return bom
 
+	def test_other_receipt_uses_native_ledger_and_quarantine(self):
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+
+		entry = make_stock_entry(item_code=self.item.name, qty=2, to_warehouse=self.warehouses["Available"],
+			company=self.company.name, rate=20, do_not_save=True)
+		entry.update({"purpose": "Material Issue", "is_return": 1, "custom_stock_direction": "入库",
+			"custom_stock_reason": OTHER_RECEIPT_REASON, "remarks": "Warehouse handover"})
+		entry.insert()
+		self.assertFalse(frappe.db.exists("Stock Ledger Entry", {"voucher_type": "Stock Entry", "voucher_no": entry.name}))
+		entry.submit()
+
+		self.assertEqual(entry.stock_entry_type, OTHER_RECEIPT_REASON)
+		self.assertEqual(entry.purpose, "Material Receipt")
+		self.assertFalse(entry.is_return)
+		self.assertEqual(entry.remarks, "Warehouse handover")
+		self.assertEqual(entry.custom_aki_quarantine_receipt, 1)
+		self.assertFalse(entry.work_order)
+		ledger = frappe.get_all("Stock Ledger Entry", filters={"voucher_type": "Stock Entry", "voucher_no": entry.name},
+			fields=["warehouse", "actual_qty"])
+		self.assertEqual(ledger, [{"warehouse": self.warehouses["Quarantine"], "actual_qty": 2}])
+
+	def test_other_receipt_inherits_header_warehouse_and_can_be_released(self):
+		entry = frappe.new_doc("Stock Entry", company=self.company.name, stock_entry_type=OTHER_RECEIPT_REASON,
+			to_warehouse=self.warehouses["Available"], remarks="Warehouse handover")
+		entry.append("items", {"item_code": self.item.name, "qty": 2, "basic_rate": 20})
+		entry.insert()
+		self.assertEqual(entry.items[0].t_warehouse, self.warehouses["Quarantine"])
+		entry.submit()
+		qi = self.inspect(entry, 2, 2)
+		release = self.release(qi, 2)
+		self.assertEqual(release.purpose, "Material Transfer")
+		self.assertEqual(release.docstatus, 1)
+		self.assertEqual(release.items[0].t_warehouse, self.warehouses["Available"])
+
 	def test_quarantine_cannot_be_used_without_inspection(self):
 		receipt = self.receive(10)
 		self.assertEqual(receipt.docstatus, 1)
@@ -153,6 +188,37 @@ class TestNativeRollout(unittest.TestCase):
 		self.release(qi, 2)
 		with self.assertRaises(frappe.ValidationError): self.release(qi, 1)
 		with self.assertRaises(frappe.ValidationError): quality.before_cancel(qi)
+
+	def test_reconciliation_replans_pending_sales_only_for_available_gains(self):
+		def reconciliation(warehouse, qty, rate, purpose="Stock Reconciliation"):
+			doc = frappe.new_doc("Stock Reconciliation", company=self.company.name, purpose=purpose)
+			if purpose == "Opening Stock":
+				doc.expense_account = frappe.db.get_value("Account",
+					{"company": self.company.name, "account_type": "Temporary", "is_group": 0}, "name")
+			doc.append("items", {"item_code": self.item.name, "warehouse": warehouse, "qty": qty, "valuation_rate": rate})
+			return doc
+
+		order = self.order(3)
+		self.assertTrue(auto.process(order.name)["draft"])
+		available = self.warehouses["Available"]
+		job = "client_akivision.utils.automatic_delivery.replan_items"
+		with patch("frappe.enqueue") as enqueue:
+			opening = reconciliation(available, 5, 20, purpose="Opening Stock").insert()
+			self.assertFalse(any(call.args and call.args[0] == job for call in enqueue.call_args_list))
+			opening.submit()
+			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="short")
+			enqueue.reset_mock()
+			reconciliation(available, 5, 21).insert().submit()
+			reconciliation(available, 4, 21).insert().submit()
+			reconciliation(self.warehouses["Quarantine"], 2, 20).insert().submit()
+			self.assertFalse(any(call.args and call.args[0] == job for call in enqueue.call_args_list))
+			reconciliation(available, 6, 21).insert().submit()
+			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="short")
+			auto.replan_items(self.company.name, [self.item.name])
+			enqueue.assert_any_call("client_akivision.utils.automatic_delivery.process", sales_order=order.name,
+				enqueue_after_commit=True, queue="short")
+		self.assertTrue(auto.process(order.name)["delivery_note"])
+		self.assertEqual(order.reload().items[0].delivered_qty, 3)
 
 	def test_partial_delivery_replenishment_and_idempotency(self):
 		receipt = self.receive(10)

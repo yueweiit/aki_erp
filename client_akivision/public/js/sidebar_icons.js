@@ -18,6 +18,7 @@
 		Warehouse: "warehouse",
 		UOM: "ruler",
 		"Stock Entry": "clipboard-list",
+		"Stock Reconciliation": "clipboard-check",
 		Project: "briefcase",
 		Task: "list-checks",
 		Timesheet: "calendar-clock",
@@ -112,6 +113,8 @@
 		仓库: "warehouse",
 		单位: "ruler",
 		库存凭证: "clipboard-list",
+		出入库单: "clipboard-list",
+		期初库存与调整: "clipboard-check",
 		采购入库: "receipt-text",
 		销售出库: "truck",
 		客户: "user",
@@ -133,11 +136,15 @@
 		TypeLink.prototype.make = function () {
 			if (this.item?.type === "Link") this.item.icon = icon_for(this.item);
 			if (this.item?.type === "Link" && !frappe.app.sidebar.editor.edit_mode
-				&& !this.item.filters && !this.item.route_options && !this.item.tab) {
+				&& !this.item.filters && !this.item.route_options && !this.item.tab && !this.item.navigate_to_tab) {
 				if (this.item.link_type === "DocType" && this.item.link_to === "Bin") {
 					this.item.label = __("Inventory Details");
 				} else if (this.item.link_type === "Report" && this.item.link_to === "Realtime Inventory") {
 					this.item.label = __("Realtime Inventory");
+				} else if (this.item.link_type === "DocType" && this.item.link_to === "Stock Entry") {
+					this.item.label = __("Stock Movements");
+				} else if (this.item.link_type === "DocType" && this.item.link_to === "Stock Reconciliation") {
+					this.item.label = __("Opening Stock and Adjustments");
 				}
 			}
 			return original_make.call(this);
@@ -296,6 +303,7 @@
 			"单位",
 			"Stock Entry",
 			"库存凭证",
+			"Stock Reconciliation",
 			"Purchase Receipt",
 			"采购入库",
 			"Delivery Note",

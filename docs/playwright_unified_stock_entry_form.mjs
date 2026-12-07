@@ -95,11 +95,22 @@ try {
 	await direction.selectOption({ label: "入库" });
 	await page.waitForTimeout(250);
 	const inboundReasons = await reason.locator("option").allTextContents();
-	assert.deepEqual(inboundReasons.filter(Boolean), ["生产退料", "生产入库", "采购入库"]);
+	assert.deepEqual(inboundReasons.filter(Boolean), ["生产退料", "生产入库", "其他入库", "采购入库"]);
 	assert.equal(await reason.inputValue(), "");
+	await reason.selectOption({ label: "其他入库" });
+	const receiptSource = page.locator('.akv-stock-entry-header-layout [data-fieldname="remarks"]');
+	await receiptSource.waitFor({ state: "visible" });
+	assert.match(await receiptSource.locator(".control-label").innerText(), /入库来源说明/);
+	await receiptSource.locator("textarea").fill("测试入库来源");
+	await receiptSource.locator("textarea").blur();
+	await page.waitForFunction(() => cur_frm.doc.purpose === "Material Receipt"
+		&& cur_frm.doc.remarks === "测试入库来源" && cur_frm.fields_dict.remarks.df.reqd === 1);
+	result.assertions.push("其他入库映射为原生物料入库，并在表头录入必填来源说明");
+
 	await reason.selectOption({ label: "生产入库" });
-	await page.waitForTimeout(250);
-	assert.equal(await page.evaluate(() => cur_frm.doc.stock_entry_type), "生产制造");
+	await receiptSource.waitFor({ state: "detached" });
+	await page.waitForFunction(() => cur_frm.doc.stock_entry_type === "生产制造"
+		&& cur_frm.fields_dict.remarks.df.reqd !== 1);
 	result.assertions.push("切换入库会清空不兼容原因，并将生产入库映射为生产制造");
 
 	await reason.selectOption({ label: "采购入库" });

@@ -311,6 +311,10 @@ Repack,重新包装
 Send to Subcontractor,外发加工
 Material Consumption for Manufacture,生产消耗
 Stock Entry,物料出/入库
+Stock Movements,出入库单
+Other Receipt,其他入库
+Receipt Source,入库来源说明
+Enter the receipt source for Other Receipt.,请填写其他入库的来源说明。
 Stock Entry Type,物料出/入库类型
 Stock Entry Detail,物料出/入库明细
 Sample Loan Out List,借出样品清单
@@ -342,6 +346,7 @@ Draft Quantity Deducted,已扣除草稿数量
 Pick List,拣货单
 Serial and Batch Bundle,序列号和批次包
 Stock Reconciliation,库存调整
+Opening Stock and Adjustments,期初库存与调整
 On Hold,已冻结
 In Stock,在库
 Sales Orders created: {0},销售订单已创建：{0}

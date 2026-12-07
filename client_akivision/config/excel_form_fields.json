@@ -777,7 +777,7 @@
         "fieldname": "custom_stock_reason",
         "label": "出入库原因",
         "fieldtype": "Select",
-        "options": "\n生产领料\n生产补料\n外发领料\n产线借用\n其它领用\n生产退料\n生产入库\n采购入库",
+        "options": "\n生产领料\n生产补料\n外发领料\n产线借用\n其它领用\n生产退料\n生产入库\nOther Receipt\n采购入库",
         "insert_after": "custom_stock_direction",
         "in_list_view": 1,
         "in_standard_filter": 1

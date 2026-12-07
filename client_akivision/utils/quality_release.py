@@ -63,8 +63,12 @@ def prepare_receipt(doc, method=None):
 			continue
 		if doc.doctype == "Purchase Receipt":
 			if not row.warehouse or state(row.warehouse) == "Available": row.warehouse = default
-		elif row.t_warehouse and state(row.t_warehouse) == "Available":
-			row.t_warehouse = default
+		else:
+			target = row.t_warehouse
+			if doc.purpose == "Material Receipt" and not target:
+				target = doc.to_warehouse
+			if target and state(target) == "Available":
+				row.t_warehouse = default
 
 
 def source_details(qi, lock=False):

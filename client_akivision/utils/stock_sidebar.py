@@ -7,6 +7,13 @@ from client_akivision.utils.buying_sidebar import _ensure_single_link, _reindex
 
 
 SIDEBAR_NAME = "Stock"
+STANDARD_INVENTORY_LABELS = {
+	("DocType", "Bin"): "Inventory Details",
+	("Report", "Realtime Inventory"): "Realtime Inventory",
+	("DocType", "Stock Entry"): "Stock Movements",
+	("DocType", "Stock Reconciliation"): "Opening Stock and Adjustments",
+}
+STANDARD_INVENTORY_TARGETS = {target for _, target in STANDARD_INVENTORY_LABELS}
 
 # Chinese link labels that must survive fixture re-syncs, without touching
 # translations so other modules keep showing 送货单.
@@ -21,9 +28,7 @@ def is_standard_inventory_link(item):
 	"""Keep custom warehouse/report scopes separate from the standard entries."""
 	return (
 		item.get("type") == "Link"
-		and (item.get("link_type"), item.get("link_to")) in {
-			("DocType", "Bin"), ("Report", "Realtime Inventory")
-		}
+		and (item.get("link_type"), item.get("link_to")) in STANDARD_INVENTORY_LABELS
 		and not any(item.get(field) for field in ("filters", "route_options", "tab", "navigate_to_tab"))
 	)
 
@@ -34,10 +39,7 @@ def configure_inventory_entries(sidebar):
 		return
 	items = list(sidebar.get("items", []))
 	priority = []
-	for link_type, target, label in (
-		("DocType", "Bin", "Inventory Details"),
-		("Report", "Realtime Inventory", "Realtime Inventory"),
-	):
+	for (link_type, target), label in STANDARD_INVENTORY_LABELS.items():
 		item = next((row for row in items
 			if is_standard_inventory_link(row) and row.get("link_type") == link_type
 			and row.get("link_to") == target), None)
@@ -85,6 +87,8 @@ def sync_stock_sidebar_entries():
 
 	for item in items:
 		target = LINK_LABELS.get(item.link_to)
+		if is_standard_inventory_link(item):
+			target = STANDARD_INVENTORY_LABELS[item.link_type, item.link_to]
 		if item.type == "Link" and target and item.label != target:
 			frappe.db.set_value(
 				"Workspace Sidebar Item",
@@ -172,7 +176,7 @@ def group_stock_sidebar_entries():
 			for item in matches:
 				# Do not show duplicate navigation rows (not duplicate business data).
 				key = item.link_to
-				if item.link_to in {"Bin", "Realtime Inventory"}:
+				if item.link_to in STANDARD_INVENTORY_TARGETS:
 					key = _sidebar_link_route_key({**item, "tab": item.get("navigate_to_tab")})
 				if key in seen_targets:
 					frappe.delete_doc("Workspace Sidebar Item", item.name, ignore_permissions=True)
@@ -197,11 +201,11 @@ def group_stock_sidebar_entries():
 			used.add(item.name)
 
 	# Keep current balances and the existing summary report visible at the top.
-	for target in ("Bin", "Realtime Inventory", "Stock Entry", "Purchase Receipt", "Delivery Note",
+	for target in ("Bin", "Realtime Inventory", "Stock Entry", "Stock Reconciliation", "Purchase Receipt", "Delivery Note",
 		"Outbound List", "Material Stocktake Summary"):
 		for item in links:
 			if item.link_to == target and item.name not in used:
-				if target in {"Bin", "Realtime Inventory"} and not is_standard_inventory_link(item):
+				if target in STANDARD_INVENTORY_TARGETS and not is_standard_inventory_link(item):
 					continue
 				frappe.db.set_value("Workspace Sidebar Item", item.name, "child", 0, update_modified=False)
 				ordered.append(item)

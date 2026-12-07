@@ -1,5 +1,9 @@
 import frappe
 from frappe import _
+from frappe.utils import cstr
+
+
+OTHER_RECEIPT_REASON = "Other Receipt"
 
 
 STOCK_ENTRY_TYPE_PURPOSES = {
@@ -10,6 +14,7 @@ STOCK_ENTRY_TYPE_PURPOSES = {
 	"外发领料": "Send to Subcontractor",
 	"产线借用": "Material Issue",
 	"其它领用": "Material Issue",
+	OTHER_RECEIPT_REASON: "Material Receipt",
 	"Sample Loan In": "Material Receipt",
 	"Sample Loan In Return": "Material Issue",
 	"Sample Loan Out": "Material Transfer",
@@ -29,6 +34,7 @@ STOCK_ENTRY_REASON_MAP = {
 	"其它领用": {"direction": "出库", "stock_entry_type": "其它领用"},
 	"生产退料": {"direction": "入库", "stock_entry_type": "组装退料"},
 	"生产入库": {"direction": "入库", "stock_entry_type": "生产制造"},
+	OTHER_RECEIPT_REASON: {"direction": "入库", "stock_entry_type": OTHER_RECEIPT_REASON},
 }
 
 PURCHASE_RECEIPT_REASON = "采购入库"
@@ -43,6 +49,9 @@ def apply_stock_entry_reason(doc, _method=None):
 	"""
 	direction = doc.get("custom_stock_direction")
 	reason = doc.get("custom_stock_reason")
+	if not direction and not reason and doc.get("stock_entry_type") == OTHER_RECEIPT_REASON:
+		direction = doc.custom_stock_direction = STOCK_ENTRY_REASON_MAP[OTHER_RECEIPT_REASON]["direction"]
+		reason = doc.custom_stock_reason = OTHER_RECEIPT_REASON
 	if not direction and not reason:
 		return
 	if not direction or not reason:
@@ -59,6 +68,12 @@ def apply_stock_entry_reason(doc, _method=None):
 		frappe.throw(_("库存类型 {0} 不存在").format(mapping["stock_entry_type"]))
 	if reason in WORK_ORDER_REASONS and not doc.get("work_order"):
 		frappe.throw(_("{0}必须关联生产工单").format(reason))
+
+	if reason == OTHER_RECEIPT_REASON:
+		if not cstr(doc.get("remarks")).strip():
+			frappe.throw(_("Enter the receipt source for Other Receipt."))
+		doc.purpose = STOCK_ENTRY_TYPE_PURPOSES[OTHER_RECEIPT_REASON]
+		doc.is_return = 0
 
 	doc.stock_entry_type = mapping["stock_entry_type"]
 

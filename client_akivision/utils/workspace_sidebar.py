@@ -103,6 +103,8 @@ def _sidebar_link_route_key(row):
     key = []
     for field in ("link_type", "link_to", "url", "route", "filters", "route_options", "tab"):
         value = row.get(field)
+        if field == "tab":
+            value = value or row.get("navigate_to_tab")
         if value is None or value == "":
             value = ""
         elif field in ("filters", "route_options"):

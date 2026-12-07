@@ -46,7 +46,7 @@ app_include_js = [
 	"/assets/client_akivision/js/stock_settings_naming.js",
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
 	"/assets/client_akivision/js/desktop_icon_logo.js?v=2026110402",
-	"/assets/client_akivision/js/sidebar_icons.js?v=2026120101",
+	"/assets/client_akivision/js/sidebar_icons.js?v=2026120701",
 	"/assets/client_akivision/js/auto_fulfilment_badges.js",
 	"/assets/client_akivision/js/project_progress_click_fix.js?v=2026091501",
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
@@ -826,7 +826,7 @@ _aki_add_event("Customer", "before_naming", "client_akivision.utils.customer_num
 _aki_add_event("Customer", "validate", "client_akivision.utils.customer_numbering.validate_customer_number")
 _aki_add_event("Sales Order", "before_submit", "client_akivision.utils.automatic_delivery.validate_order")
 _aki_add_event("Delivery Note", "on_cancel", "client_akivision.utils.automatic_delivery.delivery_cancelled")
-for _dt in ("Stock Entry", "Purchase Receipt"):
+for _dt in ("Stock Entry", "Purchase Receipt", "Stock Reconciliation"):
 	_aki_add_event(_dt, "on_submit", "client_akivision.utils.automatic_delivery.stock_changed")
 for _dt in ("Purchase Receipt", "Stock Entry", "Quality Inspection", "Delivery Note", "Sales Order"):
 	_previous_js = doctype_js.get(_dt, [])
