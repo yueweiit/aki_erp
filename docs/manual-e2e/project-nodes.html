@@ -1,0 +1,418 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>38 个项目事项 · AKI 全流程手工演练</title><link rel="stylesheet" href="manual.css"></head><body><div class="shell"><aside class="sidebar"><div class="brand">AKI 手工演练</div><p class="sub">本地测试 · 分岗位操作<br>项目 / 库存 / 应收应付</p><nav class="page-links" aria-label="文档导航"><a href="index.html">主操作手册</a><a href="admin-preparation.html">第 0 步 · 管理员准备</a><a href="project-nodes.html" class="current" aria-current="page">38 个项目事项</a><a href="data-model.html">ER 图与字段</a><a href="run-record.html">演练记录</a><a href="verification.html">来源与验证</a></nav><div class="label">本页目录</div><nav class="toc" aria-label="章节导航"><a href="#1-启动前设置">1 启动前设置</a><a href="#2-岗位账号">2 岗位账号</a><a href="#3-全部事项">3 全部事项</a><a href="#4-关联与完成的区别">4 关联与完成的区别</a><a href="#5-结束检查">5 结束检查</a></nav></aside><main class="paper"><article class="content"><div class="topline">AKI ERP · 操作手册与 ER 图 · 2026-12-04</div><h1 id="项目-8-阶段-38-事项配置表">项目 8 阶段 38 事项配置表</h1>
+<p>用于<a href="index.html#4-建立项目并配置-38-个事项">主手册第 4 步</a>。节点名称和编码取自当前 <code>project_lifecycle.py</code> 的标准模板，岗位分派是本次演练安排。</p>
+<h2 id="1-启动前设置">1 启动前设置</h2>
+<p>在项目的“配置节点”表逐行设置下表内容；负责人填写岗位对应的完整用户账号。表格只显示一个阶段时，切换阶段或选择“全部阶段”。</p>
+<ul>
+<li>推进模式：<code>Parallel Within Stage</code>，即按阶段推进、同阶段可并行。</li>
+<li>校验完成条件：<strong>关闭</strong>。负责人仍需点击“开始节点”“手工确认完成”并填写说明。</li>
+<li>表中 5 个标有 <code>Document Submitted</code> 的节点允许关联业务单据；其余为 <code>Manual</code>。仅关闭全局检查不会让 Manual 节点变成可关联单据的节点。</li>
+<li>不自行填写只读状态、实际开始/完成时间。所有节点开始前完成配置；启动后不能随意改阶段和依赖结构。</li>
+<li>不新增同阶段前置依赖，保留模板权重。每阶段权重合计 12.5%，各阶段节点数不同，所以每个事项的权重不一定相同。</li>
+</ul>
+<h2 id="2-岗位账号">2 岗位账号</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>岗位简称</th>
+<th>负责人用户</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>工程</td>
+<td><a href="mailto:aki-test-engineer@example.invalid">aki-test-engineer@example.invalid</a></td>
+</tr>
+<tr>
+<td>采购 A</td>
+<td><a href="mailto:aki-test-buyer-a@example.invalid">aki-test-buyer-a@example.invalid</a></td>
+</tr>
+<tr>
+<td>生产</td>
+<td><a href="mailto:aki-test-production@example.invalid">aki-test-production@example.invalid</a></td>
+</tr>
+<tr>
+<td>品质</td>
+<td><a href="mailto:aki-test-quality@example.invalid">aki-test-quality@example.invalid</a></td>
+</tr>
+<tr>
+<td>销售 A</td>
+<td><a href="mailto:aki-test-sales-a@example.invalid">aki-test-sales-a@example.invalid</a></td>
+</tr>
+</tbody></table></div>
+<h2 id="3-全部事项">3 全部事项</h2>
+<h3 id="1-项目立项">1 项目立项</h3>
+<p>内部阶段值：<code>Project Initiation</code>。本阶段全部完成后累计进度 <strong>12.5%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-01-01</td>
+<td>需求确认</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-01-02</td>
+<td>产品规格评审</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-01-03</td>
+<td>立项审批</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-01-04</td>
+<td>预算排期</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+</tbody></table></div>
+<h3 id="2-研发设计">2 研发设计</h3>
+<p>内部阶段值：<code>R&amp;D Design</code>。本阶段全部完成后累计进度 <strong>25%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-02-01</td>
+<td>光学设计</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-02-02</td>
+<td>结构设计</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-02-03</td>
+<td>光源设计</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-02-04</td>
+<td>硬件电路设计</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-02-05</td>
+<td>软件/固件开发</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-02-06</td>
+<td>方案验证</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+</tbody></table></div>
+<h3 id="3-pe-工程化">3 PE 工程化</h3>
+<p>内部阶段值：<code>PE Engineering</code>。本阶段全部完成后累计进度 <strong>37.5%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-03-01</td>
+<td>BOM 编制评审</td>
+<td>工程</td>
+<td>Document Submitted</td>
+<td>BOM</td>
+</tr>
+<tr>
+<td>LIFE-03-02</td>
+<td>全套工程图纸</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-03-03</td>
+<td>工装治具制作</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-03-04</td>
+<td>工艺规划</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-03-05</td>
+<td>失效风险分析</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+</tbody></table></div>
+<h3 id="4-物料采购">4 物料采购</h3>
+<p>内部阶段值：<code>Material Procurement</code>。本阶段全部完成后累计进度 <strong>50%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-04-01</td>
+<td>供应商开发</td>
+<td>采购 A</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-04-02</td>
+<td>物料寻样认证</td>
+<td>采购 A</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-04-03</td>
+<td>采购下单</td>
+<td>采购 A</td>
+<td>Document Submitted</td>
+<td>Purchase Order</td>
+</tr>
+<tr>
+<td>LIFE-04-04</td>
+<td>物料齐套</td>
+<td>采购 A</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-04-05</td>
+<td>来料检验 IQC</td>
+<td>品质</td>
+<td>Document Submitted</td>
+<td>Purchase Receipt</td>
+</tr>
+</tbody></table></div>
+<h3 id="5-试产验证">5 试产验证</h3>
+<p>内部阶段值：<code>Pilot Validation</code>。本阶段全部完成后累计进度 <strong>62.5%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-05-01</td>
+<td>小批量试产</td>
+<td>生产</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-05-02</td>
+<td>工艺调试</td>
+<td>生产</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-05-03</td>
+<td>问题收集改善</td>
+<td>生产</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-05-04</td>
+<td>试产评审</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+</tbody></table></div>
+<h3 id="6-批量生产">6 批量生产</h3>
+<p>内部阶段值：<code>Mass Production</code>。本阶段全部完成后累计进度 <strong>75%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-06-01</td>
+<td>生产排程</td>
+<td>生产</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-06-02</td>
+<td>装配加工</td>
+<td>生产</td>
+<td>Document Submitted</td>
+<td>Work Order</td>
+</tr>
+<tr>
+<td>LIFE-06-03</td>
+<td>产线巡检</td>
+<td>生产</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-06-04</td>
+<td>生产异常跟进</td>
+<td>生产</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+</tbody></table></div>
+<h3 id="7-品检测试">7 品检测试</h3>
+<p>内部阶段值：<code>Quality Testing</code>。本阶段全部完成后累计进度 <strong>87.5%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-07-01</td>
+<td>过程巡检</td>
+<td>品质</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-07-02</td>
+<td>成品检验</td>
+<td>品质</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-07-03</td>
+<td>精度标定</td>
+<td>品质</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-07-04</td>
+<td>可靠性测试</td>
+<td>品质</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-07-05</td>
+<td>客户送样确认</td>
+<td>销售 A</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+</tbody></table></div>
+<h3 id="8-完工结项">8 完工结项</h3>
+<p>内部阶段值：<code>Project Closure</code>。本阶段全部完成后累计进度 <strong>100%</strong>。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编码</th>
+<th>节点名称</th>
+<th>负责人</th>
+<th>完成规则</th>
+<th>关联表单类型</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>LIFE-08-01</td>
+<td>成品交付</td>
+<td>销售 A</td>
+<td>Document Submitted</td>
+<td>Sales Order</td>
+</tr>
+<tr>
+<td>LIFE-08-02</td>
+<td>全套资料归档</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-08-03</td>
+<td>项目复盘</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-08-04</td>
+<td>版本冻结</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+<tr>
+<td>LIFE-08-05</td>
+<td>结项审批</td>
+<td>工程</td>
+<td>Manual</td>
+<td>—</td>
+</tr>
+</tbody></table></div>
+<h2 id="4-关联与完成的区别">4 关联与完成的区别</h2>
+<p>销售订单可以提前关联第 8 阶段“成品交付”，这不会提前解锁结项阶段。业务单据提交后会留下关联记录；本次完成检查开关关闭，因此仍按阶段，由该节点的负责人确认完成。</p>
+<p>采购订单与收货单分别关联“采购下单”和“来料检验 IQC”，工单关联“装配加工”。每种下游单据重新选择自己的节点，不能继承上游单据的节点编码。质检、收付款保留它们自身的业务来源，不必强行把 38 个事项都映射到一张单据。</p>
+<p>在本次演练中，试产、图纸、工装、可靠性及归档等不额外创建真实工程产出，可填写“演练模拟确认”。真实上线时，这些事项需要实际交付物；不能将演练说明当作业务验收凭证。</p>
+<h2 id="5-结束检查">5 结束检查</h2>
+<p>所有 38 项完成后，核对进度 100%，再检查项目是否还需要“进度 → 完成项目”。负责人、完成人、时间和说明须保留。返回<a href="index.html">主手册</a>，将结果填写到<a href="run-record.html">演练记录</a>。</p>
+<div class="footer">保留本次演练数据与单号记录。文档结果不代替真实岗位操作验收。<br>源文稿：<a href="project-nodes.md">project-nodes.md</a> · <a href="index.html">返回主手册</a></div></article></main></div></body></html>

@@ -1,0 +1,117 @@
+erDiagram
+    direction TB
+    SALES_ORDER["销售订单 Sales Order"] {
+        string name PK
+        string customer "Link 客户"
+        string project "Link 项目 可空"
+        string po_no "客户订单号"
+    }
+    SO_ITEM["订单明细 Sales Order Item"] {
+        string name PK
+        string parent "所属订单"
+        float qty "订单数量"
+    }
+    DELIVERY_NOTE["销售送货 Delivery Note"] {
+        string name PK
+        string custom_aki_dispatch_status "实物发运状态"
+    }
+    DN_ITEM["送货明细 Delivery Note Item"] {
+        string name PK
+        string parent "所属送货单"
+        string so_detail "销售订单行 Data 可空"
+    }
+    STATEMENT["客户对账 China Reconciliation Statement"] {
+        string name PK
+        string statement_type "本例 Customer"
+        string statement_basis "本例 Delivery"
+    }
+    RECON_LINE["对账明细 China Reconciliation Line"] {
+        string name PK
+        string parent "所属对账单"
+        string voucher_no "Dynamic Link 来源单据"
+        string source_detail_name "来源行 Data"
+    }
+    SETTLEMENT["销售结算 China Sales Settlement"] {
+        string name PK
+        string reconciliation_statement "Link 对账单 可空"
+        string sales_invoice "Link 已生成销售发票 可空"
+    }
+    SETTLEMENT_ITEM["结算明细 China Sales Settlement Item"] {
+        string name PK
+        string parent "所属结算单"
+        string reconciliation_line "对账行 Data 可空"
+        string delivery_note_item "送货行 Data"
+    }
+    SALES_INVOICE["销售发票 Sales Invoice"] {
+        string name PK
+        string custom_china_sales_settlement "Link 结算单 可空"
+        float outstanding_amount "未收余额"
+    }
+    SI_ITEM["销售发票明细 Sales Invoice Item"] {
+        string name PK
+        string parent "所属销售发票"
+        string dn_detail "送货行 Data 可空"
+        string so_detail "订单行 Data 可空"
+    }
+    PURCHASE_RECEIPT["采购收货 Purchase Receipt"] {
+        string name PK
+    }
+    PR_ITEM["采购收货明细 Purchase Receipt Item"] {
+        string name PK
+        string parent "所属收货单"
+    }
+    FOLLOW_UP["采购对账 Purchase Follow Up"] {
+        string name PK
+        string supplier "Link 供应商"
+        string status "对账与移交状态"
+    }
+    FOLLOW_UP_ITEM["采购对账明细 Purchase Follow Up Item"] {
+        string name PK
+        string parent "所属采购对账"
+        string source_detail "收货行 Data"
+    }
+    PURCHASE_INVOICE["采购发票 Purchase Invoice"] {
+        string name PK
+        string custom_purchase_follow_up "Link 采购对账 可空"
+        float outstanding_amount "未付余额"
+    }
+    PI_ITEM["采购发票明细 Purchase Invoice Item"] {
+        string name PK
+        string parent "所属采购发票"
+        string pr_detail "收货行 Data 可空"
+        string po_detail "采购订单行 Data 可空"
+    }
+    PAYMENT["收付款 Payment Entry"] {
+        string name PK
+        string payment_type "Receive 或 Pay"
+        string party "Dynamic Link 往来方"
+    }
+    PAYMENT_REFERENCE["核销明细 Payment Entry Reference"] {
+        string name PK
+        string parent "所属收付款"
+        string reference_doctype "发票等来源类型"
+        string reference_name "Dynamic Link 被核销单据"
+        float allocated_amount "本次核销金额"
+    }
+    SALES_ORDER ||--o{ SO_ITEM : parent
+    DELIVERY_NOTE ||--o{ DN_ITEM : parent
+    SO_ITEM o|..o{ DN_ITEM : so_detail
+    STATEMENT ||--o{ RECON_LINE : parent
+    DN_ITEM o|..o{ RECON_LINE : "Delivery 口径 source_detail_name"
+    STATEMENT o|..o{ SETTLEMENT : reconciliation_statement
+    SETTLEMENT ||--o{ SETTLEMENT_ITEM : parent
+    RECON_LINE o|..o{ SETTLEMENT_ITEM : reconciliation_line
+    DN_ITEM o|..o{ SETTLEMENT_ITEM : delivery_note_item
+    SETTLEMENT o|..o{ SALES_INVOICE : custom_china_sales_settlement
+    SALES_INVOICE ||--o{ SI_ITEM : parent
+    DN_ITEM o|..o{ SI_ITEM : dn_detail
+    SO_ITEM o|..o{ SI_ITEM : so_detail
+    PURCHASE_RECEIPT ||--o{ PR_ITEM : parent
+    FOLLOW_UP ||--o{ FOLLOW_UP_ITEM : parent
+    PR_ITEM ||..o{ FOLLOW_UP_ITEM : source_detail
+    FOLLOW_UP o|..o{ PURCHASE_INVOICE : custom_purchase_follow_up
+    PURCHASE_INVOICE ||--o{ PI_ITEM : parent
+    PR_ITEM o|..o{ PI_ITEM : pr_detail
+    PAYMENT ||--o{ PAYMENT_REFERENCE : parent
+    SALES_INVOICE o|..o{ PAYMENT_REFERENCE : "Receive 时 reference_name"
+    PURCHASE_INVOICE o|..o{ PAYMENT_REFERENCE : "Pay 时 reference_name"

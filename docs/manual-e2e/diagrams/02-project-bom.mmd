@@ -1,0 +1,86 @@
+erDiagram
+    direction TB
+    COMPANY["公司 Company"] {
+        string name PK "公司标识"
+    }
+    CUSTOMER["客户 Customer"] {
+        string name PK "客户编号"
+    }
+    PROJECT["项目 Project"] {
+        string name PK "项目编号"
+        string company "Link 公司"
+        string customer "Link 客户 可空"
+        string custom_progress_template "Link 模板 可空"
+        string custom_progress_sequence_mode "阶段并行或串行"
+        boolean custom_check_progress_conditions "完成条件开关"
+        string status "原生业务状态"
+    }
+    USER["用户 User"] {
+        string name PK "用户标识"
+    }
+    PROJECT_USER["项目参与人 Project User"] {
+        string name PK
+        string parent "所属项目"
+        string user "Link 用户"
+    }
+    PROGRESS_TEMPLATE["进度模板 Project Progress Template"] {
+        string name PK
+        string sequence_mode "阶段推进规则"
+    }
+    TEMPLATE_ITEM["模板事项 Project Progress Template Item"] {
+        string name PK
+        string parent "所属模板"
+        string milestone_code "模板事项编码"
+    }
+    PROGRESS_ITEM["执行节点 Project Progress Item"] {
+        string name PK "项目内的节点行标识"
+        string parent "所属项目"
+        string milestone_code "LIFE 阶段事项编码"
+        string responsible_user "Link 负责人 可空"
+        string source_template_item "模板来源行 Data"
+        string status "待开始 进行中 已完成"
+    }
+    PROGRESS_REFERENCE["节点关联 Project Progress Reference"] {
+        string name PK
+        string project "Link 项目"
+        string progress_item "节点行标识 Data"
+        string reference_doctype "来源单据类型"
+        string reference_name "Dynamic Link 来源单据"
+    }
+    ITEM["物料 Item"] {
+        string name PK
+        string default_bom "Link 默认 BOM 可空"
+    }
+    BOM["物料清单 BOM"] {
+        string name PK
+        string item "Link 生产物料"
+        string company "Link 公司"
+        string project "Link 项目 可空"
+        int docstatus "草稿 提交 取消"
+    }
+    BOM_ITEM["BOM 组件 BOM Item"] {
+        string name PK
+        string parent "所属 BOM"
+        string item_code "Link 组件物料"
+        string bom_no "Link 子 BOM 可空"
+        float qty "相对所属 BOM 的用量"
+    }
+    COMPANY ||..o{ PROJECT : company
+    CUSTOMER o|..o{ PROJECT : customer
+    PROJECT ||--o{ PROJECT_USER : parent
+    USER ||..o{ PROJECT_USER : user
+    PROGRESS_TEMPLATE ||--o{ TEMPLATE_ITEM : parent
+    PROGRESS_TEMPLATE o|..o{ PROJECT : custom_progress_template
+    PROJECT ||--o{ PROGRESS_ITEM : parent
+    USER o|..o{ PROGRESS_ITEM : responsible_user
+    TEMPLATE_ITEM o|..o{ PROGRESS_ITEM : source_template_item
+    PROJECT ||..o{ PROGRESS_REFERENCE : project
+    PROGRESS_ITEM ||..o{ PROGRESS_REFERENCE : progress_item
+    PROJECT o|..o{ BOM : project
+    COMPANY ||..o{ BOM : company
+    ITEM ||..o{ BOM : item
+    BOM ||--o{ BOM_ITEM : parent
+    ITEM ||..o{ BOM_ITEM : item_code
+    BOM o|..o{ BOM_ITEM : "bom_no 子 BOM"
+    BOM o|..o{ ITEM : default_bom
+    BOM o|..o{ PROGRESS_REFERENCE : "来源类型为 BOM 时的 reference_name"

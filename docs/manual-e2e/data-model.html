@@ -1,0 +1,203 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ER 图与字段 · AKI 全流程手工演练</title><link rel="stylesheet" href="manual.css"></head><body><div class="shell"><aside class="sidebar"><div class="brand">AKI 手工演练</div><p class="sub">本地测试 · 分岗位操作<br>项目 / 库存 / 应收应付</p><nav class="page-links" aria-label="文档导航"><a href="index.html">主操作手册</a><a href="admin-preparation.html">第 0 步 · 管理员准备</a><a href="project-nodes.html">38 个项目事项</a><a href="data-model.html" class="current" aria-current="page">ER 图与字段</a><a href="run-record.html">演练记录</a><a href="verification.html">来源与验证</a></nav><div class="label">本页目录</div><nav class="toc" aria-label="章节导航"><a href="#1-读图方法">1 读图方法</a><a href="#2-项目与-bom">2 项目与 BOM</a><a href="#3-采购-生产与质检">3 采购 生产与质检</a><a href="#4-销售-对账与收付款">4 销售 对账与收付款</a><a href="#5-跨图与精确来源字段">5 跨图与精确来源字段</a><a href="#6-状态不能混为一谈">6 状态不能混为一谈</a></nav></aside><main class="paper"><article class="content"><div class="topline">AKI ERP · 操作手册与 ER 图 · 2026-12-04</div><h1 id="全流程-er-图与字段对照">全流程 ER 图与字段对照</h1>
+<p>这三张图描述 AKI 当前实现中与本次演练有关的实体、子表及来源关系。它们用于理解单据怎样串联，<strong>不是数据库 DDL，也不是完整数据库表清单</strong>。同名实体跨图表示同一 DocType。</p>
+<h2 id="1-读图方法">1 读图方法</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>图中符号或字段</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>name PK</code></td>
+<td>Frappe 文档或子表行的主键；不同 DocType 可以使用不同编号规则</td>
+</tr>
+<tr>
+<td>实线、<code>parent</code></td>
+<td>主单与子表的归属关系；同时由 parenttype、parentfield 区分所属类型和字段</td>
+</tr>
+<tr>
+<td>虚线</td>
+<td>Link、Dynamic Link 或保存行编号的逻辑引用，不表示数据库物理外键约束</td>
+</tr>
+<tr>
+<td>一端 `</td>
+<td></td>
+</tr>
+<tr>
+<td>一端 `o</td>
+<td>`</td>
+</tr>
+<tr>
+<td>一端 <code>o{</code></td>
+<td>零到多个；草稿可能尚未填写明细，提交时仍需满足业务校验</td>
+</tr>
+<tr>
+<td><code>Data</code> 行编号</td>
+<td>保存的是来源子表的 name，例如 so_detail；不能用物料编码替代</td>
+</tr>
+<tr>
+<td><code>Dynamic Link</code></td>
+<td>需要同时看类型字段和名称字段，才能确定具体引用哪种单据</td>
+</tr>
+</tbody></table></div>
+<p>图中的 <code>float</code> 是便于阅读的数量/金额分类；真实存储精度、货币及小数处理以 DocType、站点精度和原生计算为准。这里没有把所有金额列展开。</p>
+<h2 id="2-项目与-bom">2 项目与 BOM</h2>
+<p><a class="diagram-preview" href="diagrams/02-project-bom.svg" target="_blank" rel="noopener"><img src="diagrams/02-project-bom.svg" alt="项目与 BOM ER 图" loading="lazy"></a></p>
+<p><a href="diagrams/02-project-bom.svg">打开原尺寸 SVG</a> · <a href="diagrams/02-project-bom.png">PNG 图片</a> · <a href="diagrams/02-project-bom.mmd">Mermaid 源文件</a></p>
+<p>项目的 38 个执行事项保存在 <code>Project Progress Item</code>，并非 38 条独立 Task。模板事项复制为项目事项后，可以独立分派负责人。<code>Project User</code> 是参与人范围，节点的 <code>responsible_user</code> 决定当前事项由谁操作，两者用途不同。</p>
+<p><code>Project Progress Reference</code> 保存节点与业务单据的关联。图上仅展开 BOM 示例；销售订单、采购订单、收货、工单等也可通过该实体关联节点。<code>progress_item</code> 是节点行编号 Data，<code>reference_name</code> 按 <code>reference_doctype</code> 动态指向业务单据。没有绑定记录时，不能根据相同项目号推断某张单据已经绑定某个节点。</p>
+<p>BOM 的真实父子关系来自 <code>BOM Item.bom_no</code>。BOM 主单的 item 是生产物料，BOM Item.item_code 是直接组件；只有填了子 BOM，才存在可继续展开的下一层。<code>Item.default_bom</code> 指定默认版本，历史工单仍保留自己的 bom_no，不会仅因默认版本变化自动换版。</p>
+<h2 id="3-采购-生产与质检">3 采购 生产与质检</h2>
+<p><a class="diagram-preview" href="diagrams/03-procurement-production-quality.svg" target="_blank" rel="noopener"><img src="diagrams/03-procurement-production-quality.svg" alt="采购生产质检 ER 图" loading="lazy"></a></p>
+<p><a href="diagrams/03-procurement-production-quality.svg">打开原尺寸 SVG</a> · <a href="diagrams/03-procurement-production-quality.png">PNG 图片</a> · <a href="diagrams/03-procurement-production-quality.mmd">Mermaid 源文件</a></p>
+<p>采购申请、采购订单、收料通知和采购收货是不同单据。创建下游时应从上游映射，保留申请行、采购行引用。收料通知不增加库存，采购收货提交后才生成待检库存。</p>
+<p>本手册第 7 步采用普通手工采购申请，它的工单字段只读且可空，来源工单通过描述和记录表对照。图中的可选 work_order 关系表示模型允许该来源，不表示手工填写申请就会自动建立关系。缺料分配流程还使用 <code>custom_shortage_source_work_order</code>、<code>custom_layered_work_order</code> 等专用来源字段，本次普通申请不启用该分支。</p>
+<p>工单关联 BOM 和销售订单行。领料、生产入库、质检放行都使用 <code>Stock Entry</code>，由 purpose、work_order、custom_quality_inspection 和明细来源区分：</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>单据用途</th>
+<th>来源</th>
+<th>目标/结果</th>
+<th>本案例数量</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>制造领料 Material Transfer for Manufacture</td>
+<td>原料可用仓</td>
+<td>在制仓</td>
+<td>6 原料</td>
+</tr>
+<tr>
+<td>生产制造 Manufacture</td>
+<td>在制仓原料</td>
+<td>待检仓成品</td>
+<td>消耗 6，产出 3</td>
+</tr>
+<tr>
+<td>质检放行 Material Transfer</td>
+<td>待检仓</td>
+<td>合格可用仓或不合格仓</td>
+<td>原料 6；成品先 1 再 2</td>
+</tr>
+</tbody></table></div>
+<p>质量检验的 <code>reference_name</code> 可指向采购收货或生产入库；<code>custom_aki_source_row</code> 进一步锁定来源行。同名物料可能在单据中出现多行，不能只按物料编码放行。放行凭证的 <code>custom_quality_inspection</code> 回指检验单，明细记录来源行及合格/不合格种类。</p>
+<p><code>Bin</code> 提供物料在仓库中的当前数量；<code>Stock Ledger Entry</code> 保存库存变化来源。同一个库存凭证的多行、多个库位可以产生多条流水，所以不能按凭证头数推算库存数量。图上未展开所有 Item→明细、Company→单据关系，字段对照见第 5 节。</p>
+<h2 id="4-销售-对账与收付款">4 销售 对账与收付款</h2>
+<p><a class="diagram-preview" href="diagrams/04-sales-settlement-payments.svg" target="_blank" rel="noopener"><img src="diagrams/04-sales-settlement-payments.svg" alt="销售结算收付款 ER 图" loading="lazy"></a></p>
+<p><a href="diagrams/04-sales-settlement-payments.svg">打开原尺寸 SVG</a> · <a href="diagrams/04-sales-settlement-payments.png">PNG 图片</a> · <a href="diagrams/04-sales-settlement-payments.mmd">Mermaid 源文件</a></p>
+<p>一条销售订单明细可分多次送货；每次送货行通过 so_detail 回到原订单行。送货提交扣库存，确认实物发运更新发运事实，两次动作不会各扣一次库存。</p>
+<p>本例选择“对账结算后确认应收”：客户对账单按送货行汇总，确认后生成销售结算草稿，提交结算生成并提交销售发票。图中多对一来源允许分批、草稿和取消历史；本次操作只应有一份有效结算和一张正式发票，不能因为有可选来源字段就重复开票。</p>
+<p>采购侧使用 <code>Purchase Follow Up</code> 归集收货行并移交财务；采购发票必须有有效收货和采购对账依据。供应商对账与客户对账不是同一个 DocType。</p>
+<p>一张发票可由多笔 Payment Entry 核销，一笔 Payment Entry 也可有多条核销明细。本次为便于核对，每笔仅分配给本批次一张发票。发票余额归零应以 <code>Payment Entry Reference.allocated_amount</code> 的实际生效分配为依据，而不能只看收付款表头金额。</p>
+<h2 id="5-跨图与精确来源字段">5 跨图与精确来源字段</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>关联方向</th>
+<th>关键字段</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>公司 → 主要业务主单、仓库</td>
+<td>company</td>
+<td>校验同公司；部分客户/供应商主数据是跨公司资料，另由权限范围控制</td>
+</tr>
+<tr>
+<td>客户 → 销售订单</td>
+<td>Sales Order.customer</td>
+<td>客户责任业务员决定销售可见范围</td>
+</tr>
+<tr>
+<td>供应商 → 采购订单、采购对账、采购发票</td>
+<td>supplier</td>
+<td>采购负责人及创建范围单独控制权限</td>
+</tr>
+<tr>
+<td>项目 → 业务单据</td>
+<td>通常 project；MR 使用 custom_progress_project</td>
+<td>项目号与节点关联不是同一个字段</td>
+</tr>
+<tr>
+<td>项目节点 → 业务单据</td>
+<td>custom_progress_milestone_code</td>
+<td>每种下游单据重新选择适配节点，no_copy=1</td>
+</tr>
+<tr>
+<td>BOM → 工单</td>
+<td>Work Order.bom_no</td>
+<td>工单实际使用的 BOM 版本</td>
+</tr>
+<tr>
+<td>销售订单 → 工单</td>
+<td>Work Order.sales_order / sales_order_item</td>
+<td>前者 Link 到主单，后者 Data 到订单行</td>
+</tr>
+<tr>
+<td>物料 → 业务明细</td>
+<td>item_code；工单主单用 production_item</td>
+<td>同物料可出现在多张单据、多行、不同项目中</td>
+</tr>
+<tr>
+<td>申请 → 采购行</td>
+<td>material_request / material_request_item</td>
+<td>前者 Link，后者 Data 行编号</td>
+</tr>
+<tr>
+<td>采购订单 → 收货行</td>
+<td>purchase_order / purchase_order_item</td>
+<td>两者共同保留来源</td>
+</tr>
+<tr>
+<td>销售订单 → 送货行</td>
+<td>against_sales_order / so_detail</td>
+<td>两者共同保留来源</td>
+</tr>
+<tr>
+<td>送货行 → 客户对账行</td>
+<td>voucher_type / voucher_no / source_detail_name</td>
+<td>Delivery 口径指向 Delivery Note 及其明细</td>
+</tr>
+<tr>
+<td>送货行 → 结算行</td>
+<td>delivery_note / delivery_note_item</td>
+<td>保留数量与金额结算来源</td>
+</tr>
+<tr>
+<td>送货行 → 销售发票行</td>
+<td>delivery_note / dn_detail</td>
+<td>同时可保留 sales_order / so_detail</td>
+</tr>
+<tr>
+<td>收货行 → 采购对账行</td>
+<td>source_type / source_name / source_detail</td>
+<td>本例 source_type 为 Purchase Receipt</td>
+</tr>
+<tr>
+<td>收货行 → 采购发票行</td>
+<td>purchase_receipt / pr_detail</td>
+<td>同时可保留 purchase_order / po_detail</td>
+</tr>
+<tr>
+<td>发票 → 收付款核销行</td>
+<td>reference_doctype / reference_name</td>
+<td>本例分别为 Sales Invoice、Purchase Invoice</td>
+</tr>
+<tr>
+<td>送货 → 库存流水</td>
+<td>voucher_type / voucher_no / voucher_detail_no</td>
+<td>与采购收货、库存凭证一样，使用按来源类型解释的凭证引用</td>
+</tr>
+</tbody></table></div>
+<h2 id="6-状态不能混为一谈">6 状态不能混为一谈</h2>
+<ul>
+<li><code>docstatus</code> 0/1/2 是草稿/已提交/已取消，Project 等非提交型资料不靠 docstatus 判断完成。</li>
+<li>工单完成表示生产入库已达到数量，不代表检验放行或客户已收货。</li>
+<li>销售订单 Completed 通常表示交付和开票条件满足，不等于应收已结清。</li>
+<li>项目进度 100% 后仍需检查项目最终结项状态。</li>
+<li>客户对账 Confirmed 表示确认口径与金额，不等于已经收到款项。</li>
+</ul>
+<p>返回<a href="index.html">主操作手册</a>或查看<a href="verification.html">来源与验证说明</a>。</p>
+<div class="footer">保留本次演练数据与单号记录。文档结果不代替真实岗位操作验收。<br>源文稿：<a href="data-model.md">data-model.md</a> · <a href="index.html">返回主手册</a></div></article></main></div></body></html>

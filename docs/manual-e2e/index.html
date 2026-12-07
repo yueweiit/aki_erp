@@ -1,0 +1,526 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>主操作手册 · AKI 全流程手工演练</title><link rel="stylesheet" href="manual.css"></head><body><div class="shell"><aside class="sidebar"><div class="brand">AKI 手工演练</div><p class="sub">本地测试 · 分岗位操作<br>项目 / 库存 / 应收应付</p><nav class="page-links" aria-label="文档导航"><a href="index.html" class="current" aria-current="page">主操作手册</a><a href="admin-preparation.html">第 0 步 · 管理员准备</a><a href="project-nodes.html">38 个项目事项</a><a href="data-model.html">ER 图与字段</a><a href="run-record.html">演练记录</a><a href="verification.html">来源与验证</a></nav><div class="label">本页目录</div><nav class="toc" aria-label="章节导航"><a href="#1-演练约定与岗位">1 演练约定与岗位</a><a href="#2-全流程路线">2 全流程路线</a><a href="#3-准备客户-供应商-物料和结算规则">3 准备客户 供应商 物料和结算规则</a><a href="#4-建立项目并配置-38-个事项">4 建立项目并配置 38 个事项</a><a href="#5-建立-bom-并完成工程化事项">5 建立 BOM 并完成工程化事项</a><a href="#6-录入并提交销售订单">6 录入并提交销售订单</a><a href="#7-根据缺料建立采购申请">7 根据缺料建立采购申请</a><a href="#8-创建采购订单和收料通知">8 创建采购订单和收料通知</a><a href="#9-收货到待检仓">9 收货到待检仓</a><a href="#10-来料检验与放行">10 来料检验与放行</a><a href="#11-生产领料和完工入库">11 生产领料和完工入库</a><a href="#12-成品检验-分批放行与实物发运">12 成品检验 分批放行与实物发运</a><a href="#13-客户对账-结算和销售发票">13 客户对账 结算和销售发票</a><a href="#14-收取首款和尾款并核销">14 收取首款和尾款并核销</a><a href="#15-采购对账-开票和付款">15 采购对账 开票和付款</a><a href="#16-项目结项与最终核对">16 项目结项与最终核对</a><a href="#17-常见卡点">17 常见卡点</a><a href="#18-图与资料入口">18 图与资料入口</a></nav></aside><main class="paper"><article class="content"><div class="topline">AKI ERP · 操作手册与 ER 图 · 2026-12-04</div><h1 id="aki-分岗位全流程手工操作手册">AKI 分岗位全流程手工操作手册</h1>
+<p>在 <strong><a href="http://aki.localhost:8010/desk">aki.localhost:8010</a></strong> 的 <strong>“测试”公司</strong>，用一张销售订单串起项目、采购、生产、质检、发运、对账和收付款。主案例从零库存开始，销售 3 个成品，采购 6 个原料，最后核对库存、应收、应付和项目进度。</p>
+<p>先完成<a href="admin-preparation.html">第 0 步 管理员准备</a>，再按本页顺序操作。将实际单号、结果和截图记入<a href="run-record.html">演练记录</a>。<a href="project-nodes.html">项目节点清单</a>列出全部 38 个事项；<a href="data-model.html">ER 图与字段说明</a>用于追溯单据关系。</p>
+<p>本手册依据 2026-12-04 本地代码与站点只读检查编写。完整业务样例由操作者执行后填写结果。首次从 HTML 阅读时，可在左侧目录跳转；图可点击打开原图放大。切换岗位使用不同浏览器用户配置文件，或退出后重新登录，并核对左下角登录人。</p>
+<h2 id="1-演练约定与岗位">1 演练约定与岗位</h2>
+<h3 id="11-固定样例">1.1 固定样例</h3>
+<p>选一个未用过的批次，例如 <code>MANUAL-20261204-01</code>。下文的 <code>批次-FG</code>、<code>批次-RAW</code> 分别代表这个批次的成品与原料。所有单据使用实际操作当天日期和同一公司，交货日期设为当天后 7 天；项目计划结束日期设为当天后 39 天。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>本次填写</th>
+<th>预期</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>公司</td>
+<td>测试</td>
+<td>不是“测试 (Demo)”</td>
+</tr>
+<tr>
+<td>客户名称 / 供应商名称</td>
+<td>批次 客户 / 批次 供应商</td>
+<td>各建一条，系统编号另记</td>
+</tr>
+<tr>
+<td>成品编码 / 物料组</td>
+<td>批次-FG / AKI-TEST-FINISHED</td>
+<td>可销售、库存物料</td>
+</tr>
+<tr>
+<td>原料编码 / 物料组</td>
+<td>批次-RAW / AKI-TEST-RAW</td>
+<td>可采购、库存物料</td>
+</tr>
+<tr>
+<td>单位</td>
+<td>两种物料均为“个”</td>
+<td>库存单位与交易单位相同，换算系数 1</td>
+</tr>
+<tr>
+<td>BOM</td>
+<td>1 个成品用 2 个原料</td>
+<td>不设工序及额外制造费用</td>
+</tr>
+<tr>
+<td>销售</td>
+<td>3 个 × 100 元</td>
+<td>无税费、无折扣，总额 300 元</td>
+</tr>
+<tr>
+<td>采购</td>
+<td>6 个 × 20 元</td>
+<td>无税费、无折扣，总额 120 元</td>
+</tr>
+<tr>
+<td>发运</td>
+<td>第一次 1 个，第二次 2 个</td>
+<td>分两次质检放行后自动出库</td>
+</tr>
+<tr>
+<td>收款</td>
+<td>100 元 + 200 元</td>
+<td>销售发票余额 300 → 200 → 0</td>
+</tr>
+<tr>
+<td>付款</td>
+<td>40 元 + 80 元</td>
+<td>采购发票余额 120 → 80 → 0</td>
+</tr>
+</tbody></table></div>
+<p>使用新物料后，原料和成品的起始库存应均为 0。成品预计材料成本为每个 40 元，该金额由实际原料库存成本传递，不由生产人员填写。</p>
+<h3 id="12-登录账号">1.2 登录账号</h3>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>岗位</th>
+<th>当前测试账号</th>
+<th>负责操作</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>管理员</td>
+<td>Administrator</td>
+<td>第 0 步准备、独立校验开关试验</td>
+</tr>
+<tr>
+<td>主数据</td>
+<td><a href="mailto:aki-test-master@example.invalid">aki-test-master@example.invalid</a></td>
+<td>客户、供应商、物料</td>
+</tr>
+<tr>
+<td>工程 / 项目负责人</td>
+<td><a href="mailto:aki-test-engineer@example.invalid">aki-test-engineer@example.invalid</a></td>
+<td>项目、BOM、研发及结项事项</td>
+</tr>
+<tr>
+<td>销售 A</td>
+<td><a href="mailto:aki-test-sales-a@example.invalid">aki-test-sales-a@example.invalid</a></td>
+<td>销售订单、交付节点</td>
+</tr>
+<tr>
+<td>采购 A</td>
+<td><a href="mailto:aki-test-buyer-a@example.invalid">aki-test-buyer-a@example.invalid</a></td>
+<td>采购订单、收料通知、采购对账</td>
+</tr>
+<tr>
+<td>生产</td>
+<td><a href="mailto:aki-test-production@example.invalid">aki-test-production@example.invalid</a></td>
+<td>采购申请、工单、领料、完工</td>
+</tr>
+<tr>
+<td>品质</td>
+<td><a href="mailto:aki-test-quality@example.invalid">aki-test-quality@example.invalid</a></td>
+<td>来料与成品检验</td>
+</tr>
+<tr>
+<td>仓管 A</td>
+<td><a href="mailto:aki-test-warehouse-a@example.invalid">aki-test-warehouse-a@example.invalid</a></td>
+<td>收货、放行、实物发运</td>
+</tr>
+<tr>
+<td>财务</td>
+<td><a href="mailto:aki-test-finance@example.invalid">aki-test-finance@example.invalid</a></td>
+<td>结算规则、对账、开票、收付款</td>
+</tr>
+</tbody></table></div>
+<p>销售 B、采购 B、仓管 B 用于附录中的权限检查。自动履约服务账号由系统使用，不用它代替人工操作。登录失败时由管理员通过用户管理处理，不在演练记录中填写密码。</p>
+<h3 id="13-仓库对照">1.3 仓库对照</h3>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>简称</th>
+<th>系统中选择的完整名称</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>原料仓</td>
+<td>AKI-TEST-A-RAW - test</td>
+<td>放行后的原料</td>
+</tr>
+<tr>
+<td>成品仓</td>
+<td>AKI-TEST-A-FG - test</td>
+<td>放行后的成品、销售订单出库仓</td>
+</tr>
+<tr>
+<td>在制仓</td>
+<td>AKI-TEST-A-WIP - test</td>
+<td>已领、尚未消耗的原料</td>
+</tr>
+<tr>
+<td>待检仓</td>
+<td>AKI-TEST-A-QC - test</td>
+<td>采购收货与生产完工的首次入库</td>
+</tr>
+<tr>
+<td>不合格仓</td>
+<td>AKI-TEST-A-REJECT - test</td>
+<td>独立异常案例的不合格品</td>
+</tr>
+</tbody></table></div>
+<p>“测试”公司已启用自动送货和待检收货。<strong>质检通过后还要提交放行调拨，库存才可用于领料或交付。</strong> 自动送货提交时已经扣库存，之后“确认实物发运”记录实际发运事实。</p>
+<h2 id="2-全流程路线">2 全流程路线</h2>
+<p><a class="diagram-preview" href="diagrams/01-workflow.svg" target="_blank" rel="noopener"><img src="diagrams/01-workflow.svg" alt="按岗位操作的全流程图" loading="lazy"></a></p>
+<p><a href="diagrams/01-workflow.svg">打开流程图 SVG</a> · <a href="diagrams/01-workflow.png">PNG</a> · <a href="diagrams/01-workflow.mmd">Mermaid 源文件</a></p>
+<p>页面入口都可通过左侧搜索或快捷搜索 <strong>Ctrl+G</strong> 输入表单名称。找不到中文入口时输入括号内的英文 DocType。保存是草稿；需要库存、账务或下游联动的步骤，按说明继续提交。项目是非提交型单据，其业务完成通过“项目开始”“完成项目”和节点操作管理。</p>
+<h2 id="3-准备客户-供应商-物料和结算规则">3 准备客户 供应商 物料和结算规则</h2>
+<p><strong>登录主数据账号。</strong></p>
+<ol>
+<li>搜索“客户（Customer）”并新建，名称填“批次 客户”，类型选公司；客户组、地区选择站点已有的有效值。负责业务员选 <strong>AKI-TEST-SP-SALES-A</strong>，默认销售价格表选 <code>Standard Selling</code>。保存，记录实际客户编号。</li>
+<li>搜索“供应商（Supplier）”并新建，名称填“批次 供应商”，类型选公司，供应商组选择站点已有有效值。负责采购员选采购 A 账号。保存后记录系统分配的 AKS 编号，不手填预测的下一个编号。</li>
+<li>搜索“物料（Item）”建立两种物料，按第 1.1 节填写编码、名称、物料组及单位。原料勾选“维护库存”和“允许采购”；成品勾选“维护库存”和“允许销售”。本案例不使用批次、序列号或期初库存。</li>
+<li>成品内部机种填“批次-MODEL”，外部型号填“批次-OUT”，对外产品名填“批次 演练成品”。不要让本次内部机种与其他成品相同。</li>
+<li>若物料页面未显示金额，交由财务完成下一步的价格记录，不更改岗位权限。</li>
+</ol>
+<p><strong>切换财务账号。</strong></p>
+<ol start="6">
+<li>搜索“物料价格（Item Price）”，为本次独立原料建立通用采购价格：物料 <code>批次-RAW</code>、价格表 <code>Standard Buying</code>、供应商留空、单位“个”、价格 20，供 BOM 与本次采购使用；为成品建立销售价格：物料 <code>批次-FG</code>、价格表 <code>Standard Selling</code>、客户为本次客户、单位“个”、价格 100。有效起始日期为当天或更早。两种价格表币种均应为 CNY。只给本次新物料建立记录，不改其他物料的价格。</li>
+<li>搜索“销售结算规则（China Sales Settlement Rule）”，新建规则：公司“测试”、客户为本次客户，结算模式 <strong>对账结算后确认应收</strong>、确认方式 <strong>内部复核</strong>、生效日期当天、启用。保存。</li>
+</ol>
+<p><strong>检查</strong>：销售 A 能找到本次客户和成品，采购 A 能找到本次供应商和原料；财务能找到有效的客户结算规则。新物料各仓库存为 0。保留本次全部资料编号。</p>
+<h2 id="4-建立项目并配置-38-个事项">4 建立项目并配置 38 个事项</h2>
+<p><strong>登录工程账号。入口：项目（Project）。</strong></p>
+<ol>
+<li>新建“批次 全流程演练项目”，公司选“测试”，客户选本次客户，项目负责人选工程账号。填写计划开始、结束日期。</li>
+<li>在项目参与用户中加入销售 A、采购 A、生产、品质、仓管 A、财务，演练中关闭邀请邮件。参与关系用于访问项目，节点负责人另外设置。</li>
+<li>在“流程进度”选择 <strong>业务完成模式</strong>，进度模板选 <strong>项目全流程（8阶段38事项）</strong>。等节点加载完成，确认 38 行、8 个阶段、总权重 100%。</li>
+<li>推进顺序使用 <strong>按阶段推进，同阶段可并行</strong>；“校验完成条件”为关闭。模板默认为关闭；若现有配置不同，由管理员或具有 Projects Manager 的财务账号在项目启动前调整。</li>
+<li>打开“配置节点”，依据<a href="project-nodes.html">项目节点清单</a>设置负责人。需关联 BOM、采购订单、采购收货、工单、销售订单的 <strong>5 个节点</strong>，完成规则设为 <code>Document Submitted</code>，并分别选择对应的关联表单类型；其余节点保留 <code>Manual</code>。这是让业务单据能够选择这些节点；全局“校验完成条件”关闭后，仍由负责人手工确认完成。</li>
+<li>保存后点击 <strong>项目开始</strong>，确认项目阶段为“进行中”。启动后不再调整节点集合、阶段顺序和依赖结构。</li>
+<li>工程账号打开 <strong>项目工作台</strong>，逐个处理立项的 4 个事项：点击“处理”→“开始节点”，再次“处理”→“手工确认完成”，填写“本次演练已确认需求 / 规格 / 立项 / 排期”等对应说明。</li>
+<li>立项全部完成后，研发阶段才可处理。可以同时开始光学、结构、光源设计，再分别确认完成其余研发事项。对本次未做实物设计的环节填写“演练模拟确认”，不要将其记录为真实研发验收。</li>
+</ol>
+<p><strong>检查</strong>：第一阶段完成后 12.5%，研发阶段完成后 25%；未完成前一阶段时，下一阶段显示未来节点。负责人、开始时间、完成时间由操作写入，不能在子表里直接填写状态代替完成。</p>
+<h2 id="5-建立-bom-并完成工程化事项">5 建立 BOM 并完成工程化事项</h2>
+<p><strong>登录工程账号。入口：BOM 汇总（BOM）。</strong></p>
+<ol>
+<li>新建 BOM，生产物料为 <code>批次-FG</code>，公司“测试”，产出数量 1，币种 CNY。</li>
+<li>组件添加 <code>批次-RAW</code>，用量 <strong>2</strong>，单位“个”。不选子 BOM；本次演练的多层关系详见 ER 图，业务主案例采用一级 BOM。</li>
+<li>确认默认、启用标记，启用需要检验的选项；本次不添加工序、额外费用或制造损耗。关联项目选本次项目，关联步骤选 <strong>LIFE-03-01 / BOM 编制评审</strong>，先保存草稿。</li>
+<li>财务打开同一 BOM，成本取价方式选择“价格表（Price List）”，采购价格表使用 <code>Standard Buying</code>，保存并核对组件价 20、材料估算 40。工程人员看不到成本字段时无需改权限；工程重新打开此草稿核对结构后提交。</li>
+<li>返回物料或 BOM，确认成品的默认 BOM 是刚提交的一条。</li>
+<li>在项目工作台完成工程化 5 个事项。BOM 编制评审保留本次 BOM 关联，其他事项用演练说明记录。</li>
+</ol>
+<p><strong>检查</strong>：项目进度 37.5%；BOM 已提交、启用、默认，1 个成品对应 2 个原料。</p>
+<h2 id="6-录入并提交销售订单">6 录入并提交销售订单</h2>
+<p><strong>登录销售 A。入口：<a href="http://aki.localhost:8010/desk/sales-order-entry">新增销售订单</a>。</strong></p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>位置</th>
+<th>填写内容</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>公司 / 客户</td>
+<td>测试 / 本次客户</td>
+</tr>
+<tr>
+<td>客户订单号</td>
+<td>本次完整批次号，如 MANUAL-20261204-01</td>
+</tr>
+<tr>
+<td>日期 / 交货日期</td>
+<td>当天 / 当天后 7 天，明细也填写交货日期</td>
+</tr>
+<tr>
+<td>销售价格表 / 币种</td>
+<td>Standard Selling / CNY</td>
+</tr>
+<tr>
+<td>发料仓或明细仓库</td>
+<td>AKI-TEST-A-FG - test</td>
+</tr>
+<tr>
+<td>产品代码 / 数量 / 单价</td>
+<td>批次-FG / 3 / 100</td>
+</tr>
+<tr>
+<td>项目 / 关联步骤</td>
+<td>本次项目 / LIFE-08-01 成品交付</td>
+</tr>
+<tr>
+<td>销售结算模式</td>
+<td>留空让规则决定；保存后核对为“对账结算后确认应收”</td>
+</tr>
+</tbody></table></div>
+<ol>
+<li>清除默认税费、额外折扣，确认总额 300。销售订单中的物料应为成品，不填原料。</li>
+<li>点击保存，页面将准备下一单。点击成功浮动提示里的“打开已保存订单”；提示消失后，去“销售订单”列表按客户订单号查找。</li>
+<li>打开刚保存的草稿，核对公司、客户、数量、金额、项目以及结算规则，再点击 <strong>提交</strong>。</li>
+<li>等待后台处理后刷新，查看“履约进度”、关联工单及送货草稿。初始无库存，系统出库应为 0，缺货工单计划数量应为 <strong>3</strong>。</li>
+<li>记下唯一有效补货工单编号和待补货送货草稿编号。自动处理未完成时先查待办、后台任务或错误记录，不通过重复提交和新建工单补救。</li>
+</ol>
+<p><strong>检查</strong>：订单已提交，总额 300；项目关联正确；自动工单继承项目，但关联步骤应为空，稍后由生产选择自己的节点。当前不应产生已提交的销售发票。成品交付节点先保留，交货后再确认完成。</p>
+<h2 id="7-根据缺料建立采购申请">7 根据缺料建立采购申请</h2>
+<p><strong>登录生产账号。入口：生产工单（Work Order）和物料需求（Material Request）。</strong></p>
+<ol>
+<li>通过待办或工单列表打开第 6 步生成的工单，核对成品、来源销售订单、项目，计划生产 3 个，原料需求 6 个。暂保留草稿，领料前再提交工单。</li>
+<li>搜索“物料需求（Material Request）”新建申请，类型选 <strong>采购（Purchase）</strong>，采购场景“常规采购”，公司“测试”，需求日期为当天或预计到货日。</li>
+<li>“关联项目”选本次项目。此处手工新建常规申请；原生“工单”、定制“来源生产工单”和“生产缺料采购申请”均为系统维护字段，不在页面手工填写。把来源工单号写入本次明细描述，保存后也可添加评论说明来源。</li>
+<li>明细填 <code>批次-RAW</code>、数量 <strong>6</strong>、单位“个”、目标仓 <strong>AKI-TEST-A-QC - test</strong>，明细项目同样选本次项目。若界面存在空白起始行，删除空行后再保存。</li>
+<li>保存并提交，记录申请编号，交给采购 A。</li>
+</ol>
+<p><strong>检查</strong>：申请为已提交，数量 6，有项目和来源工单文字记录。手工普通申请不会自动建立工单外键；两者用本次项目、物料及记录表对照。工单缺料弹窗生成的申请才由系统填写专用来源字段，不要为了补这个字段再生成一张重复申请。</p>
+<h2 id="8-创建采购订单和收料通知">8 创建采购订单和收料通知</h2>
+<p><strong>登录采购 A。</strong></p>
+<ol>
+<li>打开第 7 步已提交申请，点击 <strong>创建 → 采购订单</strong>。使用来源生成，系统会带入申请和明细行引用。</li>
+<li>选择本次供应商、公司“测试”、采购价格表 <code>Standard Buying</code>、币种 CNY。核对原料 6 个、单价 20、仓库待检仓、总额 120，无税费和折扣。</li>
+<li>表头及明细项目选本次项目，关联步骤选 <strong>LIFE-04-03 / 采购下单</strong>，填写计划到货日期，保存并提交。</li>
+<li>点击 <strong>创建 → 创建收料通知单</strong>，核对本次实到原料 6 个，保存并提交。收料通知是通知单，还未形成库存。</li>
+<li>在项目工作台完成供应商开发、物料寻样认证、采购下单三个事项。物料齐套与 IQC 在完成收货检验后再确认。</li>
+</ol>
+<p><strong>检查</strong>：采购订单和收料通知均已提交；财务打开项目的采购汇总应看到本次采购承诺未税金额 <strong>120</strong>，该金额不应重复当作项目实际耗料成本再计一遍。</p>
+<h2 id="9-收货到待检仓">9 收货到待检仓</h2>
+<p><strong>登录仓管 A。入口：收料通知单（Purchase Receiving Notice）。</strong></p>
+<ol>
+<li>打开本次通知，点击 <strong>创建 → 创建待检收货单</strong>。</li>
+<li>核对来源通知、采购订单、供应商、公司、原料数量 6，以及仓库 <code>AKI-TEST-A-QC - test</code>。</li>
+<li>关联项目保留本次项目；若需记录节点关联，选择 <strong>LIFE-04-05 / 来料检验 IQC</strong>。上游“采购下单”步骤不应自动复制。</li>
+<li>保存并提交采购收货单（Purchase Receipt），记录编号。仓管不可见采购金额时，交给财务核对金额，仓管核对实物、数量、来源和仓库。</li>
+</ol>
+<p><strong>检查</strong>：待检原料 6，可用原料 0。此时尝试正常领料应受到待检库存限制。不要从旧质检入口再生成一张同数量收货单。</p>
+<h2 id="10-来料检验与放行">10 来料检验与放行</h2>
+<p><strong>登录品质账号，打开第 9 步已提交采购收货单。</strong></p>
+<ol>
+<li>点击 <strong>创建待检库存质检</strong>，选择原料对应的收货明细行。</li>
+<li>在质量检验（Quality Inspection）中核对来源类型、来源编号、物料及检验员；检测数量 6、合格数量 6、不合格数量 0。若带出检验项目，逐项记录满足要求的结果。</li>
+<li>保存并提交，记下质检编号。合格数与不合格数之和必须等于本次检验数量。</li>
+</ol>
+<p><strong>切换仓管 A，打开这张已提交质检单。</strong></p>
+<ol start="4">
+<li>点击 <strong>质检放行调拨</strong>，合格数量填 6，合格仓库选 <code>AKI-TEST-A-RAW - test</code>，不合格数量 0。</li>
+<li>打开生成的库存调拨草稿，核对来源待检仓、目标原料仓、物料、数量和质检来源，再保存并提交。</li>
+<li>品质在项目工作台完成“来料检验 IQC”；采购 A 完成“物料齐套”。采购阶段全部完成后，项目进度应为 50%。</li>
+</ol>
+<p><strong>检查</strong>：待检原料 0、可用原料 6；来源收货与检验仍可追溯。只保存放行草稿不会转移库存。</p>
+<h2 id="11-生产领料和完工入库">11 生产领料和完工入库</h2>
+<p><strong>登录生产账号。</strong></p>
+<ol>
+<li>生产在项目工作台处理试产验证阶段前 3 个事项，工程完成“试产评审”。主案例没有另建试产批次，这 4 项填写演练模拟说明；不要再新增一张消耗本次原料的试产工单。完成后项目进度 62.5%。</li>
+<li>打开本次工单草稿，来源仓选原料仓，在制仓选在制仓，成品目标仓选 <strong>待检仓</strong>；每个原料行的来源仓均为原料仓。“跳过物料转移”关闭。</li>
+<li>关联项目核对本次项目，关联步骤选择 <strong>LIFE-06-02 / 装配加工</strong>。计划生产数量 3，所需原料 6。保存并提交工单。</li>
+<li>点击 <strong>开始（Start）</strong>，输入生产数量 <strong>3</strong>，生成制造领料库存凭证。这个数量是对应成品的生产数量，不是原料数量。</li>
+<li>核对库存凭证用途为 <code>Material Transfer for Manufacture</code>，原料 6 个从原料仓转在制仓。单据类型沿用系统带出的值；若空白，选择 <strong>组装领料</strong>。保存并提交。</li>
+<li>返回工单点击 <strong>完成</strong>，系统会生成剩余生产入库草稿；若已有入库草稿，先打开它继续处理。</li>
+<li>核对生产入库用途 <code>Manufacture</code>、成品数量 3、目标待检仓；原料 6 个从在制仓消耗。单据类型沿用系统值；为空时选 <strong>生产制造</strong>。本案例不填写人工、附加费用或损耗。</li>
+<li>保存并提交生产入库。生产人员不需要手填成本；财务核对实际原料成本合计 120、成品材料成本每个 40。</li>
+<li>在项目工作台完成生产阶段 4 个事项，项目进度 75%。</li>
+</ol>
+<p><strong>检查</strong>：工单累计完工 3，状态 Completed；可用原料 0、在制原料 0、待检成品 3、可用成品 0、已出库成品 0。工单完工不等于成品已通过质量放行。</p>
+<h2 id="12-成品检验-分批放行与实物发运">12 成品检验 分批放行与实物发运</h2>
+<p><strong>登录品质，打开第 11 步已提交的生产入库单。</strong></p>
+<ol>
+<li>点击 <strong>创建待检库存质检</strong>，选择“成品”明细行，不能选择被消耗的原料行。</li>
+<li>核对来源为本次 Stock Entry，检测数量 3、合格数量 3、不合格数量 0，填写检验结果并保存提交。系统生成的检验类型可能为 <code>In Process</code>，识别本次成品以来源行和物料为准。</li>
+</ol>
+<p><strong>切换仓管 A。</strong></p>
+<ol start="3">
+<li>在该检验单点击“质检放行调拨”，本次合格数量填 <strong>1</strong>，目标选择成品仓。保存并提交生成的调拨。</li>
+<li>等待后台履约并刷新订单，确认已提交送货合计为 <strong>1</strong>、剩余待交付 2、待检成品余额 2。可用成品可能很快自动出库回到 0，这是正常结果。</li>
+<li>打开这次已提交的送货单，核对来源销售订单、成品、数量 1 和出库仓，点击 <strong>确认实物发运</strong>。履约进度应显示系统出库 1、实物发运 1。</li>
+<li>回到同一成品质检单，再次“质检放行调拨”，数量填 <strong>2</strong>，目标仍为成品仓，保存并提交。</li>
+<li>等后台履约后，打开第二张已提交的送货单，数量应为 2，再确认实物发运。</li>
+<li>品质在项目工作台完成品检测试阶段前 4 个事项，销售 A 完成“客户送样确认”。未实际进行的标定、可靠性试验及送样确认写演练说明；项目进度达到 87.5%。销售 A 在解锁的结项阶段完成“成品交付”。</li>
+</ol>
+<p><strong>检查</strong>：本次销售订单出库及实物发运累计均为 3；两次发运量 1、2；待检和可用成品余额均为 0；只有一张计划 3 的有效工单。确认发运不应再次扣库存。</p>
+<h2 id="13-客户对账-结算和销售发票">13 客户对账 结算和销售发票</h2>
+<p><strong>登录财务。入口：对账单（China Reconciliation Statement）。</strong></p>
+<ol>
+<li>新建对账单，类型选 <strong>客户（Customer）</strong>，公司“测试”，往来方为本次客户，起止日期覆盖两次送货日期，币种 CNY。</li>
+<li>对账依据选 <strong>送货（Delivery）</strong>，点击 <strong>对账 → 加载送货明细</strong>。确认只加载本批次两次已提交送货，数量合计 3，金额合计 <strong>300</strong>。</li>
+<li>确认方式选择 <strong>内部复核（Internal Review）</strong>，内部复核原因填“批次 手工演练，送货数量及金额已核对”，对方余额填 300，检查系统余额 300、差异 0。</li>
+<li>保存并提交，状态应为 <code>Confirmed</code>。点击 <strong>结算 → 打开自动结算草稿</strong>。优先打开系统已生成的草稿，避免再建一份同来源结算。</li>
+<li>在销售结算单（China Sales Settlement）核对原对账单、两张送货来源、结算数量合计 3、金额 300、确认方式“内部复核”。保存修改后点击 <strong>提交</strong>。</li>
+<li>打开 <strong>查看正式销售发票</strong>，确认销售发票已提交、总额 300、未收余额 300，且每条发票明细能追溯到原送货明细。</li>
+</ol>
+<p><strong>检查</strong>：本案例销售发票只有一张，系统订单交付 100%、开票 100%，但客户仍欠款 300。销售订单此时可能显示 Completed，这个状态不能替代收款核销结果。</p>
+<h2 id="14-收取首款和尾款并核销">14 收取首款和尾款并核销</h2>
+<p><strong>仍用财务账号，打开第 13 步的销售发票。</strong></p>
+<ol>
+<li>点击 <strong>创建 → 付款（Payment）</strong>，进入 Payment Entry；付款类型应为 <strong>收款（Receive）</strong>，往来方类型 Customer，客户为本次客户。</li>
+<li>核对付款来源科目为客户应收，收款账户选 <strong>100201 - 基本存款账户 - test</strong>。金额填写 <strong>100</strong>；同时将引用表中本次 Sales Invoice 的分配金额改为 <strong>100</strong>，确保差额和未分配金额均为 0。</li>
+<li>银行参考编号填“批次-RECEIPT-01”，参考日期与记账日期均为实际演练当天。保存并提交，记录收款单号。</li>
+<li>刷新原销售发票，未收余额应为 <strong>200</strong>。再次从该发票创建收款，金额与分配金额均填 <strong>200</strong>，银行参考编号“批次-RECEIPT-02”，保存提交。</li>
+<li>刷新原发票，余额应为 <strong>0</strong>，状态为 Paid。核对两笔收款的引用表都明确指向本次 Sales Invoice。</li>
+</ol>
+<p>若当前表单中文按钮显示“付款”，以生成单据的类型 <code>Receive</code> 判断收款方向。只填收款总额而不分配到发票，会留下未核销预收，不能算这张发票结清。本地演练只登记测试账务，不执行银行转账。</p>
+<p><strong>检查</strong>：客户应收 300 → 200 → 0；两张 Payment Entry 均已提交；本次发票分配核销合计 300；客户收款记录的未分配金额均为 0。</p>
+<h2 id="15-采购对账-开票和付款">15 采购对账 开票和付款</h2>
+<h3 id="151-采购对账移交">15.1 采购对账移交</h3>
+<p><strong>登录采购 A。入口：采购对账（Purchase Follow Up）。</strong></p>
+<ol>
+<li>新建，填写公司“测试”、本次供应商、币种 CNY、覆盖收货的起止日期。</li>
+<li>点击 <strong>加载采购数据</strong>，确认替换本草稿明细，核对只包含本次采购收货行，数量 6、金额 <strong>120</strong>。</li>
+<li>供应商金额填写 <strong>120</strong>，供应商对账单号填“批次-SUP-01”，差异应为 0。保存并提交，状态“待财务处理”。</li>
+</ol>
+<h3 id="152-财务接收并生成采购发票">15.2 财务接收并生成采购发票</h3>
+<p><strong>切换财务。</strong></p>
+<ol start="4">
+<li>打开上述已提交采购对账单，点击 <strong>财务 → 接收对账单</strong>，记录接收人和时间。</li>
+<li>打开原采购收货单，点击 <strong>创建 → 采购发票（Purchase Invoice）</strong>。核对供应商、公司、数量 6、单价 20、金额 120，以及每条明细的采购订单、收货单与来源行。</li>
+<li>在“采购对账单”字段 <code>custom_purchase_follow_up</code> 选择第 15.1 步记录；保持“更新库存”关闭。供应商发票号填“批次-PI-01”，发票日期当天，付款到期日不早于记账日。</li>
+<li>保存并提交，采购发票未付余额应为 120。若提示“先完成采购入库和对账”，回查上述来源及已提交对账状态，不手建一张丢失来源的发票绕过。</li>
+</ol>
+<h3 id="153-部分付款和尾款">15.3 部分付款和尾款</h3>
+<ol start="8">
+<li>从已提交采购发票点击 <strong>创建 → 付款（Payment）</strong>，付款类型 <strong>付款（Pay）</strong>、往来方 Supplier，供应商为本次供应商，付款账户选 <strong>100201 - 基本存款账户 - test</strong>。</li>
+<li>首笔付款金额 <strong>40</strong>、该 Purchase Invoice 的分配金额 <strong>40</strong>，差额和未分配金额 0，银行参考编号“批次-PAY-01”，日期当天。保存提交，原发票未付余额应为 <strong>80</strong>。</li>
+<li>从同一发票再次创建付款，金额与分配金额均为 <strong>80</strong>，参考编号“批次-PAY-02”，保存提交，未付余额归 <strong>0</strong>。</li>
+<li>回采购对账单点击 <strong>财务 → 刷新财务状态</strong>，核对关联采购发票及已结清状态；刷新采购订单，核对已收货、已对账、已开票、已付款，采购流程状态“已完成”。</li>
+</ol>
+<p><strong>检查</strong>：采购发票只记应付，不重复增加库存；付款核销合计 120，应付余额 120 → 80 → 0。</p>
+<h2 id="16-项目结项与最终核对">16 项目结项与最终核对</h2>
+<ol>
+<li>各负责人在项目工作台完成剩余的“全套资料归档”“项目复盘”“版本冻结”“结项审批”，填写对应演练说明并记录单号。此时 38 项都应完成。</li>
+<li>工程账号打开项目，确认流程实际进度 <strong>100%</strong>，节点均有完成人和完成时间。</li>
+<li>若项目仍为“进行中”，点击 <strong>进度 → 完成项目</strong> 并确认。检查原生状态 <code>Completed</code> 与页面“已完成”一致。节点完成与最终结项操作都要核对。</li>
+<li>财务使用库存、应收、应付和项目报表复核下表，按本次物料、客户、供应商、项目和单号筛选，避免将整个“测试”公司的历史数据混入。</li>
+</ol>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>检查项</th>
+<th>本次目标</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>销售数量 / 系统出库 / 实物发运</td>
+<td>3 / 3 / 3</td>
+</tr>
+<tr>
+<td>原料采购 / 领料 / 实际消耗</td>
+<td>6 / 6 / 6</td>
+</tr>
+<tr>
+<td>工单计划 / 完工 / 成品质检合格</td>
+<td>3 / 3 / 3</td>
+</tr>
+<tr>
+<td>原料仓、在制仓的本次原料余额</td>
+<td>均为 0</td>
+</tr>
+<tr>
+<td>待检仓、成品仓的本次成品余额</td>
+<td>均为 0</td>
+</tr>
+<tr>
+<td>不合格仓本次物料余额</td>
+<td>0，主案例均合格</td>
+</tr>
+<tr>
+<td>销售发票 / 收款核销 / 应收余额</td>
+<td>300 / 300 / 0</td>
+</tr>
+<tr>
+<td>采购发票 / 付款核销 / 应付余额</td>
+<td>120 / 120 / 0</td>
+</tr>
+<tr>
+<td>项目采购未税承诺金额</td>
+<td>120，可追溯本次采购订单</td>
+</tr>
+<tr>
+<td>成品材料成本</td>
+<td>合计 120，每个 40；以原生估值流水为准</td>
+</tr>
+<tr>
+<td>项目事项 / 进度 / 状态</td>
+<td>38 项完成 / 100% / 已完成</td>
+</tr>
+</tbody></table></div>
+<p>库存用“实时库存”或 Stock Balance 核对，筛选公司“测试”、日期包含本次记账日，并按本次物料查；流水用 Stock Ledger。财务结清同时核对发票余额及 Payment Entry 的引用分配，项目采购承诺额不代替实际成本。</p>
+<h2 id="17-常见卡点">17 常见卡点</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>现象</th>
+<th>先检查什么</th>
+<th>操作</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>新物料或客户选不到</td>
+<td>当前用户、客户负责业务员、成品组、公司</td>
+<td>按第 3 步修正资料归属，再刷新</td>
+</tr>
+<tr>
+<td>销售订单保存后找不到</td>
+<td>独立录入页已重置为空</td>
+<td>在销售订单列表按客户订单号定位草稿</td>
+</tr>
+<tr>
+<td>已提交订单没有出库</td>
+<td>初始无库存、待检未放行或后台任务异常</td>
+<td>先确认工单、库存状态与后台处理；不重建订单</td>
+</tr>
+<tr>
+<td>自动工单继承了销售的关联步骤</td>
+<td>第 0 步元数据未同步或浏览器缓存</td>
+<td>处理准备项，草稿中重新选择对应节点</td>
+</tr>
+<tr>
+<td>库存有数但不能领料或出库</td>
+<td>库存是否在待检、不合格或其他公司仓</td>
+<td>完成检验及放行，使用指定可用仓</td>
+</tr>
+<tr>
+<td>放行成功提示但库存没变</td>
+<td>生成的是调拨草稿</td>
+<td>打开调拨并提交</td>
+</tr>
+<tr>
+<td>工单“完成”后仍未完工</td>
+<td>生产入库尚为草稿</td>
+<td>提交对应入库，刷新工单</td>
+</tr>
+<tr>
+<td>项目节点不能修改状态、时间</td>
+<td>这些字段由工作台维护</td>
+<td>由该节点负责人“开始节点 / 手工确认完成”</td>
+</tr>
+<tr>
+<td>节点看不到或是未来节点</td>
+<td>负责人是否本人、上阶段是否全部完成</td>
+<td>核对分派和阶段，不跳过业务顺序</td>
+</tr>
+<tr>
+<td>对账单没有送货</td>
+<td>依据、客户、公司、日期、送货提交状态</td>
+<td>本例选 Delivery，加载覆盖本次送货日期的明细</td>
+</tr>
+<tr>
+<td>金额不是 300 / 120</td>
+<td>默认税费、折扣、价格表、重复明细</td>
+<td>在提交前核对并改正；提交后的更正按下游依赖处理</td>
+</tr>
+<tr>
+<td>采购发票不能提交</td>
+<td>来源收货行及采购对账是否已提交</td>
+<td>先完成采购对账，再从收货生成发票</td>
+</tr>
+<tr>
+<td>收付款后发票余额没变</td>
+<td>Payment Entry 是否已提交、引用分配是否正确</td>
+<td>核对 Receive/Pay、往来方、发票与分配金额</td>
+</tr>
+<tr>
+<td>“消息 is required”</td>
+<td>项目是否打开进度收集通知</td>
+<td>需要通知则填写主题和消息；本例不启用进度收集邮件</td>
+</tr>
+</tbody></table></div>
+<p>遇到阻断，记录当前账号、单号、按钮、完整错误和实际结果，暂停相关步骤。不要使用管理员接续后把该岗位记录为通过。可继续执行互不依赖的步骤，保留数据供复核。</p>
+<h2 id="18-图与资料入口">18 图与资料入口</h2>
+<ul>
+<li><a href="project-nodes.html">项目节点清单及关联步骤</a></li>
+<li><a href="data-model.html">三张 ER 图与关键字段</a></li>
+<li><a href="run-record.html">演练记录及独立异常检查</a></li>
+<li><a href="admin-preparation.html">管理员准备与字段同步</a></li>
+<li><a href="verification.html">来源代码和交付验证记录</a></li>
+</ul>
+<div class="footer">保留本次演练数据与单号记录。文档结果不代替真实岗位操作验收。<br>源文稿：<a href="README.md">README.md</a> · <a href="index.html">返回主手册</a></div></article></main></div></body></html>

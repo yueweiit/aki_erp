@@ -1,0 +1,381 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>演练记录 · AKI 全流程手工演练</title><link rel="stylesheet" href="manual.css"></head><body><div class="shell"><aside class="sidebar"><div class="brand">AKI 手工演练</div><p class="sub">本地测试 · 分岗位操作<br>项目 / 库存 / 应收应付</p><nav class="page-links" aria-label="文档导航"><a href="index.html">主操作手册</a><a href="admin-preparation.html">第 0 步 · 管理员准备</a><a href="project-nodes.html">38 个项目事项</a><a href="data-model.html">ER 图与字段</a><a href="run-record.html" class="current" aria-current="page">演练记录</a><a href="verification.html">来源与验证</a></nav><div class="label">本页目录</div><nav class="toc" aria-label="章节导航"><a href="#1-演练信息">1 演练信息</a><a href="#2-主案例单号及结果">2 主案例单号及结果</a><a href="#3-数量和金额检查">3 数量和金额检查</a><a href="#4-独立异常与权限检查">4 独立异常与权限检查</a><a href="#5-问题记录模板">5 问题记录模板</a><a href="#6-演练结论">6 演练结论</a></nav></aside><main class="paper"><article class="content"><div class="topline">AKI ERP · 操作手册与 ER 图 · 2026-12-04</div><h1 id="aki-手工演练记录">AKI 手工演练记录</h1>
+<p>从<a href="index.html">主手册</a>开始。另存本记录并填写，保留全部测试单据。勾选只代表你完成检查，不会向 ERP 提交数据。</p>
+<p>可打印本页手写记录，或编辑同目录的 <code>run-record.md</code> 保存电子记录。HTML 是离线阅读版，不会自动保存勾选和单号。</p>
+<h2 id="1-演练信息">1 演练信息</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>填写</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>操作者 / 日期</td>
+<td></td>
+</tr>
+<tr>
+<td>站点 / 公司</td>
+<td>aki.localhost:8010 / 测试</td>
+</tr>
+<tr>
+<td>独立批次号</td>
+<td></td>
+</tr>
+<tr>
+<td>环境准备检查结果</td>
+<td></td>
+</tr>
+<tr>
+<td>实际代码版本</td>
+<td></td>
+</tr>
+</tbody></table></div>
+<h2 id="2-主案例单号及结果">2 主案例单号及结果</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>步骤</th>
+<th>单据或资料</th>
+<th>实际编号</th>
+<th>预期结果</th>
+<th>实际结果 / 截图</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>3</td>
+<td>客户 / 供应商</td>
+<td></td>
+<td>归属销售 A / 采购 A</td>
+<td></td>
+</tr>
+<tr>
+<td>3</td>
+<td>原料 / 成品</td>
+<td></td>
+<td>初始库存 0，单位个</td>
+<td></td>
+</tr>
+<tr>
+<td>3</td>
+<td>客户结算规则</td>
+<td></td>
+<td>对账结算后确认应收、内部复核</td>
+<td></td>
+</tr>
+<tr>
+<td>4</td>
+<td>项目</td>
+<td></td>
+<td>38 项、8 阶段、总权重 100%</td>
+<td></td>
+</tr>
+<tr>
+<td>5</td>
+<td>BOM</td>
+<td></td>
+<td>已提交，1 成品用 2 原料</td>
+<td></td>
+</tr>
+<tr>
+<td>6</td>
+<td>销售订单</td>
+<td></td>
+<td>已提交，3 × 100 = 300</td>
+<td></td>
+</tr>
+<tr>
+<td>6</td>
+<td>自动工单草稿</td>
+<td></td>
+<td>3 个、来源订单及项目正确</td>
+<td></td>
+</tr>
+<tr>
+<td>7</td>
+<td>采购申请</td>
+<td></td>
+<td>6 个、已提交、项目及来源工单文字记录正确</td>
+<td></td>
+</tr>
+<tr>
+<td>8</td>
+<td>采购订单</td>
+<td></td>
+<td>6 × 20 = 120、已提交</td>
+<td></td>
+</tr>
+<tr>
+<td>8</td>
+<td>收料通知</td>
+<td></td>
+<td>实到 6、已提交</td>
+<td></td>
+</tr>
+<tr>
+<td>9</td>
+<td>待检采购收货</td>
+<td></td>
+<td>待检原料 6</td>
+<td></td>
+</tr>
+<tr>
+<td>10</td>
+<td>来料检验</td>
+<td></td>
+<td>合格 6、不合格 0</td>
+<td></td>
+</tr>
+<tr>
+<td>10</td>
+<td>原料放行调拨</td>
+<td></td>
+<td>可用原料 6、待检 0</td>
+<td></td>
+</tr>
+<tr>
+<td>11</td>
+<td>领料库存凭证</td>
+<td></td>
+<td>原料仓 0、在制仓 6</td>
+<td></td>
+</tr>
+<tr>
+<td>11</td>
+<td>生产入库</td>
+<td></td>
+<td>完工 3、待检成品 3、在制原料 0</td>
+<td></td>
+</tr>
+<tr>
+<td>12</td>
+<td>成品质检</td>
+<td></td>
+<td>合格 3</td>
+<td></td>
+</tr>
+<tr>
+<td>12</td>
+<td>成品放行 1 / 2</td>
+<td></td>
+<td>数量分别 1 / 2</td>
+<td></td>
+</tr>
+<tr>
+<td>12</td>
+<td>送货 1 / 2</td>
+<td></td>
+<td>分别已提交并确认实物发运</td>
+<td></td>
+</tr>
+<tr>
+<td>13</td>
+<td>客户送货对账</td>
+<td></td>
+<td>300、Confirmed</td>
+<td></td>
+</tr>
+<tr>
+<td>13</td>
+<td>销售结算单</td>
+<td></td>
+<td>300、已生成应收</td>
+<td></td>
+</tr>
+<tr>
+<td>13</td>
+<td>销售发票</td>
+<td></td>
+<td>300、已提交</td>
+<td></td>
+</tr>
+<tr>
+<td>14</td>
+<td>收款 1 / 2</td>
+<td></td>
+<td>100 / 200，均分配至本发票</td>
+<td></td>
+</tr>
+<tr>
+<td>15</td>
+<td>采购对账</td>
+<td></td>
+<td>120，已移交且财务已接收</td>
+<td></td>
+</tr>
+<tr>
+<td>15</td>
+<td>采购发票</td>
+<td></td>
+<td>120，原收货行和采购对账关联正确</td>
+<td></td>
+</tr>
+<tr>
+<td>15</td>
+<td>付款 1 / 2</td>
+<td></td>
+<td>40 / 80，均分配至本发票</td>
+<td></td>
+</tr>
+<tr>
+<td>16</td>
+<td>项目结项</td>
+<td></td>
+<td>38 项完成、100%、Completed</td>
+<td></td>
+</tr>
+</tbody></table></div>
+<h2 id="3-数量和金额检查">3 数量和金额检查</h2>
+<ul>
+<li><input disabled="" type="checkbox"> 只用本次批次筛选，销售订单总量、系统出库、实物发运均为 3。</li>
+<li><input disabled="" type="checkbox"> 原料 6 已收货、已检验、已放行、已领料和消耗。</li>
+<li><input disabled="" type="checkbox"> 成品 3 已入待检、已检验、已放行和出库。</li>
+<li><input disabled="" type="checkbox"> 本次原料及成品在原料、在制、待检、成品、不合格仓的最终余额均为 0。</li>
+<li><input disabled="" type="checkbox"> 仅一张有效工单、两批合计 3 个的送货、无同来源重复生效单据。</li>
+<li><input disabled="" type="checkbox"> 销售发票 300，收款核销 300，未收余额 0。</li>
+<li><input disabled="" type="checkbox"> 采购发票 120，付款核销 120，未付余额 0。</li>
+<li><input disabled="" type="checkbox"> 收付款的未分配金额、差额均为 0，发票引用正确。</li>
+<li><input disabled="" type="checkbox"> 发运确认没有第二次扣库，采购发票没有重复入库。</li>
+<li><input disabled="" type="checkbox"> 财务核对本次凭证借贷平衡，明细来源正确。</li>
+<li><input disabled="" type="checkbox"> 项目采购未税承诺 120，实际材料成本另按库存估值核对。</li>
+<li><input disabled="" type="checkbox"> 项目 38 项完成并保留负责人、完成人、时间和说明。</li>
+</ul>
+<h2 id="4-独立异常与权限检查">4 独立异常与权限检查</h2>
+<p>主案例完成后使用新的 <code>NEG-日期-批次</code> 数据做下列检查。取消、退货等会改动库存和账务，不在已经通过的主案例上试验。</p>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>身份和操作</th>
+<th>预期</th>
+<th>实际结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>N01</td>
+<td>销售 B 搜索销售 A 本次客户和订单</td>
+<td>按负责范围拒绝读取；不显示其他人的金额</td>
+<td></td>
+</tr>
+<tr>
+<td>N02</td>
+<td>仓管 B 打开 A 仓送货并尝试发运</td>
+<td>拒绝跨仓操作；单据状态不变</td>
+<td></td>
+</tr>
+<tr>
+<td>N03</td>
+<td>销售 / 品质查看采购成本与项目成本</td>
+<td>受限制字段不泄露；本人销售订单价格正常可见</td>
+<td></td>
+</tr>
+<tr>
+<td>N04</td>
+<td>待检原料未放行时尝试领料</td>
+<td>拒绝将待检库存当可用库存</td>
+<td></td>
+</tr>
+<tr>
+<td>N05</td>
+<td>新收货 7 个，质检合格 6、不合格 1，并填写不合格原因</td>
+<td>放行 6 到可用仓、1 到不合格仓，来源及数量吻合</td>
+<td></td>
+</tr>
+<tr>
+<td>N06</td>
+<td>对 N05 同一质检再次放行超过余额的数量</td>
+<td>拒绝超量；保留原放行结果</td>
+<td></td>
+</tr>
+<tr>
+<td>N07</td>
+<td>对同一已发运送货重复确认或刷新</td>
+<td>无重复扣库和重复发运事件</td>
+<td></td>
+</tr>
+<tr>
+<td>N08</td>
+<td>只收销售发票一部分并核销</td>
+<td>未收余额按实际分配减少，不提前标记结清</td>
+<td></td>
+</tr>
+<tr>
+<td>N09</td>
+<td>只付采购发票一部分并核销</td>
+<td>未付余额按实际分配减少，采购流程仍待付款</td>
+<td></td>
+</tr>
+<tr>
+<td>N10</td>
+<td>新项目上一阶段未完成，启动下一阶段</td>
+<td>被阻止；同阶段无前置依赖的节点可并行</td>
+<td></td>
+</tr>
+<tr>
+<td>N11</td>
+<td>管理员在独立项目配置 Document Submitted 节点并开启校验，不绑定单据，由负责人完成</td>
+<td>被业务条件检查阻止；关闭开关后负责人可手工确认，阶段依赖仍有效</td>
+<td></td>
+</tr>
+<tr>
+<td>N12</td>
+<td>修改旧草稿客户或日期，结算模式留空后保存</td>
+<td>按当前有效客户规则重新解析，不沿用错误旧值</td>
+<td></td>
+</tr>
+</tbody></table></div>
+<p>N11 的独立项目只有一个手工演练节点即可，节点关联类型选 Work Order；由管理员维护开关，节点交给工程账号，不触碰主案例项目。</p>
+<h2 id="5-问题记录模板">5 问题记录模板</h2>
+<div class="table-scroll"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>填写</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>对应步骤 / 用例</td>
+<td></td>
+</tr>
+<tr>
+<td>操作时间 / 当前账号</td>
+<td></td>
+</tr>
+<tr>
+<td>站点 / 公司 / 单号</td>
+<td></td>
+</tr>
+<tr>
+<td>点击的按钮与填写值</td>
+<td></td>
+</tr>
+<tr>
+<td>预期结果</td>
+<td></td>
+</tr>
+<tr>
+<td>实际结果和完整报错</td>
+<td></td>
+</tr>
+<tr>
+<td>截图文件名</td>
+<td></td>
+</tr>
+<tr>
+<td>是否影响后续步骤</td>
+<td></td>
+</tr>
+<tr>
+<td>复测结果 / 复测人 / 日期</td>
+<td></td>
+</tr>
+</tbody></table></div>
+<h2 id="6-演练结论">6 演练结论</h2>
+<ul>
+<li><input disabled="" type="checkbox"> 主案例通过，所有单据和余额已核对。</li>
+<li><input disabled="" type="checkbox"> 项目阶段、负责人和完成条件开关符合预期。</li>
+<li><input disabled="" type="checkbox"> 独立异常与权限检查通过。</li>
+<li><input disabled="" type="checkbox"> 存在未解决问题，已在上表逐项记录。</li>
+</ul>
+<p>结论、未完成项及后续处理：</p>
+<p>填写：________________________________________</p>
+<div class="footer">保留本次演练数据与单号记录。文档结果不代替真实岗位操作验收。<br>源文稿：<a href="run-record.md">run-record.md</a> · <a href="index.html">返回主手册</a></div></article></main></div></body></html>

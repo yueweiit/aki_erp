@@ -1,0 +1,124 @@
+erDiagram
+    direction TB
+    SUPPLIER["供应商 Supplier"] {
+        string name PK
+    }
+    MATERIAL_REQUEST["采购申请 Material Request"] {
+        string name PK
+        string work_order "Link 工单 可空"
+        string custom_progress_project "Link 项目 可空"
+    }
+    MR_ITEM["申请明细 Material Request Item"] {
+        string name PK
+        string parent "所属申请"
+        string item_code "Link 物料"
+        float qty "申请数量"
+    }
+    PURCHASE_ORDER["采购订单 Purchase Order"] {
+        string name PK
+        string supplier "Link 供应商"
+    }
+    PO_ITEM["采购明细 Purchase Order Item"] {
+        string name PK
+        string parent "所属采购订单"
+        string material_request_item "申请行 Data"
+        string project "Link 项目 可空"
+    }
+    RECEIVING_NOTICE["收料通知 Purchase Receiving Notice"] {
+        string name PK
+        string purchase_order "Link 采购订单"
+    }
+    NOTICE_ITEM["通知明细 Purchase Receiving Notice Item"] {
+        string name PK
+        string parent "所属通知"
+        string purchase_order_item "采购行 Data"
+    }
+    PURCHASE_RECEIPT["采购收货 Purchase Receipt"] {
+        string name PK
+        string custom_receiving_notice "Link 收料通知 可空"
+        boolean custom_aki_quarantine_receipt "待检收货标记"
+    }
+    PR_ITEM["收货明细 Purchase Receipt Item"] {
+        string name PK
+        string parent "所属收货"
+        string purchase_order_item "采购行 Data"
+        string warehouse "Link 待检仓"
+    }
+    WORK_ORDER["生产工单 Work Order"] {
+        string name PK
+        string bom_no "Link BOM"
+        string sales_order_item "销售订单行 Data 可空"
+        string project "Link 项目 可空"
+        float qty "计划成品量"
+    }
+    STOCK_ENTRY["库存凭证 Stock Entry"] {
+        string name PK
+        string purpose "领料 完工 调拨"
+        string work_order "Link 工单 可空"
+        string custom_quality_inspection "Link 放行质检 可空"
+    }
+    SE_DETAIL["库存明细 Stock Entry Detail"] {
+        string name PK
+        string parent "所属库存凭证"
+        string s_warehouse "Link 来源仓 可空"
+        string t_warehouse "Link 目标仓 可空"
+        string custom_aki_source_row "待检来源行 Data 可空"
+        string custom_aki_release_kind "Accepted 或 Rejected"
+    }
+    QUALITY_INSPECTION["质量检验 Quality Inspection"] {
+        string name PK
+        string reference_type "Purchase Receipt 或 Stock Entry 等"
+        string reference_name "Dynamic Link 来源单据"
+        string custom_aki_source_row "精确来源行 Data"
+        float custom_accepted_qty "合格数"
+        float custom_rejected_qty "不合格数"
+    }
+    WAREHOUSE["仓库 Warehouse"] {
+        string name PK
+        string company "Link 公司"
+        string custom_aki_stock_state "Available Quarantine Rejected"
+    }
+    ITEM["物料 Item"] {
+        string name PK
+    }
+    BIN["库存余额 Bin"] {
+        string name PK
+        string item_code "Link 物料"
+        string warehouse "Link 仓库"
+        float actual_qty "当前实际数量"
+    }
+    STOCK_LEDGER["库存流水 Stock Ledger Entry"] {
+        string name PK
+        string voucher_type "来源类型"
+        string voucher_no "Dynamic Link 来源单据"
+        string voucher_detail_no "来源行 Data"
+        string item_code "Link 物料"
+        string warehouse "Link 仓库"
+    }
+    MATERIAL_REQUEST ||--o{ MR_ITEM : parent
+    SUPPLIER ||..o{ PURCHASE_ORDER : supplier
+    PURCHASE_ORDER ||--o{ PO_ITEM : parent
+    MR_ITEM o|..o{ PO_ITEM : material_request_item
+    PURCHASE_ORDER ||..o{ RECEIVING_NOTICE : purchase_order
+    RECEIVING_NOTICE ||--o{ NOTICE_ITEM : parent
+    PO_ITEM o|..o{ NOTICE_ITEM : purchase_order_item
+    RECEIVING_NOTICE o|..o{ PURCHASE_RECEIPT : custom_receiving_notice
+    PURCHASE_RECEIPT ||--o{ PR_ITEM : parent
+    PO_ITEM o|..o{ PR_ITEM : purchase_order_item
+    WORK_ORDER o|..o{ MATERIAL_REQUEST : work_order
+    WORK_ORDER o|..o{ STOCK_ENTRY : work_order
+    STOCK_ENTRY ||--o{ SE_DETAIL : parent
+    PURCHASE_RECEIPT o|..o{ QUALITY_INSPECTION : "采购收货 reference_name"
+    STOCK_ENTRY o|..o{ QUALITY_INSPECTION : "生产入库 reference_name"
+    QUALITY_INSPECTION o|..o{ STOCK_ENTRY : "放行 custom_quality_inspection"
+    PR_ITEM o|..o{ QUALITY_INSPECTION : "采购来源 custom_aki_source_row"
+    SE_DETAIL o|..o{ QUALITY_INSPECTION : "生产来源 custom_aki_source_row"
+    WAREHOUSE o|..o{ SE_DETAIL : s_warehouse
+    WAREHOUSE o|..o{ SE_DETAIL : t_warehouse
+    WAREHOUSE ||..o{ PR_ITEM : warehouse
+    ITEM ||..o{ BIN : item_code
+    WAREHOUSE ||..o{ BIN : warehouse
+    ITEM ||..o{ STOCK_LEDGER : item_code
+    WAREHOUSE ||..o{ STOCK_LEDGER : warehouse
+    STOCK_ENTRY o|..o{ STOCK_LEDGER : "库存凭证 voucher_no"
+    PURCHASE_RECEIPT o|..o{ STOCK_LEDGER : "采购收货 voucher_no"
