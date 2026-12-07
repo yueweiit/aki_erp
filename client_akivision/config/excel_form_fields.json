@@ -1018,7 +1018,8 @@
     {"doctype": "Asset", "fieldname": "frequency_of_depreciation", "property": "label", "value": "折旧频率（月）", "property_type": "Data"},
 
     {"doctype": "Item", "fieldname": "item_group", "property": "label", "value": "物料组", "property_type": "Data"},
-    {"doctype": "Item", "fieldname": "item_code", "property": "label", "value": "物料编号", "property_type": "Data"},
+    {"doctype": "Item", "fieldname": "item_code", "property": "label", "value": "Item Code", "property_type": "Data"},
+    {"doctype": "Item", "fieldname": "stock_uom", "property": "label", "value": "Unit", "property_type": "Data"},
     {"doctype": "Item", "fieldname": "item_code", "property": "in_list_view", "value": "1", "property_type": "Check"},
     {"doctype": "Item", "fieldname": "item_name", "property": "label", "value": "物料名称", "property_type": "Data"},
     {"doctype": "Item", "fieldname": "safety_stock", "property": "label", "value": "安全库存", "property_type": "Data"},
@@ -1098,7 +1099,7 @@
     {"doctype": "BOM Item", "fieldname": "bom_no", "property": "label", "value": "子 BOM 编码", "property_type": "Data"},
 
     {"doctype": "Asset", "fieldname": "asset_name", "property": "label", "value": "固定资产名称", "property_type": "Data"},
-    {"doctype": "Asset", "fieldname": "item_code", "property": "label", "value": "规格型号", "property_type": "Data"},
+    {"doctype": "Asset", "fieldname": "item_code", "property": "label", "value": "Item Code", "property_type": "Data"},
     {"doctype": "Asset", "fieldname": "purchase_date", "property": "label", "value": "入帐日期", "property_type": "Data"},
     {"doctype": "Asset", "fieldname": "net_purchase_amount", "property": "label", "value": "原值", "property_type": "Data"},
     {"doctype": "Asset", "fieldname": "department", "property": "label", "value": "使用部门", "property_type": "Data"},

@@ -18,7 +18,7 @@ from frappe.utils.xlsxutils import build_xlsx_response, read_xls_file_from_attac
 from erpnext.stock.utils import get_stock_balance
 
 
-EXCEL_HEADERS = ("物料编码", "物料名称", "仓库", "库存单位", "实盘数量", "差异原因", "差异说明", "备注")
+EXCEL_HEADERS = ("物料编码", "物料名称", "仓库", "库存单位", "实盘数量", "差异原因", "差异说明")
 
 
 class MaterialStocktakeSummary(Document):
@@ -231,7 +231,7 @@ def download_stocktake_template(name):
 	doc = frappe.get_doc("Material Stocktake Summary", name)
 	frappe.has_permission(doc.doctype, "read", doc=doc, throw=True)
 	data = [list(EXCEL_HEADERS)] + [[
-		row.item_code, row.item_name, row.warehouse, row.stock_uom, row.counted_qty if row.counted_qty is not None else "", row.difference_reason, row.difference_note, ""
+		row.item_code, row.item_name, row.warehouse, row.stock_uom, row.counted_qty if row.counted_qty is not None else "", row.difference_reason, row.difference_note
 	] for row in doc.items]
 	build_xlsx_response(data, "物料库存盘点模板")
 

@@ -2,7 +2,10 @@
 
 import frappe
 
+from client_akivision.utils.data_import_template import fixed_template_headers, normalize_fixed_headers
+
 HEADERS = ("分类", "物料编码", "物料名称")
+HEADER_LABELS = {"分类": "Item Group"}
 INSERT_OR_UPDATE = "Insert or Update Records"
 DEFAULTS = {
 	"is_sales_item": 0, "is_purchase_item": 1, "is_stock_item": 1,
@@ -14,10 +17,20 @@ DEFAULTS = {
 }
 
 
+def template_headers():
+	return fixed_template_headers(HEADERS, HEADER_LABELS, context="Item")
+
+
 def matches(file_url):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix
 	rows = _raw_excel_matrix(file_url)
-	return bool(rows and set(HEADERS).issubset({str(c or "").strip() for c in rows[0]}))
+	if not rows:
+		return False
+	headers = [str(c or "").strip() for c in rows[0]]
+	return set(HEADERS).issubset(headers) or (
+		len(headers) == len(HEADERS)
+		and set(normalize_fixed_headers(headers, HEADER_LABELS, context="Item")) == set(HEADERS)
+	)
 
 
 def stock_uom():
@@ -30,7 +43,7 @@ def stock_uom():
 def plan(file_url, import_type):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix, _excel_text
 	matrix = _raw_excel_matrix(file_url)
-	headers = [str(c or "").strip() for c in (matrix[0] if matrix else [])]
+	headers = normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS, context="Item")
 	rows, warnings, seen = [], [], set()
 	if set(headers) != set(HEADERS) or len(headers) != 3:
 		warnings.append({"type": "error", "message": "三列物料表仅支持且必须包含：" + "、".join(HEADERS) + "。其他字段请使用标准模板。"})
@@ -69,7 +82,7 @@ def plan(file_url, import_type):
 
 def preview(file_url, import_type):
 	rows, warnings = plan(file_url, import_type)
-	return {"custom_mode": "item_three_columns", "columns": [{"header_title": h} for h in HEADERS],
+	return {"custom_mode": "item_three_columns", "columns": [{"header_title": h} for h in template_headers()],
 		"data": [[r.get(h) or "" for h in HEADERS] for r in rows[:100]],
 		"payload_count": len(rows), "warnings": warnings, "import_log": []}
 

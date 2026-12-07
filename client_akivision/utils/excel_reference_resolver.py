@@ -191,7 +191,7 @@ def preview_customer_references(file_url, *, sheet_id="customer_list"):
 			else:
 				item["address"] = {"action": "pending_customer", "value": address}
 
-		sales_person = _clean(row.get("负责业务"))
+		sales_person = _clean(row.get("业务人员") or row.get("负责业务"))
 		if sales_person and sales_person not in seen_sales_people:
 			seen_sales_people.add(sales_person)
 			candidates = frappe.db.get_all("Sales Person", filters={"sales_person_name": sales_person}, fields=["name", "sales_person_name", "enabled"], order_by="modified desc")

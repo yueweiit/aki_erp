@@ -314,12 +314,18 @@ def export_data(doctype=None, parent_doctype=None, all_doctypes=True, with_data=
 
 
 @frappe.whitelist()
-def download_template(doctype, export_fields=None, export_records=None, export_filters=None, file_type="CSV"):
-	from frappe.core.doctype.data_import.data_import import download_template as original
+def download_template(doctype, export_fields=None, export_records=None, export_filters=None, file_type="CSV", template_sheet=None):
+	from functools import partial
+
+	from frappe.core.doctype.data_import.data_import import build_template_response
 	from client_akivision.utils import access_policy as policy
+	from client_akivision.utils.data_import_template import AKIDataImportExporter
 
 	if policy.enabled() and not policy.can_view_costs() and export_records not in (None, "", "blank_template"):
 		frappe.throw(_("Use the permission-aware document export for existing records."), frappe.PermissionError)
 	if doctype == "BOM" and not can_view_costs():
 		export_fields = _export_fields(export_fields, child_fieldnames=True)
-	return original(doctype, export_fields, export_records, export_filters, file_type)
+	return build_template_response(
+		doctype, export_fields, export_records, export_filters, file_type,
+		exporter=partial(AKIDataImportExporter, template_sheet=template_sheet if export_records == "blank_template" else None),
+	)

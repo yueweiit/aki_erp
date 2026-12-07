@@ -14,7 +14,14 @@ from frappe import _
 from frappe.core.doctype.data_import import importer as _frappe_importer
 from frappe.core.doctype.data_import.data_import import BLOCKED_DOCTYPES
 from frappe.core.doctype.data_import.importer import Row as _DataImportRow
-from frappe.core.doctype.data_import.importer import build_fields_dict_for_column_matching, df_as_json
+from frappe.core.doctype.data_import.importer import (
+	build_fields_dict_for_column_matching,
+	column_fieldname,
+	df_as_json,
+	match_column_header,
+	qualified_column_fieldname,
+	template_field_label,
+)
 from frappe.utils import cint, create_batch, escape_html, guess_date_format, now
 from frappe.utils.background_jobs import get_job_status, is_job_enqueued
 from frappe.utils.csvutils import read_csv_content
@@ -25,6 +32,12 @@ from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, from_excel
 
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
+from client_akivision.utils.data_import_template import (
+	DOCUMENT_TEMPLATE_CATEGORY,
+	FLAT_LEDGER_DOCTYPES,
+	document_template_config,
+	is_document_template,
+)
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
@@ -32,6 +45,27 @@ SALES_IMPORT_DOCTYPES = ("Sales Order", "Delivery Note")
 SALES_PREVIEW_KEY = "inline_sales_preview"
 SALES_LOG_FROM_KEY = "inline_sales_log_from"
 SALES_ORDER_INTERNAL_MODEL_HEADERS = {"内部机种", "内部型号", "internal model", "items.custom_internal_model"}
+PAYMENT_IMPORT_DEFAULTS = {
+	"payment_received": ("Receive", "Customer"),
+	"purchase_payment": ("Pay", "Supplier"),
+}
+PAYMENT_DIRECTION_WARNING = "payment_import_direction"
+
+# These writable fields are filled by import normalization or the document's
+# server-side validation. They can still be selected for particular orders.
+IMPORT_DERIVED_FIELDS = {
+	"Sales Order": {"conversion_rate", "plc_conversion_rate"},
+	"Sales Order Item": {"item_name", "uom"},
+	"Delivery Note": {"conversion_rate", "plc_conversion_rate"},
+	"Delivery Note Item": {"item_name", "uom"},
+	"Purchase Order": {"conversion_rate"},
+	"Purchase Order Item": {"item_name", "uom", "conversion_factor", "schedule_date"},
+	"Purchase Receipt": {"conversion_rate"},
+	"Purchase Receipt Item": {"item_name", "uom", "conversion_factor"},
+	"BOM Item": {"uom", "rate"},
+	"Payment Entry": {"source_exchange_rate", "target_exchange_rate"},
+	"Stock Entry Detail": {"uom", "conversion_factor"},
+}
 
 
 def read_xlsx_file_from_attached_file(*args, **kwargs):
@@ -56,16 +90,23 @@ def _xls_cell_value(cell, duration_styles):
 
 
 class _SalesExcelImportFile(_frappe_importer.ImportFile):
-	"""Keep the Excel date system with the source rows read by Frappe."""
+	"""Keep Excel date and business-template metadata with the source rows."""
 
 	excel_epoch = WINDOWS_EPOCH
+	template_sheet = None
+	apply_payment_template = False
 
 	def read_content(self, content, extension):
+		if extension == "xlsx" and (
+			self.doctype in SALES_IMPORT_DOCTYPES or self.doctype in FLAT_LEDGER_DOCTYPES
+		):
+			with closing(load_workbook(BytesIO(content), data_only=True, read_only=True)) as workbook:
+				self.excel_epoch = workbook.epoch
+				props = workbook.properties
+				if props.category == DOCUMENT_TEMPLATE_CATEGORY and document_template_config(props.keywords, self.doctype):
+					self.template_sheet = props.keywords
+				return [list(row) for row in workbook.active.values]
 		if self.doctype in SALES_IMPORT_DOCTYPES:
-			if extension == "xlsx":
-				with closing(load_workbook(BytesIO(content), data_only=True, read_only=True)) as workbook:
-					self.excel_epoch = workbook.epoch
-					return [list(row) for row in workbook.active.values]
 			if extension == "xls":
 				with xlrd.open_workbook(file_contents=content, formatting_info=True) as workbook:
 					self.excel_epoch = MAC_EPOCH if workbook.datemode else WINDOWS_EPOCH
@@ -93,9 +134,59 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 			):
 				column.date_format = "%Y-%m-%d"
 
+	def get_payloads_for_import(self):
+		payloads = super().get_payloads_for_import()
+		if not self.apply_payment_template or self.import_type != "Insert New Records":
+			return payloads
+
+		party_columns = {
+			key: column.index for column in self.columns
+			if not column.skip_import and (key := column_fieldname(column.df)) in {"payment_type", "party_type"}
+		}
+		defaults = PAYMENT_IMPORT_DEFAULTS.get(self.template_sheet)
+		for payload in payloads:
+			if not payload.doc:
+				continue
+			first_row = payload.rows[0]
+			supplied = {field: first_row.get(index) for field, index in party_columns.items() if index < len(first_row.data)}
+			if defaults:
+				payment_type, party_type = defaults
+				expected = {"payment_type": payment_type, "party_type": party_type}
+				if any(value not in (None, "", expected[field]) for field, value in supplied.items()):
+					message = _("Row {0} must use payment type {1} and party type {2} for this template.").format(
+						first_row.row_number, _(payment_type), _(party_type),
+					)
+				else:
+					payload.doc.update(expected)
+					continue
+			elif supplied.get("payment_type"):
+				continue
+			else:
+				message = _("Enter the payment type in row {0} or download a new payment template.").format(first_row.row_number)
+
+			warning = {"row": first_row.row_number, "code": PAYMENT_DIRECTION_WARNING, "message": message}
+			if warning not in first_row.warnings:
+				first_row.warnings.append(warning)
+		return payloads
+
 
 _frappe_importer.ImportFile = _SalesExcelImportFile
 _original_row_get_date = _DataImportRow.get_date
+
+
+class _DocumentTemplateImporter(_frappe_importer.Importer):
+	def get_data_for_import_preview(self):
+		self.import_file.get_payloads_for_import()
+		return super().get_data_for_import_preview()
+
+
+class AKIDataImportMixin:
+	def get_importer(self):
+		if self.reference_doctype in FLAT_LEDGER_DOCTYPES:
+			importer = _DocumentTemplateImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
+			importer.import_file.apply_payment_template = self.reference_doctype == "Payment Entry"
+			return importer
+		return super().get_importer()
 
 
 def _is_calendar_date_format(date_format):
@@ -214,7 +305,7 @@ def _table_config():
 
 
 IMPORT_HEADER_ALIASES = {
-	"Customer": {"客户编号": "custom_customer_code", "客户名称": "customer_name", "联系人": "custom_excel_contact_name", "联系电话": "custom_excel_contact_phone", "地址": "custom_excel_address", "负责业务": "custom_responsible_business_name"},
+	"Customer": {"客户编号": "custom_customer_code", "客户名称": "customer_name", "联系人": "custom_excel_contact_name", "联系电话": "custom_excel_contact_phone", "地址": "custom_excel_address", "负责业务": "custom_responsible_business_name", "业务人员": "custom_responsible_sales_person"},
 	"Supplier": {"供应商编号": "custom_supplier_code", "供应商名称": "supplier_name", "联系人": "supplier_primary_contact", "合作状态": "custom_cooperation_status", "供应商评级": "custom_supplier_rating", "账期天数": "custom_credit_days", "备注": "custom_supplier_remarks"},
 	"SupplierReview": {"供应商名称":"supplier_name", "采购订单总数":"custom_review_total_orders", "按时到货订单数":"custom_review_on_time_orders", "到货及时率":"custom_review_on_time_rate", "延迟订单数":"custom_review_delayed_orders", "平均延迟天数":"custom_review_average_delay_days", "供应商评级":"custom_review_rating"},
 	"Payment Terms Template": {"模式编号": "custom_mode_code", "收款模式名称": "template_name", "默认账期天数": "terms.credit_days"},
@@ -222,7 +313,7 @@ IMPORT_HEADER_ALIASES = {
 	"Item": {"产品分类": "custom_product_category", "产品类别": "custom_product_category", "产品名称": "custom_product_name", "对外产品名": "custom_product_name", "No": "item_group", "Product code": "item_code", "Product name": "item_name", "备注（曾用名）": "custom_remarks", "状态": "custom_product_status", "说 明": "description", "说明": "description"},
 	"ItemLiveStock": {"物料编码":"item_code", "物料名称":"item_name", "版本":"custom_live_stock_version", "适用机种":"custom_live_stock_applicable_model", "类别":"custom_live_stock_category", "初期":"custom_live_stock_opening_qty", "总入库":"custom_live_stock_total_in_qty", "总出库":"custom_live_stock_total_out_qty", "实时库存":"custom_live_stock_qty", "新货位":"custom_live_stock_new_warehouse", "盘点日期":"custom_live_stock_count_date", "单价":"custom_live_stock_unit_price", "总值":"custom_live_stock_total_value", "备   注":"custom_live_stock_remarks", "备注":"custom_live_stock_remarks", "原库位":"custom_live_stock_old_warehouse"},
 	"ItemSafetyStock": {"物料编码":"item_code", "物料名称":"item_name", "物料类型":"item_group", "最低安全库存":"reorder_levels.warehouse_reorder_level", "安全库存预警线":"reorder_levels.warehouse_reorder_level", "最高库存上限":"reorder_levels.custom_max_stock_limit", "备注":"custom_safety_stock_remarks"},
-	"Timesheet": {"工单号":"time_logs.custom_work_order", "姓名":"custom_excel_employee_name", "部门":"custom_excel_department", "日期":"time_logs.custom_excel_date", "开始时间":"time_logs.from_time", "结束时间":"time_logs.to_time", "总工时":"time_logs.custom_excel_total_hours"},
+	"Timesheet": {"工单号":"time_logs.custom_work_order", "姓名":"employee", "部门":"department", "日期":"time_logs.custom_excel_date", "开始时间":"time_logs.from_time", "结束时间":"time_logs.to_time", "总工时":"time_logs.custom_excel_total_hours"},
 	"Sales Order": {"年份":"custom_excel_year", "月份":"custom_excel_month", "客户代码":"custom_excel_customer_code", "客户名称": "customer", "日期": "transaction_date", "日期 (yyyy-mm-dd)": "transaction_date", "客户订单号": "po_no", "产品代码": "items.item_code", "产品 代码": "items.item_code", "型号":"items.custom_excel_model", "货物名称":"items.custom_excel_goods_name", "数量": "items.qty", "单位": "items.uom", "含税单价": "items.rate", "订单金额":"items.custom_excel_order_amount", "订单完成状态":"custom_excel_order_status", "订单完成标记":"custom_excel_completion_flag", "是否高新收入":"custom_is_high_tech_revenue", "业务员":"custom_excel_sales_person", "收款条件": "payment_terms_template", "帐期":"custom_excel_payment_days", "发票号":"custom_excel_invoice_no", "开票日期":"custom_excel_invoice_date", "备  注":"custom_remarks", "已收金额":"custom_excel_received_amount", "未收金额":"custom_excel_unreceived_amount", "对账周期":"custom_excel_reconcile_cycle", "约定收款日期":"custom_excel_agreed_payment_date", "交货日期":"items.delivery_date", "该型号累计送货量":"items.custom_excel_cumulative_delivery_qty", "型号是否完成":"items.custom_excel_model_completion", "整单全部型号完成":"custom_excel_full_completion", "未送货件数":"items.custom_excel_undelivered_qty"},
 	"Purchase Order": {"分类":"custom_excel_category", "单号":"custom_excel_order_no", "订单日期":"transaction_date", "供应商":"supplier", "物料编码":"items.item_code", "物料名称":"items.custom_excel_item_name", "单位":"items.uom", "数量":"items.qty", "含税价":"items.rate", "含税金额":"items.custom_excel_amount", "税率":"items.custom_excel_tax_rate", "含税总额":"items.custom_excel_total_amount", "最新交期":"schedule_date", "机种":"items.custom_excel_model", "订单总数":"items.custom_excel_order_qty", "已交":"items.custom_excel_delivered_qty", "未交":"items.custom_excel_undelivered_qty", "备注":"custom_excel_remarks", "对帐数量":"items.custom_excel_reconciled_qty", "对账/开票状况":"custom_excel_reconciliation_status"},
 	"Purchase Receipt": {
@@ -235,6 +326,10 @@ IMPORT_HEADER_ALIASES = {
 		"库位": "items.warehouse",
 		"入库日期": "posting_date",
 		"入库日期 (yyyy-mm-dd)": "posting_date",
+		"退货日期": "posting_date",
+		"退货时间": "posting_time",
+		"退货数量（负数）": "items.qty",
+		"原采购送货单": "return_against",
 		"入库类型": "custom_excel_receipt_type",
 		"采购单号": "items.custom_excel_purchase_order",
 		"送货单": "supplier_delivery_note",
@@ -274,7 +369,7 @@ IMPORT_HEADER_ALIASES = {
 		"备注": "custom_remarks",
 		"库位": "items.warehouse",
 	},
-	"Payment Entry": {"客户代码": "party", "客户名称": "party", "供应商名称": "party", "付款金额": "paid_amount", "收款金额": "received_amount", "已收金额": "received_amount", "总金额": "paid_amount", "收款日期": "posting_date", "付款日期": "posting_date", "订单号": "references.reference_name", "采购单号": "references.reference_name"},
+	"Payment Entry": {"客户代码": "custom_excel_customer_code", "客户名称": "custom_excel_customer_name", "供应商名称": "party", "付款金额": "paid_amount", "收款金额": "received_amount", "已收金额": "received_amount", "总金额": "custom_excel_total_amount", "收款日期": "posting_date", "付款日期": "posting_date", "订单号": "custom_excel_order_no", "采购单号": "references.reference_name"},
 	"Stock Entry": {
 		"物料编码": "items.item_code", "物料名称": "items.custom_excel_item_name",
 		"版本": "items.custom_excel_version", "适用机种": "items.custom_excel_applicable_model",
@@ -324,6 +419,20 @@ def _check_sales_import_sheet(rows):
 		frappe.throw(_("The import sheet has a header but no data rows. Enter at least one row and upload the file again."))
 
 
+def legacy_column_aliases(doctype, filename=""):
+	alias_key = doctype
+	if doctype == "Item" and "实时库存" in filename:
+		alias_key = "ItemLiveStock"
+	elif doctype == "Item" and "安全库存" in filename:
+		alias_key = "ItemSafetyStock"
+	elif doctype == "Supplier" and "供应商回顾" in filename:
+		alias_key = "SupplierReview"
+	aliases = IMPORT_HEADER_ALIASES.get(alias_key, {})
+	if doctype == "Sales Order":
+		return {**aliases, "订单类型": "order_type", "物料编码": "items.item_code", "产品\n代码": "items.item_code"}
+	return aliases
+
+
 def _source_column_map(doctype, import_file):
 	try:
 		file_doc = frappe.get_doc("File", {"file_url": import_file})
@@ -342,6 +451,10 @@ def _source_column_map(doctype, import_file):
 	if doctype in SALES_IMPORT_DOCTYPES:
 		_check_sales_import_sheet(rows)
 	headers = next((list(row) for row in rows or () if any(str(value or "").strip() for value in row)), [])
+	return map_import_headers(doctype, headers, file_doc.file_name or "")
+
+
+def map_import_headers(doctype, headers, filename=""):
 	# The product workbook contains two identical "Product name" headers. In
 	# that workbook the first column is the item group and the third is item
 	# name; positional mapping prevents the duplicate-column guard from
@@ -355,36 +468,33 @@ def _source_column_map(doctype, import_file):
 			"4": "custom_product_status",
 			"5": "description",
 		}
-	# The real-time inventory workbook is a snapshot imported into Item.
-	alias_key = "ItemLiveStock" if doctype == "Item" and "实时库存" in (file_doc.file_name or "") else doctype
-	if doctype == "Item" and "安全库存" in (file_doc.file_name or ""):
-		alias_key = "ItemSafetyStock"
-	if doctype == "Timesheet" and "工时记录" in (file_doc.file_name or ""):
-		alias_key = "Timesheet"
-	if doctype == "Supplier" and "供应商回顾" in (file_doc.file_name or ""):
-		alias_key = "SupplierReview"
-	aliases = IMPORT_HEADER_ALIASES.get(alias_key, {})
-	if doctype == "Sales Order":
-		aliases = {**aliases, "订单类型": "order_type", "物料编码": "items.item_code", "产品\n代码": "items.item_code"}
-	# Frappe caches its label lookup by DocType without a language key. Save
-	# stable fieldnames for these templates while the uploader's language is known.
-	sales_fields = build_fields_dict_for_column_matching(doctype) if doctype in SALES_IMPORT_DOCTYPES else {}
+	aliases = legacy_column_aliases(doctype, filename)
+	fields = build_fields_dict_for_column_matching(doctype)
+	header_keys = {str(header or "").strip() for header in headers}
 	mapped = {}
 	for index, header in enumerate(headers):
 		key = str(header or "").strip()
-		field = sales_fields.get(key)
-		if doctype == "Asset" and re.sub(r"[\s\u3000\n]+", "", key).startswith("国标分类编号"):
-			mapped[str(index)] = "custom_national_asset_classification_code"
-		elif doctype == "Sales Order" and key.lower() in SALES_ORDER_INTERNAL_MODEL_HEADERS:
+		fieldname = column_fieldname(match_column_header(fields, key))
+		if doctype == "Sales Order" and key.lower() in SALES_ORDER_INTERNAL_MODEL_HEADERS:
 			mapped[str(index)] = "Don't Import"
-		elif doctype == "Delivery Note" and key == "客户" and field and field.fieldname == "customer":
+		elif fieldname and fieldname in (key, qualified_column_fieldname(key)):
+			mapped[str(index)] = fieldname
+		elif doctype == "Asset" and re.sub(r"[\s\u3000\n]+", "", key).startswith("国标分类编号"):
+			mapped[str(index)] = "custom_national_asset_classification_code"
+		elif doctype == "Asset" and key == "规格型号" and "custom_asset_specification" in header_keys:
+			# The old template used the descriptive heading for the Item link
+			# and printed the specification fieldname as the second heading.
+			mapped[str(index)] = "item_code"
+		elif doctype == "Sales Order" and key == "交货日期" and any(
+			column_fieldname(fields.get(other)) == "items.delivery_date" and other != key for other in header_keys
+		):
+			mapped[str(index)] = "delivery_date"
+		elif doctype == "Delivery Note" and key == "客户" and fieldname == "customer":
 			mapped[str(index)] = "customer"
-		elif key in aliases:
+		elif key in aliases and (not fieldname or aliases[key] in fields):
 			mapped[str(index)] = aliases[key]
-		elif field and field.get("is_child_table_field"):
-			mapped[str(index)] = f"{field.child_table_df.fieldname}.{field.fieldname}"
-		elif field:
-			mapped[str(index)] = field.fieldname
+		elif fieldname:
+			mapped[str(index)] = fieldname
 	return mapped
 
 
@@ -515,7 +625,7 @@ def _normalize_import_doc(doctype, doc, filename=""):
 		default_warehouse = _first_existing("Warehouse", {"is_group": 0, "company": doc.get("company"), "warehouse_name": ["not like", "%样品%"]}) or _first_existing("Warehouse", {"company": doc.get("company")})
 		for item in doc.get("items") or []:
 			if not item.get("delivery_date"):
-				item["delivery_date"] = order_date
+				item["delivery_date"] = doc.get("delivery_date") or order_date
 			if not item.get("warehouse") and default_warehouse:
 				item["warehouse"] = default_warehouse
 	if doctype == "Asset":
@@ -584,7 +694,8 @@ def _normalize_import_doc(doctype, doc, filename=""):
 		if doctype == "Sales Order" and doc.get("customer"):
 			doc.customer = _resolve_reference("Customer", doc.customer)
 		for item in doc.get("items") or []:
-			item.uom = item.get("uom") or "Nos"
+			if not item.get("uom") and item.get("item_code"):
+				item.uom = frappe.get_cached_value("Item", item.item_code, "stock_uom")
 			item.warehouse = item.get("warehouse") or _default_warehouse(doc.get("company"))
 			item.warehouse = item.get("warehouse") or _default_warehouse(doc.get("company"))
 			if item.get("warehouse") and not frappe.db.exists("Warehouse", item.warehouse):
@@ -616,8 +727,11 @@ def _normalize_import_doc(doctype, doc, filename=""):
 		if doc.payment_type == "货款":
 			doc.payment_type = "Pay"
 		doc.party_type = doc.get("party_type") or ("Supplier" if is_purchase_payment else "Customer")
-		if doc.get("party"):
-			doc.party = _resolve_reference(doc.party_type, doc.party)
+		party = doc.get("party")
+		if not party and doc.party_type == "Customer":
+			party = doc.get("custom_excel_customer_code") or doc.get("custom_excel_customer_name")
+		if party:
+			doc.party = _resolve_reference(doc.party_type, party)
 		company = doc.get("company") or _first_existing("Company")
 		doc.company = doc.get("company") or company
 		if company:
@@ -668,9 +782,12 @@ def _normalize_import_doc(doctype, doc, filename=""):
 	return doc
 
 
-def _normalize_import_payloads(doctype, payloads, filename=""):
+def _normalize_import_payloads(doctype, payloads, filename="", import_type=None):
 	for payload in payloads:
-		payload.doc = _normalize_import_doc(doctype, payload.doc, filename)
+		if doctype == "Item" and import_type == "Update Existing Records":
+			_apply_import_value_aliases(doctype, payload.doc)
+		else:
+			payload.doc = _normalize_import_doc(doctype, payload.doc, filename)
 	return payloads
 
 
@@ -1086,6 +1203,26 @@ def _prepare_sales_import(doc):
 	)
 
 
+def _uses_document_template(importer):
+	source = importer.import_file
+	headers = [column.header_title for column in source.columns]
+	return bool(source.template_sheet or is_document_template(importer.doctype, headers))
+
+
+def _document_importer(doc):
+	"""Return the native importer when this file uses a document template."""
+	if doc.reference_doctype not in FLAT_LEDGER_DOCTYPES or not doc.import_file:
+		return None
+	doc.set_delimiters_flag()
+	importer = doc.get_importer()
+	return importer if _uses_document_template(importer) else None
+
+
+def _document_import_warnings(importer):
+	importer.import_file.get_payloads_for_import()
+	return [warning for warning in importer.import_file.get_warnings() if warning.get("type") != "info"]
+
+
 def _get_inline_import_preview(doc, plan=None):
 	if plan:
 		preview = plan.importer.get_data_for_import_preview()
@@ -1099,6 +1236,18 @@ def _get_inline_import_preview(doc, plan=None):
 		if column := getattr(plan.importer.import_file, "derived_item_code_column", None):
 			preview.columns[column.column_number].generated = True
 		preview.preview_revision = plan.revision
+	elif doc.reference_doctype in FLAT_LEDGER_DOCTYPES:
+		doc.set_delimiters_flag()
+		importer = doc.get_importer()
+		preview = importer.get_data_for_import_preview()
+		if _uses_document_template(importer):
+			return preview
+		if doc.reference_doctype == "Payment Entry":
+			# The historical ledger derives its direction separately. Keep
+			# explicit-type warnings for standard document imports only.
+			preview.warnings = [
+				warning for warning in preview.warnings if warning.get("code") != PAYMENT_DIRECTION_WARNING
+			]
 	else:
 		preview = doc.get_preview_from_template()
 	return _filter_source_alias_warnings(doc.reference_doctype, preview)
@@ -1426,8 +1575,8 @@ def _run_row_based_import(doc):
 				template.save(ignore_permissions=True) if existing_name else template.insert(ignore_permissions=True)
 				name = template.name
 			elif doc.reference_doctype == "Payment Entry":
-				is_purchase = "采购付款" in (doc.import_file or "")
-				if "回款记录" in (doc.import_file or ""):
+				is_purchase = "供应商名称" in row
+				if not is_purchase and "回款记录" in (doc.import_file or ""):
 					payment = frappe.new_doc("Payment Entry")
 					company = _first_existing("Company")
 					party_value = _row_value(row, "客户代码", "客户名称")
@@ -1443,7 +1592,7 @@ def _run_row_based_import(doc):
 					create_import_log(doc.name, index - 2, {"success": True, "docname": name, "row_indexes": [index]}); logs.append(True); frappe.db.commit(); continue
 				payment_type = "Pay" if is_purchase else "Receive"
 				party_type = "Supplier" if is_purchase else "Customer"
-				party_value = _row_value(row, "供应商名称", "客户代码", "客户名称")
+				party_value = _row_value(row, "供应商名称") if is_purchase else _row_value(row, "客户代码", "客户名称")
 				party = _ensure_excel_supplier(party_value) if is_purchase else _resolve_reference(party_type, str(party_value or "").strip())
 				if not party:
 					frappe.throw(_("第 {0} 行无法匹配{1}：{2}").format(index, party_type, party_value or "空值"))
@@ -1618,11 +1767,9 @@ def _validate_inline_import_target(doctype):
 	return meta
 
 
-def _get_inline_import_task(data_import, *, lock_sales=False):
+def _get_inline_import_task(data_import, *, for_update=False):
 	"""Allow the modal to operate only on its own task (or System Manager tasks)."""
-	doc = frappe.get_doc("Data Import", data_import)
-	if lock_sales and _uses_sales_import(doc):
-		doc = frappe.get_doc("Data Import", data_import, for_update=True)
+	doc = frappe.get_doc("Data Import", data_import, for_update=for_update)
 	if doc.owner != frappe.session.user and "System Manager" not in frappe.get_roles():
 		frappe.throw(_("无权访问此导入任务。"), frappe.PermissionError)
 	_validate_inline_import_target(doc.reference_doctype)
@@ -1633,8 +1780,14 @@ def _sales_import_job_id(data_import):
 	return f"client_akivision.inline_sales_import|{data_import}"
 
 
-def _check_sales_import_idle(doc):
-	if _uses_sales_import(doc) and is_job_enqueued(_sales_import_job_id(doc.name)):
+def _inline_import_job_id(doc):
+	if _uses_sales_import(doc):
+		return _sales_import_job_id(doc.name)
+	return f"data_import||{doc.name}"
+
+
+def _check_inline_import_idle(doc):
+	if is_job_enqueued(_inline_import_job_id(doc)):
 		frappe.throw(_("The import is queued or running. Wait for it to finish before changing the file or mapping."))
 
 
@@ -1651,7 +1804,7 @@ def _sales_import_logs(doc, *, success_only=False, for_update=False):
 	)
 
 
-def _sales_import_has_success(doc):
+def _inline_import_has_success(doc):
 	return doc.status in ("Success", "Partial Success") or bool(frappe.db.get_value(
 		"Data Import Log", {"data_import": doc.name, "success": 1}, "name", for_update=True
 	))
@@ -1667,7 +1820,7 @@ def _sales_import_changed_message():
 
 def _save_sales_import_preview(doc, options, *, replacing_file=False):
 	previous_revision = options.get(SALES_PREVIEW_KEY)
-	has_success = _sales_import_has_success(doc)
+	has_success = _inline_import_has_success(doc)
 	if has_success and not previous_revision:
 		frappe.throw(_("This task already has imported rows and has no confirmed preview. Import the remaining rows as a new task."))
 	doc.template_options = json.dumps(options, ensure_ascii=False)
@@ -1937,22 +2090,22 @@ def create_inline_import(
 
 
 @frappe.whitelist()
-def download_customer_import_template():
+def download_customer_import_template(columns=None):
 	_validate_inline_import_target("Customer")
 	from frappe.utils.xlsxutils import make_xlsx
-	from client_akivision.utils.customer_excel_import import HEADERS
+	from client_akivision.utils.customer_excel_import import template_headers
 	frappe.response["filename"] = "客户清单.xlsx"
-	frappe.response["filecontent"] = make_xlsx([list(HEADERS)], "客户清单").getvalue()
+	frappe.response["filecontent"] = make_xlsx([list(template_headers(columns))], "客户清单").getvalue()
 	frappe.response["type"] = "binary"
 
 
 @frappe.whitelist()
-def download_supplier_import_template():
+def download_supplier_import_template(columns=None):
 	_validate_inline_import_target("Supplier")
 	from frappe.utils.xlsxutils import make_xlsx
-	from client_akivision.utils.supplier_excel_import import HEADERS
+	from client_akivision.utils.supplier_excel_import import template_headers
 	frappe.response["filename"] = "供应商清单.xlsx"
-	frappe.response["filecontent"] = make_xlsx([list(HEADERS)], "供应商清单").getvalue()
+	frappe.response["filecontent"] = make_xlsx([list(template_headers(columns))], "供应商清单").getvalue()
 	frappe.response["type"] = "binary"
 
 
@@ -1960,9 +2113,9 @@ def download_supplier_import_template():
 def download_item_import_template():
 	_validate_inline_import_target("Item")
 	from frappe.utils.xlsxutils import make_xlsx
-	from client_akivision.utils.item_excel_import import HEADERS
+	from client_akivision.utils.item_excel_import import template_headers
 	frappe.response["filename"] = "物料清单.xlsx"
-	frappe.response["filecontent"] = make_xlsx([list(HEADERS)], "物料清单").getvalue()
+	frappe.response["filecontent"] = make_xlsx([list(template_headers())], "物料清单").getvalue()
 	frappe.response["type"] = "binary"
 
 
@@ -1979,13 +2132,13 @@ def preview_inline_import(
 	is_default=0,
 ):
 	"""Save the uploaded file and return the standard importer preview for the modal."""
-	doc = _get_inline_import_task(data_import, lock_sales=True)
+	doc = _get_inline_import_task(data_import, for_update=True)
 	if import_type not in ("Insert New Records", "Update Existing Records", "Insert or Update Records"):
 		frappe.throw(_("无效的导入方式。"))
 	meta = _validate_inline_import_target(doc.reference_doctype)
 	if cint(submit_after_import) and not meta.is_submittable:
 		frappe.throw(_("{0} 不是可提交表单，不能导入后自动提交。").format(doc.reference_doctype))
-	_check_sales_import_idle(doc)
+	_check_inline_import_idle(doc)
 	if doc.reference_doctype == "BOM" and import_mode == "bom_flattened":
 		if import_type != "Insert New Records":
 			frappe.throw(_("BOM 展开表直接导入仅支持新建模式。"), frappe.ValidationError)
@@ -2006,7 +2159,7 @@ def preview_inline_import(
 		return preview
 
 	same_file = doc.import_file == import_file
-	if _uses_sales_import(doc) and _sales_import_has_success(doc):
+	if _inline_import_has_success(doc):
 		if (
 			not same_file or doc.import_type != import_type or cint(doc.mute_emails) != cint(mute_emails)
 			or cint(doc.submit_after_import) != cint(submit_after_import)
@@ -2016,6 +2169,7 @@ def preview_inline_import(
 	doc.mute_emails = cint(mute_emails)
 	doc.submit_after_import = cint(submit_after_import)
 	doc.import_file = import_file
+	doc.template_warnings = ""
 	if doc.reference_doctype == "Item":
 		from client_akivision.utils import item_excel_import
 		if item_excel_import.matches(import_file):
@@ -2071,8 +2225,8 @@ def preview_inline_import(
 @frappe.whitelist()
 def update_inline_import_template_options(data_import, template_options):
 	"""Persist column remapping made from the modal preview."""
-	doc = _get_inline_import_task(data_import, lock_sales=True)
-	_check_sales_import_idle(doc)
+	doc = _get_inline_import_task(data_import, for_update=True)
+	_check_inline_import_idle(doc)
 	options = frappe.parse_json(template_options or "{}")
 	if not isinstance(options, dict):
 		frappe.throw(_("导入列映射格式无效。"))
@@ -2082,11 +2236,12 @@ def update_inline_import_template_options(data_import, template_options):
 	current = frappe.parse_json(doc.template_options or "{}")
 	previous_map = current.get("column_to_field_map") or {}
 	current["column_to_field_map"] = {**previous_map, **column_map}
+	if previous_map != current["column_to_field_map"] and _inline_import_has_success(doc):
+		frappe.throw(_sales_import_retry_file_message())
 	if _uses_sales_import(doc):
-		if previous_map != current["column_to_field_map"] and _sales_import_has_success(doc):
-			frappe.throw(_sales_import_retry_file_message())
 		return _save_sales_import_preview(doc, current)
 	doc.template_options = json.dumps(current, ensure_ascii=False)
+	doc.template_warnings = ""
 	doc.save(ignore_permissions=True)
 	return _get_inline_import_preview(doc)
 
@@ -2094,19 +2249,18 @@ def update_inline_import_template_options(data_import, template_options):
 @frappe.whitelist()
 def start_inline_import(data_import, preview_revision=None):
 	"""Queue the import task while keeping the user on the current list view."""
-	doc = _get_inline_import_task(data_import, lock_sales=True)
+	doc = _get_inline_import_task(data_import, for_update=True)
 	if not doc.import_file:
 		frappe.throw(_("请先上传 CSV 或 Excel 文件。"))
-	if _flat_bom_options(doc):
-		return _run_flat_bom_import(doc)
 	reply = {"queued": True, "name": doc.name}
-	sales_options = {}
-	if _uses_sales_import(doc):
-		job_id = _sales_import_job_id(doc.name)
-		if is_job_enqueued(job_id):
-			return reply
+	job_id = _inline_import_job_id(doc)
+	if is_job_enqueued(job_id):
+		return reply
 	if doc.status not in ("Pending", "Partial Success", "Error", "Timed Out"):
 		frappe.throw(_("当前导入任务状态为 {0}，不能重复启动。").format(doc.status))
+	if _flat_bom_options(doc):
+		return _run_flat_bom_import(doc)
+	sales_options = {}
 	if _uses_sales_import(doc):
 		approved = frappe.parse_json(doc.template_options or "{}").get(SALES_PREVIEW_KEY)
 		if preview_revision and preview_revision != approved:
@@ -2116,13 +2270,20 @@ def start_inline_import(data_import, preview_revision=None):
 			frappe.throw(plan.warnings[0]["message"])
 		if not approved or plan.revision != approved:
 			frappe.throw(_sales_import_changed_message())
-		# Enqueue under the task's row lock so editing and duplicate start
-		# requests see the job as soon as they can acquire the same lock.
-		sales_options = {"job_id": job_id, "deduplicate": True, "sales_preview_revision": approved}
+		sales_options["sales_preview_revision"] = approved
+	elif importer := _document_importer(doc):
+		warnings = _document_import_warnings(importer)
+		if warnings:
+			frappe.throw(warnings[0]["message"])
+	elif _inline_import_has_success(doc):
+		frappe.throw(_("This import has successful rows. Start a new task containing only the remaining rows."))
+	# Publish the job under the same row lock used by edits and starts.
 	frappe.enqueue(
 		"client_akivision.client_akivision.api.data_import.run_inline_import",
 		queue="long",
 		data_import=doc.name,
+		job_id=job_id,
+		deduplicate=True,
 		**sales_options,
 	)
 	return reply
@@ -2204,11 +2365,13 @@ def _validate_sales_order_items_before_save(importer, payload):
 
 def run_inline_import(data_import, sales_preview_revision=None):
 	"""Run the standard importer with Excel-specific defaults and idempotent masters."""
-	from frappe.core.doctype.data_import.importer import Importer, create_import_log
+	from frappe.core.doctype.data_import.importer import create_import_log
 
-	doc = frappe.get_doc("Data Import", data_import)
+	doc = _get_inline_import_task(data_import, for_update=True)
 	if sales_preview_revision and not _uses_sales_import(doc):
 		return _fail_sales_import(doc, [_sales_import_warning(_sales_import_changed_message())])
+	if doc.status == "Success":
+		return {"name": doc.name, "status": doc.status}
 	if doc.reference_doctype == "Item":
 		from client_akivision.utils import item_excel_import
 		if item_excel_import.matches(doc.import_file):
@@ -2221,6 +2384,9 @@ def run_inline_import(data_import, sales_preview_revision=None):
 		from client_akivision.utils import customer_excel_import
 		if customer_excel_import.matches(doc.import_file):
 			return customer_excel_import.run(doc)
+	if importer := _document_importer(doc):
+		importer.import_data()
+		return {"name": doc.name, "status": doc.status}
 	if doc.reference_doctype == "Sample Loan Out" and doc.import_file:
 		return import_sample_loan_excel(doc.import_file)
 	if doc.reference_doctype == "Purchase Order":
@@ -2230,9 +2396,6 @@ def run_inline_import(data_import, sales_preview_revision=None):
 	sales_import = _uses_sales_import(doc)
 	successful_rows = set()
 	if sales_import:
-		doc = _get_inline_import_task(data_import, lock_sales=True)
-		if doc.status == "Success":
-			return {"name": doc.name, "status": doc.status}
 		approved = frappe.parse_json(doc.template_options or "{}").get(SALES_PREVIEW_KEY)
 		if sales_preview_revision and sales_preview_revision != approved:
 			return _fail_sales_import(doc, [_sales_import_warning(_sales_import_changed_message())])
@@ -2257,12 +2420,13 @@ def run_inline_import(data_import, sales_preview_revision=None):
 				return _fail_sales_import(doc, [_sales_import_warning(_sales_import_retry_file_message())])
 		doc.db_set("template_warnings", "")
 	else:
-		importer = Importer(doc.reference_doctype, data_import=doc)
+		doc.set_delimiters_flag()
+		importer = doc.get_importer()
 		raw_payloads = importer.import_file.get_payloads_for_import()
 	if doc.reference_doctype == "Item":
 		raw_payloads = _apply_item_source_values(raw_payloads, doc.import_file or "")
 	payloads = raw_payloads if sales_import else _normalize_import_payloads(
-		doc.reference_doctype, raw_payloads, doc.import_file or "",
+		doc.reference_doctype, raw_payloads, doc.import_file or "", import_type=doc.import_type,
 	)
 	doc.db_set("payload_count", len(payloads))
 	logs = []
@@ -2280,8 +2444,8 @@ def run_inline_import(data_import, sales_preview_revision=None):
 				create_import_log(doc.name, index, {"success": True, "docname": "Skipped blank purchase row", "row_indexes": row_indexes})
 				logs.append(True)
 				continue
-			if doc.reference_doctype in ("Supplier", "Payment Terms Template", "Project", "Item"):
-				identity_field = {"Supplier": "custom_supplier_code", "Payment Terms Template": "custom_mode_code", "Project": "custom_project_code", "Item": "item_code"}[doc.reference_doctype]
+			if doc.reference_doctype in ("Supplier", "Payment Terms Template", "Project"):
+				identity_field = {"Supplier": "custom_supplier_code", "Payment Terms Template": "custom_mode_code", "Project": "custom_project_code"}[doc.reference_doctype]
 				existing_name = frappe.db.get_value(doc.reference_doctype, {identity_field: payload.doc.get(identity_field)}, "name")
 				if existing_name:
 					existing = frappe.get_doc(doc.reference_doctype, existing_name)
@@ -2293,6 +2457,8 @@ def run_inline_import(data_import, sales_preview_revision=None):
 					continue
 			if doc.reference_doctype == "Customer":
 				created = _import_customer_row(importer, payload)
+			elif doc.reference_doctype == "Item":
+				created = _import_item_row(importer, payload.doc)
 			else:
 				if sales_import and doc.reference_doctype == "Sales Order":
 					_validate_sales_order_items_before_save(importer, payload)
@@ -2310,6 +2476,23 @@ def run_inline_import(data_import, sales_preview_revision=None):
 	status = "Success" if logs and all(logs) else ("Partial Success" if any(logs) else "Error")
 	doc.db_set({"status": status, "payload_count": len(payloads)})
 	return {"name": doc.name, "status": status}
+
+
+def _import_item_row(importer, values):
+	item_code = values.get("item_code")
+	if importer.import_type == "Insert New Records":
+		if item_code and frappe.db.exists("Item", {"item_code": item_code}):
+			frappe.throw(_("Item {0} already exists. Use Update Existing Records.").format(item_code))
+	elif importer.import_type == "Update Existing Records":
+		values = frappe._dict({fieldname: value for fieldname, value in values.items() if value not in (None, "")})
+		# Historical product and stock workbooks identify the item by its
+		# code. The standard updater uses the DocType's ID field.
+		id_field = _frappe_importer.get_id_field("Item").fieldname
+		if not values.get(id_field) and item_code:
+			values[id_field] = frappe.db.get_value("Item", {"item_code": item_code}, "name")
+	else:
+		frappe.throw(_("Use the three-column item template for inserting or updating records together."))
+	return importer.process_doc(values)
 
 @frappe.whitelist()
 def import_sample_loan_excel(import_file):
@@ -2455,58 +2638,61 @@ def import_finished_goods_excel(import_file):
 def get_inline_import_status(data_import):
 	"""Return task status and row counts for the modal progress state."""
 	doc = _get_inline_import_task(data_import)
-	if _uses_sales_import(doc):
-		job_id = _sales_import_job_id(doc.name)
+	job_id = _inline_import_job_id(doc)
+	job_state = get_job_status(job_id)
+	running = job_state in ("queued", "started")
+	if not running:
+		# The worker may have committed after the first read. Recheck the
+		# result and any concurrent restart under the task lock.
+		doc = _get_inline_import_task(data_import, for_update=True)
 		job_state = get_job_status(job_id)
 		running = job_state in ("queued", "started")
-		if not running:
-			# A worker can finish after this request's first DB read. Read the
-			# committed result, then check for a retry under the same task lock.
-			doc = _get_inline_import_task(data_import, lock_sales=True)
-			job_state = get_job_status(job_id)
-			running = job_state in ("queued", "started")
+
+	if _uses_sales_import(doc):
 		results = {}
 		for log in _sales_import_logs(doc, for_update=not running):
 			key = tuple(frappe.parse_json(log.row_indexes or "[]") or []) or ("log", log.log_index)
 			results[key] = results.get(key, False) or bool(log.success)
 		success = sum(results.values())
-		status = doc.status
-		warnings = frappe.parse_json(doc.template_warnings or "[]") or []
-		retryable = not warnings
-		if job_state in ("failed", "stopped", "canceled") and status != "Success" and not warnings:
+		failed = len(results) - success
+	else:
+		logs = frappe.db.get_values(
+			"Data Import Log", {"data_import": doc.name}, ["success"], as_dict=True, for_update=not running,
+		)
+		success = sum(cint(row.success) for row in logs)
+		failed = len(logs) - success
+
+	status = doc.status
+	warnings = frappe.parse_json(doc.template_warnings or "[]") or []
+	retryable = not warnings
+	if not running and status != "Success":
+		if warnings:
+			status = "Error"
+		elif job_state in ("failed", "stopped", "canceled") or (job_state == "finished" and status == "Pending"):
 			status = "Error"
 			warnings = [_sales_import_warning(
 				_("The background import stopped before completion. Check the import log and retry this task.")
 			)]
-		return {
-			"name": doc.name, "status": status, "total": cint(doc.payload_count), "success": success,
-			"failed": len(results) - success, "running": running,
-			"warnings": warnings, "retryable": retryable,
-		}
-	logs = frappe.get_all(
-		"Data Import Log",
-		filters={"data_import": doc.name},
-		fields=["success"],
-		limit_page_length=0,
-	)
-	success = sum(cint(row.success) for row in logs)
 	return {
 		"name": doc.name,
-		"status": doc.status,
+		"status": status,
 		"total": cint(doc.payload_count),
 		"success": success,
-		"failed": max(len(logs) - success, 0),
+		"failed": failed,
+		"running": running,
+		"warnings": warnings,
+		"retryable": retryable,
 	}
 
 
 @frappe.whitelist()
 def discard_inline_import(data_import):
 	"""Remove an abandoned, still-pending modal task created before upload."""
-	doc = _get_inline_import_task(data_import, lock_sales=True)
-	_check_sales_import_idle(doc)
+	doc = _get_inline_import_task(data_import, for_update=True)
+	_check_inline_import_idle(doc)
 	if doc.status != "Pending":
 		return {"discarded": False}
-	if frappe.db.get_value("Data Import Log", {"data_import": doc.name}, "name", for_update=_uses_sales_import(doc)):
+	if frappe.db.get_value("Data Import Log", {"data_import": doc.name}, "name", for_update=True):
 		return {"discarded": False}
 	doc.delete(ignore_permissions=True)
 	return {"discarded": True}
@@ -2558,7 +2744,7 @@ def get_import_modules():
 
 
 @frappe.whitelist()
-def get_import_fields(sheet_id, import_type="Insert New Records"):
+def get_import_fields(sheet_id, import_type="Insert New Records", fixed_template=0):
 	config = _table_config().get(sheet_id)
 	if not config:
 		frappe.throw(_("Excel 工作表配置不存在"))
@@ -2572,27 +2758,51 @@ def get_import_fields(sheet_id, import_type="Insert New Records"):
 		frappe.throw(_("{0} 尚未开启数据导入").format(doctype))
 	if not frappe.has_permission(doctype, "import"):
 		frappe.throw(_("当前角色没有 {0} 的导入权限").format(doctype), frappe.PermissionError)
+	if import_type not in config.get("allowed_import_types", ["Insert New Records", "Update Existing Records"]):
+		frappe.throw(_("工作表 {0} 不支持该导入方式").format(config["sheet"]))
 
-	default_fields = config.get("default_fields")
+	if cint(fixed_template) and sheet_id in ("customer_list", "supplier_list"):
+		from client_akivision.utils import customer_excel_import, supplier_excel_import
+
+		workbook = customer_excel_import if sheet_id == "customer_list" else supplier_excel_import
+		return [{
+			"key": doctype, "label": _(doctype), "doctype": _(doctype), "is_business_group": True,
+			"fields": [{
+				"fieldname": fieldname, "label": label, "writable": True,
+				"reqd": fieldname in workbook.REQUIRED_HEADERS,
+				"input_required": fieldname in workbook.REQUIRED_HEADERS,
+				"locked": fieldname in workbook.REQUIRED_HEADERS,
+				"default_selected": import_type == "Update Existing Records" or fieldname in workbook.REQUIRED_HEADERS,
+			} for fieldname, label in zip(workbook.HEADERS, workbook.template_headers(), strict=True)],
+		}]
+
+	insert_fields = config.get("insert_fields") if import_type == "Insert New Records" else None
+	default_fields = insert_fields if insert_fields is not None else config.get("default_fields")
+	parent_defaults = frappe.new_doc(doctype, as_dict=True) if insert_fields is not None else None
 	groups = [_field_group(
 		meta, doctype, doctype, import_type, is_child=False,
 		default_fields=(default_fields or {}).get(doctype),
 		use_legacy_defaults=default_fields is None,
 		is_business_group=True,
+		record_defaults=parent_defaults,
 	)]
 	for table_field in meta.get_table_fields():
 		child_meta = frappe.get_meta(table_field.options)
-		is_business_group = default_fields is None or table_field.fieldname in default_fields
+		is_business_group = default_fields is None or table_field.fieldname in default_fields or bool(table_field.reqd)
+		child_defaults = None
+		if parent_defaults is not None:
+			child_defaults = frappe.new_doc(
+				table_field.options, parent_doc=parent_defaults, parentfield=table_field.fieldname, as_dict=True,
+			)
 		groups.append(
 			_field_group(
 				child_meta, table_field.fieldname, _(table_field.label), import_type, is_child=True,
 				default_fields=(default_fields or {}).get(table_field.fieldname),
 				use_legacy_defaults=default_fields is None,
 				is_business_group=is_business_group,
+				record_defaults=child_defaults,
 			)
 		)
-	if import_type not in config.get("allowed_import_types", ["Insert New Records", "Update Existing Records"]):
-		frappe.throw(_("工作表 {0} 不支持该导入方式").format(config["sheet"]))
 	return groups
 
 
@@ -2749,7 +2959,7 @@ def confirm_reference_resolution(token, decisions=None, create_sales_people=True
 
 def _field_group(
 	meta, key, label, import_type, is_child, default_fields=None,
-	use_legacy_defaults=False, is_business_group=False,
+	use_legacy_defaults=False, is_business_group=False, record_defaults=None,
 ):
 	configured_defaults = set(default_fields or [])
 	fields = []
@@ -2760,6 +2970,8 @@ def _field_group(
 			"fieldtype": "Data",
 			"options": None,
 			"reqd": True,
+			"input_required": True,
+			"locked": True,
 			"read_only": False,
 			"writable": True,
 			"default_selected": True,
@@ -2774,17 +2986,27 @@ def _field_group(
 		writable = not is_read_only and not is_system and field.fieldtype != "Table"
 		if import_type == "Update Existing Records" and field.fieldname == "name":
 			writable = True
+		input_required = bool(field.reqd) and writable
+		if input_required and record_defaults is not None:
+			value = record_defaults.get(field.fieldname)
+			has_default = value not in (None, "", 0) and (
+				field.fieldtype != "Link" or frappe.db.exists(field.options, value, cache=True)
+			)
+			input_required = not has_default and field.fieldname not in IMPORT_DERIVED_FIELDS.get(meta.name, ())
+		locked = input_required and (record_defaults is None or is_business_group)
 		fields.append({
 			"fieldname": field.fieldname,
-			"label": _(field.label) if field.label else field.fieldname,
+			"label": template_field_label(field),
 			"fieldtype": field.fieldtype,
 			"options": field.options,
 			"reqd": bool(field.reqd),
+			"input_required": input_required,
+			"locked": locked,
 			"read_only": is_read_only,
 			"writable": writable,
 			"import_hint": _get_import_hint(field, is_read_only, key),
 			"default_selected": writable and (
-				bool(field.reqd)
+				locked
 				or field.fieldname in configured_defaults
 				or (use_legacy_defaults and bool(field.in_list_view))
 			),

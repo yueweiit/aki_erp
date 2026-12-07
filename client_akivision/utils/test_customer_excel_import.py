@@ -52,7 +52,19 @@ class TestCustomerExcelImport(IntegrationTestCase):
 	def test_download_template_has_exact_seven_headers(self):
 		data_import.download_customer_import_template()
 		workbook = load_workbook(BytesIO(frappe.response["filecontent"]))
-		self.assertEqual(tuple(c.value for c in workbook.active[1]), customer_import.HEADERS)
+		self.assertEqual(tuple(c.value for c in workbook.active[1]), customer_import.template_headers())
+
+	def test_inline_compact_template_previews_without_optional_columns(self):
+		data_import.download_customer_import_template(columns="[]")
+		workbook = load_workbook(BytesIO(frappe.response["filecontent"]))
+		headers = next(workbook.active.values)
+		self.assertEqual(headers, customer_import.REQUIRED_HEADERS)
+		matrix = [headers, (self.code, "客户导入测试")]
+		with patch.object(data_import, "_raw_excel_matrix", return_value=matrix):
+			self.assertTrue(customer_import.matches(self.file.file_url))
+			preview = customer_import.preview(self.file.file_url, "Insert New Records")
+		self.assertEqual(preview["warnings"], [])
+		self.assertEqual(len(preview["columns"]), 2)
 
 	def test_inline_preview_routes_to_customer_branch(self):
 		task = data_import.create_inline_import("Customer")

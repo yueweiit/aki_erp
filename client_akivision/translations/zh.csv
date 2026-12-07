@@ -206,6 +206,20 @@ Akivision Status,Akivision 状态
 In Date,入库日期
 In Qty,入库数量
 Item Code,物料编码
+Item Group,物料组,Item
+Responsible Sales Person,业务人员
+The sales person {0} does not uniquely match an enabled record.,业务人员 {0} 无法唯一匹配启用的档案。
+Include the required columns without duplicate headings. {0},请填写模板所需列并避免表头重复。所需列为 {0}。
+Fill in {0} together or leave all three blank.,请同时填写 {0} 三列或全部留空。
+Supplier Remarks,供应商备注
+Bank Account Name,银行账户名称
+Bank,银行
+Row ID,行编号
+Account Name,科目名称,Account
+Account Type,科目类型,Account
+Parent Account Number,父科目代码
+Company Field,公司字段
+Child DocTypes,子单据类型
 Items,明细
 Loan / Sales By,借出/销售人
 Loan / Sales Date,借出/销售日期
@@ -1421,3 +1435,10 @@ The import is queued or running. Wait for it to finish before changing the file 
 This task already has imported rows and has no confirmed preview. Import the remaining rows as a new task.,此任务已有成功记录，且缺少已确认的预览。请将剩余行作为新任务导入。
 The background import stopped before completion. Check the import log and retry this task.,后台导入提前结束。请查看导入日志并重试。
 Retry Failed Rows,重试失败行
+Invalid field selection.,字段选择格式无效。
+Choose the columns to download. Asterisked fields require a value. Linked records must already exist.,选择需要下载的字段。带星号的字段需要填写，关联记录必须已存在。
+Row {0} must use payment type {1} and party type {2} for this template.,第 {0} 行在此模板中应使用付款类型「{1}」和往来方类型「{2}」。
+Enter the payment type in row {0} or download a new payment template.,请填写第 {0} 行的付款类型，或重新下载对应的收付款模板。
+Item {0} already exists. Use Update Existing Records.,物料 {0} 已存在，请使用「更新已有记录」。
+Use the three-column item template for inserting or updating records together.,请使用三列物料模板执行「新增或更新记录」。
+This import has successful rows. Start a new task containing only the remaining rows.,此任务已有成功导入的行。请将剩余行放到新的导入任务中。

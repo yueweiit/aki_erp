@@ -67,4 +67,4 @@ class TestItemExcelImport(IntegrationTestCase):
 	def test_template(self):
 		data_import.download_item_import_template()
 		workbook = load_workbook(BytesIO(frappe.response["filecontent"]))
-		self.assertEqual(tuple(c.value for c in workbook.active[1]), item_import.HEADERS)
+		self.assertEqual(tuple(c.value for c in workbook.active[1]), item_import.template_headers())

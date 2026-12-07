@@ -105,10 +105,10 @@ def export_data(doctype=None, parent_doctype=None, all_doctypes=True, with_data=
 
 
 @frappe.whitelist()
-def download_template(doctype, export_fields=None, export_records=None, export_filters=None, file_type="CSV"):
+def download_template(doctype, export_fields=None, export_records=None, export_filters=None, file_type="CSV", template_sheet=None):
 	from client_akivision.utils.bom_cost_permissions import download_template as original
 
-	return original(doctype, export_fields, export_records, export_filters, file_type)
+	return original(doctype, export_fields, export_records, export_filters, file_type, template_sheet=template_sheet)
 
 
 @frappe.whitelist()

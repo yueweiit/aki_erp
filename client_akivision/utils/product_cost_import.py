@@ -4,9 +4,11 @@ import math
 from zipfile import ZipFile
 
 import frappe
+from frappe import _
+from frappe.core.doctype.data_import.importer import qualified_column_fieldname, template_field_label
 from openpyxl import Workbook, load_workbook
 
-VERSION = "PCQ-1"
+VERSION = "PCQ-2"
 MAIN = "customer contact contact_phone quotation_date valid_until terms sales_contact sales_phone".split()
 SCENARIOS = "quantity final_tax_inclusive_price price_override_reason show_in_customer_quote".split()
 TABLES = {
@@ -16,6 +18,11 @@ TABLES = {
     "investments": "project expense_type actual_amount remaining_estimate allocation_percent recovered_amount separate_charge recovery_method amortization_qty rd_markup_rate manual_reason".split(),
 }
 PARAMETERS = "tax_rate minimum_sales_qty pricing_method target_margin cost_ratio".split()
+
+
+def _column_titles(doctype, fields):
+    meta = frappe.get_meta(doctype)
+    return [f"{template_field_label(meta.get_field(key))} [{key}]" for key in fields]
 
 
 def workbook(doc, kind, empty=False):
@@ -30,14 +37,15 @@ def workbook(doc, kind, empty=False):
         meta.append(row)
     fields = MAIN + (PARAMETERS if kind == "internal" else [])
     sheet = book.create_sheet("main")
-    sheet.append(fields)
+    sheet.append(_column_titles(doc.doctype, fields))
     if not empty:
         sheet.append([doc.get(f) for f in fields])
     for table, fields in TABLES.items():
         if kind == "customer" and table != "scenarios":
             continue
         sheet = book.create_sheet(table)
-        sheet.append(["row_id"] + fields)
+        child_doctype = doc.meta.get_field(table).options
+        sheet.append([f"{_('Row ID')} [row_id]", *_column_titles(child_doctype, fields)])
         if not empty:
             for row in doc.get(table) or []:
                 if table != "scenarios" and row.source_key:
@@ -69,7 +77,7 @@ def parse(data, doc):
         if len(book.sheetnames) > 6 or "说明" not in book:
             frappe.throw("不是受控成本报价模板")
         meta = dict((r[0], r[1]) for r in book["说明"].iter_rows(values_only=True) if len(r) >= 2 and r[0])
-        if meta.get("version") != VERSION or meta.get("type") not in ("customer", "internal"):
+        if meta.get("version") not in ("PCQ-1", VERSION) or meta.get("type") not in ("customer", "internal"):
             frappe.throw("模板版本或类型无效")
         for key, value in {"product": doc.item_code or doc.provisional_model, "company": doc.company, "currency": doc.currency}.items():
             if meta.get(key) != value:
@@ -87,7 +95,7 @@ def parse(data, doc):
                 errors.append(f"未知工作表：{sheet.title}")
                 continue
             rows = sheet.iter_rows()
-            headers = [c.value for c in next(rows, [])]
+            headers = [qualified_column_fieldname(c.value) or c.value for c in next(rows, [])]
             if not headers or len(headers) != len(set(headers)) or any(h not in allowed[sheet.title] for h in headers):
                 errors.append(f"{sheet.title}：表头无效或重复")
                 continue

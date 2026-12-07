@@ -102,6 +102,7 @@ doctype_js = {
 	"Payment Entry": "public/js/payment_entry_layout.js",
 	"Company": "public/js/company.js",
 	"Data Import": "public/js/data_import.js",
+	"Asset": "public/js/asset_import_labels.js",
 	"Supplier Scorecard": "public/js/supplier_scorecard.js",
 	"Material Request": "public/js/material_request.js",
 	"Work Order": "public/js/work_order.js",
@@ -120,6 +121,13 @@ doctype_js = {
 	"Project": ["public/js/project_cost_detail.js", "public/js/project_progress.js", "public/js/project_files.js", "public/js/project_development_application_visibility.js"],
 	"Timesheet": "public/js/timesheet_hide_company_customer.js?v=2026102101",
 }
+
+# Apply the current Desk labels to conventionally named imports as well as old site metadata.
+data_import_field_labels = {
+	"Item": {"item_code": "Item Code", "stock_uom": "Unit"},
+	"Asset": {"item_code": "Item Code"},
+}
+
 for _project_progress_doctype in (
 	"Sales Order", "Purchase Order", "Material Request", "BOM", "Work Order",
 	"Delivery Note", "Purchase Receipt", "Sales Invoice", "Purchase Invoice", "Stock Entry",
@@ -608,6 +616,7 @@ scheduler_events = {
 # }
 extend_doctype_class = {
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
+	"Data Import": ["client_akivision.client_akivision.api.data_import.AKIDataImportMixin"],
 	"Page": ["client_akivision.utils.sales_order_entry.SalesOrderEntryPageMixin"],
 	"Project": [
 		"client_akivision.overrides.project.ProjectInvitationMixin",

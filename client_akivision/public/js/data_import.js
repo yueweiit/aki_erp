@@ -29,7 +29,7 @@ window.client_akivision.import_field_label = function (field) {
 	const hint = field.import_hint
 		? `<span class="client-import-field-hint" title="${frappe.utils.escape_html(__(field.import_hint))}">${frappe.utils.escape_html(__(field.import_hint))}</span>`
 		: "";
-	return `${label}${field.reqd ? " *" : ""}${hint}`;
+	return `${label}${field.input_required ? " *" : ""}${hint}`;
 };
 window.client_akivision.render_import_presentation = function (presentation) {
 	if (!presentation) return "";
@@ -85,7 +85,7 @@ window.client_akivision.render_import_selector = async function (frm) {
 		fields_wrapper.html(`${client_akivision.render_import_presentation(presentation_response.message)}<div class="client-import-fields-toolbar"><strong>${__("字段选择")}</strong><span data-role="group-count" class="text-muted"></span><input class="form-control" data-role="field-search" placeholder="${__("搜索字段")}"/><label class="client-import-toggle"><input type="checkbox" data-role="selected-only"> ${__("仅显示已选")}</label><label class="client-import-toggle"><input type="checkbox" data-role="show-readonly"> ${__("显示只读字段")}</label><button type="button" class="btn btn-xs btn-default" data-role="select-all">${__("全选")}</button><button type="button" class="btn btn-xs btn-default" data-role="clear-all">${__("清空")}</button></div>${groups.map((group, index) => `
 			<details class="data-import-field-group" ${index === 0 ? "open" : ""} data-group-section="${frappe.utils.escape_html(group.key)}"><summary><strong>${frappe.utils.escape_html(__(group.label))}</strong> <span class="text-muted">(${frappe.utils.escape_html(__(group.doctype))})</span><span class="data-import-group-count" data-role="group-count-${frappe.utils.escape_html(group.key)}"></span></summary>
 			<div class="data-import-field-picker">${group.fields.map((field) => field.writable
-				? `<label data-label="${frappe.utils.escape_html((field.label || field.fieldname).toLowerCase())}"><input type="checkbox" data-group="${frappe.utils.escape_html(group.key)}" data-fieldname="${frappe.utils.escape_html(field.fieldname)}" ${field.default_selected ? "checked" : ""} ${field.reqd ? "disabled" : ""}> ${client_akivision.import_field_label(field)}</label>`
+				? `<label data-label="${frappe.utils.escape_html((field.label || field.fieldname).toLowerCase())}"><input type="checkbox" data-group="${frappe.utils.escape_html(group.key)}" data-fieldname="${frappe.utils.escape_html(field.fieldname)}" ${field.default_selected ? "checked" : ""} ${field.locked ? "disabled" : ""}> ${client_akivision.import_field_label(field)}</label>`
 				: `<label class="text-muted readonly-field" data-label="${frappe.utils.escape_html((field.label || field.fieldname).toLowerCase())}"><input type="checkbox" disabled> ${client_akivision.import_field_label(field)}</label>`).join("")}</div></details>`).join("")}`);
 		const update_picker = () => {
 			const query = (fields_wrapper.find('[data-role="field-search"]').val() || "").toLowerCase();
@@ -141,7 +141,7 @@ window.client_akivision.render_import_selector = async function (frm) {
 		await frm.set_value("reference_doctype", context.doctype);
 		await frm.set_value("import_type", type_select.val());
 		await frm.save();
-		open_url_post("/api/method/frappe.core.doctype.data_import.data_import.download_template", {doctype: context.doctype, export_fields: context.fields, export_records: "blank_template", file_type: "Excel"});
+		open_url_post("/api/method/frappe.core.doctype.data_import.data_import.download_template", {doctype: context.doctype, export_fields: context.fields, template_sheet: context.sheet_id, export_records: "blank_template", file_type: "Excel"});
 	});
 	if (modules.length) await load_tables();
 };
@@ -254,6 +254,7 @@ window.client_akivision.open_import_wizard = async function (frm) {
 			open_url_post("/api/method/frappe.core.doctype.data_import.data_import.download_template", {
 				doctype: context.doctype,
 				export_fields: context.fields,
+				template_sheet: context.sheet_id,
 				export_records: "blank_template",
 				file_type: "Excel",
 			});
@@ -309,10 +310,10 @@ window.client_akivision.open_import_wizard = async function (frm) {
 		if (request_version !== field_refresh_version || dialog.get_value("sheet_id") !== sheet_id) {
 			return;
 		}
-		fields_wrapper.html(`${client_akivision.render_import_presentation(presentation_response.message)}<div class="text-muted small mb-2">${__("已选择的业务表字段将用于生成对应模板，必填字段默认勾选。关联字段的目标记录必须已存在。")}</div>${groups.map(group => `
+		fields_wrapper.html(`${client_akivision.render_import_presentation(presentation_response.message)}<div class="text-muted small mb-2">${__("Choose the columns to download. Asterisked fields require a value. Linked records must already exist.")}</div>${groups.map(group => `
 			<section class="data-import-field-group">
 				<h6>${frappe.utils.escape_html(__(group.label))} <span class="text-muted">(${frappe.utils.escape_html(__(group.doctype))})</span></h6>
-				<div class="data-import-field-picker">${group.fields.map(field => field.writable ? `<label><input type="checkbox" data-group="${frappe.utils.escape_html(group.key)}" data-fieldname="${frappe.utils.escape_html(field.fieldname)}" ${field.default_selected ? "checked" : ""} ${field.reqd ? "checked disabled" : ""}> ${client_akivision.import_field_label(field)}</label>` : `<label class="text-muted"><input type="checkbox" disabled> ${client_akivision.import_field_label(field)}</label>`).join("")}</div>
+				<div class="data-import-field-picker">${group.fields.map(field => field.writable ? `<label><input type="checkbox" data-group="${frappe.utils.escape_html(group.key)}" data-fieldname="${frappe.utils.escape_html(field.fieldname)}" ${field.default_selected ? "checked" : ""} ${field.locked ? "disabled" : ""}> ${client_akivision.import_field_label(field)}</label>` : `<label class="text-muted"><input type="checkbox" disabled> ${client_akivision.import_field_label(field)}</label>`).join("")}</div>
 			</section>`).join("")}`);
 	};
 	dialog.fields_dict.module.$input.on("change", async () => {

@@ -2,18 +2,224 @@ import json
 from datetime import date, time, timedelta
 from io import BytesIO
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import frappe
 from frappe.core.doctype.data_import.exporter import Exporter
-from frappe.core.doctype.data_import.importer import Importer
+from frappe.core.doctype.data_import.importer import Importer, column_fieldname, get_df_for_column_header
 from frappe.tests import IntegrationTestCase
 from frappe.utils import getdate
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, to_excel
 
 from client_akivision.client_akivision.api import data_import
+from client_akivision.utils import access_policy_output
+from client_akivision.utils.data_import_template import AKIDataImportExporter, is_document_template
+
+
+class TestTemplateFieldMapping(TestCase):
+	def setUp(self):
+		language = frappe.local.lang
+		self.addCleanup(setattr, frappe.local, "lang", language)
+		frappe.local.lang = "zh"
+
+	def test_exported_labels_round_trip_through_both_import_paths(self):
+		for doctype, fields, expected in (
+			("Item", {"Item": ["item_code", "stock_uom"]}, ["item_code", "stock_uom"]),
+			("Asset", {"Asset": ["item_code", "custom_asset_specification"]}, ["item_code", "custom_asset_specification"]),
+			("Sales Order", {"Sales Order": ["delivery_date"], "items": ["delivery_date"]}, ["delivery_date", "items.delivery_date"]),
+			("BOM", {"items": ["custom_excel_drawing_no", "custom_engineering_drawing_no"]},
+			 ["items.custom_excel_drawing_no", "items.custom_engineering_drawing_no"]),
+			("Payment Entry", {"Payment Entry": ["custom_excel_total_amount", "paid_amount"]}, ["custom_excel_total_amount", "paid_amount"]),
+		):
+			with self.subTest(doctype=doctype):
+				headers = AKIDataImportExporter(doctype, export_fields=fields).get_csv_array()[0]
+				self.assertEqual(len(headers), len(set(headers)))
+				self.assertEqual([column_fieldname(get_df_for_column_header(doctype, label)) for label in headers], expected)
+				self.assertEqual(list(data_import.map_import_headers(doctype, headers).values()), expected)
+				if doctype == "Item":
+					self.assertEqual(headers, ["物料编码", "单位"])
+
+	def test_old_business_columns_remain_supported(self):
+		self.assertEqual(data_import.map_import_headers("Sales Order", ["交货日期", "产品代码", "内部机种"]), {
+			"0": "items.delivery_date", "1": "items.item_code", "2": "Don't Import",
+		})
+		self.assertEqual(data_import.map_import_headers("Asset", ["规格型号", "custom_asset_specification"]), {
+			"0": "item_code", "1": "custom_asset_specification",
+		})
+		self.assertEqual(data_import.map_import_headers("Asset", ["规格型号"]), {"0": "custom_asset_specification"})
+		self.assertEqual(data_import.map_import_headers("Timesheet", ["姓名", "部门"]), {"0": "employee", "1": "department"})
+		self.assertEqual(data_import.map_import_headers("Payment Entry", ["总金额", "已收金额"]), {
+			"0": "custom_excel_total_amount", "1": "received_amount",
+		})
+
+	def test_document_templates_use_native_fields_while_old_ledgers_keep_their_headers(self):
+		for sheet_id, legacy_headers in (
+			("purchase_order", ["单号", "供应商", "物料编码", "数量"]),
+			("purchase_receipt", ["入库日期", "送货单号", "物料编码", "入库数量"]),
+			("stock_entry", ["出库日期", "领料单号", "物料编码", "出库数量"]),
+			("payment_received", ["订单号", "客户名称", "总金额", "已收金额"]),
+			("payment_terms", ["收款方式", "账期天数"]),
+			("sample_loan_out", ["客户", "借出日期", "型号", "借出数量"]),
+		):
+			with self.subTest(sheet_id=sheet_id):
+				doctype = data_import._table_config()[sheet_id]["doctype"]
+				fields = {
+					group["key"]: [field["fieldname"] for field in group["fields"] if field["default_selected"]]
+					for group in data_import.get_import_fields(sheet_id)
+				}
+				headers = AKIDataImportExporter(doctype, export_fields=fields).get_csv_array()[0]
+				self.assertTrue(is_document_template(doctype, headers))
+				self.assertFalse(is_document_template(doctype, legacy_headers))
+
+
+class TestImportExecutionSafety(TestCase):
+	def _importer(self, doctype, rows, *, workbook=None):
+		task = frappe.get_doc({
+			"doctype": "Data Import", "reference_doctype": doctype, "import_type": "Insert New Records",
+			"import_file": "/tmp", "template_options": frappe.as_json({
+				"column_to_field_map": data_import.map_import_headers(doctype, rows[0]),
+			}),
+		})
+		task.name = "read-only-test-import"
+
+		def read(source):
+			return source.read_content(workbook, "xlsx") if workbook else rows
+
+		with patch.object(data_import._SalesExcelImportFile, "get_data_from_template_file", read):
+			return task, task.get_importer()
+
+	def test_payment_workbook_carries_direction_even_when_renamed_and_column_is_blank(self):
+		original_response = frappe.local.response
+		self.addCleanup(setattr, frappe.local, "response", original_response)
+		for sheet, payment_type, party_type in (
+			("purchase_payment", "Pay", "Supplier"), ("payment_received", "Receive", "Customer"),
+		):
+			with self.subTest(sheet=sheet):
+				frappe.local.response = frappe._dict()
+				access_policy_output.download_template(
+					"Payment Entry", {"Payment Entry": ["payment_type", "paid_amount"]},
+					"blank_template", file_type="Excel", template_sheet=sheet,
+				)
+				workbook = load_workbook(BytesIO(frappe.response["filecontent"]))
+				headers = next(workbook.active.values)
+				workbook.active.append([None, 10])
+				buffer = BytesIO()
+				workbook.save(buffer)
+				workbook.close()
+
+				_, importer = self._importer("Payment Entry", [headers], workbook=buffer.getvalue())
+				payload = importer.import_file.get_payloads_for_import()[0].doc
+				self.assertEqual(importer.import_file.template_sheet, sheet)
+				self.assertEqual((payload.payment_type, payload.party_type), (payment_type, party_type))
+				self.assertFalse(data_import._document_import_warnings(importer))
+
+	def test_unmarked_payment_requires_explicit_direction(self):
+		for direction, expected_warning in ((None, True), ("Pay", False)):
+			with self.subTest(direction=direction):
+				_, importer = self._importer("Payment Entry", [["payment_type", "paid_amount"], [direction, 10]])
+				warnings = importer.get_data_for_import_preview().warnings
+				self.assertEqual(any(w.get("code") == data_import.PAYMENT_DIRECTION_WARNING for w in warnings), expected_warning)
+
+	def test_payment_template_blocks_conflicting_direction(self):
+		_, importer = self._importer("Payment Entry", [["payment_type", "paid_amount"], ["Receive", 10]])
+		importer.import_file.template_sheet = "purchase_payment"
+		self.assertTrue(any(w.get("code") == data_import.PAYMENT_DIRECTION_WARNING for w in data_import._document_import_warnings(importer)))
+
+	def test_mixed_legacy_purchase_ledger_keeps_its_dispatch_path(self):
+		rows = [
+			["单号", "供应商", "订单日期", "物料编码", "数量", "含税价", "物料说明 [items.description]"],
+			["QA-PO", None, None, None, 2, 10, "Part A"],
+			["QA-PO", None, None, None, 3, 20, "Part B"],
+		]
+		task, importer = self._importer("Purchase Order", rows)
+		task.status = "Pending"
+		with (
+			patch.object(data_import, "_get_inline_import_task", return_value=task),
+			patch.object(task, "get_importer", return_value=importer),
+			patch.object(data_import, "_run_purchase_order_import") as legacy,
+			patch.object(importer, "import_data") as standard,
+		):
+			data_import.run_inline_import(task.name)
+		legacy.assert_called_once_with(task)
+		standard.assert_not_called()
+
+	def test_document_preview_and_worker_both_block_invalid_warehouse(self):
+		task, importer = self._importer("Purchase Order", [
+			["transaction_date", "items.warehouse", "items.qty"],
+			[date.today(), f"missing-warehouse-{uuid4().hex}", 1],
+		])
+		task.status = "Pending"
+		with patch.object(task, "get_importer", return_value=importer):
+			preview = data_import._get_inline_import_preview(task)
+		self.assertTrue([warning for warning in preview.warnings if warning.get("type") != "info"])
+		with (
+			patch.object(importer, "before_import"),
+			patch.object(task, "db_set") as write_state,
+			patch.object(importer, "process_doc") as save,
+		):
+			importer.import_data()
+		save.assert_not_called()
+		result = write_state.call_args.args[0]
+		self.assertEqual(result["status"], "Error")
+		self.assertTrue(json.loads(result["template_warnings"]))
+
+	def test_insert_mode_cannot_overwrite_item_and_update_uses_provided_fields_only(self):
+		importer = Mock(import_type="Insert New Records")
+		with patch.object(frappe.db, "exists", return_value="QA-ITEM"):
+			with self.assertRaises(frappe.ValidationError):
+				data_import._import_item_row(importer, frappe._dict(item_code="QA-ITEM"))
+		frappe.clear_messages()
+		importer.process_doc.assert_not_called()
+
+		importer.import_type = "Update Existing Records"
+		payload = frappe._dict(doc=frappe._dict(item_code="QA-ITEM", item_name="New name", description=None))
+		data_import._normalize_import_payloads("Item", [payload], import_type=importer.import_type)
+		with patch.object(frappe.db, "get_value", return_value="QA-ITEM"):
+			data_import._import_item_row(importer, payload.doc)
+		values = importer.process_doc.call_args.args[0]
+		self.assertEqual(values.item_name, "New name")
+		self.assertFalse(set(values).intersection({"description", "stock_uom", "item_group", "is_sales_item"}))
+
+	def test_non_sales_import_start_has_one_deterministic_job(self):
+		task = frappe._dict(name="QA-TASK", reference_doctype="Purchase Order", import_file="/tmp", status="Pending")
+		with (
+			patch.object(data_import, "_get_inline_import_task", return_value=task) as get_task,
+			patch.object(data_import, "is_job_enqueued", side_effect=[False, True]),
+			patch.object(data_import, "_document_importer", return_value=None),
+			patch.object(data_import, "_inline_import_has_success", return_value=False),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			data_import.start_inline_import(task.name)
+			data_import.start_inline_import(task.name)
+		get_task.assert_called_with(task.name, for_update=True)
+		enqueue.assert_called_once()
+		self.assertEqual(enqueue.call_args.kwargs["job_id"], f"data_import||{task.name}")
+		self.assertTrue(enqueue.call_args.kwargs["deduplicate"])
+
+	def test_partial_status_while_worker_runs_is_not_terminal(self):
+		task = frappe._dict(name="QA-TASK", reference_doctype="Purchase Order", status="Partial Success", payload_count=2)
+		with (
+			patch.object(data_import, "_get_inline_import_task", return_value=task),
+			patch.object(data_import, "get_job_status", return_value="started"),
+			patch.object(frappe.db, "get_values", return_value=[frappe._dict(success=1)]),
+		):
+			progress = data_import.get_inline_import_status(task.name)
+		self.assertTrue(progress["running"])
+		self.assertEqual((progress["success"], progress["total"]), (1, 2))
+
+		task.status = "Pending"
+		task.template_warnings = json.dumps([{"type": "warning", "message": "Invalid warehouse"}])
+		with (
+			patch.object(data_import, "_get_inline_import_task", return_value=task),
+			patch.object(data_import, "get_job_status", return_value="finished"),
+			patch.object(frappe.db, "get_values", return_value=[]),
+		):
+			progress = data_import.get_inline_import_status(task.name)
+		self.assertFalse(progress["running"])
+		self.assertEqual(progress["status"], "Error")
+		self.assertEqual(progress["warnings"][0]["message"], "Invalid warehouse")
 
 
 class TestDataImportWizard(IntegrationTestCase):
@@ -41,12 +247,12 @@ class TestDataImportWizard(IntegrationTestCase):
 			for group in data_import.get_import_fields("safety_stock")
 			for field in group["fields"]
 		}
-		self.assertTrue(product_fields["description"]["default_selected"])
-		self.assertFalse(safety_fields["description"]["default_selected"])
+		self.assertTrue(product_fields["custom_product_category"]["default_selected"])
+		self.assertFalse(safety_fields["custom_product_category"]["default_selected"])
 		self.assertTrue(product_fields["item_code"]["default_selected"])
 		self.assertTrue(safety_fields["item_code"]["default_selected"])
 
-	def test_product_list_defaults_cover_excel_headers(self):
+	def test_product_list_defaults_cover_core_fields(self):
 		table = next(row for row in data_import.get_import_tables() if row["sheet_id"] == "product_list")
 		self.assertEqual(table["doctype"], "Item")
 		fields = {
@@ -54,56 +260,47 @@ class TestDataImportWizard(IntegrationTestCase):
 			for group in data_import.get_import_fields("product_list")
 			for field in group["fields"]
 		}
-		for fieldname in (
-			"item_group", "item_code", "item_name", "custom_product_name",
-			"custom_product_category", "custom_remarks",
-			"custom_product_status", "description",
-		):
+		for fieldname in ("item_group", "item_code", "item_name", "custom_product_category"):
 			self.assertTrue(fields[fieldname]["writable"])
 			self.assertTrue(fields[fieldname]["default_selected"])
+		for fieldname in ("custom_product_name", "custom_product_status", "description"):
+			self.assertTrue(fields[fieldname]["writable"])
+			self.assertFalse(fields[fieldname]["default_selected"])
 
-	def test_delivery_note_defaults_cover_every_source_column(self):
+	def test_delivery_note_defaults_keep_transaction_values(self):
 		groups = {group["key"]: group for group in data_import.get_import_fields("delivery_note")}
 		head_fields = {field["fieldname"]: field for field in groups["Delivery Note"]["fields"]}
 		item_fields = {field["fieldname"]: field for field in groups["items"]["fields"]}
-		for fieldname in (
-			"customer", "custom_excel_year", "custom_excel_month", "custom_excel_customer_name",
-			"posting_date", "custom_excel_sales_person", "po_no", "custom_excel_delivery_no",
-			"custom_excel_invoice_no", "custom_excel_invoice_date", "custom_excel_order_status", "custom_remarks",
-		):
+		for fieldname in ("company", "customer", "posting_date", "po_no"):
 			self.assertTrue(head_fields[fieldname]["writable"])
 			self.assertTrue(head_fields[fieldname]["default_selected"])
-		for fieldname in (
-			"item_code", "custom_excel_model", "custom_excel_unit", "qty", "rate",
-			"custom_excel_order_amount", "warehouse",
-		):
+		for fieldname in ("item_code", "qty", "rate", "warehouse"):
 			self.assertTrue(item_fields[fieldname]["writable"])
 			self.assertTrue(item_fields[fieldname]["default_selected"])
+		for fieldname in ("naming_series", "posting_time", "custom_excel_invoice_no"):
+			self.assertFalse(head_fields[fieldname]["default_selected"])
+		for fieldname in ("item_name", "custom_excel_model", "uom", "custom_excel_order_amount"):
+			self.assertTrue(item_fields[fieldname]["writable"])
+			self.assertFalse(item_fields[fieldname]["default_selected"])
 
 	def test_delivery_note_presentation_keeps_source_fields(self):
 		presentation = data_import.get_import_presentation("delivery_note")
 		self.assertTrue({"custom_excel_delivery_no", "custom_excel_invoice_no", "custom_excel_order_status"}.issubset(presentation["list_fields"]))
 		self.assertTrue({"custom_excel_model", "custom_excel_unit", "custom_excel_order_amount"}.issubset(presentation["child_tables"][0]["fields"]))
 
-	def test_purchase_receipt_defaults_cover_receipt_ledger_columns(self):
+	def test_purchase_receipt_defaults_keep_stock_values(self):
 		groups = {group["key"]: group for group in data_import.get_import_fields("purchase_receipt")}
 		head_fields = {field["fieldname"]: field for field in groups["Purchase Receipt"]["fields"]}
 		item_fields = {field["fieldname"]: field for field in groups["items"]["fields"]}
-		for fieldname in (
-			"supplier", "posting_date", "supplier_delivery_note", "custom_lens_receipt_no",
-			"custom_reconciliation_date", "custom_excel_receipt_type", "custom_excel_delivery_note",
-			"custom_excel_supplier_name", "custom_excel_operator",
-		):
+		for fieldname in ("company", "supplier", "posting_date", "supplier_delivery_note"):
 			self.assertTrue(head_fields[fieldname]["writable"])
 			self.assertTrue(head_fields[fieldname]["default_selected"])
-		for fieldname in (
-			"item_code", "qty", "warehouse", "purchase_order", "custom_excel_purchase_order",
-			"custom_excel_warehouse", "rate", "custom_excel_item_name", "custom_excel_version",
-			"custom_excel_applicable_model", "custom_excel_item_group", "custom_excel_source_qty",
-			"custom_excel_total_amount", "custom_excel_delivery_note",
-		):
+		for fieldname in ("item_code", "qty", "warehouse", "rate"):
 			self.assertTrue(item_fields[fieldname]["writable"])
 			self.assertTrue(item_fields[fieldname]["default_selected"])
+		self.assertFalse(head_fields["custom_excel_operator"]["default_selected"])
+		self.assertTrue(item_fields["custom_excel_purchase_order"]["writable"])
+		self.assertFalse(item_fields["custom_excel_purchase_order"]["default_selected"])
 
 	def test_purchase_receipt_presentation_keeps_all_source_columns(self):
 		presentation = data_import.get_import_presentation("purchase_receipt")
@@ -114,14 +311,16 @@ class TestDataImportWizard(IntegrationTestCase):
 		groups = {group["key"]: group for group in data_import.get_import_fields("bom")}
 		head_fields = {field["fieldname"]: field for field in groups["BOM"]["fields"]}
 		item_fields = {field["fieldname"]: field for field in groups["items"]["fields"]}
-		for fieldname in (
-			"item", "company", "quantity", "custom_engineering_drawing", "is_active", "is_default",
-		):
+		for fieldname in ("item", "company"):
 			self.assertTrue(head_fields[fieldname]["writable"])
 			self.assertTrue(head_fields[fieldname]["default_selected"])
-		for fieldname in ("item_code", "item_name", "custom_import_level", "qty", "uom", "bom_no"):
+		for fieldname in ("item_code", "qty", "bom_no"):
 			self.assertTrue(item_fields[fieldname]["writable"])
 			self.assertTrue(item_fields[fieldname]["default_selected"])
+		self.assertFalse(head_fields["quantity"]["default_selected"])
+		self.assertFalse(head_fields["quantity"]["locked"])
+		for fieldname in ("uom", "rate", "item_name", "custom_import_level"):
+			self.assertFalse(item_fields[fieldname]["default_selected"])
 		self.assertIn("物料主数据", item_fields["item_name"]["import_hint"])
 		self.assertIn("固定填写 1", item_fields["custom_import_level"]["import_hint"])
 
@@ -139,7 +338,7 @@ class TestDataImportWizard(IntegrationTestCase):
 			for field in group["fields"]
 		}
 		self.assertTrue(fields["custom_responsible_business_name"]["writable"])
-		self.assertTrue(fields["custom_responsible_business_name"]["default_selected"])
+		self.assertFalse(fields["custom_responsible_business_name"]["default_selected"])
 		self.assertEqual(fields["custom_responsible_business_name"]["import_hint"], "文本，可直接填写")
 		self.assertFalse(fields["custom_responsible_sales_person"]["default_selected"])
 		self.assertIn("Sales Person", fields["custom_responsible_sales_person"]["import_hint"])
@@ -151,7 +350,7 @@ class TestDataImportWizard(IntegrationTestCase):
 			for field in group["fields"]
 		}
 		self.assertTrue(fields["supplier_primary_contact"]["writable"])
-		self.assertTrue(fields["supplier_primary_contact"]["default_selected"])
+		self.assertFalse(fields["supplier_primary_contact"]["default_selected"])
 		self.assertEqual(fields["supplier_primary_contact"]["label"], "联系人")
 
 	def test_sample_loan_templates_include_company_and_required_rows(self):
@@ -182,6 +381,18 @@ class TestDataImportWizard(IntegrationTestCase):
 		groups = {group["key"]: group for group in data_import.get_import_fields("contact_list")}
 		phone_fields = {field["fieldname"] for field in groups["phone_nos"]["fields"]}
 		self.assertTrue({"phone", "is_primary_mobile_no"}.issubset(phone_fields))
+
+	def test_sales_order_recommends_manual_inputs_and_keeps_update_columns(self):
+		groups = {group["key"]: group["fields"] for group in data_import.get_import_fields("sales_order")}
+		fields = {field["fieldname"]: field for field in groups["Sales Order"]}
+		self.assertTrue(fields["customer"]["locked"])
+		self.assertTrue(fields["naming_series"]["writable"])
+		self.assertFalse(fields["naming_series"]["default_selected"])
+		self.assertFalse(fields["naming_series"]["locked"])
+		self.assertFalse(any(field["default_selected"] for field in groups["taxes"]))
+		update = data_import.get_import_fields("sales_order", "Update Existing Records")[0]["fields"]
+		self.assertTrue(next(field for field in update if field["fieldname"] == "name")["locked"])
+		self.assertTrue(next(field for field in update if field["fieldname"] == "custom_remarks")["default_selected"])
 
 	def test_all_default_field_configurations_are_importable(self):
 		self.assertEqual(data_import.audit_import_field_config(), [])

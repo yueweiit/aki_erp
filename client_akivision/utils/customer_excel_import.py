@@ -1,16 +1,33 @@
-"""Seven-column customer workbook import, isolated from native templates."""
+"""Customer workbook import with optional contact and address fields."""
 
 import frappe
+from frappe import _
+
+from client_akivision.utils.data_import_template import (
+	fixed_template_headers,
+	normalize_fixed_headers,
+	select_fixed_template_columns,
+)
 
 HEADERS = ("客户编号", "客户名称", "联系人", "联系电话", "地址", "收货地址", "负责业务")
+HEADER_LABELS = {"负责业务": "Responsible Sales Person"}
+
+
+REQUIRED_HEADERS = HEADERS[:2]
+
+
+def template_headers(columns=None):
+	return fixed_template_headers(select_fixed_template_columns(columns, HEADERS, REQUIRED_HEADERS), HEADER_LABELS)
 
 
 def matches(file_url):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix
 
 	rows = _raw_excel_matrix(file_url)
-	return bool(rows and {"客户编号", "客户名称", "收货地址"}.issubset(
-		{str(cell or "").strip() for cell in rows[0]}))
+	headers = set(normalize_fixed_headers(rows[0] if rows else (), HEADER_LABELS)) - {""}
+	return set(REQUIRED_HEADERS).issubset(headers) and (
+		headers.issubset(HEADERS) or "收货地址" in headers
+	)
 
 
 def sales_person(value):
@@ -20,7 +37,7 @@ def sales_person(value):
 		fields=["name", "sales_person_name"])
 	candidates = [row.name for row in rows if value in (row.name, row.sales_person_name)]
 	if len(candidates) != 1:
-		frappe.throw(f"负责业务“{value}”未能唯一匹配启用的业务人员，请先在业务人员中建立或核对姓名。")
+		frappe.throw(_("The sales person {0} does not uniquely match an enabled record.").format(value))
 	return candidates[0]
 
 
@@ -28,11 +45,11 @@ def plan(file_url, import_type):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix, _excel_text
 
 	matrix = _raw_excel_matrix(file_url)
-	headers = [str(cell or "").strip() for cell in (matrix[0] if matrix else [])]
+	headers = normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS)
 	warnings, rows, seen = [], [], set()
-	missing = set(HEADERS) - set(headers)
-	if missing or len(headers) != len(set(headers)):
-		warnings.append({"type": "error", "message": "表头缺失或重复，需包含：" + "、".join(HEADERS)})
+	used_headers = [header for header in headers if header]
+	if set(REQUIRED_HEADERS) - set(used_headers) or len(used_headers) != len(set(used_headers)):
+		warnings.append({"type": "error", "message": _("Include the required columns without duplicate headings. {0}").format("、".join(template_headers(list(REQUIRED_HEADERS))))})
 	for number, values in enumerate(matrix[1:], 2):
 		if not any(value not in (None, "") for value in values):
 			continue
@@ -67,8 +84,9 @@ def plan(file_url, import_type):
 
 def preview(file_url, import_type):
 	rows, warnings = plan(file_url, import_type)
-	return {"custom_mode": "customer_seven_columns", "columns": [{"header_title": h} for h in HEADERS],
-		"data": [[row.get(h) or "" for h in HEADERS] for row in rows[:100]],
+	headers = [header for header in HEADERS if rows and header in rows[0]] or list(REQUIRED_HEADERS)
+	return {"custom_mode": "customer_seven_columns", "columns": [{"header_title": h} for h in fixed_template_headers(headers, HEADER_LABELS)],
+		"data": [[row.get(h) if row.get(h) is not None else "" for h in headers] for row in rows[:100]],
 		"payload_count": len(rows), "warnings": warnings, "import_log": []}
 
 

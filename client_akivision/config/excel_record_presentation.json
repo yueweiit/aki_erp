@@ -210,13 +210,13 @@
     "timesheet": {
       "doctype": "Timesheet",
       "list_fields": ["name", "employee"],
-      "detail_sections": [{"label": "工时头信息", "fields": ["employee", "custom_excel_employee_name", "custom_excel_department"]}],
+      "detail_sections": [{"label": "工时头信息", "fields": ["employee", "department"]}],
       "child_tables": [{"table_field": "time_logs", "label": "工时明细", "fields": ["activity_type", "project", "custom_work_order", "custom_excel_date", "hours", "custom_excel_total_hours", "from_time", "to_time"]}],
       "related_records": ["工单", "项目", "人工成本", "审批"],
       "computed_fields": ["总工时", "人工成本"],
       "search_fields": ["name", "employee"],
       "filter_fields": ["employee"],
-      "field_placements": {"employee": "list", "custom_excel_employee_name": "list", "custom_excel_department": "detail", "time_logs.activity_type": "child", "time_logs.project": "child", "time_logs.custom_work_order": "child", "time_logs.custom_excel_date": "child", "time_logs.hours": "child", "time_logs.custom_excel_total_hours": "child", "time_logs.from_time": "child", "time_logs.to_time": "child"}
+      "field_placements": {"employee": "list", "department": "detail", "time_logs.activity_type": "child", "time_logs.project": "child", "time_logs.custom_work_order": "child", "time_logs.custom_excel_date": "child", "time_logs.hours": "child", "time_logs.custom_excel_total_hours": "child", "time_logs.from_time": "child", "time_logs.to_time": "child"}
     },
     "sample_loan_out": {
       "doctype": "Sample Loan Out",

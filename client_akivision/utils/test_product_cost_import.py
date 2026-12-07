@@ -2,6 +2,7 @@ from io import BytesIO
 import unittest
 
 import frappe
+from frappe.core.doctype.data_import.importer import qualified_column_fieldname
 from openpyxl import load_workbook
 
 from client_akivision.utils.product_cost_import import parse, workbook
@@ -33,7 +34,7 @@ class TestProductCostImport(unittest.TestCase):
         doc = draft().insert()
         book = load_workbook(BytesIO(workbook(doc, "internal")))
         sheet = book["scenarios"]
-        headers = [c.value for c in sheet[1]]
+        headers = [qualified_column_fieldname(c.value) for c in sheet[1]]
         sheet.cell(2, headers.index("final_tax_inclusive_price") + 1, 220)
         sheet.cell(2, headers.index("price_override_reason") + 1, "导入调价依据")
         output = BytesIO()

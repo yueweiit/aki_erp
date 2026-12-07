@@ -3,11 +3,26 @@
 import hashlib
 
 import frappe
+from frappe import _
+
+from client_akivision.utils.data_import_template import (
+	fixed_template_headers,
+	normalize_fixed_headers,
+	select_fixed_template_columns,
+)
 
 HEADERS = ("供应商编号", "供应商名称", "联系人", "联系电话", "供应商地址", "合作状态",
 	"供应商评级", "账期天数", "备注", "简称", "银行账号户名", "银行账号", "开户行名称")
+HEADER_LABELS = {"备注": "Supplier Remarks", "银行账号户名": "Bank Account Name", "开户行名称": "Bank"}
 FIELD_MAP = {"合作状态": "custom_cooperation_status", "供应商评级": "custom_supplier_rating",
 	"账期天数": "custom_credit_days", "备注": "custom_supplier_remarks", "简称": "custom_supplier_short_name"}
+
+
+REQUIRED_HEADERS = HEADERS[:2]
+
+
+def template_headers(columns=None):
+	return fixed_template_headers(select_fixed_template_columns(columns, HEADERS, REQUIRED_HEADERS), HEADER_LABELS)
 
 
 def ensure_schema():
@@ -21,18 +36,21 @@ def matches(file_url):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix
 
 	matrix = _raw_excel_matrix(file_url)
-	return bool(matrix and {"供应商编号", "供应商名称", "联系电话"}.issubset(
-		{str(cell or "").strip() for cell in matrix[0]}))
+	headers = set(normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS)) - {""}
+	return set(REQUIRED_HEADERS).issubset(headers) and (
+		headers.issubset(HEADERS) or "联系电话" in headers
+	)
 
 
 def plan(file_url, import_type):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix, _excel_text
 
 	matrix = _raw_excel_matrix(file_url)
-	headers = [str(cell or "").strip() for cell in (matrix[0] if matrix else [])]
+	headers = normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS)
 	warnings, rows, seen = [], [], set()
-	if set(HEADERS) - set(headers) or len(headers) != len(set(headers)):
-		warnings.append({"type": "error", "message": "表头缺失或重复，需包含：" + "、".join(HEADERS)})
+	used_headers = [header for header in headers if header]
+	if set(REQUIRED_HEADERS) - set(used_headers) or len(used_headers) != len(set(used_headers)):
+		warnings.append({"type": "error", "message": _("Include the required columns without duplicate headings. {0}").format("、".join(template_headers(list(REQUIRED_HEADERS))))})
 	status_field = frappe.get_meta("Supplier").get_field("custom_cooperation_status")
 	statuses = (status_field.options or "").splitlines() if status_field else []
 	for number, values in enumerate(matrix[1:], 2):
@@ -69,7 +87,7 @@ def plan(file_url, import_type):
 					frappe.throw("账期天数必须为非负整数。")
 			bank_values = [row.get(h) for h in HEADERS[-3:]]
 			if any(bank_values) and not all(bank_values):
-				frappe.throw("银行账号户名、银行账号、开户行名称须一起填写，或全部留空。")
+				frappe.throw(_("Fill in {0} together or leave all three blank.").format("、".join(template_headers()[-3:])))
 		except frappe.ValidationError as exc:
 			warnings.append({"type": "error", "message": f"第 {number} 行：{exc}"})
 			frappe.clear_messages()
@@ -81,8 +99,9 @@ def plan(file_url, import_type):
 
 def preview(file_url, import_type):
 	rows, warnings = plan(file_url, import_type)
-	return {"custom_mode": "supplier_flat_columns", "columns": [{"header_title": h} for h in HEADERS],
-		"data": [[row.get(h) if row.get(h) is not None else "" for h in HEADERS] for row in rows[:100]],
+	headers = [header for header in HEADERS if rows and header in rows[0]] or list(REQUIRED_HEADERS)
+	return {"custom_mode": "supplier_flat_columns", "columns": [{"header_title": h} for h in fixed_template_headers(headers, HEADER_LABELS)],
+		"data": [[row.get(h) if row.get(h) is not None else "" for h in headers] for row in rows[:100]],
 		"payload_count": len(rows), "warnings": warnings, "import_log": []}
 
 

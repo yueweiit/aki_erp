@@ -58,7 +58,8 @@
 		// Frappe hides the autoname source on saved documents during refresh_fields.
 		// Restore it after that pass, including its label and saved-record read-only state.
 		frappe.after_ajax(() => {
-			frm.set_df_property("item_code", "label", "物料编码");
+			frm.set_df_property("item_code", "label", __("Item Code"));
+			frm.set_df_property("stock_uom", "label", __("Unit"));
 			frm.set_df_property("item_code", "read_only", !frm.is_new());
 			frm.toggle_display("item_code", true);
 		});

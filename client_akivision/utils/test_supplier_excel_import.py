@@ -27,7 +27,19 @@ class TestSupplierExcelImport(IntegrationTestCase):
 	def test_download_template(self):
 		data_import.download_supplier_import_template()
 		workbook = load_workbook(BytesIO(frappe.response["filecontent"]))
-		self.assertEqual(tuple(cell.value for cell in workbook.active[1]), supplier_import.HEADERS)
+		self.assertEqual(tuple(cell.value for cell in workbook.active[1]), supplier_import.template_headers())
+
+	def test_inline_compact_template_accepts_advanced_column_selection(self):
+		data_import.download_supplier_import_template(columns=frappe.as_json(["简称"]))
+		workbook = load_workbook(BytesIO(frappe.response["filecontent"]))
+		headers = next(workbook.active.values)
+		self.assertEqual(headers, (*supplier_import.REQUIRED_HEADERS, "简称"))
+		matrix = [headers, (self.code, "测试供应商", "供方简称")]
+		with patch.object(data_import, "_raw_excel_matrix", return_value=matrix):
+			self.assertTrue(supplier_import.matches(self.file.file_url))
+			preview = supplier_import.preview(self.file.file_url, "Insert New Records")
+		self.assertEqual(preview["warnings"], [])
+		self.assertEqual(preview["data"], [[self.code, "测试供应商", "供方简称"]])
 
 	def test_inline_preview_and_full_import(self):
 		task = data_import.create_inline_import("Supplier")
