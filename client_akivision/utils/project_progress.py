@@ -7,6 +7,8 @@ from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.permissions import get_allowed_docs_for_doctype, has_user_permission
 from frappe.utils import add_days, date_diff, flt, getdate, now_datetime, today
 
+from client_akivision.utils.project_business_progress import MANUAL_COMPLETION_SOURCE
+
 
 SUPPORTED_REFERENCE_DOCTYPES = (
 	"Sales Order", "Purchase Order", "Material Request", "BOM", "Work Order",
@@ -307,7 +309,8 @@ def _duration_days(started_on, ended_on=None):
 def _sync_row_duration(row, ended_on=None):
 	"""Persist the natural-day duration and human-readable status for one node."""
 	started_on = row.get("actual_started_on")
-	if row.status == "已完成" and not started_on:
+	# A manually recorded completion can have a known end time and no known start.
+	if row.status == "已完成" and not started_on and row.get("completion_source") != MANUAL_COMPLETION_SOURCE:
 		started_on = ended_on or row.get("actual_completed_on") or now_datetime()
 		row.db_set("actual_started_on", started_on, update_modified=False)
 		row.actual_started_on = started_on
@@ -514,7 +517,7 @@ def _start_progress_row(row, started_on=None):
 
 
 def _persist_project_totals(project):
-	doc = frappe.get_doc("Project", project)
+	doc = frappe.get_doc("Project", project) if isinstance(project, str) else project
 	# Once a project is running, only start the very first node automatically.
 	# Later nodes must be explicitly started, so the previous node can be closed
 	# at the actual handoff time.
@@ -552,7 +555,7 @@ def _persist_project_totals(project):
 		values["status"] = "Completed"
 	elif doc.custom_project_stage == "已完成" and project_stage == "进行中" and doc.status == "Completed":
 		values["status"] = "Open"
-	frappe.db.set_value("Project", project, values, update_modified=False)
+	frappe.db.set_value("Project", doc.name, values, update_modified=False)
 	return result
 
 

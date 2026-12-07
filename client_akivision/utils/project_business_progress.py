@@ -1,9 +1,11 @@
 """Read business evidence without changing source documents or legacy references."""
 import frappe
 from frappe.utils import flt, now_datetime
+
 from client_akivision.utils.project_lifecycle import checks_enabled, node_is_unlocked
 
 MODE = "业务完成模式"
+MANUAL_COMPLETION_SOURCE = "人工确认"
 
 
 def reached(actual, expected, precision=6):
@@ -111,10 +113,14 @@ def evaluate_purchase(doc):
 
 
 def refresh_project(project, *, auto_complete=True):
+	# Serialize event workers and user actions on the current project and its nodes.
+	doc = frappe.get_doc("Project", project, for_update=True)
+	return _refresh_locked_project(doc, auto_complete=auto_complete)
+
+
+def _refresh_locked_project(doc, *, auto_complete=True):
 	from client_akivision.utils.project_progress import _persist_project_totals, _sync_row_duration
-	# Serialize event workers and user actions on this project.
-	frappe.db.sql("select name from `tabProject` where name=%s for update", project)
-	doc = frappe.get_doc("Project", project)
+
 	if doc.get("custom_progress_mode") != MODE:
 		return
 	for row in sorted(doc.custom_project_progress_items, key=lambda r: r.idx):
@@ -127,13 +133,13 @@ def refresh_project(project, *, auto_complete=True):
 			row.update(values)
 			_sync_row_duration(row, row.actual_completed_on if row.status == "已完成" else None)
 			continue
-		links = frappe.get_all("Project Progress Reference", filters={"project": project, "progress_item": row.name}, fields=["reference_doctype", "reference_name"])
+		links = frappe.get_all("Project Progress Reference", filters={"project": doc.name, "progress_item": row.name}, fields=["reference_doctype", "reference_name"])
 		if not links and row.reference_doctype and row.reference_name:
 			links = [frappe._dict(reference_doctype=row.reference_doctype, reference_name=row.reference_name)]
 		details = [evaluate(link.reference_doctype, link.reference_name) for link in links]
 		ready = bool(details) and all(d["complete"] for d in details)
 		exception = "；".join(sorted({d["exception"] for d in details if d.get("exception")}))
-		confirmed_documents = row.completion_source == "人工确认" and bool(links) and all(link.reference_doctype not in ("Purchase Order", "Work Order", "Sales Order") and frappe.db.get_value(link.reference_doctype, link.reference_name, "docstatus") == 1 for link in links)
+		confirmed_documents = row.completion_source == MANUAL_COMPLETION_SOURCE and bool(links) and all(link.reference_doctype not in ("Purchase Order", "Work Order", "Sales Order") and frappe.db.get_value(link.reference_doctype, link.reference_name, "docstatus") == 1 for link in links)
 		if row.status == "已完成" and row.completion_rule != "Manual" and not ready and not confirmed_documents:
 			exception = exception or "完成后业务条件发生变化，请管理员核实或退回"
 		values = {"business_summary": "；".join(f'{d.get("name", "")}：{d["summary"]}' for d in details) or ("手工事项" if row.completion_rule == "Manual" else "尚未关联单据"), "business_details": frappe.as_json(details), "business_exception": exception, "last_synced_on": now_datetime()}
@@ -145,7 +151,7 @@ def refresh_project(project, *, auto_complete=True):
 		frappe.db.set_value("Project Progress Item", row.name, values, update_modified=False)
 		row.update(values)
 		_sync_row_duration(row, row.actual_completed_on if row.status == "已完成" else None)
-	return _persist_project_totals(project)
+	return _persist_project_totals(doc)
 
 
 def refresh_active_projects():

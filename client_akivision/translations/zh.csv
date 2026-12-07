@@ -1205,6 +1205,16 @@ Eight business stages and 38 activities. Stages have equal weights and use the p
 Initial Assignee (adjust each node after applying),初始负责人（应用后可逐节点调整）
 Completion Note,完成说明
 Confirm Completion,确认完成
+Actual Completion Time,实际完成时间
+Record Historical Completion,补录历史完成
+Enter times in the site time zone ({0}).,请按站点时区（{0}）填写时间。
+Leave blank if the actual start time is unknown.,不知道实际开始时间时可留空。
+Clear Actual Start Time,清空实际开始时间
+Leave the actual start time blank when it is unknown.,实际开始时间未知时请留空。
+The project progress changed. Refresh the workbench and try again.,项目进度已变动，请刷新工作台后重试。
+Enter a valid value for {0}.,请输入有效的{0}。
+Actual completion time cannot be in the future.,实际完成时间不能晚于当前时间。
+Actual completion time cannot precede the actual start time. Check both times when recording a historical completion.,实际完成时间不能早于实际开始时间。补录历史节点时请核对两个时间。
 Stage membership and stage order cannot change after nodes have started.,节点已开始执行，不能增删节点、跨阶段移动节点或改变阶段顺序；仍可调整负责人、计划日期和同阶段内的排序。
 This template requires Business Completion Mode. Switch the project progress mode before applying it.,此模板需要“业务完成模式”。请先切换并保存项目的节点推进模式，再应用模板；已执行的旧项目请先核实历史节点。
 A purchase order item can only be linked once.,同一采购明细只能关联一次。

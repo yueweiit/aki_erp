@@ -1,9 +1,10 @@
 """Rollback-only integration checks; no business fixtures are committed."""
 import unittest
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 import frappe
-from frappe.utils import now_datetime
+from frappe.utils import get_datetime, now_datetime
 from client_akivision.utils.project_business_progress import refresh_project
 from client_akivision.utils.project_progress_events import on_business_change
 from client_akivision.utils.project_workbench import act_on_node, get_node_details, get_nodes, close_project
@@ -98,7 +99,14 @@ class TestProjectWorkbench(unittest.TestCase):
 			for assignee in (None, "Guest"):
 				with self.subTest(assignee=assignee):
 					frappe.db.set_value("Project Progress Item", self.first.name, "responsible_user", assignee)
-					for call in (lambda: get_node_details(self.first.name), lambda: act_on_node(self.first.name, "start")):
+					for call in (
+						lambda: get_node_details(self.first.name),
+						lambda: act_on_node(self.first.name, "start"),
+						lambda: act_on_node(
+							self.first.name, "complete", "historical entry",
+							actual_completed_on=(now_datetime() - timedelta(days=1)).isoformat(),
+						),
+					):
 						with self.assertRaises(frappe.PermissionError):
 							call()
 					data = get_nodes(responsible_user=assignee, page_length=100)
@@ -172,6 +180,117 @@ class TestProjectWorkbench(unittest.TestCase):
 		act_on_node(third.name, "complete", "next stage complete")
 		close_project(self.project.name)
 		self.assertEqual(frappe.db.get_value("Project", self.project.name, "custom_project_stage"), "已完成")
+
+	def test_manual_completion_uses_confirmation_time_when_actual_time_is_omitted(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+		confirmed_on = now_datetime()
+		with patch("client_akivision.utils.project_workbench.now_datetime", return_value=confirmed_on):
+			act_on_node(self.first.name, "complete", "default completion")
+		self.first.reload()
+		self.assertEqual(self.first.status, "已完成")
+		self.assertEqual(self.first.actual_completed_on, confirmed_on)
+		self.assertEqual(self.first.actual_started_on, confirmed_on)
+
+	def test_historical_completion_records_actual_times_and_confirmation_separately(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+		act_on_node(self.first.name, "start")
+		self.first.reload()
+		recorded_start = self.first.actual_started_on
+		confirmed_on = now_datetime()
+		completed_on = (confirmed_on - timedelta(days=30)).replace(microsecond=0)
+		started_on = completed_on - timedelta(days=2)
+		with patch("client_akivision.utils.project_workbench.now_datetime", return_value=confirmed_on):
+			act_on_node(
+				self.first.name, "complete", "recorded from history",
+				actual_completed_on=completed_on.isoformat(sep=" "),
+				actual_started_on=started_on.isoformat(sep=" "),
+			)
+		self.first.reload()
+		self.assertEqual(self.first.actual_started_on, started_on)
+		self.assertEqual(self.first.actual_completed_on, completed_on)
+		self.assertEqual(self.first.duration_days, 3)
+		comment = frappe.db.get_value(
+			"Comment", {"reference_doctype": "Project", "reference_name": self.project.name, "comment_type": "Info"},
+			"content", order_by="creation desc",
+		)
+		audit = frappe.parse_json(comment)
+		self.assertEqual(get_datetime(audit["confirmed_on"]), confirmed_on)
+		self.assertEqual(get_datetime(audit["actual_completed_on"]), completed_on)
+		self.assertEqual(get_datetime(audit["previous_actual_started_on"]), recorded_start)
+
+	def test_historical_completion_of_pending_node_keeps_unknown_start_after_sync(self):
+		frappe.db.set_value("Project Progress Item", self.first.name, "completion_rule", "Manual")
+		frappe.db.delete("Project Progress Reference", {"project": self.project.name, "progress_item": self.first.name})
+		completed_on = (now_datetime() - timedelta(days=30)).replace(microsecond=0)
+
+		act_on_node(self.first.name, "complete", "history has a completion time", actual_completed_on=completed_on.isoformat())
+		refresh_project(self.project.name)
+
+		self.first.reload()
+		self.assertEqual(self.first.status, "已完成")
+		self.assertEqual(self.first.actual_completed_on, completed_on)
+		self.assertIsNone(self.first.actual_started_on)
+		self.assertEqual((self.first.duration_days, self.first.duration_display), (0, "-"))
+		act_on_node(self.second.name, "start")
+		self.assertEqual(self.second.reload().status, "进行中")
+
+	def test_historical_completion_can_clear_recorded_start(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+		act_on_node(self.first.name, "start")
+		self.first.reload()
+		recorded_start = self.first.actual_started_on
+		completed_on = (recorded_start - timedelta(days=30)).replace(microsecond=0)
+
+		act_on_node(
+			self.first.name, "complete", "original start time is unknown",
+			actual_completed_on=completed_on.isoformat(), actual_start_unknown="1",
+		)
+		self.first.reload()
+		self.assertEqual(self.first.actual_completed_on, completed_on)
+		self.assertIsNone(self.first.actual_started_on)
+		self.assertEqual((self.first.duration_days, self.first.duration_display), (0, "-"))
+		content = frappe.db.get_value(
+			"Comment", {"reference_doctype": "Project", "reference_name": self.project.name, "comment_type": "Info"},
+			"content", order_by="creation desc",
+		)
+		audit = frappe.parse_json(content)
+		self.assertIsNone(audit["actual_started_on"])
+		self.assertEqual(get_datetime(audit["previous_actual_started_on"]), recorded_start)
+
+	def test_completion_uses_current_locked_state_after_preliminary_node_read(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+		stale_row = frappe.get_doc("Project Progress Item", self.first.name)
+		completed_on = (now_datetime() - timedelta(days=30)).replace(microsecond=0)
+		act_on_node(self.first.name, "complete", "first confirmation", actual_completed_on=completed_on)
+		get_doc = frappe.get_doc
+
+		def read_doc(*args, **kwargs):
+			if args[:2] == ("Project Progress Item", stale_row.name):
+				return stale_row
+			return get_doc(*args, **kwargs)
+
+		with (
+			patch("frappe.get_doc", side_effect=read_doc),
+			patch.object(stale_row, "reload", return_value=stale_row),
+			self.assertRaisesRegex(frappe.ValidationError, "节点已经完成"),
+		):
+			act_on_node(self.first.name, "complete", "second confirmation", actual_completed_on=completed_on + timedelta(days=1))
+
+		self.first.reload()
+		self.assertEqual(self.first.actual_completed_on, completed_on)
+		self.assertEqual(self.first.remarks, "first confirmation")
+
+	def test_manual_completion_validates_the_actual_dates_before_saving(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+		act_on_node(self.first.name, "start")
+		self.first.reload()
+		started_on = self.first.actual_started_on
+		for supplied in ("invalid", started_on - timedelta(days=1), now_datetime() + timedelta(days=1)):
+			with self.subTest(actual_completed_on=supplied), self.assertRaises(frappe.ValidationError):
+				act_on_node(self.first.name, "complete", "test validation", actual_completed_on=supplied)
+		self.first.reload()
+		self.assertEqual((self.first.status, self.first.actual_started_on), ("进行中", started_on))
+		self.assertFalse(self.first.actual_completed_on)
 
 	def test_enabled_checks_and_auto_completion_respect_parallel_stages(self):
 		third = self.configure_stages(checks=1)

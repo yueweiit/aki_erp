@@ -1,8 +1,16 @@
 """Personal node workbench. Scope is enforced on every backend entry point."""
+from datetime import datetime
+
 import frappe
 from frappe import _
-from frappe.utils import cint, getdate, now_datetime, today
-from client_akivision.utils.project_business_progress import MODE, refresh_project
+from frappe.utils import cint, convert_utc_to_system_timezone, getdate, now_datetime, today
+
+from client_akivision.utils.project_business_progress import (
+	MANUAL_COMPLETION_SOURCE,
+	MODE,
+	_refresh_locked_project,
+	refresh_project,
+)
 from client_akivision.utils.project_lifecycle import checks_enabled, node_is_unlocked, validate_sequence, validate_started_sequence
 
 
@@ -51,13 +59,21 @@ def validate_project(doc):
 				frappe.throw("已执行节点不能直接删除")
 
 
-def checked_node(node):
+def checked_node(node, *, for_update=False):
 	require_user()
 	row = frappe.get_doc("Project Progress Item", node)
-	if not is_admin() and row.responsible_user != frappe.session.user:
+	admin = is_admin()
+	if not admin and row.responsible_user != frappe.session.user:
 		frappe.throw("只能查看和处理自己的节点", frappe.PermissionError)
-	project = frappe.get_doc("Project", row.parent)
-	if not is_admin():
+	project = frappe.get_doc("Project", row.parent, for_update=for_update)
+	if for_update:
+		# Resolve the node from the locked project so validation sees the current rows.
+		row = next((item for item in project.custom_project_progress_items if item.name == node), None)
+		if row is None:
+			frappe.throw(_("The project progress changed. Refresh the workbench and try again."), frappe.TimestampMismatchError)
+		if not admin and row.responsible_user != frappe.session.user:
+			frappe.throw("节点负责人已变更", frappe.PermissionError)
+	if not admin:
 		project.check_permission("read")
 	if project.custom_progress_mode != MODE:
 		frappe.throw("该节点使用旧交接模式，请在项目页面处理")
@@ -73,7 +89,11 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	elif responsible_user:
 		filters["responsible_user"] = responsible_user
 	# Scope and project permission are applied before totals or pagination.
-	rows = frappe.get_all("Project Progress Item", filters=filters, fields=["name", "parent", "milestone_code", "predecessor_codes", "subject", "progress_category", "responsible_user", "status", "expected_end_date", "business_summary", "business_details", "business_exception", "last_synced_on", "idx"], order_by="expected_end_date asc, parent asc, idx asc")
+	rows = frappe.get_all("Project Progress Item", filters=filters, fields=[
+		"name", "parent", "milestone_code", "predecessor_codes", "subject", "progress_category", "responsible_user",
+		"status", "expected_end_date", "actual_started_on", "business_summary", "business_details", "business_exception",
+		"last_synced_on", "idx",
+	], order_by="expected_end_date asc, parent asc, idx asc")
 	visible = []
 	projects = {}
 	for row in rows:
@@ -123,33 +143,45 @@ def get_node_details(node):
 	return {"subject": row.subject, "status": row.status, "exception": "", "details": safe_details}
 
 
+def _parse_actual_time(value, label):
+	try:
+		timestamp = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+		if timestamp.tzinfo is not None:
+			timestamp = convert_utc_to_system_timezone(timestamp).replace(tzinfo=None)
+		return timestamp
+	except (TypeError, ValueError, OverflowError):
+		frappe.throw(_("Enter a valid value for {0}.").format(label))
+
+
 @frappe.whitelist()
-def act_on_node(node, action, reason=None):
-	row, project = checked_node(node)
-	frappe.db.sql("select name from `tabProject` where name=%s for update", project.name)
-	row.reload()
-	project.reload()
-	if not is_admin() and row.responsible_user != frappe.session.user:
-		frappe.throw("节点负责人已变更", frappe.PermissionError)
+def act_on_node(node, action, reason=None, actual_completed_on=None, actual_started_on=None, actual_start_unknown=False):
+	try:
+		return _act_on_node(node, action, reason, actual_completed_on, actual_started_on, cint(actual_start_unknown))
+	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+		# Propagate a failure so Frappe rolls back the entire request before a retry.
+		frappe.throw(_("The project progress changed. Refresh the workbench and try again."), frappe.TimestampMismatchError)
+
+
+def _act_on_node(node, action, reason, actual_completed_on, actual_started_on, actual_start_unknown):
+	row, project = checked_node(node, for_update=True)
 	if project.custom_project_stage != "进行中" or project.status in ("Completed", "Cancelled"):
 		frappe.throw("项目未启动、已暂停或已结束，不能执行节点")
+	audit = {"node": node, "action": action, "reason": reason, "user": frappe.session.user}
 	if action == "return":
 		if not is_admin() or not (reason or "").strip():
 			frappe.throw("只有管理员可填写原因退回节点", frappe.PermissionError)
-		frappe.db.set_value("Project Progress Item", node, {"status": "进行中", "actual_completed_on": None, "completed_by": None, "completion_source": None})
+		values = {"status": "进行中", "actual_completed_on": None, "completed_by": None, "completion_source": None}
 	else:
+		if row.status == "已完成":
+			frappe.throw("节点已经完成")
+		recorded_start = row.actual_started_on
 		if checks_enabled(project):
 			# Re-evaluate under the project lock before trusting cached predecessor
 			# exceptions, including immediately after condition checks are enabled.
 			# This pass must not automatically complete the requested node.
-			refresh_project(project.name, auto_complete=False)
-			row.reload()
-			project.reload()
+			_refresh_locked_project(project, auto_complete=False)
 		if not node_is_unlocked(project, row):
 			frappe.throw("前置节点尚未完成或存在异常")
-		if row.status == "已完成":
-			frappe.throw("节点已经完成")
-		values = {"status": "进行中", "actual_started_on": row.actual_started_on or now_datetime()}
 		if action == "complete":
 			if not (reason or "").strip():
 				frappe.throw("请填写完成说明")
@@ -157,12 +189,40 @@ def act_on_node(node, action, reason=None):
 				links = frappe.get_all("Project Progress Reference", filters={"project": project.name, "progress_item": node}, fields=["reference_doctype", "reference_name"])
 				if not links or any(l.reference_doctype in ("Purchase Order", "Work Order", "Sales Order") or frappe.db.get_value(l.reference_doctype, l.reference_name, "docstatus") != 1 for l in links):
 					frappe.throw("业务节点按实际履约自动完成；其他单据须全部提交")
-			values.update(status="已完成", actual_completed_on=now_datetime(), completed_by=frappe.session.user, completion_source="人工确认", remarks=reason)
-		elif action != "start":
+			confirmed_on = now_datetime()
+			completion_time_supplied = actual_completed_on not in (None, "")
+			completed_on = (
+				_parse_actual_time(actual_completed_on, _("Actual Completion Time"))
+				if completion_time_supplied else confirmed_on
+			)
+			start_value = recorded_start if actual_started_on in (None, "") else actual_started_on
+			if actual_start_unknown:
+				if actual_started_on not in (None, ""):
+					frappe.throw(_("Leave the actual start time blank when it is unknown."))
+				start_value = None
+			elif start_value in (None, "") and not completion_time_supplied:
+				start_value = completed_on
+			started_on = _parse_actual_time(start_value, _("Actual Start Time")) if start_value not in (None, "") else None
+			if completed_on > confirmed_on:
+				frappe.throw(_("Actual completion time cannot be in the future."))
+			if started_on is not None and started_on > completed_on:
+				frappe.throw(_("Actual completion time cannot precede the actual start time. Check both times when recording a historical completion."))
+			values = {
+				"status": "已完成", "actual_started_on": started_on, "actual_completed_on": completed_on,
+				"completed_by": frappe.session.user, "completion_source": MANUAL_COMPLETION_SOURCE, "remarks": reason,
+			}
+			audit.update(
+				actual_started_on=started_on, actual_completed_on=completed_on, confirmed_on=confirmed_on,
+				previous_actual_started_on=recorded_start,
+			)
+		elif action == "start":
+			values = {"status": "进行中", "actual_started_on": row.actual_started_on or now_datetime()}
+		else:
 			frappe.throw("不支持的操作")
 		frappe.db.set_value("Project Progress Item", node, values)
-	project.add_comment("Info", frappe.as_json({"node": node, "action": action, "reason": reason, "user": frappe.session.user}))
-	refresh_project(project.name)
+	row.update(values)
+	project.add_comment("Info", frappe.as_json(audit))
+	_refresh_locked_project(project)
 	return {"ok": True}
 
 

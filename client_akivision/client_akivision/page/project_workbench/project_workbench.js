@@ -70,11 +70,79 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 		});
 	}
 
-	function completeNode(row) {
-		frappe.prompt({ fieldname: "reason", fieldtype: "Small Text", label: __("Completion Note"), reqd: 1 }, async (values) => {
-			await frappe.call({ method: api + "act_on_node", args: { node: row.name, action: "complete", reason: values.reason }, freeze: true });
-			load();
-		}, __("Confirm Completion"));
+	function completeNode(row, historical = false) {
+		// Keep these wall-clock values in the site time zone, including dates that
+		// fall in a daylight-saving gap on the user's device.
+		const inputTime = value => {
+			const time = (value || "").replace(" ", "T").slice(0, 19);
+			return time.length === 16 ? time + ":00" : time;
+		};
+		const defaultCompletion = historical ? "" : inputTime(frappe.datetime.system_datetime());
+		const recordedStart = inputTime(row.actual_started_on);
+		const timeZone = frappe.boot.time_zone?.system || frappe.sys_defaults.time_zone;
+		let saving = false;
+		const dialog = new frappe.ui.Dialog({
+			title: historical ? __("Record Historical Completion") : __("Confirm Completion"),
+			fields: [
+				{
+					fieldname: "actual_completed_on", fieldtype: "Data", label: __("Actual Completion Time"),
+					default: defaultCompletion, reqd: 1, description: __("Enter times in the site time zone ({0}).", [esc(timeZone)]),
+				},
+				{
+					fieldname: "actual_started_on", fieldtype: "Data", label: __("Actual Start Time"), default: recordedStart,
+					description: __("Leave blank if the actual start time is unknown."),
+				},
+				{ fieldname: "reason", fieldtype: "Small Text", label: __("Completion Note"), reqd: 1 },
+			],
+			primary_action_label: __("Confirm Completion"),
+			async primary_action(values) {
+				if (saving || !dialog.fields_dict.actual_started_on.input.reportValidity()) return;
+				const completedOn = inputTime(values.actual_completed_on);
+				const startedOn = inputTime(values.actual_started_on);
+				const args = { node: row.name, action: "complete", reason: values.reason };
+				if (completedOn !== defaultCompletion) args.actual_completed_on = completedOn;
+				if (startedOn && startedOn !== recordedStart) args.actual_started_on = startedOn;
+				if (!startedOn && recordedStart) args.actual_start_unknown = 1;
+				saving = true;
+				dialog.disable_primary_action();
+				try {
+					await frappe.call({
+						method: api + "act_on_node",
+						args,
+						freeze: true,
+					});
+					dialog.hide();
+					load();
+				} catch {
+					// Frappe displays the server error. Keep the values available for correction.
+				} finally {
+					saving = false;
+					dialog.enable_primary_action();
+				}
+			},
+		});
+		for (const fieldname of ["actual_completed_on", "actual_started_on"]) {
+			const $input = dialog.fields_dict[fieldname].$input;
+			$input.attr({ type: "datetime-local", step: 1 });
+			$input.on("paste", event => {
+				const input = event.currentTarget;
+				const pasted = frappe.utils.get_clipboard_data(event).trim().replace(" ", "T");
+				const previous = input.value;
+				input.value = pasted;
+				if (!input.value) {
+					input.value = previous;
+					return;
+				}
+				event.preventDefault();
+				$input.trigger("change");
+			});
+		}
+		const $startInput = dialog.fields_dict.actual_started_on.$input;
+		$('<button type="button" class="btn btn-link btn-xs px-0"></button>')
+			.text(__("Clear Actual Start Time"))
+			.on("click", () => $startInput.val("").trigger("change"))
+			.insertAfter($startInput);
+		dialog.show();
 	}
 
 	function openProcess(row) {
@@ -87,6 +155,7 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 			load();
 		});
 		if (row.bucket === "待处理") {
+			dialog.add_custom_action(__("Record Historical Completion"), () => { dialog.hide(); completeNode(row, true); });
 			dialog.set_primary_action("开始节点", async () => {
 				await frappe.call({ method: api + "act_on_node", args: { node: row.name, action: "start" }, freeze: true });
 				dialog.hide();
