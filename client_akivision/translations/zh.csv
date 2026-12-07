@@ -1451,6 +1451,8 @@ Use only one internal model column in the Sales Order file.,销售订单导入�
 Use an Internal Model column or map a single Item Code (Items) column before importing Sales Orders.,请使用「内部机种」列或为销售订单明细映射一列物料编码。
 Resolved Item Code,匹配后的物料编码
 No unique enabled finished goods item you can access matches the internal model in row {0} ({1}).,第 {0} 行的内部机种（{1}）无法匹配到唯一、启用且可读取的成品物料。
+"No item code or name matches row {0} ({1}), and the internal model does not identify a unique enabled finished good you can access. Enter the complete item code.",第 {0} 行（{1}）未匹配到物料编码或名称，按内部机种也无法定位到唯一、已启用且可读取的成品。请填写完整物料编码。
+The item match for internal model {0} in Excel row {1} has changed. Reload the import preview.,Excel 第 {1} 行的内部机种（{0}）匹配结果已变化。请重新加载导入预览。
 No enabled finished goods item you can access matches the item code in row {0} ({1}).,第 {0} 行的物料编码（{1}）无法匹配到启用且可读取的成品物料。
 Enter an internal model or a finished goods item code in row {0}.,请填写第 {0} 行的内部机种或成品物料编码。
 {0} more rows have item errors. Check the internal model and item code columns.,另有 {0} 行存在物料问题，请检查内部机种和物料编码列。

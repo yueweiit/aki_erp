@@ -290,6 +290,34 @@ class TestDataImportWizard(IntegrationTestCase):
 		self.assertTrue({"custom_excel_delivery_no", "custom_excel_invoice_no", "custom_excel_order_status"}.issubset(presentation["list_fields"]))
 		self.assertTrue({"custom_excel_model", "custom_excel_unit", "custom_excel_order_amount"}.issubset(presentation["child_tables"][0]["fields"]))
 
+	def test_delivery_note_recheck_sees_transaction_committed_after_plan(self):
+		model = "IMPORT-QA-" + uuid4().hex
+		original, competing = f"FG-{model}", f"COMPETING-{model}"
+		payload = frappe._dict(rows=[frappe._dict(row_number=2, delivery_note_model_match=(model, original))])
+
+		def add_candidate(code):
+			frappe.get_doc({
+				"doctype": "Item", "name": code, "item_code": code, "item_name": code,
+				"custom_internal_model": model, "item_group": data_import.FINISHED_GOODS_ITEM_GROUP, "disabled": 0,
+			}).db_insert()
+
+		with self.primary_connection(), self.secondary_connection():
+			try:
+				with self.primary_connection():
+					add_candidate(original)
+					self.assertEqual(data_import._resolve_finished_goods({model}, "custom_internal_model"), {model: original})
+				add_candidate(competing)
+				frappe.db.commit()
+				with self.primary_connection(), patch.object(frappe.local, "lang", "en"):
+					with self.assertRaisesRegex(frappe.ValidationError, "changed"):
+						data_import._validate_delivery_note_models_before_save(payload)
+			finally:
+				# Release the locking read before removing the committed candidate.
+				with self.primary_connection():
+					frappe.db.rollback()
+				frappe.db.delete("Item", {"name": competing})
+				frappe.db.commit()
+
 	def test_purchase_receipt_defaults_keep_stock_values(self):
 		groups = {group["key"]: group for group in data_import.get_import_fields("purchase_receipt")}
 		head_fields = {field["fieldname"]: field for field in groups["Purchase Receipt"]["fields"]}
@@ -860,6 +888,123 @@ class TestSalesDocumentImport(TestCase):
 		status = data_import.get_inline_import_status(task)
 		self.assertEqual((status["total"], status["success"], status["failed"]), (1, 1, 0))
 		self.assertEqual(frappe.db.count("Data Import Log", {"data_import": task}), 3)
+
+	def test_delivery_note_resolves_short_models_in_the_product_code_column(self):
+		customer = self.add_customer()
+		model = f"MODEL-{self.prefix}"
+		finished = self.add_item(f"FG-{self.prefix}", "Finished product", internal_model=f"\u3000{model}\t")
+		component = self.add_item(f"PART-{self.prefix}", "Component", internal_model=model, item_group="镜片")
+		self.add_item(f"DISABLED-{self.prefix}", "Disabled product", internal_model=model, disabled=1)
+		self.add_item(f"OTHER-{self.prefix}", "Other product", internal_model=component)
+		file = self.attachment(self.workbook([
+			["customer", "送货单号", "产品代码", "数量"],
+			[customer.name, "DN-1", model, 2],
+			[None, "DN-1", component, 3],
+		]), "delivery-model")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertEqual(preview.delivery_note_summary, {"document_count": 1, "item_count": 2})
+		self.assertEqual([row[3] for row in preview.data], [finished, component])
+		native_preview = native_data_import.get_preview_from_template(task, import_file=file)
+		self.assertEqual(native_preview.preview_revision, preview.preview_revision)
+		self.assertEqual([row[3] for row in native_preview.data], [finished, component])
+		with patch.object(frappe, "enqueue") as enqueue:
+			self.assertTrue(data_import.start_inline_import(task, preview.preview_revision)["queued"])
+			enqueue.assert_called_once()
+		result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual([(item.item_code, item.qty) for item in notes[0]["items"]], [(finished, 2), (component, 3)])
+
+	def test_delivery_note_prefers_database_item_matches_to_internal_models(self):
+		customer = self.add_customer()
+		item_id = self.add_item(f"Réf-ID-{self.prefix}", "First component", item_group="镜片")
+		item_code = self.add_item(f"CODE-{self.prefix}", "Second component", item_group="镜片")
+		frappe.db.set_value("Item", item_code, "item_code", f"Réf-Code-{self.prefix}")
+		item_label = self.add_item(f"LABEL-{self.prefix}", f"Réf-Name-{self.prefix}", item_group="镜片")
+		inputs = [f"Ref-{field}-{self.prefix}" for field in ("ID", "Code", "Name")]
+		items = [item_id, item_code, item_label]
+		for index, (field, value, item) in enumerate(zip(("name", "item_code", "item_name"), inputs, items, strict=True)):
+			if frappe.db.get_value("Item", {field: value}, "name") != item:
+				self.skipTest("This lookup requires an accent-insensitive Item collation")
+			self.add_item(f"FG-{index}-{self.prefix}", "Unrelated finished product", internal_model=value)
+		rows = [[customer.name, "DN-1", value, 1] for value in inputs]
+		url = self.attachment(self.workbook([
+			["customer", "送货单号", "产品代码", "数量"], *rows,
+		]), "delivery-accent-collision")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, url)
+		self.assertTrue(preview.preview_revision)
+		self.assertEqual([row[3] for row in preview.data], items)
+		result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual([row.item_code for row in notes[0]["items"]], items)
+
+	def test_delivery_note_models_require_a_unique_readable_finished_item(self):
+		customer = self.add_customer()
+		duplicate = f"DUPLICATE-{self.prefix}"
+		self.add_item(f"A-{self.prefix}", "First finished product", internal_model=duplicate)
+		hidden_duplicate = self.add_item(f"B-{self.prefix}", "Second finished product", internal_model=f" {duplicate}")
+		unreadable = f"UNREADABLE-{self.prefix}"
+		hidden_item = self.add_item(f"HIDDEN-{self.prefix}", "Restricted product", internal_model=unreadable)
+		no_enabled_finished = f"NO-ENABLED-{self.prefix}"
+		self.add_item(f"DISABLED-{self.prefix}", "Disabled product", internal_model=no_enabled_finished, disabled=1)
+		self.add_item(f"PART-{self.prefix}", "Component", internal_model=no_enabled_finished, item_group="镜片")
+		disabled_label = f"RETIRED-LABEL-{self.prefix}"
+		self.add_item(f"RETIRED-{self.prefix}", disabled_label, disabled=1)
+		self.add_item(f"COLLISION-{self.prefix}", "Alternate product", internal_model=disabled_label)
+		file = self.attachment(self.workbook([
+			["customer", "送货单号", "产品代码", "数量"],
+			[customer.name, "DN-1", duplicate, 1],
+			[None, "DN-1", unreadable, 2],
+			[None, "DN-1", no_enabled_finished, 3],
+			[None, "DN-1", disabled_label, 4],
+		]), "delivery-model-errors")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		get_list = frappe.get_list
+
+		def restrict_item_access(doctype, *args, **kwargs):
+			result = get_list(doctype, *args, **kwargs)
+			if doctype == "Item" and kwargs.get("pluck") == "name":
+				return [name for name in result if name not in {hidden_duplicate, hidden_item}]
+			return result
+
+		with patch.object(frappe, "get_list", side_effect=restrict_item_access):
+			preview = data_import.preview_inline_import(task, file)
+			self.assertIsNone(preview.preview_revision)
+			warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
+			self.assertEqual([(warning["row"], warning["col"]) for warning in warnings], [(2, 3), (3, 3), (4, 3), (5, 3)])
+			for warning in warnings[:3]:
+				self.assertIn("the internal model does not identify a unique enabled finished good", warning["message"])
+			self.assertIn("No unique item you can access", warnings[-1]["message"])
+			with patch.object(frappe, "enqueue") as enqueue:
+				with self.assertRaises(frappe.ValidationError):
+					data_import.start_inline_import(task)
+				enqueue.assert_not_called()
+
+	def test_delivery_note_rechecks_model_uniqueness_before_each_document_save(self):
+		customer = self.add_customer()
+		direct = self.add_item(f"DIRECT-{self.prefix}", "Direct product")
+		model = f"MODEL-{self.prefix}"
+		self.add_item(f"FG-{self.prefix}", "First finished product", internal_model=model)
+		file = self.attachment(self.workbook([
+			["customer", "送货单号", "产品代码", "数量"],
+			[customer.name, "DN-1", direct, 1],
+			[customer.name, "DN-2", model, 2],
+		]), "delivery-model-changed")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertTrue(preview.preview_revision)
+
+		def save_first(_note):
+			self.add_item(f"ALTERNATE-{self.prefix}", "New finished product", internal_model=model)
+			return frappe._dict(name=self.prefix)
+
+		result, notes = self.run_worker(task, preview.preview_revision, save_first)
+		self.assertEqual(result["status"], "Partial Success")
+		self.assertEqual([note.custom_excel_delivery_no for note in notes], ["DN-1"])
+		status = data_import.get_inline_import_status(task)
+		self.assertEqual(status["failures"][0]["rows"], [3])
+		self.assertIn(f"internal model {model} in Excel row 3 has changed", status["failures"][0]["message"])
 
 	def test_delivery_note_recommended_template_uses_the_preview_mapping_for_all_items(self):
 		customer = self.add_customer()

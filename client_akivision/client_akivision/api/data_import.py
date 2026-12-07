@@ -31,6 +31,9 @@ from frappe.utils.xlsxutils import read_xls_file_from_attached_file, read_xlsx_f
 from openpyxl import load_workbook
 from openpyxl.styles.numbers import is_timedelta_format
 from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, from_excel
+from pymysql.constants import ER
+from pypika.functions import Cast
+from pypika.terms import Function
 
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
@@ -953,39 +956,53 @@ def _excel_text(value):
 	return str(value).strip()
 
 
-def _resolve_sales_import_item_codes(values):
-	"""Prefer an existing Item ID; only substitute a unique, readable Item."""
-	key = str.lower if frappe.db.db_type == "mariadb" else str
-	resolved = {}
+def _find_sales_import_items(values, fieldname, *, for_update):
+	"""Associate candidates with each input using the Item column's comparison rules."""
+	item = frappe.qb.DocType("Item")
+	postgres = frappe.db.db_type == "postgres"
+	cast_type = "TEXT" if postgres else "CHAR"
+	matches = defaultdict(list)
 	for batch in create_batch(values, 500):
-		names = {}
-		by_code = defaultdict(list)
-		by_label = defaultdict(list)
-		for item in frappe.get_all(
-			"Item",
-			or_filters=[[field, "in", batch] for field in ("name", "item_code", "item_name")],
-			fields=["name", "item_code", "item_name", "disabled"],
-			limit_page_length=0,
-		):
-			names[key(item.name)] = item.name
-			by_code[key(item.item_code or "")].append(item)
-			by_label[key(item.item_name or "")].append(item)
+		sources = [frappe.qb.select(Cast(value, cast_type).as_("lookup_value")) for value in batch]
+		inputs = sources[0]
+		for source in sources[1:]:
+			inputs = inputs.union_all(source)
+		inputs = inputs.as_("import_values")
+		query = (
+			frappe.qb.from_(inputs).join(item).on(item[fieldname] == inputs.lookup_value)
+			.select(inputs.lookup_value, item.name, item.disabled)
+		)
+		if for_update:
+			lock_tables = (item.get_table_name(),) if postgres else ()
+			query = query.orderby(item.name).for_update(of=lock_tables)
+		for match in query.run(as_dict=True):
+			matches[match.lookup_value].append(match)
+	return matches
 
-		aliases = {}
-		for value in batch:
-			token = key(value)
-			if token in names:
-				resolved[value] = names[token]
+
+def _resolve_sales_import_item_codes(values, *, unmatched=None, for_update=False):
+	"""Resolve IDs before aliases, keeping matched but unusable values out of model lookup."""
+	remaining = list(values)
+	resolved = {}
+	aliases = {}
+	for fieldname in ("name", "item_code", "item_name"):
+		matches = _find_sales_import_items(remaining, fieldname, for_update=for_update)
+		for value, candidates in matches.items():
+			if len(candidates) != 1:
 				continue
-			candidates = by_code.get(token) or by_label.get(token) or ()
-			if len(candidates) == 1 and not candidates[0].disabled:
-				aliases[value] = candidates[0].name
-
-		if aliases and frappe.has_permission("Item", "read"):
-			readable = set(frappe.get_list(
-				"Item", filters={"name": ["in", sorted(set(aliases.values()))]}, pluck="name", limit_page_length=0,
-			))
-			resolved.update({value: name for value, name in aliases.items() if name in readable})
+			item = candidates[0]
+			if fieldname == "name":
+				resolved[value] = item.name
+			elif not item.disabled:
+				aliases[value] = item.name
+		remaining = [value for value in remaining if value not in matches]
+	if unmatched is not None:
+		unmatched.update(remaining)
+	if aliases and frappe.has_permission("Item", "read"):
+		readable = set(frappe.get_list(
+			"Item", filters={"name": ["in", sorted(set(aliases.values()))]}, pluck="name", limit_page_length=0,
+		))
+		resolved.update({value: name for value, name in aliases.items() if name in readable})
 	return resolved
 
 
@@ -993,29 +1010,41 @@ def _sales_import_warning(message, **location):
 	return {"type": "warning", "code": "sales_import_input", "message": message, **location}
 
 
-def _resolve_finished_goods(values, fieldname):
+def _resolve_finished_goods(values, fieldname, *, for_update=False):
 	if not values or not frappe.has_permission("Item", "read"):
 		return {}
-	key = str.lower if frappe.db.db_type == "mariadb" else str
+	db_type = frappe.db.db_type
+	key = str.lower if db_type == "mariadb" else str
+	item = frappe.qb.DocType("Item")
+	lookup = item[fieldname]
+	if fieldname == "custom_internal_model":
+		# Match the whitespace removed from Excel cells before counting candidates.
+		spaces = "\t-\r\x1c- \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000"
+		pattern = f"^[{spaces}]+|[{spaces}]+$"
+		flags = ("g",) if db_type == "postgres" else ()
+		lookup = Function("REGEXP_REPLACE", lookup, pattern, "", *flags)
 	resolved = {}
 	for batch in create_batch(sorted(values), 500):
-		items = frappe.get_all(
-			"Item",
-			filters={fieldname: ["in", batch], "item_group": FINISHED_GOODS_ITEM_GROUP, "disabled": 0},
-			fields=["name", fieldname],
+		query = (
+			frappe.qb.from_(item).select(item.name, lookup.as_("lookup_value"))
+			.where((item.item_group == FINISHED_GOODS_ITEM_GROUP) & (item.disabled == 0) & lookup.isin(batch))
 		)
+		if for_update:
+			query = query.orderby(item.name).for_update()
 		by_value = defaultdict(list)
-		for item in items:
-			by_value[key(item[fieldname].strip())].append(item.name)
+		for match in query.run(as_dict=True):
+			by_value[key(match.lookup_value.strip())].append(match.name)
 		# An internal model must identify one finished good before applying read scope.
 		matches = {
 			value: candidates[0]
 			for value in batch if len(candidates := by_value.get(key(value), ())) == 1
 		}
 		if matches:
-			readable = set(frappe.get_list(
-				"Item", filters={"name": ["in", sorted(set(matches.values()))]}, pluck="name", limit_page_length=0,
-			))
+			codes = sorted(set(matches.values()))
+			if for_update:
+				readable = {record.name for record in _lock_import_finished_goods(codes)}
+			else:
+				readable = set(frappe.get_list("Item", filters={"name": ["in", codes]}, pluck="name", limit_page_length=0))
 			resolved.update({value: name for value, name in matches.items() if name in readable})
 	return resolved
 
@@ -1095,8 +1124,17 @@ def _normalize_sales_import_items(importer, model_columns):
 		for row in import_file.data
 	]
 	values = {text for _, model, raw in source_values if not model and (text := _excel_text(raw))}
-	codes = _resolve_finished_goods(values, "item_code") if is_order else _resolve_sales_import_item_codes(sorted(values))
+	delivery_model_inputs = (
+		set()
+		if importer.doctype == "Delivery Note" and inserting and frappe.get_meta("Item").has_field("custom_internal_model")
+		else None
+	)
+	codes = (
+		_resolve_finished_goods(values, "item_code") if is_order
+		else _resolve_sales_import_item_codes(sorted(values), unmatched=delivery_model_inputs)
+	)
 	models = _resolve_finished_goods({model for _, model, _ in source_values if model}, "custom_internal_model")
+	delivery_models = _resolve_finished_goods(delivery_model_inputs, "custom_internal_model")
 	existing, id_column = {}, None
 	if is_order and importer.import_type == _frappe_importer.UPDATE:
 		existing, id_column = _existing_sales_order_item_codes(importer, detail_columns)
@@ -1104,18 +1142,24 @@ def _normalize_sales_import_items(importer, model_columns):
 	for row, model, raw in source_values:
 		value = _excel_text(raw)
 		source_column = model_column if model or not item_columns else column
-		if code := (models.get(model) if model else codes.get(value)):
+		if code := (models.get(model) if model else codes.get(value) or delivery_models.get(value)):
 			existing_code = existing.get(_excel_text(row.get(id_column.index))) if id_column else None
 			if not existing_code or existing_code == code:
 				row.data[column.index] = code
 				if is_order:
 					row.resolved_item_code = code
+				elif value in delivery_models:
+					row.delivery_note_model_match = (value, code)
 				continue
 			message = _("Row {0} changes the item on an existing Sales Order line. Replace the item in the order form first.")
 		elif not model and raw in (None, "") and not (inserting and any(_excel_text(cell) for cell in row.get_values(item_indexes))):
 			continue
 		elif model:
 			message = _("No unique enabled finished goods item you can access matches the internal model in row {0} ({1}).")
+		elif delivery_model_inputs and value in delivery_model_inputs:
+			message = _(
+				"No item code or name matches row {0} ({1}), and the internal model does not identify a unique enabled finished good you can access. Enter the complete item code."
+			)
 		elif value:
 			message = (
 				_("No enabled finished goods item you can access matches the item code in row {0} ({1}).")
@@ -2727,6 +2771,16 @@ def _publish_inline_delivery_note_result(doc):
 		)
 
 
+def _lock_import_finished_goods(codes):
+	if not frappe.has_permission("Item", "read"):
+		return []
+	items = frappe.qb.get_query(
+		"Item", fields=["name", "item_group", "disabled"], filters={"name": ["in", codes]},
+		order_by="name asc", ignore_permissions=False, for_update=True,
+	).run(as_dict=True)
+	return [item for item in items if item.item_group == FINISHED_GOODS_ITEM_GROUP and not item.disabled]
+
+
 def _validate_sales_order_items_before_save(importer, payload):
 	row_number = payload.rows[0].row_number
 	order_name = payload.doc.get("name")
@@ -2742,18 +2796,35 @@ def _validate_sales_order_items_before_save(importer, payload):
 	if not codes:
 		return
 	# Check the current Item records and hold their locks until this order and its import log commit.
-	matched_items = []
-	if frappe.has_permission("Item", "read"):
-		matched_items = frappe.qb.get_query(
-			"Item", fields=["name", "item_group", "disabled"], filters={"name": ["in", codes]},
-			order_by="name asc", ignore_permissions=False, for_update=True,
-		).run(as_dict=True)
-	if len(matched_items) != len(codes) or any(
-		item.disabled or item.item_group != FINISHED_GOODS_ITEM_GROUP for item in matched_items
-	):
+	if len(_lock_import_finished_goods(codes)) != len(codes):
 		frappe.throw(_(
 			"The Sales Order at row {0} contains an item that is no longer an enabled finished good you can access."
 		).format(row_number))
+
+
+def _validate_delivery_note_models_before_save(payload):
+	matches = [
+		(row.row_number, *match) for row in payload.rows
+		if (match := getattr(row, "delivery_note_model_match", None))
+	]
+	if not matches:
+		return
+	models = sorted({model for _, model, _ in matches})
+	unmatched = set()
+	# Lock the lookups themselves so they read current candidates, including any new matches.
+	try:
+		_resolve_sales_import_item_codes(models, unmatched=unmatched, for_update=True)
+		resolved = _resolve_finished_goods(unmatched, "custom_internal_model", for_update=True)
+	except frappe.QueryDeadlockError as error:
+		# MariaDB snapshot isolation may reject a lock on a newer row version.
+		if frappe.db.db_type == "mariadb" and getattr(error.__cause__, "args", ())[:1] == (ER.CHECKREAD,):
+			frappe.throw(_sales_import_changed_message())
+		raise
+	for row_number, model, code in matches:
+		if resolved.get(model) != code:
+			frappe.throw(_(
+				"The item match for internal model {0} in Excel row {1} has changed. Reload the import preview."
+			).format(escape_html(model), row_number))
 
 
 def run_inline_import(data_import, sales_preview_revision=None):
@@ -2855,6 +2926,8 @@ def run_inline_import(data_import, sales_preview_revision=None):
 			else:
 				if sales_import and doc.reference_doctype == "Sales Order":
 					_validate_sales_order_items_before_save(importer, payload)
+				elif sales_import and doc.reference_doctype == "Delivery Note":
+					_validate_delivery_note_models_before_save(payload)
 				created = importer.process_doc(payload.doc)
 			create_import_log(doc.name, index, {"success": True, "docname": created.name, "row_indexes": row_indexes})
 			logs.append(True)
