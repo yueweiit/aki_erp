@@ -8,7 +8,7 @@ def update_context(context):
 
 
 def apply_boot_branding(bootinfo):
-	"""Rename the framework entry without changing its saved identity or links."""
+	"""Brand the Desk icons before the sidebar is rendered."""
 	for icon in bootinfo.get("desktop_icons", []):
 		if icon.get("label") == "Deeplinkerp Settings":
 			icon["label"] = "AKI Setting"
@@ -16,12 +16,10 @@ def apply_boot_branding(bootinfo):
 			icon["app"] = "client_akivision"
 		if icon.get("parent_icon") == "Deeplinkerp Settings":
 			icon["parent_icon"] = "AKI Setting"
-		if icon.get("label") == "DLP Framework":
-			icon["label"] = "AKI"
+		if icon.get("name") == "DLP Framework" or icon.get("label") == "DLP Framework":
+			# The framework label is also the key for its permitted child icons.
 			icon["logo_url"] = "/assets/client_akivision/images/aki_sidebar_icon.svg?v=2026110201"
 			icon["app"] = "client_akivision"
-		if icon.get("parent_icon") == "DLP Framework":
-			icon["parent_icon"] = "AKI"
 
 
 def sync_login_logo():
