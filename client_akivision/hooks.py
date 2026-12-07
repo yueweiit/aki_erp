@@ -36,7 +36,7 @@ required_apps = ["erpnext", "custom_filters"]
 # include js, css files in header of desk.html
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
 app_include_js = [
-	"/assets/client_akivision/js/customer_quick_entry.js?v=2026120304",
+	"/assets/client_akivision/js/customer_quick_entry.js?v=2026120702",
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
 	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",

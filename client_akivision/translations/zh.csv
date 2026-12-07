@@ -653,6 +653,9 @@ Receivable Core Control Indicators,应收款核心管控指标
 Receivable Core Indicators,应收核心指标
 Receivable Balance,应收总余额
 Due Within 30 Days,30天内到期应收
+Default Collection Mode,默认收款模式
+Used as the default on new sales orders and invoices.,作为新建销售订单和销售发票的默认条款。
+Reference Credit Days,参考账期天数
 Not Yet Due,未到期
 Missing Due Date,缺少到期日
 1-30 Days Overdue,1-30天逾期

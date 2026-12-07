@@ -8,6 +8,13 @@ frappe.ui.form.on("Customer", {
 		}));
 	},
 	refresh(frm) {
+		if (frm.fields_dict.payment_terms) {
+			frm.set_df_property("payment_terms", "label", __("Default Collection Mode"));
+			frm.set_df_property("payment_terms", "description", __("Used as the default on new sales orders and invoices."));
+		}
+		if (frm.fields_dict.custom_credit_days) {
+			frm.set_df_property("custom_credit_days", "label", __("Reference Credit Days"));
+		}
 		apply_customer_details_layout(frm);
 		if (frappe.boot.aki_customer_auto_numbering && frm.is_new() && frm.fields_dict.custom_customer_code) {
 			frm.set_df_property("custom_customer_code", "read_only", 1);
@@ -42,15 +49,18 @@ function apply_customer_details_layout(frm) {
 		section.addClass("customer-details-section");
 		const forms = section.find(".section-body > .form-column > form");
 		const target = forms.first().addClass("customer-details-grid");
-		// Move the existing controls, preserving their events and visibility rules.
-		forms.each((_, form) => $(form).children(".frappe-control").appendTo(target));
+		const positions = new Map(order.map((name, index) => [name, index]));
+		const position = (control) => positions.get(control.dataset.fieldname) ?? order.length;
+		const controls = forms.children(".frappe-control").get();
+		controls.sort((left, right) => position(left) - position(right));
+		target.append(controls);
 		forms.slice(1).parent().hide();
-		target.children(".frappe-control").css("order", order.length);
-		order.forEach((name, index) => frm.fields_dict[name]?.$wrapper.css("order", index));
 	};
+	place_customer_payment_terms(frm);
 	arrange_section("customer_name", [
 		"customer_type", "customer_name", "custom_customer_code", "customer_group", "territory",
-		"custom_responsible_sales_person", "custom_excel_contact_name", "custom_excel_contact_phone",
+		"payment_terms", "custom_credit_days", "custom_responsible_sales_person",
+		"custom_excel_contact_name", "custom_excel_contact_phone",
 		"customer_name_in_arabic", "custom_excel_address",
 	]);
 	arrange_section("default_currency", ["default_currency", "default_price_list", "default_bank_account"]);
@@ -69,4 +79,37 @@ function apply_customer_details_layout(frm) {
 				.attr({ title: field.df.description, "aria-label": field.df.description }).appendTo(label);
 		}
 	});
+}
+
+function place_customer_payment_terms(frm) {
+	const customer_name = frm.fields_dict.customer_name;
+	const payment_terms = frm.fields_dict.payment_terms;
+	const current_section = payment_terms?.section;
+	if (!customer_name?.section || !current_section) return;
+
+	let original = payment_terms.aki_original_location;
+	const source_section = original?.section ?? current_section;
+	const source_tab = original ? original.tab : payment_terms.tab;
+	// Conditional sections and tabs need to keep control of their fields on every change.
+	const keep_in_source = [source_section.df, source_tab?.df].some(
+		(df) => df?.hidden || df?.hidden_due_to_dependency || df?.depends_on
+	) || source_section.wrapper.hasClass("hide-control")
+		|| (source_tab && !frm.get_perm(source_tab.df.permlevel || 0, "read"));
+	const target_section = keep_in_source ? source_section : customer_name.section;
+	if (current_section === target_section) return;
+
+	const control = payment_terms.$wrapper[0];
+	if (!original) {
+		const anchor = document.createComment("Original location of the payment terms field");
+		control.before(anchor);
+		original = { section: source_section, tab: source_tab, anchor };
+		payment_terms.aki_original_location = original;
+	}
+
+	current_section.fields_list = current_section.fields_list.filter((field) => field !== payment_terms);
+	delete current_section.fields_dict.payment_terms;
+	target_section.add_field(payment_terms);
+	payment_terms.tab = keep_in_source ? source_tab : customer_name.tab;
+	const anchor = keep_in_source ? original.anchor : customer_name.$wrapper[0];
+	anchor.after(control);
 }
