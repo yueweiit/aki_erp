@@ -6,8 +6,9 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import frappe
+from frappe.core.doctype.data_import import data_import as native_data_import
 from frappe.core.doctype.data_import.exporter import Exporter
-from frappe.core.doctype.data_import.importer import Importer, column_fieldname, get_df_for_column_header
+from frappe.core.doctype.data_import.importer import Column, Importer, column_fieldname, get_df_for_column_header
 from frappe.tests import IntegrationTestCase
 from frappe.utils import getdate
 from openpyxl import Workbook, load_workbook
@@ -450,12 +451,14 @@ class TestSalesDocumentImport(TestCase):
 		self.addCleanup(frappe.db.rollback, save_point="sales_document_import_test")
 		self.prefix = "IMPORT-QA-" + uuid4().hex[:10]
 
-	def workbook(self, rows, *, other_tab=False, epoch=WINDOWS_EPOCH):
+	def workbook(self, rows, *, other_tab=False, epoch=WINDOWS_EPOCH, formats=None):
 		book = Workbook()
 		book.epoch = epoch
 		sheet = book.create_sheet("Data") if other_tab else book.active
 		for row in rows:
 			sheet.append(row)
+		for cell, format_string in (formats or {}).items():
+			sheet[cell].number_format = format_string
 		buffer = BytesIO()
 		book.save(buffer)
 		return buffer.getvalue()
@@ -485,11 +488,11 @@ class TestSalesDocumentImport(TestCase):
 		item.db_insert()
 		return item.name
 
-	def add_customer(self):
-		code = f"C-{self.prefix}"
+	def add_customer(self, suffix=""):
+		label = self.prefix + suffix
 		customer = frappe.get_doc({
-			"doctype": "Customer", "name": code, "customer_name": self.prefix,
-			"custom_customer_code": f"EXCEL-{self.prefix}",
+			"doctype": "Customer", "name": f"C-{label}", "customer_name": label,
+			"custom_customer_code": f"EXCEL-{label}",
 		})
 		customer.db_insert()
 		return customer
@@ -861,6 +864,7 @@ class TestSalesDocumentImport(TestCase):
 	def test_delivery_note_recommended_template_uses_the_preview_mapping_for_all_items(self):
 		customer = self.add_customer()
 		code = self.add_item(f"D-{self.prefix}", "Item")
+		other_code = self.add_item(f"E-{self.prefix}", "Second item")
 		fields = {"Delivery Note": ["customer", "posting_date"], "items": ["item_code", "qty"]}
 		for language in ("en", "zh"):
 			with self.subTest(language=language):
@@ -868,16 +872,285 @@ class TestSalesDocumentImport(TestCase):
 				config = data_import.validate_import_context("delivery_note", fields=fields)
 				headers = Exporter(config["doctype"], export_fields=config["fields"], file_type="Excel").get_csv_array()[0]
 				file = self.attachment(self.workbook([
-					headers, [customer.name, date(2026, 12, 1), code, 1], [None, None, code, 2],
+					headers, [customer.name, date(2026, 12, 1), code, 1], [None, None, other_code, 2],
 				]), language)
 				task = data_import.create_inline_import("Delivery Note")["name"]
 				preview = data_import.preview_inline_import(task, file)
 				self.assertTrue(preview.preview_revision)
+				self.assertEqual(preview.delivery_note_summary, {"document_count": 1, "item_count": 2})
 				result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
 				self.assertEqual(result["status"], "Success")
 				self.assertEqual(len(notes), 1)
 				self.assertEqual(notes[0].customer, customer.name)
-				self.assertEqual([(row.item_code, row.qty) for row in notes[0]["items"]], [(code, 1), (code, 2)])
+				self.assertEqual([(row.item_code, row.qty) for row in notes[0]["items"]], [(code, 1), (other_code, 2)])
+
+	def test_delivery_note_groups_repeated_source_numbers_and_retries_by_document(self):
+		customer = self.add_customer()
+		items = [self.add_item(f"D{index}-{self.prefix}", f"Item {index}") for index in range(5)]
+		posting_date = date(2026, 12, 1)
+		file = self.attachment(self.workbook([
+			["items.item_code", "items.qty", "customer", "posting_date", "客户订单号", "送货单号"],
+			[items[0], 1, None, None, None, "0007"],
+			[items[1], 2, None, None, None, None],
+			[items[2], 3, customer.name, posting_date, "PO-8", "0008"],
+			[],
+			[items[3], 4, customer.custom_customer_code, posting_date, "PO-7", "0007"],
+			[items[4], 5, customer.name, to_excel(posting_date), "PO-7", "0007"],
+		]), "repeated-delivery-number")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		revision = preview.preview_revision
+		self.assertTrue(revision)
+		self.assertEqual(preview.delivery_note_summary, {"document_count": 2, "item_count": 5})
+		self.assertEqual([row[0] for row in preview.data], [2, 3, 4, 6, 7])
+		self.assertEqual(frappe.db.get_value("Data Import", task, "payload_count"), 2)
+		native_preview = native_data_import.get_preview_from_template(task, import_file=file)
+		self.assertEqual(native_preview.delivery_note_summary, preview.delivery_note_summary)
+		self.assertEqual(native_preview.preview_revision, revision)
+		with patch.object(frappe, "enqueue") as enqueue:
+			self.assertTrue(native_data_import.form_start_import(task))
+			job_id = enqueue.call_args.kwargs["job_id"]
+			self.assertEqual(job_id, f"data_import||{task}")
+			with patch.object(data_import, "is_job_enqueued", side_effect=lambda job: job == job_id):
+				self.assertTrue(data_import.start_inline_import(task, revision)["queued"])
+			with patch.object(data_import, "is_job_enqueued", side_effect=lambda job: job == data_import._sales_import_job_id(task)):
+				self.assertTrue(native_data_import.form_start_import(task))
+			enqueue.assert_called_once()
+		saved_task = frappe.get_doc("Data Import", task)
+		saved_task.template_options = "{}"
+		with self.assertRaisesRegex(frappe.ValidationError, "Use the Delivery Note list import dialog"):
+			saved_task.save(ignore_permissions=True)
+
+		def fail_second(note):
+			if note.custom_excel_delivery_no == "0008":
+				raise frappe.ValidationError("Synthetic failure")
+			return frappe._dict(name=self.prefix)
+
+		first, notes = self.run_worker(task, revision, fail_second)
+		self.assertEqual(first["status"], "Partial Success")
+		self.assertEqual([note.custom_excel_delivery_no for note in notes], ["0007", "0008"])
+		self.assertEqual([item.qty for item in notes[0]["items"]], [1, 2, 4, 5])
+		self.assertEqual((notes[0].customer, notes[0].po_no, getdate(notes[0].posting_date), notes[0].set_posting_time), (
+			customer.name, "PO-7", posting_date, 1,
+		))
+		rows = frappe.get_all(
+			"Data Import Log", filters={"data_import": task}, pluck="row_indexes", order_by="log_index",
+		)
+		self.assertEqual([json.loads(value) for value in rows], [[2, 3, 6, 7], [4]])
+
+		second, notes = self.run_worker(task, revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(second["status"], "Success")
+		self.assertEqual([note.custom_excel_delivery_no for note in notes], ["0008"])
+		status = data_import.get_inline_import_status(task)
+		self.assertEqual((status["total"], status["success"], status["failed"]), (2, 2, 0))
+
+	def test_delivery_note_approval_number_does_not_group_documents(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		file = self.attachment(self.workbook([
+			["customer", "items.item_code", "items.qty", "审批号"],
+			[customer.name, code, 1, "APPROVAL-1"],
+			[customer.name, code, 2, "APPROVAL-1"],
+		]), "delivery-approval-number")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertEqual(preview.delivery_note_summary, {"document_count": 2, "item_count": 2})
+
+	def test_delivery_note_header_conflicts_block_preview_start_and_worker(self):
+		customer = self.add_customer()
+		other_customer = self.add_customer("-other")
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		file = self.attachment(self.workbook([
+			["customer", "客户代码", "posting_date", "客户订单号", "items.item_code", "items.qty", "送货单号"],
+			[customer.name, None, date(2026, 12, 1), "PO-1", code, 1, "DN-1"],
+			[],
+			[None, other_customer.custom_customer_code, date(2026, 12, 2), "PO-2", code, 2, "DN-1"],
+		]), "conflicting-delivery-headers")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertIsNone(preview.preview_revision)
+		self.assertIsNone(preview.delivery_note_summary)
+		warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
+		self.assertEqual({(warning["row"], warning["col"]) for warning in warnings}, {(4, 2), (4, 3), (4, 4)})
+		for warning in warnings:
+			self.assertIn("Excel rows 2 and 4", warning["message"])
+		with patch.object(frappe, "enqueue") as enqueue:
+			with self.assertRaisesRegex(frappe.ValidationError, "Excel rows 2 and 4"):
+				data_import.start_inline_import(task)
+			with self.assertRaisesRegex(frappe.ValidationError, "Excel rows 2 and 4"):
+				native_data_import.form_start_import(task)
+			enqueue.assert_not_called()
+		result, notes = self.run_worker(task, None, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Error")
+		self.assertEqual(notes, [])
+
+	def test_delivery_note_groups_by_company_and_flags_ambiguous_blank_company(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		other_code = self.add_item(f"E-{self.prefix}", "Second item")
+		company_a, company_b = (f"{self.prefix}-{suffix}" for suffix in ("A", "B"))
+		for company in (company_a, company_b):
+			frappe.get_doc({
+				"doctype": "Company", "name": company, "company_name": company, "cost_center": f"CC-{company}",
+			}).db_insert()
+		rows = [
+			["company", "customer", "items.item_code", "items.qty", "送货单号"],
+			[None, customer.name, code, 1, "SINGLE"],
+			[company_a, customer.name, code, 2, "SHARED"],
+			[company_b, customer.name, code, 3, "SHARED"],
+			[company_a, None, other_code, 4, "SINGLE"],
+		]
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		ambiguous_file = self.attachment(self.workbook([*rows, [None, customer.name, code, 5, "SHARED"]]), "ambiguous-company")
+		preview = data_import.preview_inline_import(task, ambiguous_file)
+		self.assertIsNone(preview.preview_revision)
+		self.assertTrue(any(w.get("row") == 6 and "multiple companies" in w["message"] for w in preview.warnings))
+
+		file = self.attachment(self.workbook(rows), "distinct-companies")
+		preview = data_import.preview_inline_import(task, file)
+		self.assertEqual(preview.delivery_note_summary, {"document_count": 3, "item_count": 4})
+		result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual([(note.company, note.custom_excel_delivery_no) for note in notes], [
+			(company_a, "SINGLE"), (company_a, "SHARED"), (company_b, "SHARED"),
+		])
+		self.assertEqual([item.cost_center for item in notes[0]["items"]], [f"CC-{company_a}"] * 2)
+
+	def test_delivery_note_rejects_conflicting_or_unknown_secondary_customer_codes(self):
+		customer = self.add_customer()
+		other_customer = self.add_customer("-other")
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		other_code = self.add_item(f"E-{self.prefix}", "Second item")
+		for customer_code, expected in (
+			(other_customer.custom_customer_code, "conflicting values"),
+			("NO-MATCH-" + self.prefix, "does not identify a unique customer"),
+		):
+			with self.subTest(customer_code=customer_code):
+				file = self.attachment(self.workbook([
+					["customer", "客户代码", "items.item_code", "items.qty", "送货单号"],
+					[customer.name, None, code, 1, "DN-1"],
+					[customer.name, customer_code, other_code, 2, "DN-1"],
+				]), customer_code)
+				task = data_import.create_inline_import("Delivery Note")["name"]
+				preview = data_import.preview_inline_import(task, file)
+				self.assertIsNone(preview.preview_revision)
+				warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
+				self.assertEqual([(warning["row"], warning["col"]) for warning in warnings], [(3, 2)])
+				self.assertIn(expected, warnings[0]["message"])
+
+		file = self.attachment(self.workbook([
+			["customer", "客户代码", "items.item_code", "items.qty", "送货单号"],
+			[customer.name, other_customer.custom_customer_code, code, 1, "DN-1"],
+		]), "single-row-customer-conflict")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertIsNone(preview.preview_revision)
+		self.assertTrue(any("different customers in Excel row 2" in warning["message"] for warning in preview.warnings))
+
+	def test_delivery_note_uses_displayed_source_number_and_compares_equivalent_headers(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		other_code = self.add_item(f"E-{self.prefix}", "Second item")
+		alias = customer.name.lower()
+		if not frappe.db.exists("Customer", alias):
+			alias = customer.custom_customer_code
+		rows = [
+			["customer", "posting_time", "items.item_code", "items.qty", "送货单号"],
+			[customer.name, "09:30", code, 1, "0007"],
+			[alias, time(9, 30), other_code, 2, 7],
+			[customer.name, time(9, 30), code, 3, 7],
+		]
+		file = self.attachment(self.workbook(rows, formats={"E3": "0000"}), "zero-padded-number")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertEqual(preview.delivery_note_summary, {"document_count": 2, "item_count": 3})
+		self.assertEqual([row[-1] for row in preview.data], ["0007", "0007", 7])
+		guess_format = Column.guess_date_format_for_column
+
+		def alternate_time_guess(column):
+			return "%H:%M" if column.df.fieldtype == "Time" else guess_format(column)
+
+		with patch.object(Column, "guess_date_format_for_column", alternate_time_guess):
+			result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual([note.custom_excel_delivery_no for note in notes], ["0007", "7"])
+		self.assertEqual([note.customer for note in notes], [customer.name] * 2)
+		self.assertEqual([item.item_code for item in notes[0]["items"]], [code, other_code])
+		self.assertEqual(notes[0].posting_time, "09:30:00")
+
+	def test_delivery_note_rejects_numeric_identifier_formats_it_cannot_preserve(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		file = self.attachment(self.workbook([
+			["customer", "items.item_code", "items.qty", "送货单号"],
+			[customer.name, code, 1, 71342],
+		], formats={"D2": "#,##0"}), "unsupported-number-format")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+		self.assertIsNone(preview.preview_revision)
+		warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
+		self.assertEqual([(warning["row"], warning["col"]) for warning in warnings], [(2, 4)])
+		self.assertIn("Enter it as text", warnings[0]["message"])
+
+	def test_delivery_note_duplicate_item_preview_respects_selling_settings(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		file = self.attachment(self.workbook([
+			["customer", "items.item_code", "items.qty", "items.rate", "送货单号"],
+			[customer.name, code, 1, 10, "DN-1"],
+			[],
+			[None, code, 2, 20, "DN-1"],
+		]), "repeated-material")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 0)
+		preview = data_import.preview_inline_import(task, file)
+		self.assertIsNone(preview.preview_revision)
+		warnings = [warning for warning in preview.warnings if warning.get("type") != "info"]
+		self.assertEqual([(warning["row"], warning["col"]) for warning in warnings], [(4, 2)])
+		self.assertIn("Excel rows 2 and 4", warnings[0]["message"])
+		with self.assertRaisesRegex(frappe.ValidationError, "Excel rows 2 and 4"):
+			data_import.start_inline_import(task)
+
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+		preview = data_import.preview_inline_import(task, file)
+		self.assertEqual(preview.delivery_note_summary, {"document_count": 1, "item_count": 2})
+		result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(result["status"], "Success")
+		self.assertEqual([item.item_code for item in notes[0]["items"]], [code, code])
+
+	def test_delivery_note_reports_save_validation_for_original_rows_until_successful_retry(self):
+		customer = self.add_customer()
+		code = self.add_item(f"D-{self.prefix}", "Item")
+		other_code = self.add_item(f"E-{self.prefix}", "Second item")
+		file = self.attachment(self.workbook([
+			["customer", "items.item_code", "items.qty", "送货单号"],
+			[customer.name, code, 1, "DN-1"],
+			[],
+			[None, other_code, 2, "DN-1"],
+		]), "draft-validation-failure")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		preview = data_import.preview_inline_import(task, file)
+
+		def fail(_note):
+			frappe.throw("<strong>Warehouse</strong> validation failed.")
+
+		result, _notes = self.run_worker(task, preview.preview_revision, fail)
+		self.assertEqual(result["status"], "Error")
+		status = data_import.get_inline_import_status(task)
+		self.assertEqual(status["failures"], [{
+			"rows": [2, 4], "message": "Warehouse validation failed.", "retryable": False,
+		}])
+		self.assertFalse(status["retryable"])
+		self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		self.assertEqual(data_import.get_inline_import_status(task)["failures"], [])
+
+	def test_native_delivery_note_import_keeps_its_start_handler(self):
+		task = frappe.get_doc({
+			"doctype": "Data Import", "reference_doctype": "Delivery Note", "import_type": "Insert New Records",
+		}).insert(ignore_permissions=True)
+		with patch.object(native_data_import.DataImport, "start_import", return_value=True) as native_start:
+			self.assertTrue(native_data_import.form_start_import(task.name))
+			native_start.assert_called_once()
 
 	def test_first_delivery_upload_keeps_legacy_header_mapping_during_validation(self):
 		customer = self.add_customer()

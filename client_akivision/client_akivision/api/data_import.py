@@ -4,6 +4,8 @@ import re
 from collections import defaultdict
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
+from functools import cache
+from html import unescape
 from io import BytesIO
 from pathlib import Path
 from zipfile import BadZipFile
@@ -22,7 +24,7 @@ from frappe.core.doctype.data_import.importer import (
 	qualified_column_fieldname,
 	template_field_label,
 )
-from frappe.utils import cint, create_batch, escape_html, guess_date_format, now
+from frappe.utils import cint, create_batch, escape_html, get_time, guess_date_format, now, strip_html
 from frappe.utils.background_jobs import get_job_status, is_job_enqueued
 from frappe.utils.csvutils import read_csv_content
 from frappe.utils.xlsxutils import read_xls_file_from_attached_file, read_xlsx_file_from_attached_file as _read_xlsx_file
@@ -44,6 +46,8 @@ from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 SALES_IMPORT_DOCTYPES = ("Sales Order", "Delivery Note")
 SALES_PREVIEW_KEY = "inline_sales_preview"
 SALES_LOG_FROM_KEY = "inline_sales_log_from"
+INLINE_DELIVERY_NOTE_KEY = "inline_delivery_note"
+DELIVERY_NOTE_CUSTOMER_FIELDS = ("customer", "custom_excel_customer_code", "custom_excel_customer_name")
 SALES_ORDER_INTERNAL_MODEL_HEADERS = {"内部机种", "内部型号", "internal model", "items.custom_internal_model"}
 PAYMENT_IMPORT_DEFAULTS = {
 	"payment_received": ("Receive", "Customer"),
@@ -95,6 +99,7 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 	excel_epoch = WINDOWS_EPOCH
 	template_sheet = None
 	apply_payment_template = False
+	delivery_number_formats = None
 
 	def read_content(self, content, extension):
 		if extension == "xlsx" and (
@@ -105,6 +110,18 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 				props = workbook.properties
 				if props.category == DOCUMENT_TEMPLATE_CATEGORY and document_template_config(props.keywords, self.doctype):
 					self.template_sheet = props.keywords
+				if self.doctype == "Delivery Note" and self.import_type == "Insert New Records":
+					self.delivery_number_formats = {}
+					data = []
+					for row_index, row in enumerate(workbook.active.iter_rows()):
+						data.append([cell.value for cell in row])
+						for col_index, cell in enumerate(row):
+							if (
+								isinstance(cell.value, (int, float, date, time, timedelta))
+								and not isinstance(cell.value, bool) and cell.number_format != "General"
+							):
+								self.delivery_number_formats[row_index, col_index] = cell.number_format
+					return data
 				return [list(row) for row in workbook.active.values]
 		if self.doctype in SALES_IMPORT_DOCTYPES:
 			if extension == "xls":
@@ -116,6 +133,17 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 						if style.format_key in workbook.format_map
 						and is_timedelta_format(workbook.format_map[style.format_key].format_str)
 					}
+					if self.doctype == "Delivery Note" and self.import_type == "Insert New Records":
+						formats = {
+							index: workbook.format_map[style.format_key].format_str
+							for index, style in enumerate(workbook.xf_list) if style.format_key in workbook.format_map
+						}
+						self.delivery_number_formats = {
+							(row_index, col_index): formats[cell.xf_index]
+							for row_index in range(sheet.nrows) for col_index, cell in enumerate(sheet.row(row_index))
+							if cell.ctype in (xlrd.XL_CELL_NUMBER, xlrd.XL_CELL_DATE)
+							and formats.get(cell.xf_index, "General") != "General"
+						}
 					return [
 						[_xls_cell_value(cell, duration_styles) for cell in sheet.row(index)]
 						for index in range(sheet.nrows)
@@ -180,8 +208,55 @@ class _DocumentTemplateImporter(_frappe_importer.Importer):
 		return super().get_data_for_import_preview()
 
 
+class _InlineDeliveryNoteImporter(_frappe_importer.Importer):
+	def import_data(self):
+		# Also covers any native worker queued before the grouped start was installed.
+		return run_inline_import(self.data_import.name)
+
+	def export_errored_rows(self):
+		if self.import_type == "Insert New Records":
+			header = self.import_file.header
+			parent_columns = header.get_columns(header.get_column_indexes("Delivery Note"))
+			_apply_delivery_number_formats(self.import_file, parent_columns)
+		return super().export_errored_rows()
+
+
 class AKIDataImportMixin:
+	def validate(self):
+		before = self.get_doc_before_save()
+		if before and _is_inline_delivery_note(before) and self.flags.inline_delivery_note_count is None:
+			fields = (
+				"reference_doctype", "import_type", "import_file", "google_sheets_url",
+				"template_options", "submit_after_import", "mute_emails", "delimiter_options", "use_csv_sniffer",
+			)
+			if any(self.get(field) != before.get(field) for field in fields):
+				frappe.throw(_("Use the Delivery Note list import dialog to change the file, mapping or options for this task."))
+		super().validate()
+
+	def set_payload_count(self, importer=None):
+		if self.flags.inline_delivery_note_count is not None:
+			self.payload_count = self.flags.inline_delivery_note_count
+		elif _is_inline_delivery_note(self) and (before := self.get_doc_before_save()):
+			self.payload_count = before.payload_count
+		else:
+			super().set_payload_count(importer)
+
+	def start_import(self):
+		if _is_inline_delivery_note(self):
+			return start_inline_import(self.name)["queued"]
+		return super().start_import()
+
+	@frappe.whitelist()
+	def get_preview_from_template(self, import_file=None, google_sheets_url=None):
+		if not _is_inline_delivery_note(self) or not self.import_file:
+			return super().get_preview_from_template(import_file, google_sheets_url)
+		if (import_file and import_file != self.import_file) or google_sheets_url:
+			frappe.throw(_("Use the Delivery Note list import dialog to change the file, mapping or options for this task."))
+		return _get_inline_import_preview(self, _prepare_sales_import(self))
+
 	def get_importer(self):
+		if _is_inline_delivery_note(self):
+			return _InlineDeliveryNoteImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
 		if self.reference_doctype in FLAT_LEDGER_DOCTYPES:
 			importer = _DocumentTemplateImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
 			importer.import_file.apply_payment_template = self.reference_doctype == "Payment Entry"
@@ -1083,6 +1158,206 @@ def _normalize_sales_order_type(columns, rows):
 				warning["code"] = "sales_import_input"
 
 
+def _delivery_note_customers_by_name(value):
+	return frappe.get_all("Customer", filters={"customer_name": value}, pluck="name", limit_page_length=2)
+
+
+def _resolve_delivery_note_customer_value(field, value):
+	if field == "custom_excel_customer_name" and (matches := _delivery_note_customers_by_name(value)):
+		return matches[0] if len(matches) == 1 else None
+	if field == "custom_excel_customer_code":
+		return (
+			frappe.db.get_value("Customer", {"custom_customer_code": value}, "name")
+			or frappe.db.get_value("Customer", value, "name")
+		)
+	party = (
+		frappe.db.get_value("Customer", value, "name")
+		or frappe.db.get_value("Customer", {"custom_customer_code": value}, "name")
+	)
+	if party or field != "customer":
+		return party
+	matches = _delivery_note_customers_by_name(value)
+	return matches[0] if len(matches) == 1 else None
+
+
+def _resolve_delivery_note_customer(source, code, label):
+	if source:
+		party = _resolve_delivery_note_customer_value("customer", source)
+	elif code:
+		party = _resolve_delivery_note_customer_value("custom_excel_customer_code", code)
+	else:
+		party = None
+	return party or (label and _resolve_delivery_note_customer_value("custom_excel_customer_name", label))
+
+
+def _apply_delivery_number_formats(import_file, parent_columns):
+	formats = import_file.delivery_number_formats
+	if not formats:
+		return
+	for column in parent_columns:
+		if column.df.fieldname != "custom_excel_delivery_no":
+			continue
+		for row in import_file.data:
+			cell_format = formats.get((row.index, column.index))
+			if not cell_format:
+				continue
+			value = row.get(column.index)
+			if isinstance(value, str):
+				continue
+			is_integer = isinstance(value, int) or isinstance(value, float) and value.is_integer()
+			if is_integer and re.fullmatch(r"0+", cell_format):
+				sign = "-" if value < 0 else ""
+				row.data[column.index] = sign + str(abs(int(value))).zfill(len(cell_format))
+			elif cell_format != "@":
+				row.warnings.append(_sales_import_warning(
+					_("The delivery note number in Excel row {0}, column {1} uses an unsupported number format. Enter it as text.").format(
+						row.row_number, column.column_number,
+					),
+					row=row.row_number, col=column.column_number,
+				))
+
+
+def _delivery_note_header_conflict(number, column, first_row, row):
+	if first_row == row.row_number:
+		message = _("The customer fields for delivery note {0} refer to different customers in Excel row {1}.").format(
+			escape_html(number), row.row_number,
+		)
+	else:
+		message = _("Delivery note {0} has conflicting values for {1} in Excel rows {2} and {3}.").format(
+			escape_html(number), escape_html(_(column.df.label)), first_row, row.row_number,
+		)
+	warning = _sales_import_warning(
+		message, row=row.row_number, col=column.column_number,
+	)
+	if warning not in row.warnings:
+		row.warnings.append(warning)
+
+
+def _merge_delivery_note_headers(number, blocks, resolve_customer):
+	"""Fill header values from their first supplied cells and compare repeated values."""
+	note = blocks[0][0].doc
+	fields_seen = {}
+	customer_seen = None
+	for block, columns in blocks:
+		row = block.rows[0]
+		for field, column in columns.items():
+			if field in ("company", "custom_excel_delivery_no"):
+				continue
+			value = block.doc.get(field)
+			comparison = value
+			if field in DELIVERY_NOTE_CUSTOMER_FIELDS:
+				value = _excel_text(row.get(column.index))
+				customer = resolve_customer(field, value)
+				if not customer:
+					row.warnings.append(_sales_import_warning(
+						_("The value for {0} in Excel row {1} does not identify a unique customer.").format(
+							escape_html(_(column.df.label)), row.row_number,
+						),
+						row=row.row_number, col=column.column_number,
+					))
+					continue
+				if customer_seen and customer != customer_seen[0]:
+					_delivery_note_header_conflict(number, column, customer_seen[1], row)
+					continue
+				customer_seen = customer_seen or (customer, row.row_number)
+				comparison = customer
+				if field == "customer":
+					value = customer
+			elif column.df.fieldtype == "Date" and isinstance(value, datetime):
+				comparison = value.date()
+			elif column.df.fieldtype == "Time":
+				try:
+					comparison = get_time(value)
+					value = comparison.isoformat()
+				except (IndexError, OverflowError, TypeError, ValueError):
+					row.warnings.append(_sales_import_warning(
+						_("The time in Excel row {0}, column {1} is invalid.").format(row.row_number, column.column_number),
+						row=row.row_number, col=column.column_number,
+					))
+					continue
+			if field not in fields_seen:
+				fields_seen[field] = (comparison, row.row_number)
+				note[field] = value
+			elif comparison != fields_seen[field][0]:
+				_delivery_note_header_conflict(number, column, fields_seen[field][1], row)
+
+
+def _group_delivery_note_rows(import_file):
+	"""Use the original delivery number to combine native-style header and detail blocks."""
+	header = import_file.header
+	parent_columns = header.get_columns(header.get_column_indexes("Delivery Note"))
+	number_indexes = [column.index for column in parent_columns if column.df.fieldname == "custom_excel_delivery_no"]
+	if not number_indexes or not any(
+		_excel_text(value) for row in import_file.data for value in row.get_values(number_indexes)
+	):
+		return None
+
+	child_tables = [(doctype, df) for doctype, df in header.doctypes if df]
+	blocks = []
+	companies_by_number = defaultdict(set)
+	company_name = cache(lambda value: frappe.db.get_value("Company", value, "name") or value)
+	for row in import_file.data:
+		note = row.parse_doc("Delivery Note")
+		if not note and blocks and child_tables:
+			payload.rows.append(row)
+			continue
+		payload = frappe._dict(doc=note, rows=[row])
+		columns = {column.df.fieldname: column for column in parent_columns if _excel_text(row.get(column.index))}
+		number_column = columns.get("custom_excel_delivery_no")
+		number = _excel_text(row.get(number_column.index)) if number_column else None
+		company = company_name(_excel_text(row.get(columns["company"].index))) if number and "company" in columns else None
+		if company:
+			companies_by_number[number].add(company)
+		blocks.append((payload, columns, number, company))
+
+	payloads = []
+	groups = {}
+	default_company = cache(lambda: _first_existing("Company"))
+	for block, columns, number, company in blocks:
+		if number:
+			companies = companies_by_number[number]
+			if not company and len(companies) > 1:
+				row = block.rows[0]
+				warning = _sales_import_warning(
+					_("Delivery note {0} occurs in multiple companies. Enter the company in Excel row {1}.").format(
+						escape_html(number), row.row_number,
+					),
+					row=row.row_number,
+				)
+				if warning not in row.warnings:
+					row.warnings.append(warning)
+			else:
+				company = company or next(iter(companies), None) or block.doc.get("company") or default_company()
+				block.doc.company = company
+				block.doc.custom_excel_delivery_no = number
+				key = (company, number)
+				if key in groups:
+					groups[key].append((block, columns))
+					continue
+				groups[key] = [(block, columns)]
+		payloads.append(block)
+
+	resolve_customer = cache(_resolve_delivery_note_customer_value)
+	for (_company, number), group in groups.items():
+		_merge_delivery_note_headers(number, group, resolve_customer)
+		first_block = group[0][0]
+		for block, _columns in group[1:]:
+			first_block.rows.extend(block.rows)
+
+	# Parse children with the final parent so defaults such as cost center use
+	# the correct company, even when it was supplied on a later header row.
+	for payload in payloads:
+		if not payload.doc:
+			continue
+		for doctype, table_df in child_tables:
+			children = [
+				child for row in payload.rows if (child := row.parse_doc(doctype, payload.doc, table_df)) is not None
+			]
+			if children:
+				payload.doc.setdefault(table_df.fieldname, []).extend(children)
+	return payloads
+
+
 def _normalize_delivery_notes(importer, payloads, columns):
 	"""Resolve the legacy customer columns and defaults on the mapped document."""
 	customer_indexes = [column.index for column in columns if column.df.fieldname == "customer"]
@@ -1094,31 +1369,33 @@ def _normalize_delivery_notes(importer, payloads, columns):
 	for payload in payloads:
 		note = payload.doc
 		row = payload.rows[0]
-		if any(_excel_text(value) for value in row.get_values(posting_indexes)):
+		if any(_excel_text(value) for member in payload.rows for value in member.get_values(posting_indexes)):
 			# ERPNext preserves explicit posting values when this option is enabled.
 			note.set_posting_time = 1
-		source = next((text for value in row.get_values(customer_indexes) if (text := _excel_text(value))), None)
+		source_row, source_index, source = next((
+			(member, index, text) for member in payload.rows for index in customer_indexes
+			if (text := _excel_text(member.get(index)))
+		), (row, None, None))
 		code = _excel_text(note.get("custom_excel_customer_code"))
 		label = _excel_text(note.get("custom_excel_customer_name"))
 		if source or code or label:
 			key = (source, code, label)
 			if key not in customers:
-				party = _resolve_reference("Customer", source or code or label)
-				if not party and (customer_name := label or source):
-					matches = frappe.get_all("Customer", filters={"customer_name": customer_name}, pluck="name", limit_page_length=2)
-					party = matches[0] if len(matches) == 1 else None
+				party = _resolve_delivery_note_customer(source, code, label)
 				customers[key] = (party, frappe.db.get_value("Customer", party, "customer_name")) if party else (None, None)
 			party, name = customers[key]
 			if party:
 				note.customer = party
 				if inserting and frappe.get_meta("Delivery Note").has_field("custom_excel_customer_name"):
 					note.custom_excel_customer_name = name or label
-				if customer_indexes:
+				if source_index is not None:
+					source_row.data[source_index] = party
+				elif customer_indexes:
 					row.data[customer_indexes[0]] = party
 			else:
-				row.warnings.append(_sales_import_warning(
-					_("The customer in row {0} could not be matched. Enter an existing customer code.").format(row.row_number),
-					row=row.row_number,
+				source_row.warnings.append(_sales_import_warning(
+					_("The customer in row {0} could not be matched. Enter an existing customer code.").format(source_row.row_number),
+					row=source_row.row_number,
 				))
 		elif inserting:
 			row.warnings.append(_sales_import_warning(
@@ -1139,6 +1416,56 @@ def _normalize_delivery_notes(importer, payloads, columns):
 					item.uom = uoms[code]
 
 
+def _check_repeated_delivery_items(import_file, payloads):
+	if cint(frappe.get_single_value("Selling Settings", "allow_multiple_items")):
+		return
+	header = import_file.header
+	item_table = next((df for _doctype, df in header.doctypes if df and df.fieldname == "items"), None)
+	if not item_table:
+		return
+	item_indexes = header.get_column_indexes("Delivery Note Item", item_table)
+	code_col = next((column.column_number for column in header.get_columns(item_indexes) if column.df.fieldname == "item_code"), None)
+	repeated = []
+	for payload in payloads:
+		items = payload.doc.get("items") or []
+		if len(items) < 2:
+			continue
+		rows = [
+			row for row in payload.rows
+			if any(value not in _frappe_importer.INVALID_VALUES for value in row.get_values(item_indexes))
+		]
+		if len(rows) != len(items):
+			# Use the worker's validation when item rows cannot be mapped safely.
+			continue
+		seen = {}
+		for item, row in zip(items, rows, strict=True):
+			if not item.item_code:
+				continue
+			# Flag identical input lines apart from quantity and rate. ERPNext
+			# still checks lines whose descriptions or warehouses become equal at save.
+			key = _import_fingerprint({field: value for field, value in item.items() if field not in ("qty", "rate")})
+			if key in seen:
+				repeated.append((item, seen[key], row))
+			else:
+				seen[key] = row.row_number
+	if not repeated:
+		return
+
+	batched = set()
+	for codes in create_batch(sorted({item.item_code for item, _number, _row in repeated}), 500):
+		batched.update(frappe.get_all("Item", {"name": ["in", codes], "has_batch_no": 1}, pluck="name"))
+	for item, first_row, row in repeated:
+		# Batch selection can depend on quantity and only takes place on save.
+		if item.item_code in batched and not item.get("batch_no"):
+			continue
+		row.warnings.append(_sales_import_warning(
+			_("Item {0} is repeated on this delivery note in Excel rows {1} and {2}. Check the item lines and the duplicate-item rule in Selling Settings.").format(
+				escape_html(item.item_code), first_row, row.row_number,
+			),
+			row=row.row_number, col=code_col,
+		))
+
+
 def _import_fingerprint(value):
 	return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
@@ -1152,39 +1479,61 @@ def _uses_sales_import(doc):
 	return doc.reference_doctype in SALES_IMPORT_DOCTYPES and not doc.google_sheets_url
 
 
+def _is_inline_delivery_note(doc):
+	if doc.reference_doctype != "Delivery Note":
+		return False
+	options = frappe.parse_json(doc.template_options or "{}")
+	return INLINE_DELIVERY_NOTE_KEY in options or SALES_PREVIEW_KEY in options
+
+
 def _prepare_sales_import(doc):
 	doc.set_delimiters_flag()
+	delivery_note_insert = doc.reference_doctype == "Delivery Note" and doc.import_type == "Insert New Records"
 	importer = doc.get_importer()
 	import_file = importer.import_file
 	if uneven := next((row for row in import_file.data if len(row.data) != len(import_file.columns)), None):
 		frappe.throw(_("Row {0} has a different number of cells than the header. Check the file and upload it again.").format(
 			uneven.row_number
 		))
+	parent_indexes = import_file.header.get_column_indexes(doc.reference_doctype)
+	parent_columns = import_file.header.get_columns(parent_indexes)
+	if delivery_note_insert:
+		_apply_delivery_number_formats(import_file, parent_columns)
+		# Native format guessing can break ties differently in the web and
+		# worker processes. Time fields use the same comparison format in both.
+		for column in parent_columns:
+			if column.df.fieldtype == "Time":
+				column.date_format = "%H:%M:%S"
 	source_data = import_file.raw_data
 	if import_file.excel_epoch != WINDOWS_EPOCH:
 		source_data = [import_file.excel_epoch, source_data]
 	source = _import_fingerprint(source_data)
 	model_columns = _sales_order_model_columns(import_file) if doc.reference_doctype == "Sales Order" else []
-	parent_indexes = import_file.header.get_column_indexes(doc.reference_doctype)
 	first_row = import_file.data[0]
 	if not any(_excel_text(value) for value in first_row.get_values(parent_indexes)):
 		frappe.throw(_("Row {0} needs a value in a document header column before its item rows. Check the column headings and the first data row.").format(
 			first_row.row_number
 		))
-	parent_columns = import_file.header.get_columns(parent_indexes)
 	if doc.reference_doctype == "Sales Order":
 		_normalize_sales_order_type(parent_columns, import_file.data)
 	_normalize_sales_import_items(importer, model_columns)
 	warnings = _sales_import_warnings(importer)
 	payloads = []
 	revision = None
+	delivery_note_summary = None
 	if not warnings:
-		payloads = import_file.get_payloads_for_import()
+		payloads = _group_delivery_note_rows(import_file) if delivery_note_insert else None
+		if payloads is None:
+			payloads = import_file.get_payloads_for_import()
 		if doc.reference_doctype == "Delivery Note":
 			_normalize_delivery_notes(importer, payloads, parent_columns)
 		warnings = _sales_import_warnings(importer)
 	if not warnings:
 		_normalize_import_payloads(doc.reference_doctype, payloads, doc.import_file)
+		if delivery_note_insert:
+			_check_repeated_delivery_items(import_file, payloads)
+			warnings = _sales_import_warnings(importer)
+	if not warnings:
 		revision = _import_fingerprint([
 			doc.reference_doctype, doc.import_file, source, doc.import_type, doc.submit_after_import,
 			doc.mute_emails, doc.delimiter_options, doc.use_csv_sniffer,
@@ -1198,8 +1547,14 @@ def _prepare_sales_import(doc):
 				for payload in payloads
 			],
 		])
+		if delivery_note_insert:
+			delivery_note_summary = {
+				"document_count": len(payloads),
+				"item_count": sum(len(payload.doc.get("items") or []) for payload in payloads),
+			}
 	return frappe._dict(
 		importer=importer, payloads=payloads, warnings=warnings, revision=revision, model_columns=model_columns,
+		delivery_note_summary=delivery_note_summary,
 	)
 
 
@@ -1236,6 +1591,8 @@ def _get_inline_import_preview(doc, plan=None):
 		if column := getattr(plan.importer.import_file, "derived_item_code_column", None):
 			preview.columns[column.column_number].generated = True
 		preview.preview_revision = plan.revision
+		if plan.delivery_note_summary:
+			preview.delivery_note_summary = plan.delivery_note_summary
 	elif doc.reference_doctype in FLAT_LEDGER_DOCTYPES:
 		doc.set_delimiters_flag()
 		importer = doc.get_importer()
@@ -1781,25 +2138,45 @@ def _sales_import_job_id(data_import):
 
 
 def _inline_import_job_id(doc):
-	if _uses_sales_import(doc):
+	if _uses_sales_import(doc) and not _is_inline_delivery_note(doc):
 		return _sales_import_job_id(doc.name)
 	return f"data_import||{doc.name}"
 
 
+def _inline_import_job_ids(doc):
+	job_id = _inline_import_job_id(doc)
+	if _is_inline_delivery_note(doc):
+		return (job_id, _sales_import_job_id(doc.name))
+	return (job_id,)
+
+
+def _inline_import_job_state(doc):
+	state = None
+	for job_id in _inline_import_job_ids(doc):
+		current = get_job_status(job_id)
+		if current in ("queued", "started"):
+			return current
+		state = state or current
+	return state
+
+
 def _check_inline_import_idle(doc):
-	if is_job_enqueued(_inline_import_job_id(doc)):
+	if any(is_job_enqueued(job_id) for job_id in _inline_import_job_ids(doc)):
 		frappe.throw(_("The import is queued or running. Wait for it to finish before changing the file or mapping."))
 
 
-def _sales_import_logs(doc, *, success_only=False, for_update=False):
+def _sales_import_logs(doc, *, success_only=False, for_update=False, include_messages=False):
 	filters = {"data_import": doc.name}
 	log_from = frappe.parse_json(doc.template_options or "{}").get(SALES_LOG_FROM_KEY)
 	if log_from and not success_only:
 		filters["creation"] = [">=", log_from]
 	if success_only:
 		filters["success"] = 1
+	fields = ["log_index", "row_indexes", "success"]
+	if include_messages:
+		fields.append("messages")
 	return frappe.db.get_values(
-		"Data Import Log", filters, ["log_index", "row_indexes", "success"],
+		"Data Import Log", filters, fields,
 		as_dict=True, order_by="creation asc", for_update=success_only or for_update,
 	)
 
@@ -1837,7 +2214,14 @@ def _save_sales_import_preview(doc, options, *, replacing_file=False):
 		# transaction. Stage the attachment so Data Import uses the new mapping
 		# when its native validation counts payloads.
 		frappe.db.set_value("Data Import", doc.name, "import_file", doc.import_file, update_modified=False)
-	doc.save(ignore_permissions=True)
+	delivery_count = (len(plan.payloads) if plan.revision else 0) if _is_inline_delivery_note(doc) else None
+	doc.flags.inline_delivery_note_count = delivery_count
+	try:
+		doc.save(ignore_permissions=True)
+	finally:
+		doc.flags.pop("inline_delivery_note_count", None)
+	if delivery_count is not None and doc.payload_count != delivery_count:
+		doc.db_set("payload_count", delivery_count, update_modified=False)
 	return _get_inline_import_preview(doc, plan)
 
 
@@ -2086,6 +2470,8 @@ def create_inline_import(
 			"is_default": cint(is_default),
 		}, ensure_ascii=False)
 	doc.insert(ignore_permissions=True)
+	if doctype == "Delivery Note":
+		doc.db_set("template_options", json.dumps({INLINE_DELIVERY_NOTE_KEY: True}), update_modified=False)
 	return {"name": doc.name, "doctype": doctype, "is_submittable": bool(meta.is_submittable)}
 
 
@@ -2253,8 +2639,7 @@ def start_inline_import(data_import, preview_revision=None):
 	if not doc.import_file:
 		frappe.throw(_("请先上传 CSV 或 Excel 文件。"))
 	reply = {"queued": True, "name": doc.name}
-	job_id = _inline_import_job_id(doc)
-	if is_job_enqueued(job_id):
+	if any(is_job_enqueued(job_id) for job_id in _inline_import_job_ids(doc)):
 		return reply
 	if doc.status not in ("Pending", "Partial Success", "Error", "Timed Out"):
 		frappe.throw(_("当前导入任务状态为 {0}，不能重复启动。").format(doc.status))
@@ -2282,7 +2667,7 @@ def start_inline_import(data_import, preview_revision=None):
 		"client_akivision.client_akivision.api.data_import.run_inline_import",
 		queue="long",
 		data_import=doc.name,
-		job_id=job_id,
+		job_id=_inline_import_job_id(doc),
 		deduplicate=True,
 		**sales_options,
 	)
@@ -2331,7 +2716,15 @@ def _import_customer_row(importer, payload):
 
 def _fail_sales_import(doc, warnings):
 	doc.db_set({"template_warnings": json.dumps(warnings, ensure_ascii=False), "status": "Error"})
+	_publish_inline_delivery_note_result(doc)
 	return {"name": doc.name, "status": "Error"}
+
+
+def _publish_inline_delivery_note_result(doc):
+	if _is_inline_delivery_note(doc):
+		frappe.publish_realtime(
+			"data_import_refresh", {"data_import": doc.name}, doctype=doc.doctype, docname=doc.name, after_commit=True,
+		)
 
 
 def _validate_sales_order_items_before_save(importer, payload):
@@ -2470,11 +2863,21 @@ def run_inline_import(data_import, sales_preview_revision=None):
 			frappe.db.rollback()
 			if sales_import and isinstance(error, (frappe.QueryDeadlockError, frappe.QueryTimeoutError, frappe.RetryBackgroundJobError)):
 				raise
-			create_import_log(doc.name, index, {"success": False, "exception": frappe.get_traceback(), "messages": frappe.local.message_log, "row_indexes": row_indexes})
+			messages = frappe.local.message_log
+			if _is_inline_delivery_note(doc) and isinstance(error, frappe.ValidationError):
+				message = re.sub(r"<br\s*/?>", " ", str(error), flags=re.IGNORECASE)
+				messages = [{
+					"message": escape_html(unescape(strip_html(message))),
+					"inline_delivery_note_validation": True,
+				}]
+			create_import_log(doc.name, index, {
+				"success": False, "exception": frappe.get_traceback(), "messages": messages, "row_indexes": row_indexes,
+			})
 			frappe.clear_messages()
 			logs.append(False)
 	status = "Success" if logs and all(logs) else ("Partial Success" if any(logs) else "Error")
 	doc.db_set({"status": status, "payload_count": len(payloads)})
+	_publish_inline_delivery_note_result(doc)
 	return {"name": doc.name, "status": status}
 
 
@@ -2638,23 +3041,41 @@ def import_finished_goods_excel(import_file):
 def get_inline_import_status(data_import):
 	"""Return task status and row counts for the modal progress state."""
 	doc = _get_inline_import_task(data_import)
-	job_id = _inline_import_job_id(doc)
-	job_state = get_job_status(job_id)
+	job_state = _inline_import_job_state(doc)
 	running = job_state in ("queued", "started")
 	if not running:
 		# The worker may have committed after the first read. Recheck the
 		# result and any concurrent restart under the task lock.
 		doc = _get_inline_import_task(data_import, for_update=True)
-		job_state = get_job_status(job_id)
+		job_state = _inline_import_job_state(doc)
 		running = job_state in ("queued", "started")
 
+	failures = []
 	if _uses_sales_import(doc):
 		results = {}
-		for log in _sales_import_logs(doc, for_update=not running):
-			key = tuple(frappe.parse_json(log.row_indexes or "[]") or []) or ("log", log.log_index)
+		failed_logs = {}
+		include_messages = _is_inline_delivery_note(doc) and not running
+		for log in _sales_import_logs(doc, for_update=not running, include_messages=include_messages):
+			rows = frappe.parse_json(log.row_indexes or "[]") or []
+			key = tuple(rows) or ("log", log.log_index)
 			results[key] = results.get(key, False) or bool(log.success)
+			if include_messages and not log.success:
+				failed_logs[key] = (rows, log.messages)
 		success = sum(results.values())
 		failed = len(results) - success
+		for key, (rows, messages) in failed_logs.items():
+			if results[key]:
+				continue
+			validation_message = next((
+				entry["message"] for entry in reversed(frappe.parse_json(messages or "[]") or [])
+				if isinstance(entry, dict) and isinstance(entry.get("message"), str)
+				and (entry.get("inline_delivery_note_validation") or entry.get("raise_exception"))
+			), None)
+			failures.append({
+				"rows": rows,
+				"message": validation_message or _("The delivery note could not be saved. See the data import log for details."),
+				"retryable": not validation_message,
+			})
 	else:
 		logs = frappe.db.get_values(
 			"Data Import Log", {"data_import": doc.name}, ["success"], as_dict=True, for_update=not running,
@@ -2664,7 +3085,7 @@ def get_inline_import_status(data_import):
 
 	status = doc.status
 	warnings = frappe.parse_json(doc.template_warnings or "[]") or []
-	retryable = not warnings
+	retryable = not warnings and (not failures or any(failure["retryable"] for failure in failures))
 	if not running and status != "Success":
 		if warnings:
 			status = "Error"
@@ -2681,6 +3102,7 @@ def get_inline_import_status(data_import):
 		"failed": failed,
 		"running": running,
 		"warnings": warnings,
+		"failures": failures,
 		"retryable": retryable,
 	}
 

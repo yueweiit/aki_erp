@@ -1451,6 +1451,18 @@ Enter an item code in row {0}.,请填写第 {0} 行的物料编码。
 "Row {0}, column {1} has an invalid date. Enter a full date (yyyy-mm-dd).",第 {0} 行第 {1} 列的日期无效。请填写完整日期（yyyy-mm-dd）。
 The customer in row {0} could not be matched. Enter an existing customer code.,第 {0} 行的客户无法匹配。请填写系统已有的客户编码。
 Enter a customer in row {0}.,请填写第 {0} 行的客户。
+Delivery note {0} has conflicting values for {1} in Excel rows {2} and {3}.,送货单 {0} 的「{1}」在 Excel 第 {2} 行和第 {3} 行填写不一致。
+Recognized {0} delivery note(s) with {1} item row(s).,识别到 {0} 张送货单、{1} 条明细。
+"Delivery note {0} occurs in multiple companies. Enter the company in Excel row {1}.",送货单号 {0} 涉及多家公司，请填写 Excel 第 {1} 行的公司。
+"Use the Delivery Note list import dialog to change the file, mapping or options for this task.",请在销售送货单列表的导入弹窗中调整本任务的文件、列映射或导入选项。
+"The delivery note number in Excel row {0}, column {1} uses an unsupported number format. Enter it as text.",Excel 第 {0} 行第 {1} 列的送货单号使用了无法识别的数字格式。请将原送货单号填写为文本。
+The value for {0} in Excel row {1} does not identify a unique customer.,Excel 第 {1} 行的「{0}」无法匹配到唯一客户。请核对客户主档。
+The customer fields for delivery note {0} refer to different customers in Excel row {1}.,送货单 {0} 在 Excel 第 {1} 行填写的客户字段指向了不同客户。
+"The time in Excel row {0}, column {1} is invalid.",Excel 第 {0} 行第 {1} 列的时间无效。
+Item {0} is repeated on this delivery note in Excel rows {1} and {2}. Check the item lines and the duplicate-item rule in Selling Settings.,Excel 第 {1} 行和第 {2} 行在同一张送货单中重复填写了物料 {0}。请检查明细和销售设置中的重复物料规则。
+The delivery note could not be saved. See the data import log for details.,送货单保存失败。请查看数据导入日志。
+Excel rows {0}. {1},Excel 第 {0} 行。{1}
+Preview Again,重新预览
 Row {0} has a different number of cells than the header. Check the file and upload it again.,第 {0} 行的列数与表头不一致。请检查文件后重新上传。
 Row {0} needs a value in a document header column before its item rows. Check the column headings and the first data row.,第 {0} 行需要至少一个单据表头字段。请检查列名和第一行数据。
 The import is queued or running. Wait for it to finish before changing the file or mapping.,任务已排队或正在导入。请在任务结束后修改文件或列映射。

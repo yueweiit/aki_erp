@@ -371,6 +371,12 @@
 				? `<details><summary>${__("Show Warnings")}</summary><ul class="mb-0">${warning_html.slice(8).join("")}</ul></details>`
 				: "";
 			wrapper.prepend(`<div class="alert alert-warning client-inline-import-warnings"><strong>${__("导入前需要处理以下问题")}</strong><ul class="mb-0">${warning_html.slice(0, 8).join("")}</ul>${remaining}</div>`);
+		} else if (preview_data.delivery_note_summary) {
+			const {document_count, item_count} = preview_data.delivery_note_summary;
+			$("<div>", {
+				class: "alert alert-info",
+				text: __("Recognized {0} delivery note(s) with {1} item row(s).", [document_count, item_count]),
+			}).prependTo(wrapper);
 		}
 		state.has_blocking_warnings = warnings.length > 0;
 	};
@@ -442,10 +448,23 @@
 					set_running(dialog, state, false);
 					const indicator = status.status === "Success" ? "success" : "warning";
 					const warnings = status.warnings || [];
-					const details = warnings.length ? `<ul class="mb-0">${warning_items(warnings).join("")}</ul>` : "";
+					const failures = status.failures || [];
+					const messages = warning_items(warnings);
+					for (const failure of failures) {
+						const message = failure.rows.length
+							? __("Excel rows {0}. {1}", [failure.rows.join(", "), failure.message])
+							: failure.message;
+						messages.push(`<li>${message_html(message)}</li>`);
+					}
+					const details = messages.length ? `<ul class="mb-0">${messages.join("")}</ul>` : "";
 					set_status(dialog, `${format_status(status.status)}：${counts}${details}`, indicator);
 					if (state.sales_import && status.status !== "Success") {
-						state.has_blocking_warnings = warnings.length > 0 && !status.retryable;
+						state.has_blocking_warnings = !status.retryable;
+						if (failures.length && !status.retryable) {
+							dialog.set_primary_action(__("Preview Again"), () => dialog.fields_dict.import_file.reload_attachment());
+							dialog.enable_primary_action();
+							return;
+						}
 						dialog.set_primary_action(__("Retry Failed Rows"), start_import);
 						if (state.has_blocking_warnings) dialog.disable_primary_action();
 						else dialog.enable_primary_action();
@@ -654,6 +673,7 @@
 
 		const prepare_preview = (file_url) => {
 			if (state.running || state.finished) return;
+			dialog.set_primary_action(__("开始导入"), start_import);
 			state.file_url = file_url;
 			state.preview_data = null;
 			dialog.fields_dict.preview_html.$wrapper.empty();
