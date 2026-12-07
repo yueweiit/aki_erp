@@ -25,7 +25,7 @@ def get_columns():
             "width": 200,
         },
         {
-            "label": _("Technical Domain"),
+            "label": _("Product Category"),
             "fieldname": "custom_technical_domain",
             "fieldtype": "Data",
             "width": 140,

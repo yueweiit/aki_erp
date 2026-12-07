@@ -21,7 +21,7 @@ frappe.query_reports["RD Project List"] = {
 		},
 		{
 			fieldname: "technical_domain",
-			label: __("Technical Domain"),
+			label: __("Product Category"),
 			fieldtype: "Data",
 		},
 		{

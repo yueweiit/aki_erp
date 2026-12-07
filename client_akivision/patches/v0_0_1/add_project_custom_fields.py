@@ -3,13 +3,13 @@ from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 
 def execute():
-    """Add technical domain and project leader custom fields to Project."""
+    """Set up the product category and project leader fields on Project."""
     create_custom_fields(
         {
             "Project": [
                 {
                     "fieldname": "custom_technical_domain",
-                    "label": "Technical Domain",
+                    "label": "Product Category",
                     "fieldtype": "Data",
                     "insert_after": "project_name",
                     "translatable": 0,
