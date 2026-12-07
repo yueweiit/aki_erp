@@ -271,9 +271,10 @@ class TestDataImportWizard(IntegrationTestCase):
 		groups = {group["key"]: group for group in data_import.get_import_fields("delivery_note")}
 		head_fields = {field["fieldname"]: field for field in groups["Delivery Note"]["fields"]}
 		item_fields = {field["fieldname"]: field for field in groups["items"]["fields"]}
-		for fieldname in ("company", "customer", "posting_date", "po_no"):
+		for fieldname in ("company", "customer", "posting_date", "po_no", "custom_excel_delivery_no"):
 			self.assertTrue(head_fields[fieldname]["writable"])
 			self.assertTrue(head_fields[fieldname]["default_selected"])
+		self.assertFalse(head_fields["custom_excel_delivery_no"]["locked"])
 		for fieldname in ("item_code", "qty", "rate", "warehouse"):
 			self.assertTrue(item_fields[fieldname]["writable"])
 			self.assertTrue(item_fields[fieldname]["default_selected"])
