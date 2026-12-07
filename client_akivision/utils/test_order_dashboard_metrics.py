@@ -1,0 +1,124 @@
+import json
+from datetime import date, timedelta
+from unittest import TestCase
+from unittest.mock import Mock, call, patch
+
+import frappe
+
+from client_akivision.utils import order_dashboard_metrics as metrics
+
+
+class TestOrderDashboardMetrics(TestCase):
+	def test_month_end_fiscal_year_has_contiguous_periods_through_its_final_day(self):
+		start_date = date(2028, 1, 31)
+		end_date = date(2029, 1, 30)
+		for period, expected_count in (("Monthly", 12), ("Quarterly", 4), ("Half-Yearly", 2), ("Yearly", 1)):
+			with self.subTest(period=period):
+				ranges = list(metrics.get_period_ranges(start_date, end_date, period))
+				self.assertEqual(len(ranges), expected_count)
+				self.assertEqual(ranges[0][0], start_date)
+				self.assertEqual(ranges[-1][1], end_date)
+				for previous, current in zip(ranges, ranges[1:]):
+					self.assertEqual(current[0], previous[1] + timedelta(days=1))
+
+	def test_purchase_trend_and_card_resolve_the_same_current_fiscal_year_on_the_server(self):
+		start_date = date(2028, 1, 31)
+		end_date = date(2029, 1, 30)
+		values = metrics.get_order_card_values("Purchase Order", "Sum")
+		card = Mock(doctype="Number Card", **values)
+		card.as_dict.return_value = frappe._dict(values)
+		chart = Mock(doctype="Dashboard Chart", source=metrics.CHART_SOURCE)
+		chart.name = "Purchase Order Trends"
+		rows = [
+			frappe._dict(transaction_date=start_date, amount=25000.25),
+			frappe._dict(transaction_date=end_date, amount=25000),
+		]
+
+		with (
+			patch.object(metrics.frappe, "get_doc", side_effect=[card, chart]),
+			patch.object(metrics, "today", return_value="2028-01-31"),
+			patch.object(
+				metrics, "get_fiscal_year", return_value=("28-29", start_date, end_date)
+			) as get_fiscal_year,
+			patch.object(metrics, "get_permitted_fields", return_value=[metrics.AMOUNT_FIELD]),
+			patch.object(metrics, "get_result", return_value=50000.25) as get_result,
+			patch.object(metrics.frappe, "get_list", return_value=rows) as get_list,
+			patch.object(metrics.frappe, "get_cached_value", return_value="CNY"),
+			patch.object(metrics, "_", side_effect=lambda label: label),
+		):
+			number = metrics.get_order_card("Annual Purchase", company="Test Company")
+			trend = metrics.get_order_trend(
+				"Purchase Order Trends",
+				{"company": "Test Company", "period": "Monthly"},
+			)
+
+		self.assertEqual(
+			get_fiscal_year.call_args_list,
+			[call(date="2028-01-31", fiscal_year=None, company="Test Company", raise_on_missing=False)] * 2,
+		)
+		card.check_permission.assert_called_once_with("read")
+		chart.check_permission.assert_called_once_with("read")
+		self.assertEqual(get_list.call_args.args, ("Purchase Order",))
+		expected_filters = [
+			*json.loads(values["filters_json"]),
+			["Purchase Order", "company", "=", "Test Company"],
+			["Purchase Order", "transaction_date", "between", [start_date, end_date]],
+		]
+		self.assertEqual(get_list.call_args.kwargs["filters"], expected_filters)
+		get_result.assert_called_once_with(card.as_dict.return_value, expected_filters)
+		self.assertEqual(
+			get_list.call_args.kwargs["fields"],
+			["transaction_date", {"SUM": values["aggregate_function_based_on"], "as": "amount"}],
+		)
+		self.assertEqual(trend["datasets"][0]["values"], [25000.25, *([0] * 10), 25000])
+		self.assertEqual(number, {"value": 50000.25, "filters": expected_filters})
+		self.assertEqual(trend["currency"], "CNY")
+
+	def test_amount_cards_and_charts_use_the_same_field_permission(self):
+		chart = frappe._dict(doctype="Dashboard Chart", source=metrics.CHART_SOURCE, name="Purchase Order Trends")
+		card = frappe._dict(doctype="Number Card", **metrics.get_order_card_values("Purchase Order", "Sum"))
+		count = frappe._dict(doctype="Number Card", **metrics.get_order_card_values("Purchase Order", "Count"))
+		with patch.object(metrics, "get_permitted_fields", return_value=["name"]) as permitted_fields:
+			self.assertFalse(metrics.has_order_dashboard_permission(chart, "read", "warehouse@example.test"))
+			self.assertFalse(metrics.has_order_dashboard_permission(card, "read", "warehouse@example.test"))
+			self.assertTrue(metrics.has_order_dashboard_permission(count, "read", "warehouse@example.test"))
+		self.assertEqual(
+			permitted_fields.call_args_list, [call("Purchase Order", user="warehouse@example.test")] * 2
+		)
+
+	def test_saved_include_closed_option_preserves_submitted_order_filter(self):
+		start_date = date(2026, 1, 1)
+		end_date = date(2026, 12, 31)
+		chart = Mock(doctype="Dashboard Chart", source=metrics.CHART_SOURCE)
+		chart.name = "Sales Order Trends"
+		with (
+			patch.object(metrics.frappe, "get_doc", return_value=chart),
+			patch.object(metrics, "get_permitted_fields", return_value=[metrics.AMOUNT_FIELD]),
+			patch.object(metrics, "get_fiscal_year", return_value=("2026", start_date, end_date)),
+			patch.object(metrics.frappe, "get_list", return_value=[]) as get_list,
+			patch.object(metrics.frappe, "get_cached_value", return_value="CNY"),
+		):
+			trend = metrics.get_order_trend(
+				"Sales Order Trends",
+				{
+					"company": "Test Company",
+					"fiscal_year": "2026",
+					"period": "Yearly",
+					"include_closed_orders": "1",
+				},
+			)
+		self.assertTrue(trend["include_closed_orders"])
+		applied_filters = get_list.call_args.kwargs["filters"]
+		self.assertIn(["Sales Order", "docstatus", "=", 1], applied_filters)
+		self.assertNotIn(["Sales Order", "status", "!=", "Closed"], applied_filters)
+
+	def test_sales_trend_checks_chart_permission_before_looking_up_orders(self):
+		with (
+			patch.object(metrics.frappe, "get_doc") as get_doc,
+			patch.object(metrics.frappe, "get_list") as get_list,
+		):
+			get_doc.return_value.check_permission.side_effect = frappe.PermissionError
+			with self.assertRaises(frappe.PermissionError):
+				metrics.get_order_trend("Sales Order Trends", {"company": "Other Company"})
+
+		get_list.assert_not_called()

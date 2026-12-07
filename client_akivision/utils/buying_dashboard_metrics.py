@@ -1,11 +1,22 @@
-"""Keep the purchasing status chart aligned with the current reporting year."""
+"""Keep the purchasing cards and charts aligned with their reporting periods."""
 
 import json
 
 import frappe
 
+from client_akivision.utils.order_dashboard_metrics import sync_order_dashboard
+
 
 def ensure_buying_dashboard_chart():
+	sync_order_dashboard(
+		"Purchase Order Trends",
+		{
+			"Annual Purchase": "Sum",
+			"Purchase Orders Count": "Count",
+			"Total Purchase Amount": "Sum",
+			"Average Order Values": "Average",
+		},
+	)
 	chart_name = "Material Request Analysis"
 	if not frappe.db.exists("Dashboard Chart", chart_name):
 		return

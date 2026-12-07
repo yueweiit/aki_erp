@@ -53,6 +53,7 @@ app_include_js = [
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
 	"/assets/client_akivision/js/inline_data_import.js",
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026101602",
+	"/assets/client_akivision/js/desk_amount_format.js?v=2026120706",
 	"/assets/client_akivision/js/list_horizontal_scroll.js?v=2026112701",
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
 ]
@@ -355,6 +356,8 @@ permission_query_conditions = {
 # }
 #
 has_permission = {
+	"Dashboard Chart": "client_akivision.utils.order_dashboard_metrics.has_order_dashboard_permission",
+	"Number Card": "client_akivision.utils.order_dashboard_metrics.has_order_dashboard_permission",
 	"Product Cost Quotation": "client_akivision.utils.product_cost_permissions.has_permission",
 	"Item": "client_akivision.utils.item_product_identity.sales_item_has_permission",
 	"Item Price": "client_akivision.utils.item_product_identity.sales_price_has_permission",
@@ -733,6 +736,8 @@ after_migrate.append("client_akivision.utils.user_form.ensure_schema")
 after_install = [
 	"client_akivision.utils.user_form.ensure_schema",
 	"client_akivision.utils.local_procurement.ensure_schema",
+	"client_akivision.utils.selling_dashboard_metrics.ensure_selling_dashboard_cards",
+	"client_akivision.utils.buying_dashboard_metrics.ensure_buying_dashboard_chart",
 ]
 
 # Procurement and stock helpers belong to this App, independent of MES.

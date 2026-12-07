@@ -1324,6 +1324,14 @@ Sequential projects require predecessors to appear earlier.,顺序执行项目�
 Start date cannot follow end date.,开始日期不能晚于结束日期。
 Submitted Orders,已提交订单数
 Tax-inclusive Order Amount,订单含税金额
+Average Order Value,平均订单金额
+Average Sales Order Value,平均订单金额
+Average Order Values,平均采购订单金额
+Purchase Orders Count,采购订单数
+Order Amount by Fiscal Period,财年订单金额趋势
+Invalid Dashboard Chart,无效的数据面板图表
+Invalid Number Card,无效的数字卡片
+Invalid Period,无效的统计周期
 The delivery mapping did not cover all planned quantities; review the order.,送货映射未覆盖全部计划数量，请核对订单。
 The inspection must reference a submitted quarantine receipt item in the same company.,质检必须引用同公司已提交的待检收货明细。
 The sales order and project must have matching company and customer.,销售订单与项目的公司和客户必须一致。

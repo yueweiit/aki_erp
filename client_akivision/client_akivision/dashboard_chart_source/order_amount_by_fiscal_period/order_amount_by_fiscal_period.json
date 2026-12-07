@@ -1,0 +1,7 @@
+{
+ "doctype": "Dashboard Chart Source",
+ "module": "Client Akivision",
+ "name": "Order Amount by Fiscal Period",
+ "source_name": "Order Amount by Fiscal Period",
+ "timeseries": 0
+}

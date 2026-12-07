@@ -43,6 +43,10 @@ KPI Target、Aging Period Rule、Purchase Delay Risk Rule 提供目标和规则
 - 生产趋势：Work Order 的 planned_start_date、qty、produced_qty 按月份聚合。
 - 高新趋势：Sales Order 的高新标记、金额和交易年度聚合；项目 TOP10 通过 Sales Order.project 关联 Project。
 
+销售与采购的标准首页及数据面板默认按用户默认公司、当前财年与下单日期统计已提交且未关闭的订单。采购汇总沿用普通采购订单范围，委外订单走独立统计。服务端为卡片和趋势图解析公司及财年，并按公司本位币汇总含税订单总额 `base_grand_total`。金额卡片和趋势图受订单金额字段的读取权限控制。趋势图可单独选择公司、财年，以及是否包含已关闭订单，当前范围显示在图表标题下方。查询和卡片配置见 [order_dashboard_metrics.py](../client_akivision/utils/order_dashboard_metrics.py)。
+
+Desk 金额卡片沿用币种、小数位数与千分位设置，图表坐标轴显示完整数字。共用格式见 [desk_amount_format.js](../client_akivision/public/js/desk_amount_format.js)。
+
 ## 3. 变更文件
 
 | 文件 | 变更 |

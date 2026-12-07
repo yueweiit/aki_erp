@@ -2,53 +2,64 @@
 
 import frappe
 
+from client_akivision.utils.order_dashboard_metrics import get_order_card_values, sync_order_dashboard
+
 
 def ensure_selling_dashboard_cards():
 	"""Create compatible number cards and attach them to the standard Selling dashboard."""
+	sync_order_dashboard(
+		"Sales Order Trends",
+		{
+			"Annual Sales": "Sum",
+			"Sales Orders Count": "Count",
+			"Total Sales Amount": "Sum",
+			"Average Sales Order Value": "Average",
+		},
+	)
 	if not frappe.db.exists("Dashboard", "Selling"):
 		return
-	cards = [
-		{
-			"name": "总订单数",
-			"label": "总订单数",
-			"function": "Count",
-			"aggregate_function_based_on": "",
-			"filters_json": '[["Sales Order","docstatus","=","1"]]',
-		},
-		{
-			"name": "总销售额",
-			"label": "总销售额",
-			"aggregate_function_based_on": "base_grand_total",
-			"filters_json": '[["Sales Order","docstatus","=","1"]]',
-		},
-		{
-			"name": "整单已完成",
-			"label": "整单已完成",
-			"function": "Count",
-			"aggregate_function_based_on": "",
-			"filters_json": '[["Sales Order","docstatus","=","1"],["Sales Order","per_delivered",">=",100],["Sales Order","per_billed",">=",100]]',
-		},
-	]
-	for card in cards:
-		payload = {"doctype": "Number Card", "name": card["name"], "label": card["label"], "type": "Document Type", "document_type": "Sales Order", "function": card.get("function", "Sum"), "is_public": 1, "is_standard": 1, **{key: value for key, value in card.items() if key not in {"name", "label", "function"}}}
-		if not frappe.db.exists("Number Card", card["name"]):
-			frappe.get_doc(payload).insert(ignore_permissions=True)
+	cards = {
+		"总订单数": get_order_card_values("Sales Order", "Count"),
+		"总销售额": get_order_card_values("Sales Order", "Sum"),
+		"整单已完成": get_order_card_values(
+			"Sales Order",
+			"Count",
+			(
+				["Sales Order", "per_delivered", ">=", 100],
+				["Sales Order", "per_billed", ">=", 100],
+			),
+		),
+	}
+	for name, values in cards.items():
+		if not frappe.db.exists("Number Card", name):
+			frappe.get_doc(
+				{
+					"doctype": "Number Card",
+					"name": name,
+					"label": name,
+					"module": "Selling",
+					"is_public": 1,
+					**values,
+				}
+			).insert(ignore_permissions=True)
 		else:
-			frappe.db.set_value("Number Card", card["name"], {key: value for key, value in payload.items() if key not in {"doctype", "name"}}, update_modified=False)
-	# Link validation for Dashboard child rows reads committed Number Card rows.
-	frappe.db.commit()
+			frappe.db.set_value("Number Card", name, values, update_modified=False)
+		frappe.clear_document_cache("Number Card", name)
 
 	dashboard = frappe.get_doc("Dashboard", "Selling")
 	card_names = {row.card for row in dashboard.cards}
-	for card in cards:
-		if card["name"] not in card_names:
-			dashboard.append("cards", {"card": card["name"]})
+	missing_cards = [name for name in cards if name not in card_names]
+	for name in missing_cards:
+		dashboard.append("cards", {"card": name})
 	# Reuse ERPNext's standard status-analysis donut; only attach it to the
 	# dashboard when it is not already present.
 	chart_name = "Sales Order Analysis"
-	if frappe.db.exists("Dashboard Chart", chart_name) and not any(row.chart == chart_name for row in dashboard.charts):
+	add_status_chart = frappe.db.exists("Dashboard Chart", chart_name) and not any(
+		row.chart == chart_name for row in dashboard.charts
+	)
+	if add_status_chart:
 		dashboard.append("charts", {"chart": chart_name})
-	if dashboard.has_value_changed("cards") or dashboard.has_value_changed("charts"):
+	if missing_cards or add_status_chart:
 		# Standard dashboards are protected outside developer mode. This hook runs
 		# during migrations, where these controlled child-row additions are safe.
 		dashboard.flags.ignore_validate = True
@@ -63,10 +74,10 @@ def ensure_selling_dashboard_cards():
 	if frappe.db.exists("Workspace", "Selling"):
 		workspace = frappe.get_doc("Workspace", "Selling")
 		workspace_card_names = {row.number_card_name for row in workspace.number_cards}
-		for card in cards:
-			if card["name"] not in workspace_card_names:
-				workspace.append("number_cards", {"number_card_name": card["name"], "label": card["label"]})
-		if workspace.has_value_changed("number_cards"):
+		missing_cards = [name for name in cards if name not in workspace_card_names]
+		for name in missing_cards:
+			workspace.append("number_cards", {"number_card_name": name, "label": name})
+		if missing_cards:
 			workspace.save(ignore_permissions=True)
 	frappe.clear_cache(doctype="Dashboard")
 	frappe.clear_cache(doctype="Workspace")
