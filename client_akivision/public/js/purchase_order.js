@@ -1,13 +1,23 @@
 frappe.ui.form.on("Purchase Order", {
+	validate: (frm) => frappe.aki_customer_order.validate(frm),
+	after_save: (frm) => frappe.aki_customer_order.afterSave(frm),
 	async onload(frm) {
 		const response = await frappe.call({
 			method: "client_akivision.utils.purchase_order_fields.get_current_user_procurement_specialist",
 		});
 		if (!response.message) return;
 		frm.set_df_property("custom_procurement_specialist", "read_only", 1);
-		if (frm.is_new()) await frm.set_value("custom_procurement_specialist", response.message);
+		if (frm.is_new()) {
+			// The server supplies the signed-in buyer's employee and enforces it on insert.
+			frm.doc.custom_procurement_specialist = response.message;
+			frm.refresh_field("custom_procurement_specialist");
+		}
 	},
 	refresh(frm) {
+		frappe.aki_customer_order.loadMapped(frm);
+		for (const row of frm.fields_dict.items.grid.grid_rows || []) {
+			if (row?.grid_form) mount_purchase_order_reference(frm, row);
+		}
 		frm.$wrapper?.addClass("akivision-purchase-order-form");
 		style_purchase_order_header(frm);
 		align_purchase_order_shipping_address(frm);
@@ -42,6 +52,21 @@ frappe.ui.form.on("Purchase Order", {
 				},
 			});
 		}
+	},
+});
+
+function mount_purchase_order_reference(frm, row) {
+	const field = row?.grid_form?.fields_dict.sales_order;
+	if (field) frappe.aki_customer_order.mount(frm, row.doc, field.$wrapper, field);
+}
+
+frappe.ui.form.on("Purchase Order Item", {
+	form_render(frm, cdt, cdn) {
+		frappe.aki_customer_order.loadMapped(frm);
+		mount_purchase_order_reference(frm, frm.fields_dict.items.grid.grid_rows_by_docname[cdn]);
+	},
+	sales_order(frm) {
+		frappe.aki_customer_order.update(frm);
 	},
 });
 

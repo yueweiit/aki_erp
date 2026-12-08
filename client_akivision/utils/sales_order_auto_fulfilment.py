@@ -60,7 +60,7 @@ def create_draft_fulfilment_documents(sales_order, notify_user=None):
 		return result
 
 	existing_pick_qty = _get_existing_delivery_note_qty(doc.name)
-	existing_work_qty = _get_existing_work_order_qty(doc.name)
+	existing_work_qty, unassigned = _get_existing_work_order_qty(doc, result["issues"])
 	if not _has_open_delivery_note(doc.name) and not any(existing_work_qty.values()):
 		frappe.db.savepoint("auto_delivery_note")
 		try:
@@ -77,7 +77,7 @@ def create_draft_fulfilment_documents(sales_order, notify_user=None):
 			result["issues"].append(_("草稿销售送货单创建失败，请仓库人员人工处理。"))
 
 	for row in doc.items:
-		if not _is_production_candidate(row):
+		if row.item_code in unassigned or not _is_production_candidate(row):
 			continue
 		pending_qty = _get_pending_stock_qty(row)
 		planned_qty = flt(existing_pick_qty.get(row.name)) + flt(existing_work_qty.get(row.name))
@@ -321,17 +321,37 @@ def _get_pick_qty_from_doc(pick_list):
 	return dict(result)
 
 
-def _get_existing_work_order_qty(sales_order):
-	rows = frappe.get_all(
+def _get_existing_work_order_qty(doc, issues):
+	rows = frappe.qb.get_query(
 		"Work Order",
-		filters={"sales_order": sales_order, "docstatus": ["<", 2]},
-		fields=["sales_order_item", "qty"],
-	)
-	result = defaultdict(float)
+		filters={"sales_order": doc.name, "docstatus": ["<", 2]},
+		fields=["sales_order_item", "production_item", "qty"],
+		for_update=True,
+	).run(as_dict=True)
+	return work_order_coverage(doc, rows, issues)
+
+
+def work_order_coverage(doc, rows, issues):
+	"""Count legacy header-only work without assigning it to an arbitrary order line."""
+	lines = defaultdict(list)
+	for item in doc.items:
+		lines[item.item_code].append(item.name)
+	covered, ambiguous = defaultdict(float), set()
 	for row in rows:
 		if row.sales_order_item:
-			result[row.sales_order_item] += flt(row.qty)
-	return dict(result)
+			covered[row.sales_order_item] += flt(row.qty)
+		elif flt(row.qty) > 0:
+			candidates = lines.get(row.production_item, [])
+			if len(candidates) == 1:
+				covered[candidates[0]] += flt(row.qty)
+			elif len(candidates) > 1 and row.production_item not in ambiguous:
+				ambiguous.add(row.production_item)
+				issues.append(
+					_("Confirm the sales order line for existing work orders before replanning item {0}.").format(
+						row.production_item
+					)
+				)
+	return covered, ambiguous
 
 
 def _get_production_users():

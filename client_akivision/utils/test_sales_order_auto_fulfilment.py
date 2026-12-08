@@ -9,6 +9,7 @@ from client_akivision.utils.sales_order_auto_fulfilment import (
 	_notify_production_users,
 	_run_non_blocking,
 	create_draft_fulfilment_documents,
+	work_order_coverage,
 )
 
 
@@ -20,6 +21,19 @@ class TestSalesOrderAutoFulfilment(IntegrationTestCase):
 	def test_pending_stock_qty_never_becomes_negative(self):
 		row = MagicMock(stock_qty=10, delivered_qty=12, conversion_factor=1)
 		self.assertEqual(_get_pending_stock_qty(row), 0)
+
+	def test_unassigned_legacy_work_only_blocks_the_ambiguous_product(self):
+		order = SimpleNamespace(items=[
+			frappe._dict(name="a1", item_code="A"), frappe._dict(name="a2", item_code="A"),
+			frappe._dict(name="b", item_code="B")])
+		issues = []
+		rows = [frappe._dict(production_item="A", qty=3), frappe._dict(production_item="A", qty=1),
+			frappe._dict(production_item="B", qty=2), frappe._dict(production_item="B", sales_order_item="b", qty=4),
+			frappe._dict(production_item="A", sales_order_item="a1", qty=2)]
+		covered, ambiguous = work_order_coverage(order, rows, issues)
+		self.assertEqual(dict(covered), {"a1": 2, "b": 6})
+		self.assertEqual(ambiguous, {"A"})
+		self.assertEqual(len(issues), 1)
 
 	def test_secondary_notification_failure_does_not_escape(self):
 		callback = MagicMock(side_effect=RuntimeError("notification unavailable"))
@@ -64,13 +78,13 @@ class TestSalesOrderAutoFulfilment(IntegrationTestCase):
 	@patch("client_akivision.utils.sales_order_auto_fulfilment._notify_production_users")
 	@patch("client_akivision.utils.sales_order_auto_fulfilment._get_valid_bom", return_value="BOM-TEST")
 	@patch("client_akivision.utils.sales_order_auto_fulfilment._is_production_candidate", return_value=True)
-	@patch("client_akivision.utils.sales_order_auto_fulfilment._get_existing_work_order_qty", return_value={})
-	@patch("client_akivision.utils.sales_order_auto_fulfilment._get_existing_pick_qty", return_value={})
-	@patch("client_akivision.utils.sales_order_auto_fulfilment._has_open_pick_list", return_value=False)
-	def test_partial_stock_creates_pick_list_and_shortage_work_order(
+	@patch("client_akivision.utils.sales_order_auto_fulfilment._get_existing_work_order_qty", return_value=({}, set()))
+	@patch("client_akivision.utils.sales_order_auto_fulfilment._get_existing_delivery_note_qty", return_value={})
+	@patch("client_akivision.utils.sales_order_auto_fulfilment._has_open_delivery_note", return_value=False)
+	def test_partial_stock_creates_delivery_note_and_shortage_work_order(
 		self,
-		_has_pick,
-		_pick_qty,
+		_has_delivery,
+		_delivery_qty,
 		_work_qty,
 		_candidate,
 		_bom,
@@ -93,21 +107,20 @@ class TestSalesOrderAutoFulfilment(IntegrationTestCase):
 			company="Test Company",
 			items=[item],
 		)
-		pick_list = frappe._dict(
-			name="PICK-TEST",
-			locations=[frappe._dict(sales_order_item=item.name, stock_qty=60)],
-		)
+		delivery_note = SimpleNamespace(name="DN-TEST", items=[frappe._dict(so_detail=item.name, stock_qty=60)])
 		work_order = frappe._dict(name="WO-TEST")
 
 		with (
 			patch("client_akivision.utils.sales_order_auto_fulfilment.frappe.db.sql"),
+			patch("client_akivision.utils.sales_order_auto_fulfilment.frappe.db.get_value", return_value=sales_order.company),
+			patch("client_akivision.utils.automatic_delivery.enabled", return_value=False),
 			patch("client_akivision.utils.sales_order_auto_fulfilment.frappe.get_doc", return_value=sales_order),
-			patch("client_akivision.utils.sales_order_auto_fulfilment._create_draft_pick_list", return_value=pick_list),
+			patch("client_akivision.utils.sales_order_auto_fulfilment._create_draft_delivery_note", return_value=delivery_note),
 			patch("client_akivision.utils.sales_order_auto_fulfilment._create_draft_work_order", return_value=work_order) as create_work_order,
 		):
 			result = create_draft_fulfilment_documents(sales_order.name)
 
-		self.assertEqual(result["pick_list"], pick_list.name)
+		self.assertEqual(result["delivery_note"], delivery_note.name)
 		self.assertEqual(result["work_orders"], [work_order.name])
-		self.assertEqual(create_work_order.call_args.args[2], 40)
+		create_work_order.assert_called_once_with(sales_order, item, 40, "BOM-TEST")
 		notify.assert_called_once_with(sales_order, [work_order.name])

@@ -305,12 +305,11 @@ def _process(sales_order, notify_user=None):
 						block_delivery(doc, None, result, error)
 		elif not delivery_blocked:
 			todo(baseline, "Awaiting Stock")
-		work = frappe.db.sql("""SELECT sales_order_item, SUM(GREATEST(qty-produced_qty-process_loss_qty,0)) qty
+		work = frappe.db.sql("""SELECT sales_order_item, production_item, SUM(GREATEST(qty-produced_qty-process_loss_qty,0)) qty
 			FROM `tabWork Order` WHERE sales_order=%s AND docstatus<2 AND status NOT IN ('Closed','Stopped','Completed','Cancelled')
-			GROUP BY sales_order_item""", doc.name, as_dict=True)
-		work_qty = {r.sales_order_item: flt(r.qty) for r in work}
+			GROUP BY sales_order_item, production_item FOR UPDATE""", doc.name, as_dict=True)
 		# Finished output awaiting inspection/release is still committed supply.
-		held = frappe.db.sql("""SELECT wo.sales_order_item, SUM(GREATEST(i.transfer_qty
+		held = frappe.db.sql("""SELECT wo.sales_order_item, wo.production_item, SUM(GREATEST(i.transfer_qty
 			-COALESCE((SELECT SUM(q.custom_rejected_qty) FROM `tabQuality Inspection` q
 			WHERE q.docstatus=1 AND q.reference_type='Stock Entry' AND q.reference_name=s.name
 			AND q.custom_aki_source_row=i.name),0)
@@ -320,12 +319,14 @@ def _process(sales_order, notify_user=None):
 			FROM `tabStock Entry` s JOIN `tabStock Entry Detail` i ON i.parent=s.name
 			JOIN `tabWork Order` wo ON wo.name=s.work_order
 			WHERE s.docstatus=1 AND s.custom_aki_quarantine_receipt=1 AND i.is_finished_item=1
-			AND wo.sales_order=%s GROUP BY wo.sales_order_item""", doc.name, as_dict=True)
-		for row in held: work_qty[row.sales_order_item] = work_qty.get(row.sales_order_item, 0) + flt(row.qty)
+			AND wo.sales_order=%s GROUP BY wo.sales_order_item, wo.production_item""", doc.name, as_dict=True)
+		work_qty, unassigned = legacy.work_order_coverage(doc, [*work, *held], result["issues"])
 		for name in frappe.get_all("Work Order", filters={"sales_order": doc.name, "custom_auto_fulfilment": 1,
 			"docstatus": ["<", 2], "status": ["not in", ["Closed", "Stopped", "Completed", "Cancelled"]]}, pluck="name"):
 			assign_production(frappe.get_doc("Work Order", name), result)
 		for row in doc.items:
+			if row.item_code in unassigned:
+				continue
 			qty = max(shortages.get(row.name, 0) - work_qty.get(row.name, 0), 0)
 			if qty <= EPSILON: continue
 			bom = legacy._get_valid_bom(row)

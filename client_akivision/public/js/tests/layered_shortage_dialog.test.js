@@ -133,3 +133,10 @@ test('submitted production receipts do not query work-order editing controls', a
     await h.handlers['Stock Entry'].refresh({doc: {work_order: 'WO', purpose: 'Manufacture', docstatus: 1}});
     assert.deepEqual(h.calls, []);
 });
+
+test('a production operator can start a draft without reading company settings', async () => {
+    const h = setup();
+    h.context.frappe.model = {can_read: () => false};
+    await h.handlers['Work Order'].onload({is_new: () => true, doc: {company: 'QA'}});
+    assert.deepEqual(h.calls, []);
+});

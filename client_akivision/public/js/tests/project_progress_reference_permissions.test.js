@@ -19,3 +19,11 @@ for (const [label, read, visible, status, expected] of [
  await context.setup_progress_selection(frm);
  assert.equal(calls.length,expected);
 });
+
+test('a saved work order opens without a project dashboard request for a production operator', () => {
+ const {context, calls, frm}=setup(false,false);
+ Object.assign(context, {setTimeout() {}, setup_progress_selection() {}, apply_pending_progress_binding() {}, add_bind_progress_button() {}});
+ frm.is_new=()=>false;
+ vm.runInContext('project_progress_reference_handler',context).refresh(frm);
+ assert.equal(calls.length,0);
+});

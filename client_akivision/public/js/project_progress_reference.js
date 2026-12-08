@@ -5,7 +5,7 @@ const project_progress_reference_handler = {
 		setTimeout(() => setup_progress_selection(frm), 300);
 		setTimeout(() => apply_pending_progress_binding(frm), 350);
 		add_bind_progress_button(frm);
-		if (frm.is_new()) return;
+		if (frm.is_new() || !frappe.model.can_read("Project")) return;
 		frappe.call({
 			method: "client_akivision.utils.project_progress.get_reference_progress_links",
 			args: { reference_doctype: frm.doctype, reference_name: frm.doc.name },

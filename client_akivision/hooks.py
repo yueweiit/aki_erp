@@ -40,7 +40,7 @@ app_include_js = [
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
 	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
-	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026101603",
+	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026120801",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
 	"/assets/client_akivision/js/stock_settings_naming.js",
@@ -106,10 +106,10 @@ doctype_js = {
 	"Asset": "public/js/asset_import_labels.js",
 	"Supplier Scorecard": "public/js/supplier_scorecard.js",
 	"Material Request": "public/js/material_request.js",
-	"Work Order": "public/js/work_order.js",
+	"Work Order": ["public/js/customer_order_reference.js", "public/js/work_order.js"],
 	"Job Card": "public/js/job_card_layout.js",
 	"Purchase Invoice": "public/js/purchase_invoice.js",
-	"Purchase Order": ["public/js/purchase_order.js", "public/js/purchase_quality_flow.js"],
+	"Purchase Order": ["public/js/customer_order_reference.js", "public/js/purchase_order.js", "public/js/purchase_quality_flow.js"],
 	"Quality Inspection": ["public/js/purchase_quality_flow.js", "public/js/quality_inspection_layout.js"],
 	"BOM": "public/js/bom.js",
 	"Sales Order": "public/js/sales_order_delivery.js",
@@ -193,6 +193,7 @@ for _pcq_doctype in ("Item", "Project", "Work Order"):
 	doctype_js[_pcq_doctype] = _pcq_scripts + ["public/js/product_cost_entry.js"]
 doctype_js["Sales Order"].append("public/js/sales_order_cost_quote.js")
 after_migrate = [
+	"client_akivision.utils.customer_order_reference.ensure_schema",
 	"client_akivision.utils.sample_loan_settings.ensure_schema",
 	"client_akivision.utils.custom_module_navigation.ensure_schema",
 	"client_akivision.utils.supplier_fields.ensure_schema",
@@ -439,7 +440,9 @@ doc_events = {
 		],
 	},
 	"Purchase Order": {
+		"onload": "client_akivision.utils.customer_order_reference.load_numbers",
 		"before_validate": [
+			"client_akivision.utils.customer_order_reference.validate_selection",
 			"client_akivision.utils.purchase_order_drawing.sync_drawings",
 			"client_akivision.utils.purchase_order_fields.set_and_validate_procurement_specialist",
 		],
@@ -486,7 +489,11 @@ doc_events = {
 		"on_trash": "client_akivision.utils.misc_purchase.reset_request_after_invoice_removed",
 	},
 	"Work Order": {
-		"before_validate": "client_akivision.utils.layered_manufacturing.initialize_direct_component_work_order",
+		"onload": "client_akivision.utils.customer_order_reference.load_numbers",
+		"before_validate": [
+			"client_akivision.utils.layered_manufacturing.initialize_direct_component_work_order",
+			"client_akivision.utils.customer_order_reference.validate_selection",
+		],
 		"validate": [
 			"client_akivision.utils.layered_manufacturing.validate_work_order",
 			"client_akivision.utils.engineering_drawing.set_work_order_drawing_reference",
@@ -618,6 +625,7 @@ scheduler_events = {
 # 	"Task": "client_akivision.custom.task.CustomTaskMixin"
 # }
 extend_doctype_class = {
+	"Work Order": ["client_akivision.utils.customer_order_reference.WorkOrderSalesLineMixin"],
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
 	"Data Import": ["client_akivision.client_akivision.api.data_import.AKIDataImportMixin"],
 	"Page": ["client_akivision.utils.sales_order_entry.SalesOrderEntryPageMixin"],
@@ -735,6 +743,7 @@ override_whitelisted_methods.update({
 after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")
 after_migrate.append("client_akivision.utils.user_form.ensure_schema")
 after_install = [
+	"client_akivision.utils.customer_order_reference.ensure_schema",
 	"client_akivision.utils.user_form.ensure_schema",
 	"client_akivision.utils.local_procurement.ensure_schema",
 	"client_akivision.utils.selling_dashboard_metrics.ensure_selling_dashboard_cards",

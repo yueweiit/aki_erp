@@ -293,6 +293,41 @@ class TestNativeRollout(unittest.TestCase):
 		wo = frappe.get_doc("Work Order", result["work_orders"][0])
 		self.assertEqual((wo.sales_order_item, wo.qty), (order.items[1].name, 4))
 
+	def test_manual_work_order_and_header_only_history_are_counted_on_replan(self):
+		from client_akivision.utils.customer_order_reference import REF_INPUT
+
+		bom = self.production_bom()
+		order = self.order(10)
+		work = frappe.get_doc({
+			"doctype": "Work Order", "production_item": self.item.name, "qty": 4,
+			"company": self.company.name, "bom_no": bom.name, "fg_warehouse": self.warehouses["Available"],
+			"sales_order": order.name, REF_INPUT: order.po_no,
+		}).insert()
+		self.assertEqual(work.sales_order_item, order.items[0].name)
+		result = auto.process(order.name)
+		self.assertEqual(len(result["work_orders"]), 1)
+		self.assertEqual(frappe.db.get_value("Work Order", result["work_orders"][0], "qty"), 6)
+		# Simulate a draft imported under the previous header-only format.
+		frappe.db.set_value("Work Order", work.name, {"sales_order_item": None, "custom_aki_manual_sales_link": 0})
+		self.assertFalse(auto.process(order.name)["work_orders"])
+
+	def test_ambiguous_legacy_work_order_pauses_automatic_production(self):
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+		frappe.clear_document_cache("Selling Settings", "Selling Settings")
+		bom = self.production_bom()
+		rows = [{"item_code": self.item.name, "qty": qty, "rate": 100, "warehouse": self.warehouses["Available"],
+			"delivery_date": add_days(today(), 7)} for qty in (4, 6)]
+		order = self.order(10, items=rows)
+		manual = frappe.get_doc({
+			"doctype": "Work Order", "production_item": self.item.name, "qty": 4,
+			"company": self.company.name, "bom_no": bom.name, "fg_warehouse": self.warehouses["Available"],
+			"sales_order": order.name, "sales_order_item": order.items[0].name,
+		}).insert()
+		frappe.db.set_value("Work Order", manual.name, "sales_order_item", None)
+		result = auto.process(order.name)
+		self.assertFalse(result["work_orders"])
+		self.assertTrue(any(self.item.name in message for message in result["issues"]))
+
 	def test_native_hold_and_close_cancel_pending_tasks_and_reuse_on_replan(self):
 		from erpnext.selling.doctype.sales_order.sales_order import update_status
 		order = self.order(10)

@@ -161,6 +161,8 @@ async function open_direct_component_shortage(frm, original, result) {
 
 async function initialize_direct_component_form(frm) {
     if (!frm.is_new() || frm.doc.track_semi_finished_goods || frm.doc.custom_layered_mode || !frm.doc.company) return;
+    // The Work Order controller also applies this company default on insert.
+    if (!frappe.model.can_read('Company')) return;
     const company = frm.doc.company;
     const {message} = await frappe.db.get_value('Company', company, 'custom_enable_layered_manufacturing');
     if (frm.doc.company !== company || !message?.custom_enable_layered_manufacturing) return;

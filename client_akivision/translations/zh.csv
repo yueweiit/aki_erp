@@ -1527,3 +1527,21 @@ Map a quantity column for the item rows.,请添加或映射明细数量列。
 Enter a quantity for this item row.,请填写该条明细的数量。
 The item quantities in columns {0} and {1} differ. Correct the values or map only one quantity column.,第 {0} 列和第 {1} 列的明细数量不一致，请核对数值或只映射一列数量。
 {0} · {1},{0} · {1}
+Sales Order (Customer Order No.),销售订单（客户订单号）
+Open Sales Order,打开销售订单
+Show more,显示更多
+You cannot select a sales order for this document.,您没有为此单据选择该销售订单的权限。
+Select the finished item before choosing a sales order.,请先选择工单成品，再关联销售订单。
+Enter a complete customer order number.,请输入完整的客户订单号。
+Choose the matching sales order.,此客户订单号对应多张销售订单，请选择一张。
+No matching sales order.,未找到可关联的销售订单。
+Choose the matching sales order before saving.,请先确认要关联的销售订单，再保存单据。
+This sales order comes from a source item. Reselect the source item to change it.,此销售订单已绑定上游明细。更换订单时请重新从来源单据取行。
+The selected sales order does not match the source item.,所选销售订单与来源明细不一致。
+The selected sales order no longer matches. Enter the customer order number again.,所选销售订单与当前条件不符，请重新输入客户订单号。
+The sales order lookup failed. Please try again.,查询销售订单失败，请重试。
+Too many rows.,行数超过限制。
+Sales Order Selected on Work Order,工单手工选定销售订单
+Choose the matching sales order line for this finished item.,请选择该成品对应的销售订单明细行。
+Sales order line {0},销售明细第 {0} 行
+Confirm the sales order line for existing work orders before replanning item {0}.,物料 {0} 已有工单只关联了销售订单，请先核对销售明细行再重新排产。

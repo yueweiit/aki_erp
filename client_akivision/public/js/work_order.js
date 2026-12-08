@@ -1,4 +1,5 @@
 frappe.ui.form.on("Work Order", {
+	setup: (frm) => frappe.aki_customer_order.enableCopy(frm),
 	onload(frm) {
 		hide_work_order_pricing_fields(frm);
 	},
@@ -6,6 +7,9 @@ frappe.ui.form.on("Work Order", {
 		set_default_labor_rate(frm);
 	},
 	refresh(frm) {
+		const field = frm.fields_dict.sales_order;
+		frappe.aki_customer_order.mount(frm, frm.doc, field.$wrapper, field);
+		frappe.aki_customer_order.loadMapped(frm);
 		apply_work_order_single_row_layout(frm);
 		add_bom_version_switch(frm);
 		hide_work_order_pricing_fields(frm);
@@ -32,7 +36,12 @@ frappe.ui.form.on("Work Order", {
 		if (row.employee) load_employee_rate(frm, row);
 		calculate_labor_summary(frm);
 	},
-	sales_order: schedule_connections_tab_render,
+	validate: (frm) => frappe.aki_customer_order.validate(frm),
+	after_save: (frm) => frappe.aki_customer_order.afterSave(frm),
+	sales_order(frm) {
+		frappe.aki_customer_order.update(frm);
+		schedule_connections_tab_render(frm);
+	},
 	project: schedule_connections_tab_render,
 	material_request: schedule_connections_tab_render,
 	production_plan: schedule_connections_tab_render,
@@ -183,6 +192,13 @@ function render_connections_tab(frm) {
 		{ fieldname: "bom_no", label: __("BOM"), options: "BOM", editable: true },
 	].forEach((field) => {
 		const wrapper = $('<div class="col-sm-6 col-lg-4"></div>').appendTo(row);
+		if (field.fieldname === "sales_order") {
+			const source = frm.fields_dict.sales_order;
+			if (!source.df.hidden && !source.df.hidden_due_to_dependency) {
+				frappe.aki_customer_order.mount(frm, frm.doc, wrapper, source);
+			}
+			return;
+		}
 		const can_link = frappe.model.can_read(field.options) || frappe.model.can_select(field.options);
 		const editable = field.editable && can_link && frm.doc.docstatus === 0 && frm.has_perm("write");
 		const control = frappe.ui.form.make_control({

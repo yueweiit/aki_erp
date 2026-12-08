@@ -112,7 +112,7 @@ def _can_select_progress_step(project, reference_doctype, company=None):
 		if companies and project_company not in companies:
 			return False
 
-	if frappe.has_permission("Project", "read", doc=project):
+	if frappe.has_permission("Project", "read") and frappe.has_permission("Project", "read", doc=project):
 		return True
 
 	from client_akivision.utils import access_policy
