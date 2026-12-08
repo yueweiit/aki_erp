@@ -277,6 +277,42 @@
 		update_count();
 	};
 
+	const make_import_preview = (options) => {
+		const {preview_data} = options;
+		const mappable_columns = preview_data.columns.filter(column => !column.generated && !column.lookup_only);
+		class InlineImportPreview extends frappe.data_import.ImportPreview {
+			show_column_mapper() {
+				const preview = this.preview_data;
+				this.preview_data = { ...preview, columns: mappable_columns };
+				try {
+					super.show_column_mapper();
+				} finally {
+					this.preview_data = preview;
+				}
+			}
+		}
+
+		return new InlineImportPreview({...options, events: {
+			...options.events,
+			remap_column(changed) {
+				const mapping = Object.fromEntries(Object.entries(changed).map(([index, field]) => [
+					mappable_columns[Number(index) + 1]?.index ?? index, field,
+				]));
+				return options.events.remap_column(mapping);
+			},
+		}});
+	};
+
+	const download_failed_sales = (task) => open_url_post(
+		"/api/method/frappe.core.doctype.data_import.data_import.download_errored_template", {data_import_name: task}
+	);
+
+	const add_failed_download = (wrapper, task) => {
+		wrapper.find(".sales-failed-download").remove();
+		$("<button>", {type: "button", class: "btn btn-default btn-xs sales-failed-download",
+			text: __("Download failed documents")}).on("click", () => download_failed_sales(task)).prependTo(wrapper);
+	};
+
 	const render_preview = async (dialog, state, preview_data, request_id) => {
 		preview_data = preview_data || {};
 		preview_data.warnings = preview_data.warnings || [];
@@ -316,7 +352,8 @@
 			},
 			trigger(event_name) {
 				if (event_name === "export_errored_rows") {
-					frappe.msgprint(__("导入尚未开始，没有失败行可下载。"));
+					if (preview_data.sales_summary?.blocked) download_failed_sales(state.task_name);
+					else frappe.msgprint(__("导入尚未开始，没有失败行可下载。"));
 				}
 			},
 			get_field(fieldname) {
@@ -332,32 +369,16 @@
 			},
 		};
 
-		const mappable_columns = preview_data.columns.filter(column => !column.generated && !column.lookup_only);
-		class InlineImportPreview extends frappe.data_import.ImportPreview {
-			show_column_mapper() {
-				const preview = this.preview_data;
-				this.preview_data = { ...preview, columns: mappable_columns };
-				try {
-					super.show_column_mapper();
-				} finally {
-					this.preview_data = preview;
-				}
-			}
-		}
 
-		state.preview_component = new InlineImportPreview({
+		state.preview_component = make_import_preview({
 			wrapper,
 			doctype: state.doctype,
 			preview_data,
 			import_log: preview_data.import_log || [],
 			frm: fake_frm,
 			events: {
-				remap_column(changed_map) {
+				remap_column(column_map) {
 					if (state.running || state.finished || state.preview_data !== preview_data) return;
-					// Desk emits positions in the mapper. Persist the corresponding Excel column indexes.
-					const column_map = Object.fromEntries(Object.entries(changed_map).map(([index, fieldname]) => [
-						mappable_columns[Number(index) + 1]?.index ?? index, fieldname,
-					]));
 					return request_preview(dialog, state, () => call("update_inline_import_template_options", {
 						data_import: state.task_name,
 						template_options: JSON.stringify({column_to_field_map: column_map}),
@@ -366,7 +387,11 @@
 			},
 		});
 		if (warnings.length) {
-			const warning_html = warning_items(warnings);
+			const warning_html = warning_items(preview_data.sales_summary ? warnings.map(w => {
+				const label = preview_data.columns[w.col]?.header_title;
+				const message = label ? __("{0} · {1}", [label, w.message]) : w.message;
+				return {...w, message: w.row ? __("Excel rows {0}. {1}", [w.row, message]) : message};
+			}) : warnings);
 			const remaining = warning_html.length > 8
 				? `<details><summary>${__("Show Warnings")}</summary><ul class="mb-0">${warning_html.slice(8).join("")}</ul></details>`
 				: "";
@@ -378,14 +403,28 @@
 				text: __("Recognized {0} delivery note(s) with {1} item row(s).", [document_count, item_count]),
 			}).prependTo(wrapper);
 		}
-		state.has_blocking_warnings = warnings.length > 0;
+		const summary = preview_data.sales_summary;
+		if (summary?.blocked) {
+			add_failed_download(wrapper, state.task_name);
+			if (preview_data.sales_issue_count > warnings.length) {
+				$("<p>", {class: "small text-muted", text: __("Showing {0} of {1} issues. The download contains all reasons.",
+					[warnings.length, preview_data.sales_issue_count])}).prependTo(wrapper);
+			}
+		}
+		state.has_blocking_warnings = summary ? !summary.eligible : warnings.length > 0;
 	};
 
 	const apply_preview = async (dialog, state, data, request_id) => {
 		if (request_id !== state.request_id) return;
 		await render_preview(dialog, state, data, request_id);
 		if (request_id !== state.request_id) return;
-		if (state.has_blocking_warnings) {
+		if (data.sales_summary) {
+			const {total, eligible, blocked, successful} = data.sales_summary;
+			dialog.set_primary_action(__("Import {0} eligible documents", [eligible]), state.start_import);
+			set_status(dialog, __("Total {0} · Ready {1} · Blocked {2} · Already imported {3}", [total, eligible, blocked, successful]), blocked ? "warning" : "success");
+			if (eligible) dialog.enable_primary_action();
+			else dialog.disable_primary_action();
+		} else if (state.has_blocking_warnings) {
 			set_status(dialog, __("请先处理预览中的警告，再开始导入。"), "warning");
 			dialog.disable_primary_action();
 		} else {
@@ -449,6 +488,9 @@
 					const indicator = status.status === "Success" ? "success" : "warning";
 					const warnings = status.warnings || [];
 					const failures = status.failures || [];
+					if (state.preview_data?.sales_summary && status.failed) {
+						add_failed_download(dialog.fields_dict.preview_html.$wrapper, state.task_name);
+					}
 					const messages = warning_items(warnings);
 					for (const failure of failures) {
 						const message = failure.rows.length
@@ -724,6 +766,7 @@
 			}
 		};
 
+		state.start_import = start_import;
 		dialog = new frappe.ui.Dialog({
 			title: `${__("导入")} ${__(doctype)}`,
 			fields: [
@@ -838,6 +881,7 @@
 
 	window.client_akivision = window.client_akivision || {};
 	window.client_akivision.open_inline_import = open_inline_import;
+	window.client_akivision.make_import_preview = make_import_preview;
 
 	const patch_list_import = () => {
 		const ListView = window.frappe?.views?.ListView;

@@ -1495,3 +1495,35 @@ Enter the payment type in row {0} or download a new payment template.,请填写�
 Item {0} already exists. Use Update Existing Records.,物料 {0} 已存在，请使用「更新已有记录」。
 Use the three-column item template for inserting or updating records together.,请使用三列物料模板执行「新增或更新记录」。
 This import has successful rows. Start a new task containing only the remaining rows.,此任务已有成功导入的行。请将剩余行放到新的导入任务中。
+The internal model and product code identify different items.,内部机种和产品代码分别匹配到不同物料，请核对这两列。
+Enter an internal model or a product code.,请填写内部机种或产品代码。
+Several finished goods match this model. Enter the exact item name or a separate complete item code.,该机种匹配到多个成品，请填写物料档案中的完整名称，或分别填写内部机种和完整物料编码。
+No enabled item you can access matches this value under the sales document's item rules.,未匹配到可读取的已启用物料，请核对内部机种或完整物料编码。销售订单只接受成品。
+Enter a valid number for {0}.,请在「{0}」填写有效数值。
+Document {0} occurs in multiple companies or customers. Fill in the missing company or customer in Excel row {1}.,单号 {0} 涉及多家公司或客户，请补全 Excel 第 {1} 行的公司或客户。
+This document has no item rows.,这张单据缺少物料明细。
+The item match in Excel row {0} has changed. Reload the import preview.,Excel 第 {0} 行匹配的物料已变化，请重新预览。
+The document could not be saved. See the data import log for details.,单据保存失败，请查看数据导入日志。
+"Map one product code column, one internal model column, or one of each.",请映射一列产品代码或一列内部机种，两列也可以同时使用。
+Sales order {0} has conflicting values for {1} in Excel rows {2} and {3}.,销售订单 {0} 的「{1}」在 Excel 第 {2} 行和第 {3} 行填写不一致。
+"The customer order number in Excel row {0}, column {1} uses an unsupported number format. Enter it as text.",Excel 第 {0} 行第 {1} 列的客户订单号使用了不支持的格式，请改用文本。
+Failed documents,失败单据
+Failure reasons,失败原因
+Document Number,单号
+Excel row,原 Excel 行号
+Field,字段
+Source value,原值
+Reason,原因
+There are no failed documents to download.,没有可下载的失败单据。
+Download failed documents,下载失败单据
+Import {0} eligible documents,导入可录入的 {0} 张
+Total {0} · Ready {1} · Blocked {2} · Already imported {3},共 {0} 张，可录入 {1} 张，需修正 {2} 张，已录入 {3} 张
+Showing {0} of {1} issues. The download contains all reasons.,预览显示 {1} 个问题中的前 {0} 个，下载文件包含全部原因。
+The names or item code in this row identify different finished goods for this model. Check the item details.,本行名称或物料编码指向该机种的不同成品，请核对物料明细。
+The customer fields for sales order {0} refer to different customers in Excel row {1}.,销售订单 {0} 在 Excel 第 {1} 行填写的客户信息指向不同客户，请核对。
+Enter a company in Excel row {0}. The company cannot be determined uniquely.,无法确定唯一公司，请在 Excel 第 {0} 行填写公司。
+Map a quantity column for the item rows.,请添加或映射明细数量列。
+"Importing {0}: {1} records",正在导入{0}，共 {1} 张
+Enter a quantity for this item row.,请填写该条明细的数量。
+The item quantities in columns {0} and {1} differ. Correct the values or map only one quantity column.,第 {0} 列和第 {1} 列的明细数量不一致，请核对数值或只映射一列数量。
+{0} · {1},{0} · {1}

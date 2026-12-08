@@ -51,7 +51,7 @@ app_include_js = [
 	"/assets/client_akivision/js/project_progress_click_fix.js?v=2026091501",
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
-	"/assets/client_akivision/js/inline_data_import.js?v=2026120705",
+	"/assets/client_akivision/js/inline_data_import.js?v=2026120801",
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026101602",
 	"/assets/client_akivision/js/desk_amount_format.js?v=2026120706",
 	"/assets/client_akivision/js/list_horizontal_scroll.js?v=2026112701",
@@ -633,6 +633,7 @@ extend_doctype_class = {
 # ------------------------------
 #
 override_whitelisted_methods = {
+	"frappe.core.doctype.data_import.data_import.get_import_status": "client_akivision.client_akivision.api.data_import.get_import_status",
 	"erpnext.stock.get_item_details.get_item_details": "client_akivision.api.sales_product_item_details.get_item_details",
 	"erpnext.stock.get_item_details.get_valuation_rate": "client_akivision.api.sales_product_item_details.get_valuation_rate",
 	"erpnext.stock.doctype.item.item.get_item_details": "client_akivision.api.sales_product_item_details.get_item_master_details",

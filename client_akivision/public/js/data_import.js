@@ -1,4 +1,56 @@
 frappe.ui.form.on("Data Import", {
+	setup(frm) {
+		const show_preview = frm.events.show_import_preview;
+		frm.events.show_import_preview = (form, preview) => {
+			if (preview?.sales_summary && (preview.sales_task !== form.doc.name || preview.sales_file !== form.doc.import_file)) return;
+			form.sales_document_preview = preview?.sales_summary ? preview : null;
+			const wrapper = form.get_field("import_preview").$wrapper;
+			wrapper.siblings(".sales-document-summary").remove();
+			if (!preview?.sales_summary) return show_preview(form, preview);
+			frappe.require("data_import_tools.bundle.js", () => {
+				if (form.sales_document_preview !== preview) return;
+				form.import_preview = client_akivision.make_import_preview({
+					wrapper, doctype: form.doc.reference_doctype, preview_data: preview, import_log: preview.import_log, frm: form,
+					events: {
+						remap_column(changed) {
+							const options = JSON.parse(form.doc.template_options || "{}");
+							options.column_to_field_map = {...options.column_to_field_map, ...changed};
+							return form.set_value("template_options", JSON.stringify(options)).then(() => form.save());
+						},
+					},
+				});
+			});
+			const {total, eligible, blocked, successful} = preview.sales_summary;
+			const panel = $("<div>", {class: "sales-document-summary alert alert-info"}).insertBefore(wrapper);
+			$("<span>", {text: __("Total {0} · Ready {1} · Blocked {2} · Already imported {3}", [total, eligible, blocked, successful])}).appendTo(panel);
+			if (preview.sales_issue_count > preview.warnings.length) {
+				$("<div>", {class: "small", text: __("Showing {0} of {1} issues. The download contains all reasons.",
+					[preview.warnings.length, preview.sales_issue_count])}).appendTo(panel);
+			}
+			if (blocked || ["Partial Success", "Error"].includes(form.doc.status)) {
+				$("<button>", {type: "button", class: "btn btn-default btn-xs ml-2", text: __("Download failed documents")})
+					.on("click", () => form.trigger("export_errored_rows")).appendTo(panel);
+			}
+			form.trigger("update_primary_action");
+		};
+	},
+	update_primary_action(frm) {
+		const preview = frm.sales_document_preview;
+		if (frm.is_dirty() || frm.doc.status === "Success") return;
+		if (!preview || preview.sales_task !== frm.doc.name || preview.sales_file !== frm.doc.import_file) {
+			if (frm.doc.import_file && JSON.parse(frm.doc.template_options || "{}").sales_document_batch_v1) {
+				frm.page.set_primary_action(__("Loading import file..."), () => {}).prop("disabled", true);
+			}
+			return;
+		}
+		const {eligible} = preview.sales_summary;
+		frm.page.set_primary_action(__("Import {0} eligible documents", [eligible]), async () => frappe.call({
+			method: "client_akivision.client_akivision.api.data_import.start_inline_import",
+			args: {data_import: frm.doc.name, preview_revision: preview.preview_revision},
+			btn: frm.page.btn_primary,
+		}));
+		frm.page.btn_primary.prop("disabled", !eligible || !!frm.import_in_progress);
+	},
 	refresh(frm) {
 		client_akivision.render_import_selector(frm);
 		client_akivision.render_reference_preflight(frm);
