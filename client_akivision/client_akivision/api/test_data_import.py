@@ -677,6 +677,228 @@ class TestSalesDocumentImport(TestCase):
 		self.enterContext(patch.dict(stage.TASKS, {(frappe.local.site, task): dt}))
 		return task
 
+	def test_history_archives_original_excel_rows_without_creating_business_documents(self):
+		import xlsxwriter
+
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		stream = BytesIO()
+		headers = ["原单号", "客户", "产品", "数量", "日期", "金额", "未计算", "", "客户"]
+		with xlsxwriter.Workbook(stream, {"in_memory": True}) as book:
+			book.add_worksheet("说明").write("A1", "原件也保留此页")
+			sheet = book.add_worksheet("历史原表")
+			sheet.activate()
+			sheet.write_row(0, 0, headers)
+			sheet.write_number(1, 0, 7, book.add_format({"num_format": "0000;-0000;0000;@"}))
+			sheet.write(1, 1, "原客户甲")
+			sheet.write(1, 2, "OLD-CODE")
+			sheet.write_datetime(1, 4, date(2024, 8, 7), book.add_format({"num_format": "yyyy-mm-dd"}))
+			sheet.write_formula(1, 5, "=D2*5", None, 0)
+			sheet.write_formula(1, 6, "=D2*10", None, "")
+			sheet.write_string(1, 7, "=仅原文字")
+			sheet.write_formula(1, 8, '="原公式值"', None, "原公式值")
+			sheet.write_formula(2, 5, '=""', None, "")
+			sheet.write_row(3, 0, ["0007", None, "旧机种", -25])
+			for row in range(4, 53):
+				sheet.write_string(row, 0, f"OLD-{row:04d}")
+		content = stream.getvalue()
+		doctypes = (
+			"Sales Order",
+			"Delivery Note",
+			"Customer",
+			"Item",
+			"Warehouse",
+			"Stock Ledger Entry",
+			"GL Entry",
+		)
+
+		for doctype in ("Sales Order", "Delivery Note"):
+			with self.subTest(doctype=doctype):
+				task = self.make_staging_task(doctype, content, doctype + "-history")
+				before = {dt: frappe.db.count(dt) for dt in doctypes}
+				sheet = stage.open_sheet(task)
+				stage.save_cells(task, sheet["version"], [{"row": 2, "col": 2, "value": "暂存修正值"}])
+				preview = history.get_history(task)
+				self.assertEqual(preview["columns"], headers)
+				self.assertEqual(preview["sheet"], "历史原表")
+				self.assertEqual((preview["total"], preview["matched"], len(preview["rows"])), (51, 51, 50))
+				self.assertTrue(preview["can_archive"])
+				first, second = preview["rows"][:2]
+				self.assertEqual((first["row"], second["row"]), (2, 4))
+				self.assertEqual(first["values"][:4], ["0007", "原客户甲", "OLD-CODE", ""])
+				self.assertEqual(first["values"][5:], ["0", "=D2*10", "=仅原文字", "原公式值"])
+				self.assertEqual(second["values"][:4], ["0007", "", "旧机种", "-25"])
+				self.assertEqual(history.get_history(task, start=50)["rows"][0]["row"], 53)
+				for term in ("0007", "原客户", "old-code", "2024-08-07"):
+					self.assertEqual(history.get_history(task, search=term)["rows"][0]["row"], 2)
+				self.assertEqual(history.get_history(task, search="暂存修正值")["matched"], 0)
+
+				file_filters = {"attached_to_doctype": "Data Import", "attached_to_name": task}
+				file_count = frappe.db.count("File", file_filters)
+				self.assertEqual(history.archive_source(task, preview["source_hash"]), 51)
+				doc = frappe.get_doc("Data Import", task)
+				state = history.state_of(doc)
+				self.assertEqual(history.archive_source(task, preview["source_hash"]), 51)
+				self.assertEqual(history.state_of(frappe.get_doc("Data Import", task)), state)
+				self.assertEqual(frappe.db.count("File", file_filters), file_count)
+				self.assertEqual(state["row_count"], 51)
+				snapshot = history._snapshot_path(state["snapshot"])
+				self.assertEqual(snapshot.read_bytes(), content)
+				self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+				self.assertEqual(history.action_for(doc), "archived")
+				self.assertEqual(doc.status, "Pending")
+				self.assertEqual(frappe.db.count("Data Import Log", {"data_import": task}), 0)
+				self.assertEqual({dt: frappe.db.count(dt) for dt in doctypes}, before)
+				for act in (
+					native_data_import.form_start_import,
+					data_import.run_inline_import,
+					stage.open_sheet,
+				):
+					with self.assertRaisesRegex(frappe.ValidationError, "archived"):
+						act(task)
+				with self.assertRaisesRegex(frappe.ValidationError, "archived"):
+					doc.delete()
+				# Standard cleanup of the uploaded test attachment leaves the snapshot intact.
+				frappe.get_doc("File", {"file_url": doc.import_file, **file_filters}).delete()
+				frappe.db.set_value("Data Import", task, "import_file", "")
+				self.assertTrue(history.get_history(task)["archived"])
+				with patch.object(frappe.local, "response", frappe._dict()):
+					history.download_source(task)
+					self.assertEqual(frappe.response.filecontent, content)
+					self.assertEqual(frappe.response.type, "download")
+
+	def test_history_archive_requires_current_readable_workbook_and_idle_task(self):
+		import hashlib
+
+		from client_akivision.client_akivision.api import sales_import_history as history
+
+		task = self.make_staging_task("Sales Order", self.workbook([["原单号"], ["0007"]]), "-history-stale")
+		original_url = frappe.db.get_value("Data Import", task, "import_file")
+		preview = history.get_history(task)
+		with patch.object(data_import, "is_job_enqueued", return_value=True):
+			with self.assertRaisesRegex(frappe.ValidationError, "queued or running"):
+				history.archive_source(task, preview["source_hash"])
+		bad_content = b"This is an invalid XLSX"
+		bad_task = self.make_staging_task("Sales Order", bad_content, "-history-invalid")
+		bad_url = frappe.db.get_value("Data Import", bad_task, "import_file")
+		frappe.get_doc("File", {"file_url": bad_url, "attached_to_name": bad_task}).create_attachment_copy(
+			"Data Import", task
+		)
+		file_count = frappe.db.count("File", {"attached_to_doctype": "Data Import", "attached_to_name": task})
+		frappe.db.set_value("Data Import", task, "import_file", bad_url)
+		with self.assertRaisesRegex(frappe.ValidationError, "changed"):
+			history.archive_source(task, preview["source_hash"])
+		with self.assertRaises(frappe.ValidationError):
+			history.get_history(task)
+		with self.assertRaises(frappe.ValidationError):
+			history.archive_source(task, hashlib.sha256(bad_content).hexdigest())
+		self.assertIsNone(history.state_of(frappe.get_doc("Data Import", task)))
+		self.assertEqual(
+			frappe.db.count("File", {"attached_to_doctype": "Data Import", "attached_to_name": task}),
+			file_count,
+		)
+
+		frappe.db.set_value("Data Import", task, "import_file", original_url)
+		doc = frappe.get_doc("Data Import", task, for_update=True)
+		frappe.db.savepoint("before_history_archive")
+		snapshot_directory = history._snapshot_path("0" * 32).parent
+		before_snapshots = set(snapshot_directory.glob("*.xlsx"))
+		with (
+			patch.object(type(doc), "db_set", side_effect=RuntimeError("archive state write interrupted")),
+			self.assertRaisesRegex(RuntimeError, "archive state write interrupted"),
+		):
+			history.archive_source(task, preview["source_hash"])
+		frappe.db.rollback(save_point="before_history_archive")
+		self.assertEqual(set(snapshot_directory.glob("*.xlsx")), before_snapshots)
+		self.assertEqual(
+			frappe.db.count("File", {"attached_to_doctype": "Data Import", "attached_to_name": task}),
+			file_count,
+		)
+		self.assertFalse(history.get_history(task)["archived"])
+
+	def test_history_checks_task_scope_and_attachment_read_permission(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		content = self.workbook([["原单号"], [self.prefix]])
+		tasks = [self.make_staging_task("Delivery Note", content, f"-history-reader-{i}") for i in (1, 2)]
+		url = frappe.db.get_value("Data Import", tasks[0], "import_file")
+		self.assertEqual(frappe.db.get_value("Data Import", tasks[1], "import_file"), url)
+		first_file = frappe.get_doc("File", {"file_url": url})
+		task = next(name for name in tasks if name != first_file.attached_to_name)
+		stage.open_sheet(task)
+		source = frappe.db.get_value(
+			"File", {"attached_to_doctype": "Data Import", "attached_to_name": task}, "name"
+		)
+		other_task = data_import.create_inline_import("Delivery Note")["name"]
+		with self.assertRaises(frappe.PermissionError):
+			history.get_history(other_task)
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": f"{self.prefix.lower()}-reader@example.invalid",
+				"first_name": "History QA",
+				"user_type": "System User",
+				"send_welcome_email": 0,
+				"roles": [{"role": "Sales User"}],
+			}
+		).insert()
+		self.addCleanup(frappe.clear_cache, user=user.name)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user(user.name)
+		with self.assertRaises(frappe.PermissionError):
+			history.get_history(task)
+		frappe.set_user("Administrator")
+		frappe.share.add("Data Import", task, user=user.name, notify=0)
+		# Reading the task alone does not authorize a File attached elsewhere.
+		frappe.db.set_value("File", source, "attached_to_name", other_task)
+		frappe.set_user(user.name)
+		with self.assertRaises(frappe.PermissionError):
+			history.get_history(task)
+		frappe.set_user("Administrator")
+		frappe.db.set_value("File", source, "attached_to_name", task)
+		frappe.set_user(user.name)
+		preview = history.get_history(task)
+		self.assertFalse(preview["can_archive"])
+		with self.assertRaises(frappe.PermissionError):
+			history.archive_source(task, preview["source_hash"])
+		frappe.set_user("Administrator")
+		history.archive_source(task, preview["source_hash"])
+		frappe.set_user(user.name)
+		self.assertTrue(history.get_history(task)["archived"])
+		with patch.object(frappe.local, "response", frappe._dict()):
+			history.download_source(task)
+			self.assertEqual(frappe.response.filecontent, content)
+
+	def test_legacy_history_attachments_remain_readable_and_protected(self):
+		import hashlib
+
+		from client_akivision.client_akivision.api import sales_import_history as history
+
+		content = self.workbook([["原单号"], [self.prefix]])
+		task = self.make_staging_task("Sales Order", content, "-legacy-history")
+		doc = frappe.get_doc("Data Import", task)
+		source = frappe.get_doc("File", {"file_url": doc.import_file, "attached_to_name": task})
+		archive = source.create_attachment_copy(doc.doctype, doc.name)
+		options = frappe.parse_json(doc.template_options)
+		options[history.KEY] = {
+			"attachment": archive.name,
+			"source_hash": hashlib.sha256(content).hexdigest(),
+			"row_count": 1,
+		}
+		doc.db_set("template_options", json.dumps(options))
+		self.assertTrue(history.get_history(task)["archived"])
+		with self.assertRaisesRegex(frappe.ValidationError, "read-only"):
+			archive.delete()
+		with self.assertRaisesRegex(frappe.ValidationError, "visibility is protected"):
+			source.is_private = 0
+			source.save()
+		self.assertTrue(frappe.db.get_value("File", source.name, "is_private"))
+		with patch.object(frappe.local, "response", frappe._dict()):
+			history.download_source(task)
+			self.assertEqual(frappe.response.filecontent, content)
+
 	def test_staging_commits_completion_with_draft_and_recovers_interrupted_worker(self):
 		from frappe.core.doctype.data_import.importer import create_import_log
 		from client_akivision.client_akivision.api import sales_import_staging as stage

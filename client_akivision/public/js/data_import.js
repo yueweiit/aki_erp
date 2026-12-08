@@ -1,5 +1,17 @@
 frappe.ui.form.on("Data Import", {
 	setup(frm) {
+		for (const event of ["show_import_status", "show_import_log", "render_import_log", "show_import_warnings", "show_report_error_button"]) {
+			const handlers = frappe.ui.form.get_event_handler_list(frm.doctype, event);
+			for (const [index, handler] of handlers.entries()) {
+				if (handler.aki_skip_archived_import) continue;
+				const guarded = (form, ...args) => {
+					if (form.doc.__onload?.sales_history !== "archived") return handler(form, ...args);
+				};
+				guarded.aki_skip_archived_import = true;
+				handlers[index] = guarded;
+				if (frm.events[event] === handler) frm.events[event] = guarded;
+			}
+		}
 		const show_preview = frm.events.show_import_preview;
 		frm.events.show_import_preview = (form, preview) => {
 			if ((preview?.sales_summary || preview?.sales_staging) &&
@@ -63,6 +75,12 @@ frappe.ui.form.on("Data Import", {
 		};
 	},
 	update_primary_action(frm) {
+		const history = frm.doc.__onload?.sales_history;
+		if (history && !frm.is_dirty()) {
+			const label = history === "available" ? __("Archive original workbook") : __("View historical records");
+			frm.page.set_primary_action(label, () => client_akivision.open_sales_history(frm)).prop("disabled", false);
+			return;
+		}
 		if (frm.doc.__onload?.sales_staging && !frm.is_dirty()) {
 			const label = frm.doc.__onload.sales_staging === "closed" ? __("View staging records") : __("Stage and edit");
 			frm.page.set_primary_action(label, () => client_akivision.open_sales_staging(frm)).prop("disabled", false);
@@ -85,7 +103,21 @@ frappe.ui.form.on("Data Import", {
 		frm.page.btn_primary.prop("disabled", !eligible || !preview.preview_revision || !!frm.import_in_progress);
 	},
 	refresh(frm) {
-		if (["open", "closed"].includes(frm.doc.__onload?.sales_staging)) {
+		const history = frm.doc.__onload?.sales_history;
+		const staging = frm.doc.__onload?.sales_staging;
+		if (history === "archived") {
+			frm.set_read_only();
+			frm.disable_save();
+			frm.dashboard.clear_headline();
+			frm.toggle_display(["import_log_section", "import_warnings_section"], false);
+			frm.page.set_indicator(__("History archived"), "green");
+			frm.remove_custom_button(__("Export Errored Rows"));
+			frm.trigger("update_primary_action");
+		} else if (history && staging) {
+			const label = staging === "closed" ? __("View staging records") : __("Stage and edit");
+			frm.add_custom_button(label, () => client_akivision.open_sales_staging(frm));
+		}
+		if (["open", "closed"].includes(staging)) {
 			for (const field of ["import_file", "import_type", "reference_doctype", "submit_after_import", "google_sheets_url"]) {
 				frm.set_df_property(field, "read_only", 1);
 			}

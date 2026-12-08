@@ -102,7 +102,9 @@ doctype_js = {
 	"User": "public/js/user_form.js",
 	"Payment Entry": "public/js/payment_entry_layout.js",
 	"Company": "public/js/company.js",
-	"Data Import": ["public/js/data_import.js", "public/js/sales_import_staging.js"],
+	"Data Import": [
+		"public/js/data_import.js", "public/js/sales_import_staging.js", "public/js/sales_import_history.js",
+	],
 	"Asset": "public/js/asset_import_labels.js",
 	"Supplier Scorecard": "public/js/supplier_scorecard.js",
 	"Material Request": "public/js/material_request.js",
@@ -628,6 +630,7 @@ extend_doctype_class = {
 	"Work Order": ["client_akivision.utils.customer_order_reference.WorkOrderSalesLineMixin"],
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
 	"Data Import": ["client_akivision.client_akivision.api.data_import.AKIDataImportMixin"],
+	"File": ["client_akivision.client_akivision.api.sales_import_history.SalesHistoryFileMixin"],
 	"Page": ["client_akivision.utils.sales_order_entry.SalesOrderEntryPageMixin"],
 	"Project": [
 		"client_akivision.overrides.project.ProjectInvitationMixin",

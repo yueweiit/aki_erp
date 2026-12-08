@@ -1641,3 +1641,31 @@ Retry {0} ready drafts,重试生成 {0} 张草稿
 Formula result verified,公式结果已核对
 Verify formula result,核对公式结果
 Verified formula result,已核实的公式结果
+Archive original workbook,按原表归档
+View historical records,查看历史台账
+History archived,历史已归档
+Historical sales records,销售历史台账
+Search original values,搜索原表内容
+Download original workbook,下载 Excel 原件
+"Workbook {0}, worksheet {1}",文件 {0} · 工作表 {1}
+Archived {0} Excel rows,已归档 {0} 行 Excel 数据
+Workbook contains {0} Excel rows,原表共 {0} 行数据
+Found {0} matching rows,匹配 {0} 行
+Archive {0} rows,归档 {0} 行
+No matching Excel rows,没有匹配的 Excel 行
+The historical records could not be loaded. Search again to refresh.,暂时无法读取历史台账，请重新查询。
+This task is archived. Open the historical records to view its workbook.,此任务已归档，请在历史台账中查看原表。
+Historical records are unavailable for this import task.,此导入任务未启用历史台账。
+The archived workbook does not belong to this task.,归档工作簿不属于此导入任务。
+The archived workbook no longer matches the original.,归档工作簿与原件不符。
+The archived workbook could not be read.,无法读取归档原件。
+The original workbook is not attached to this import task.,原工作簿未关联到此导入任务。
+Archived workbooks are read-only.,归档工作簿为只读。
+This file shares an archived workbook. Its visibility is protected.,此文件与已归档的工作簿共用原件，文件可见性受保护。
+The workbook attachment could not be read.,无法读取工作簿附件。
+Excel formula result unavailable,Excel 公式无可用结果
+The workbook attachment could not be opened as an XLSX workbook.,无法打开 XLSX 工作簿附件。
+This task is already archived. Refresh to view the saved workbook.,此任务已归档，请刷新查看保存的工作簿。
+You do not have permission to archive this import task.,当前账号没有归档此导入任务的权限。
+The original workbook changed. Reload the preview before archiving.,原工作簿已变更，请重新预览后再归档。
+Archive the workbook before downloading the saved original.,请先归档工作簿，再下载保存的原件。

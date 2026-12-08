@@ -45,10 +45,15 @@ def applies(doc):
 	return BATCH in options or bool(api.staging.state_of(doc)) or not api._inline_import_has_success(doc)
 
 
-def source_file(doc):
+def source_file(doc, *, attached_only=False):
+	filters = {"file_url": doc.import_file}
+	if attached_only:
+		filters.update(attached_to_doctype=doc.doctype, attached_to_name=doc.name)
 	try:
-		attachment = frappe.get_doc("File", {"file_url": doc.import_file})
+		attachment = frappe.get_doc("File", filters)
 	except frappe.DoesNotExistError:
+		if attached_only:
+			frappe.throw(_("The original workbook is not attached to this import task."), frappe.PermissionError)
 		frappe.throw(_("The import attachment could not be found. Upload the file again."))
 	attachment.check_permission("read")
 	return attachment

@@ -36,6 +36,7 @@ from pypika.functions import Cast
 from pypika.terms import Case, Function
 
 from client_akivision.client_akivision.api import sales_document_batch as sales_batch
+from client_akivision.client_akivision.api import sales_import_history as sales_history
 from client_akivision.client_akivision.api import sales_import_staging as staging
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
@@ -245,9 +246,22 @@ class _SalesDocumentImporter(_frappe_importer.Importer):
 
 
 class AKIDataImportMixin:
+	def on_trash(self):
+		sales_history.require_unarchived(self)
+		return super().on_trash()
+
+	def before_rename(self, old, new, merge=False):
+		sales_history.require_unarchived(self)
+		if parent := getattr(super(), "before_rename", None):
+			return parent(old, new, merge)
+
 	def onload(self):
 		if parent_onload := getattr(super(), "onload", None):
 			parent_onload()
+		if history_action := sales_history.action_for(self):
+			self.set_onload("sales_history", history_action)
+			if history_action == "archived":
+				return
 		if staging.can_offer(self):
 			state = staging.state_of(self)
 			mode = "available"
@@ -261,8 +275,9 @@ class AKIDataImportMixin:
 			if before:
 				staging.use_workspace(before)
 			options = frappe.parse_json(self.template_options or "{}")
-			if staging.KEY in options:
-				del options[staging.KEY]
+			if staging.KEY in options or sales_history.KEY in options:
+				options.pop(staging.KEY, None)
+				options.pop(sales_history.KEY, None)
 				self.template_options = json.dumps(options, ensure_ascii=False)
 		if (self.flags.inline_delivery_note_count is not None or self.flags.saving_sales_preview
 			or (self.reference_doctype not in SALES_IMPORT_DOCTYPES and not (before and before.reference_doctype in SALES_IMPORT_DOCTYPES))):
@@ -330,7 +345,10 @@ class AKIDataImportMixin:
 
 	@frappe.whitelist()
 	def get_preview_from_template(self, import_file=None, google_sheets_url=None):
-		if staging.state_of(self) or (staging.can_offer(self) and (not import_file or import_file == self.import_file)):
+		if staging.state_of(self) or sales_history.state_of(self) or (
+			(not import_file or import_file == self.import_file)
+			and (sales_history.action_for(self) or staging.can_offer(self))
+		):
 			return {"sales_staging": True, "sales_task": self.name, "sales_file": self.import_file,
 				"columns": [], "data": [], "warnings": []}
 		if self.reference_doctype in SALES_IMPORT_DOCTYPES and self.import_type == "Insert New Records" and not google_sheets_url and (import_file or self.import_file):
@@ -361,6 +379,7 @@ class AKIDataImportMixin:
 		return _get_inline_import_preview(self, _prepare_sales_import(self))
 
 	def get_importer(self):
+		sales_history.require_unarchived(self)
 		if staging.state_of(self):
 			return staging.importer(self)
 		if sales_batch.applies(self) or _has_inline_sales_plan(self):
@@ -3125,6 +3144,7 @@ def run_inline_import(data_import, sales_preview_revision=None):
 	from frappe.core.doctype.data_import.importer import create_import_log
 
 	doc = _get_inline_import_task(data_import, for_update=True)
+	sales_history.require_unarchived(doc)
 	if sales_preview_revision and not _uses_sales_import(doc):
 		return _fail_sales_import(doc, [_sales_import_warning(_sales_import_changed_message())])
 	if doc.status == "Success":

@@ -49,6 +49,7 @@ def state_of(doc):
 
 
 def use_workspace(doc):
+	api.sales_history.require_unarchived(doc)
 	if state_of(doc):
 		frappe.throw(_("Use the staging workspace for this import task."))
 
@@ -58,6 +59,7 @@ def _task(name, *, lock=False):
 	if not expected:
 		frappe.throw(_("Staging is not available for this task."), frappe.PermissionError)
 	doc = api._get_inline_import_task(name, for_update=lock)
+	api.sales_history.require_unarchived(doc)
 	doc.check_permission("write")
 	if doc.reference_doctype != expected or doc.import_type != "Insert New Records" or doc.google_sheets_url:
 		frappe.throw(_("Staging is not available for this task."))
@@ -80,15 +82,15 @@ def _for_change(name, version):
 	return doc, state
 
 
-def _files(doc, state):
-	"""Read the frozen original and the authorized working File, checking their bytes before use."""
-	if state:
+def read_original(doc, state, *, attached_only=False):
+	"""Read the original private attachment, including the fingerprint of any staged copy."""
+	if state and not attached_only:
 		source = frappe.get_doc("File", state["source"])
 		source.check_permission("read")
 		if source.file_url != doc.import_file:
 			frappe.throw(_("The original workbook has changed. Check the attachment before continuing."))
 	else:
-		source = batch.source_file(doc)
+		source = batch.source_file(doc, attached_only=attached_only)
 	if (
 		not source.is_private
 		or not (source.file_url or "").startswith("/private/files/")
@@ -98,6 +100,12 @@ def _files(doc, state):
 	content = source.get_content(encodings=())
 	if state and hashlib.sha256(content).hexdigest() != state["source_hash"]:
 		frappe.throw(_("The original workbook has changed. Check the attachment before continuing."))
+	return source, content
+
+
+def _files(doc, state):
+	"""Read the frozen original and the authorized working File, checking their bytes before use."""
+	source, content = read_original(doc, state)
 	if not state or not state.get("revision_file"):
 		return content, source, content
 	revision = frappe.get_doc("File", state["revision_file"])
@@ -165,8 +173,16 @@ def _display(cell):
 		return value.isoformat(sep=" ")
 	if isinstance(value, date):
 		return value.isoformat()
-	if type(value) in (int, float) and int(value) == value and re.fullmatch(r"0+", cell.number_format or ""):
-		return ("-" if value < 0 else "") + str(abs(int(value))).zfill(len(cell.number_format))
+	if type(value) in (int, float) and int(value) == value:
+		sections = (cell.number_format or "").split(";")
+		section = 1 if value < 0 and len(sections) > 1 else 0
+		if value == 0 and len(sections) > 2:
+			section = 2
+		if padded := re.fullmatch(r"([+-]?)(0+)", sections[section]):
+			sign, digits = padded.groups()
+			if value < 0 and section == 0:
+				sign = "-"
+			return sign + str(abs(int(value))).zfill(len(digits))
 	return str(value)
 
 
