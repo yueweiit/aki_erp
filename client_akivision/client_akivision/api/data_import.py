@@ -33,7 +33,7 @@ from openpyxl.styles.numbers import is_timedelta_format
 from openpyxl.utils.datetime import MAC_EPOCH, WINDOWS_EPOCH, from_excel
 from pymysql.constants import ER
 from pypika.functions import Cast
-from pypika.terms import Function
+from pypika.terms import Case, Function
 
 from client_akivision.client_akivision.api import sales_document_batch as sales_batch
 from client_akivision.utils import excel_reference_resolver
@@ -104,6 +104,7 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 	template_sheet = None
 	apply_payment_template = False
 	delivery_number_formats = None
+	review_unnumbered = False
 
 	def read_file(self, file_path):
 		if self.console and self.doctype in SALES_IMPORT_DOCTYPES:
@@ -124,6 +125,8 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 					self.template_sheet = props.keywords
 				if self.doctype in SALES_IMPORT_DOCTYPES and self.import_type == "Insert New Records":
 					self.delivery_number_formats = {}
+					self.review_unnumbered = (props.category == sales_batch.CORRECTION
+						and props.subject == self.doctype and props.keywords == sales_batch.NUMBERED_SOURCE)
 					data = []
 					sheet = workbook.worksheets[0] if props.category == sales_batch.CORRECTION else workbook.active
 					for row_index, row in enumerate(sheet.iter_rows()):
@@ -134,6 +137,8 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 								and not isinstance(cell.value, bool) and cell.number_format != "General"
 							):
 								self.delivery_number_formats[row_index, col_index] = cell.number_format
+					if self.console and props.category == sales_batch.CORRECTION:
+						self.correction_columns = sales_batch.correction_mapping(props, self.doctype, next((r for r in data if any(r)), []))
 					return data
 				return [list(row) for row in workbook.active.values]
 		if self.doctype in SALES_IMPORT_DOCTYPES:
@@ -247,7 +252,7 @@ class AKIDataImportMixin:
 		options = frappe.parse_json(self.template_options or "{}")
 		prior = frappe.parse_json(before.template_options or "{}") if before else {}
 		# Approval, generation and the original grouping are owned by the server.
-		for key in (sales_batch.BATCH, SALES_PREVIEW_KEY, SALES_LOG_FROM_KEY, INLINE_DELIVERY_NOTE_KEY):
+		for key in (sales_batch.BATCH, sales_batch.DECISIONS, SALES_PREVIEW_KEY, SALES_LOG_FROM_KEY, INLINE_DELIVERY_NOTE_KEY):
 			options.pop(key, None)
 			if key in prior:
 				options[key] = prior[key]
@@ -275,6 +280,7 @@ class AKIDataImportMixin:
 			if (importer.console and importer.import_file.file_path and self.reference_doctype in SALES_IMPORT_DOCTYPES
 				and self.import_type == "Insert New Records"):
 				importer.import_data = partial(sales_batch.run_console, importer)
+				return  # The grouped reader sets the count before reporting progress.
 			return super().set_payload_count(importer)
 		if self.flags.inline_delivery_note_count is not None:
 			self.payload_count = self.flags.inline_delivery_note_count
@@ -322,6 +328,9 @@ class AKIDataImportMixin:
 					task.template_options = json.dumps(options, ensure_ascii=False)
 				plan = sales_batch.apply_approval(task, sales_batch.prepare(task))
 				return _get_inline_import_preview(task, plan)
+			if current and _inline_import_has_success(task) and task.status != "Success":
+				task.check_permission("write")
+				return preview_inline_import(task.name, task.import_file, task.import_type, task.mute_emails, task.submit_after_import)
 		if not _has_inline_sales_plan(self) or not self.import_file:
 			return super().get_preview_from_template(import_file, google_sheets_url)
 		if (import_file and import_file != self.import_file) or google_sheets_url:
@@ -759,7 +768,7 @@ def _resolve_reference(doctype, value):
 	return frappe.db.get_value(doctype, {fieldname: value}, "name") if fieldname else value
 
 
-def _normalize_import_doc(doctype, doc, filename=""):
+def _normalize_import_doc(doctype, doc, filename="", *, resolve_sales_warehouses=True):
 	"""Apply safe defaults and code-to-Link resolution after Excel parsing."""
 	if not doc:
 		return doc
@@ -786,7 +795,9 @@ def _normalize_import_doc(doctype, doc, filename=""):
 		# workbook's delivery-date column is optional, so use the order date as
 		# a deterministic fallback while retaining the source values in custom fields.
 		order_date = doc.get("transaction_date")
-		default_warehouse = _first_existing("Warehouse", {"is_group": 0, "company": doc.get("company"), "warehouse_name": ["not like", "%样品%"]}) or _first_existing("Warehouse", {"company": doc.get("company")})
+		default_warehouse = None
+		if resolve_sales_warehouses:
+			default_warehouse = _first_existing("Warehouse", {"is_group": 0, "company": doc.get("company"), "warehouse_name": ["not like", "%样品%"]}) or _first_existing("Warehouse", {"company": doc.get("company")})
 		for item in doc.get("items") or []:
 			if not item.get("delivery_date"):
 				item["delivery_date"] = doc.get("delivery_date") or order_date
@@ -860,10 +871,10 @@ def _normalize_import_doc(doctype, doc, filename=""):
 		for item in doc.get("items") or []:
 			if not item.get("uom") and item.get("item_code"):
 				item.uom = frappe.get_cached_value("Item", item.item_code, "stock_uom")
-			item.warehouse = item.get("warehouse") or _default_warehouse(doc.get("company"))
-			item.warehouse = item.get("warehouse") or _default_warehouse(doc.get("company"))
-			if item.get("warehouse") and not frappe.db.exists("Warehouse", item.warehouse):
-				item.warehouse = _default_warehouse()
+			if resolve_sales_warehouses:
+				item.warehouse = item.get("warehouse") or _default_warehouse(doc.get("company"))
+				if item.get("warehouse") and not frappe.db.exists("Warehouse", item.warehouse):
+					item.warehouse = _default_warehouse()
 		if doctype == "Sales Order" and doc.get("payment_terms_template") and not frappe.db.exists("Payment Terms Template", doc.payment_terms_template):
 			doc.payment_terms_template = _first_existing("Payment Terms Template")
 	if doctype == "Purchase Order":
@@ -946,12 +957,12 @@ def _normalize_import_doc(doctype, doc, filename=""):
 	return doc
 
 
-def _normalize_import_payloads(doctype, payloads, filename="", import_type=None):
+def _normalize_import_payloads(doctype, payloads, filename="", import_type=None, *, resolve_sales_warehouses=True):
 	for payload in payloads:
 		if doctype == "Item" and import_type == "Update Existing Records":
 			_apply_import_value_aliases(doctype, payload.doc)
 		else:
-			payload.doc = _normalize_import_doc(doctype, payload.doc, filename)
+			payload.doc = _normalize_import_doc(doctype, payload.doc, filename, resolve_sales_warehouses=resolve_sales_warehouses)
 	return payloads
 
 
@@ -1754,6 +1765,20 @@ def _get_inline_import_preview(doc, plan=None):
 		preview.preview_revision = plan.revision
 		if plan.sales_summary:
 			preview.sales_summary = plan.sales_summary
+			preview.sales_has_failed_documents = bool(plan.sales_summary["blocked"] or (
+				doc.status in ("Partial Success", "Error", "Timed Out") and any(
+					not (plan.completed_rows or set()).issuperset(rows) for rows in sales_batch.save_failures(doc)
+				)))
+			preview.sales_review_count = plan.review_count or 0
+			preview.sales_reviews = plan.pending_reviews or []
+			preview.sales_existing_documents = [
+				{"row": p.rows[0].row_number, "documents": p.collision.documents}
+				for p in plan.payloads if p.collision and not p.collision.can_confirm and p.collision.documents
+				and p.rows[0].row_number not in (plan.completed_rows or set())
+			]
+			preview.review_revision = plan.review_revision
+			visible_rows = {r[0] for r in preview.data}
+			preview.sales_warehouses = [line for p in plan.payloads for line in p.warehouse_lines if line[0] in visible_rows and line[1]]
 			preview.sales_file = doc.import_file
 			preview.sales_task = doc.name
 			preview.warnings = plan.warnings[:20]
@@ -2350,7 +2375,7 @@ def _check_inline_import_idle(doc):
 		frappe.throw(_("The import is queued or running. Wait for it to finish before changing the file or mapping."))
 
 
-def _sales_import_logs(doc, *, success_only=False, for_update=False, include_messages=False):
+def _sales_import_logs(doc, *, success_only=False, for_update=False, include_messages=False, include_failure_origin=False):
 	filters = {"data_import": doc.name}
 	log_from = frappe.parse_json(doc.template_options or "{}").get(SALES_LOG_FROM_KEY)
 	if log_from and not success_only:
@@ -2360,6 +2385,9 @@ def _sales_import_logs(doc, *, success_only=False, for_update=False, include_mes
 	fields = ["log_index", "row_indexes", "success"]
 	if include_messages:
 		fields.append("messages")
+	if include_failure_origin:
+		log = frappe.qb.DocType("Data Import Log")
+		fields.append(Case().when(log.exception.notnull(), 1).else_(0).as_("had_exception"))
 	return frappe.db.get_values(
 		"Data Import Log", filters, fields,
 		as_dict=True, order_by="creation asc", for_update=success_only or for_update,
@@ -2411,6 +2439,22 @@ def _save_sales_import_preview(doc, options, *, replacing_file=False):
 	if has_success and not previous_revision:
 		frappe.throw(_("This task already has imported rows and has no confirmed preview. Import the remaining rows as a new task."))
 	doc.template_options = json.dumps(options, ensure_ascii=False)
+	if (has_success and doc.import_type == "Insert New Records" and not options.get(sales_batch.BATCH)
+		and doc.status != "Success"):
+		legacy = _prepare_sales_import(doc)
+		if legacy.revision != previous_revision or not legacy.payloads:
+			frappe.throw(_sales_import_retry_file_message())
+		rows = [[r.row_number for r in p.rows] for p in legacy.payloads]
+		done = sales_batch.successes(doc)
+		if not done.issubset({tuple(group) for group in rows}):
+			frappe.throw(_sales_import_retry_file_message())
+		options[sales_batch.BATCH] = {"legacy_rows": rows}
+		doc.template_options = json.dumps(options, ensure_ascii=False)
+		upgraded = sales_batch.prepare(doc)
+		sales_batch.preserve_legacy_choices(upgraded, legacy, done)
+		options[sales_batch.BATCH] = upgraded.manifest
+		options[SALES_PREVIEW_KEY] = _import_fingerprint([previous_revision, upgraded.manifest])
+		doc.template_options = json.dumps(options, ensure_ascii=False)
 	if sales_batch.applies(doc):
 		plan = sales_batch.prepare(doc)
 		sales_batch.record_preview(doc, options, plan, replacing=replacing_file)
@@ -2859,6 +2903,25 @@ def update_inline_import_template_options(data_import, template_options):
 	return _get_inline_import_preview(doc)
 
 
+@frappe.whitelist(methods=["POST"])
+def confirm_sales_import_review(data_import: str, review_revision: str, review_id: str):
+	"""Approve one currently visible decision without altering the frozen source or row groups."""
+	doc = _get_inline_import_task(data_import, for_update=True)
+	doc.check_permission("write")
+	_check_inline_import_idle(doc)
+	options = frappe.parse_json(doc.template_options or "{}")
+	if not options.get(sales_batch.BATCH) or not sales_batch.applies(doc):
+		frappe.throw(_sales_import_changed_message())
+	plan = sales_batch.apply_approval(doc, sales_batch.prepare(doc))
+	if plan.review_revision != review_revision or not any(r["id"] == review_id for r in plan.pending_reviews):
+		frappe.throw(_sales_import_changed_message())
+	plan.decisions[review_id] = {"user": frappe.session.user, "time": now()}
+	options[sales_batch.DECISIONS] = plan.decisions
+	options[SALES_PREVIEW_KEY] = _import_fingerprint([review_revision, review_id])
+	doc.db_set("template_options", json.dumps(options, ensure_ascii=False))
+	return _get_inline_import_preview(doc, sales_batch.apply_approval(doc, plan))
+
+
 @frappe.whitelist()
 def start_inline_import(data_import, preview_revision=None):
 	"""Queue the import task while keeping the user on the current list view."""
@@ -2873,6 +2936,9 @@ def start_inline_import(data_import, preview_revision=None):
 	if _flat_bom_options(doc):
 		return _run_flat_bom_import(doc)
 	sales_options = {}
+	if (_uses_sales_import(doc) and doc.import_type == "Insert New Records" and not sales_batch.applies(doc)
+		and _inline_import_has_success(doc)):
+		frappe.throw(_sales_import_changed_message())
 	if sales_batch.applies(doc):
 		sales_options["sales_preview_revision"] = sales_batch.check_start(doc, preview_revision)
 	elif _uses_sales_import(doc):
@@ -3021,6 +3087,9 @@ def run_inline_import(data_import, sales_preview_revision=None):
 		return _fail_sales_import(doc, [_sales_import_warning(_sales_import_changed_message())])
 	if doc.status == "Success":
 		return {"name": doc.name, "status": doc.status}
+	if (_uses_sales_import(doc) and doc.import_type == "Insert New Records" and not sales_batch.applies(doc)
+		and _inline_import_has_success(doc)):
+		return _fail_sales_import(doc, [_sales_import_warning(_sales_import_changed_message())])
 	if sales_batch.applies(doc):
 		muted, importing = frappe.flags.mute_emails, frappe.flags.in_import
 		try:

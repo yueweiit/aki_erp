@@ -1527,6 +1527,35 @@ Map a quantity column for the item rows.,请添加或映射明细数量列。
 Enter a quantity for this item row.,请填写该条明细的数量。
 The item quantities in columns {0} and {1} differ. Correct the values or map only one quantity column.,第 {0} 列和第 {1} 列的明细数量不一致，请核对数值或只映射一列数量。
 {0} · {1},{0} · {1}
+"Enter Yes or No, or 1 or 0, for high-tech revenue.",“是否高新收入”请填写“是”“否”或 1、0。
+"Column {0} ({1}) has unit price {2}, but column {3} ({4}) has {5}. Correct them or map only one price column.",第 {0} 列（{1}）的单价为 {2}，第 {3} 列（{4}）的单价为 {5}。请核对这两列，或只映射一列单价。
+Select an enabled warehouse you can access in this company.,请选择本公司已启用、有权使用的明细仓库。
+Enter a line or header warehouse. No unique usable warehouse was found.,无法唯一确定可用仓库，请填写明细仓库或单头仓库。
+Warehouse columns on this row disagree.,本行的多个明细仓库列填写不一致。
+Header warehouse values for this document disagree.,这张单据的单头仓库填写不一致。
+An active delivery note already has this original delivery number in this company.,本公司已有相同原送货单号的草稿或已提交送货单。
+An active sales order already has this customer order number. Selling Settings disallow splitting it.,该客户已有同号的销售订单，当前销售设置不允许拆单。
+An existing order requires review by a user who can read it.,该客户订单号已有订单，请有权查看已有订单的人员核对。
+Review the existing sales orders before creating a separate order for this customer order number.,该客户订单号已有销售订单。请核对已有订单，确实需要拆单时再确认新增。
+"Fill in the missing original number in Excel row {0}, or confirm that it starts an independent document.",Excel 第 {0} 行缺少原单号，请补填单号，或确认该行是独立无单号单据的首行。
+The existing documents for this number have changed. Review this group again.,该原单号对应的已有单据已变化，请重新预览并核对这组明细。
+The warehouse selection has changed. Reload the import preview.,可用仓库或仓库配置已变化，请重新加载导入预览。
+Total {0} · Ready {1} · To review {2} · To correct {3} · Already imported {4},共 {0} 张，可录入 {1} 张，待核对 {2} 张，需修正 {3} 张，已录入 {4} 张
+Existing documents for Excel row {0},Excel 第 {0} 行对应的已有单据
+Original document numbers: {0},相关原单号：{0}
+Confirm independent unnumbered document,确认为独立无单号单据
+Confirm separate sales order,确认拆单并新增订单
+Item row,明细行
+Document header,单头
+Item default,物料默认仓
+Item group default,物料组默认仓
+Brand default,品牌默认仓
+Stock settings default,库存设置默认仓
+Company return warehouse,公司销售退货仓
+Only available warehouse,唯一可用仓库
+Warehouses for previewed rows,查看预览明细的最终仓库及来源
+Form default warehouse,表单默认仓库
+Final warehouse,最终仓库
 Sales Order (Customer Order No.),销售订单（客户订单号）
 Open Sales Order,打开销售订单
 Show more,显示更多
@@ -1541,6 +1570,14 @@ The selected sales order does not match the source item.,所选销售订单与�
 The selected sales order no longer matches. Enter the customer order number again.,所选销售订单与当前条件不符，请重新输入客户订单号。
 The sales order lookup failed. Please try again.,查询销售订单失败，请重试。
 Too many rows.,行数超过限制。
+Default warehouse {0} cannot be used. Enter a valid line or header warehouse.,默认仓库 {0} 无法用于这条明细，请填写可用的明细仓库或单头仓库。
+The configured warehouse is unavailable. Enter a valid line or header warehouse.,配置的默认仓库不可用，请填写可用的明细仓库或单头仓库。
+Warehouse values in columns {0} and {1} disagree.,第 {0} 列和第 {1} 列填写的明细仓库不一致。
+"The customer, company, item, unit or warehouse differs from the approved legacy import. Download this document, verify its lines and preview it in a new task.",本单的客户、公司、物料、单位或仓库与历史预览不一致。请下载失败单据，核对明细后在新任务中重新预览。
+This legacy task has no verified item and warehouse snapshot. Verify the remaining documents in a new import.,此历史任务缺少原先已核实的物料和仓库记录。请下载剩余单据，在新任务中核对。
+"The saved unit price differs from the price in Excel row {0}, column {1}. Check the price and discount.",系统计价后的单价与 Excel 第 {0} 行、第 {1} 列不一致，请核对单价和折扣。
+Excel rows {0} start separate orders for the same customer and customer order number. Selling Settings disallow splitting them.,Excel 第 {0} 行分别建立了相同客户、相同客户订单号的多张订单，当前销售设置禁止拆单。
+Excel rows {0} start separate orders for the same customer and customer order number. Review these rows and any existing orders before confirming this split.,Excel 第 {0} 行分别建立了相同客户、相同客户订单号的多张订单，请核对这些行及已有订单，再确认本单拆单。
 Sales Order Selected on Work Order,工单手工选定销售订单
 Choose the matching sales order line for this finished item.,请选择该成品对应的销售订单明细行。
 Sales order line {0},销售明细第 {0} 行

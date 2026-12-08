@@ -51,10 +51,14 @@
 		`<li data-col="${Number(warning.col) || ""}">${message_html(warning.message || __("The import file has a problem."))}</li>`
 	));
 
+	const set_primary_enabled = (dialog, enabled) => {
+		dialog.get_primary_btn().toggleClass("disabled", !enabled).prop("disabled", !enabled);
+	};
+
 	const show_preview_error = (dialog, state, request_id, error) => {
 		if (request_id !== state.request_id) return;
 		state.has_blocking_warnings = true;
-		dialog.disable_primary_action();
+		set_primary_enabled(dialog, false);
 		set_status(dialog, message_html(preview_error_message(error)), "danger");
 	};
 
@@ -281,6 +285,14 @@
 		const {preview_data} = options;
 		const mappable_columns = preview_data.columns.filter(column => !column.generated && !column.lookup_only);
 		class InlineImportPreview extends frappe.data_import.ImportPreview {
+			add_actions() {
+				super.add_actions();
+				if (this.preview_data.sales_summary) {
+					// The sales summary owns the download action for the current document-level issues.
+					this.wrapper.find('[data-action="export_errored_rows"]').remove();
+				}
+			}
+
 			show_column_mapper() {
 				const preview = this.preview_data;
 				this.preview_data = { ...preview, columns: mappable_columns };
@@ -306,6 +318,53 @@
 	const download_failed_sales = (task) => open_url_post(
 		"/api/method/frappe.core.doctype.data_import.data_import.download_errored_template", {data_import_name: task}
 	);
+
+	const sales_summary_text = (preview) => {
+		const {total, eligible, blocked, successful} = preview.sales_summary;
+		const review = preview.sales_review_count || 0;
+		return __("Total {0} · Ready {1} · To review {2} · To correct {3} · Already imported {4}",
+			[total, eligible, review, blocked - review, successful]);
+	};
+
+	const render_sales_checks = (wrapper, preview, doctype, confirm_review) => {
+		const panel = $("<div>").prependTo(wrapper);
+		const add_links = (parent, documents) => {
+			for (const name of documents || []) {
+				$("<a>", {class: "ml-2", text: name, href: frappe.utils.get_form_link(doctype, name),
+					target: "_blank", rel: "noopener"}).appendTo(parent);
+			}
+		};
+		for (const known of preview.sales_existing_documents || []) {
+			const row = $("<p>", {text: __("Existing documents for Excel row {0}", [known.row])}).appendTo(panel);
+			add_links(row, known.documents);
+		}
+		for (const check of preview.sales_reviews || []) {
+			const row = $("<div>", {class: "alert alert-warning"}).appendTo(panel);
+			$("<div>", {text: __("Excel rows {0}. {1}", [check.row, check.message])}).appendTo(row);
+			if (check.numbers?.length) $("<div>", {text: __("Original document numbers: {0}", [check.numbers.join(", ")])}).appendTo(row);
+			add_links(row, check.documents);
+			const label = check.kind === "independent" ? __("Confirm independent unnumbered document") : __("Confirm separate sales order");
+			$("<button>", {type: "button", class: "btn btn-xs btn-default ml-2 sales-review-confirm", text: label})
+				.on("click", async function () {
+					const btn = $(this).prop("disabled", true);
+					try { await confirm_review(check.id); } finally { btn.prop("disabled", false); }
+				}).appendTo(row);
+		}
+		if (!preview.sales_warehouses?.length) return;
+		const origins = {line: __("Item row"), header: __("Document header"), form: __("Form default warehouse"), item: __("Item default"),
+			item_group: __("Item group default"), brand: __("Brand default"), stock: __("Stock settings default"),
+			return: __("Company return warehouse"), only: __("Only available warehouse")};
+		const details = $("<details>", {class: "mb-2"}).appendTo(panel);
+		$("<summary>", {text: __("Warehouses for previewed rows")}).appendTo(details);
+		const table = $("<table>", {class: "table table-sm"}).appendTo(details);
+		const head = $("<tr>").appendTo($("<thead>").appendTo(table));
+		for (const title of [__("Excel row"), __("Final warehouse"), __("Source")]) $("<th>", {text: title}).appendTo(head);
+		const body = $("<tbody>").appendTo(table);
+		for (const [number, warehouse, origin] of preview.sales_warehouses) {
+			const row = $("<tr>").appendTo(body);
+			for (const value of [number, warehouse, origins[origin]]) $("<td>", {text: value}).appendTo(row);
+		}
+	};
 
 	const add_failed_download = (wrapper, task) => {
 		wrapper.find(".sales-failed-download").remove();
@@ -352,7 +411,7 @@
 			},
 			trigger(event_name) {
 				if (event_name === "export_errored_rows") {
-					if (preview_data.sales_summary?.blocked) download_failed_sales(state.task_name);
+					if (preview_data.sales_has_failed_documents) download_failed_sales(state.task_name);
 					else frappe.msgprint(__("导入尚未开始，没有失败行可下载。"));
 				}
 			},
@@ -404,7 +463,13 @@
 			}).prependTo(wrapper);
 		}
 		const summary = preview_data.sales_summary;
-		if (summary?.blocked) {
+		if (summary) render_sales_checks(wrapper, preview_data, state.doctype, (id) => {
+			if (state.running || state.finished || state.preview_data !== preview_data) return;
+			return request_preview(dialog, state, () => call("confirm_sales_import_review", {
+				data_import: state.task_name, review_revision: preview_data.review_revision, review_id: id,
+			}));
+		});
+		if (preview_data.sales_has_failed_documents) {
 			add_failed_download(wrapper, state.task_name);
 			if (preview_data.sales_issue_count > warnings.length) {
 				$("<p>", {class: "small text-muted", text: __("Showing {0} of {1} issues. The download contains all reasons.",
@@ -419,24 +484,23 @@
 		await render_preview(dialog, state, data, request_id);
 		if (request_id !== state.request_id) return;
 		if (data.sales_summary) {
-			const {total, eligible, blocked, successful} = data.sales_summary;
+			const {eligible, blocked} = data.sales_summary;
 			dialog.set_primary_action(__("Import {0} eligible documents", [eligible]), state.start_import);
-			set_status(dialog, __("Total {0} · Ready {1} · Blocked {2} · Already imported {3}", [total, eligible, blocked, successful]), blocked ? "warning" : "success");
-			if (eligible) dialog.enable_primary_action();
-			else dialog.disable_primary_action();
+			set_status(dialog, sales_summary_text(data), blocked ? "warning" : "success");
+			set_primary_enabled(dialog, eligible > 0);
 		} else if (state.has_blocking_warnings) {
 			set_status(dialog, __("请先处理预览中的警告，再开始导入。"), "warning");
-			dialog.disable_primary_action();
+			set_primary_enabled(dialog, false);
 		} else {
 			set_status(dialog, __("文件已解析，可以开始导入。"), "success");
-			dialog.enable_primary_action();
+			set_primary_enabled(dialog, true);
 		}
 	};
 
 	const request_preview = (dialog, state, get_preview) => {
 		const request_id = ++state.request_id;
 		state.has_blocking_warnings = true;
-		dialog.disable_primary_action();
+		set_primary_enabled(dialog, false);
 		set_status(dialog, __("正在解析文件并生成预览…"), "info");
 		// Preview and column mapping both update the same Data Import task.
 		state.preview_request = state.preview_request.then(async () => {
@@ -469,7 +533,7 @@
 		state.running = running;
 		dialog.set_df_property("import_file", "read_only", running ? 1 : 0);
 		dialog.fields_dict.preview_html.$wrapper
-			.find('[data-action="show_column_mapper"]')
+			.find('[data-action="show_column_mapper"], .sales-review-confirm')
 			.prop("disabled", running);
 	};
 
@@ -490,6 +554,9 @@
 					const failures = status.failures || [];
 					if (state.preview_data?.sales_summary && status.failed) {
 						add_failed_download(dialog.fields_dict.preview_html.$wrapper, state.task_name);
+						if (state.preview_data.sales_reviews?.length) {
+							return dialog.fields_dict.import_file.reload_attachment();
+						}
 					}
 					const messages = warning_items(warnings);
 					for (const failure of failures) {
@@ -504,17 +571,16 @@
 						state.has_blocking_warnings = !status.retryable;
 						if (failures.length && !status.retryable) {
 							dialog.set_primary_action(__("Preview Again"), () => dialog.fields_dict.import_file.reload_attachment());
-							dialog.enable_primary_action();
+							set_primary_enabled(dialog, true);
 							return;
 						}
 						dialog.set_primary_action(__("Retry Failed Rows"), start_import);
-						if (state.has_blocking_warnings) dialog.disable_primary_action();
-						else dialog.enable_primary_action();
+						set_primary_enabled(dialog, !state.has_blocking_warnings);
 						return;
 					}
 					if (status.status === "Error" && warnings.length && !status.retryable && !status.success) {
 						state.has_blocking_warnings = true;
-						dialog.disable_primary_action();
+						set_primary_enabled(dialog, false);
 						return;
 					}
 					state.finished = true;
@@ -523,7 +589,7 @@
 						dialog.hide();
 						list_view?.refresh?.();
 					});
-					dialog.enable_primary_action();
+					set_primary_enabled(dialog, true);
 					return;
 				}
 				set_status(dialog, `${__("正在后台导入")}：${counts}`, "info");
@@ -532,7 +598,7 @@
 				if (request_id !== state.request_id) return;
 				set_running(dialog, state, false);
 				set_status(dialog, __("读取导入进度失败，请到导入日志中确认任务状态。"), "warning");
-				dialog.enable_primary_action();
+				set_primary_enabled(dialog, true);
 			}
 		};
 		state.poll_timer = window.setTimeout(read_status, 1500);
@@ -747,7 +813,7 @@
 				return;
 			}
 			set_running(dialog, state, true);
-			dialog.disable_primary_action();
+			set_primary_enabled(dialog, false);
 			set_status(dialog, __("正在提交后台导入任务…"), "info");
 			const request_id = state.request_id;
 			try {
@@ -761,7 +827,7 @@
 			} catch (error) {
 				if (request_id !== state.request_id) return;
 				set_running(dialog, state, false);
-				dialog.enable_primary_action();
+				set_primary_enabled(dialog, true);
 				set_status(dialog, message_html(preview_error_message(error, __("导入任务启动失败。"))), "danger");
 			}
 		};
@@ -788,7 +854,7 @@
 							state.file_url = null;
 							state.preview_data = null;
 							state.request_id++;
-							dialog.disable_primary_action();
+							set_primary_enabled(dialog, false);
 							set_options_locked(dialog, false, doctype);
 							if (discarded_task) {
 								state.preview_request.then(() => call("discard_inline_import", {data_import: discarded_task})).catch(() => {});
@@ -873,7 +939,7 @@
 		window.client_akivision.inline_import_dialog = dialog;
 		set_advanced_visible(false);
 		dialog.show();
-		dialog.disable_primary_action();
+		set_primary_enabled(dialog, false);
 		set_status(dialog, __("请上传文件开始预览。"), "info");
 		template_tables_ready = load_template_tables();
 		await template_tables_ready;
@@ -882,6 +948,8 @@
 	window.client_akivision = window.client_akivision || {};
 	window.client_akivision.open_inline_import = open_inline_import;
 	window.client_akivision.make_import_preview = make_import_preview;
+	window.client_akivision.sales_summary_text = sales_summary_text;
+	window.client_akivision.render_sales_checks = render_sales_checks;
 
 	const patch_list_import = () => {
 		const ListView = window.frappe?.views?.ListView;

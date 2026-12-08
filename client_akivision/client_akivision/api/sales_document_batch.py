@@ -12,14 +12,17 @@ from typing import NamedTuple
 import frappe
 from frappe import _
 from frappe.core.doctype.data_import.importer import Column, create_import_log
-from frappe.utils import cint, escape_html, now, strip_html, update_progress_bar
+from frappe.utils import cint, escape_html, flt, now, strip_html, update_progress_bar
 from openpyxl import Workbook
 from pymysql.constants import ER
 
 from client_akivision.client_akivision.api import data_import as api
+from client_akivision.client_akivision.api import sales_import_checks as checks
 
 BATCH = "sales_document_batch_v1"
+DECISIONS = "sales_document_review_decisions"
 CORRECTION = "AKI Sales Import Corrections v1"
+NUMBERED_SOURCE = "AKI Sales Import Numbered Source"
 
 
 class ItemLookup(NamedTuple):
@@ -254,7 +257,7 @@ def _resolve_rows(importer, models):
 def _validate_cells(source):
 	item_type = frappe.get_meta(source.doctype).get_field("items").options
 	quantity_columns = []
-	quantities = {}
+	line_values = {}
 	for col in source.columns:
 		if col.skip_import or not col.df:
 			continue
@@ -262,14 +265,31 @@ def _validate_cells(source):
 		col.warnings = [w for w in col.warnings if w.get("type") == "info"]
 		if col.df.fieldtype == "Time":
 			col.date_format = "%H:%M:%S"
+		if source.doctype == "Sales Order" and col.df.fieldname == "custom_is_high_tech_revenue":
+			for row in source.data:
+				value = api._excel_text(row.get(col.index))
+				if not value:
+					row.data[col.index] = None
+				elif value.lower() in ("1", "是", "true", "t", "yes", "y"):
+					row.data[col.index] = 1
+				elif value.lower() in ("0", "否", "false", "f", "no", "n"):
+					row.data[col.index] = 0
+				else:
+					row.warnings.append(
+						api._sales_import_warning(
+							_("Enter Yes or No, or 1 or 0, for high-tech revenue."),
+							row=row.row_number,
+							col=col.column_number,
+						)
+					)
 		if col.df.fieldtype not in ("Float", "Currency", "Int", "Percent"):
 			continue
-		is_item_qty = col.df.parent == item_type and col.df.fieldname == "qty"
-		if is_item_qty:
+		line_field = col.df.fieldname if col.df.parent == item_type else None
+		if line_field == "qty":
 			quantity_columns.append(col)
 		for row in source.data:
 			value = row.get(col.index)
-			if is_item_qty and isinstance(value, str) and not value.strip():
+			if line_field in ("qty", "rate") and isinstance(value, str) and not value.strip():
 				row.data[col.index] = None
 				continue
 			if value in ("", None):
@@ -285,14 +305,30 @@ def _validate_cells(source):
 					raise ValueError
 				if col.df.fieldname == "qty" and not number:
 					raise ValueError
-				if is_item_qty:
-					prior, first_col = quantities.setdefault(row, (number, col.column_number))
+				if line_field in ("qty", "rate"):
+					prior, first_col = line_values.setdefault((row, line_field), (number, col.column_number))
+					if line_field == "rate":
+						row.sales_rate = (prior, first_col)
 					if number != prior:
+						message = (
+							_(
+								"The item quantities in columns {0} and {1} differ. Correct the values or map only one quantity column."
+							).format(first_col, col.column_number)
+							if line_field == "qty"
+							else _(
+								"Column {0} ({1}) has unit price {2}, but column {3} ({4}) has {5}. Correct them or map only one price column."
+							).format(
+								first_col,
+								escape_html(str(source.columns[first_col - 1].header_title)),
+								escape_html(str(row.get(first_col - 1))),
+								col.column_number,
+								escape_html(str(col.header_title)),
+								escape_html(str(value)),
+							)
+						)
 						row.warnings.append(
 							api._sales_import_warning(
-								_(
-									"The item quantities in columns {0} and {1} differ. Correct the values or map only one quantity column."
-								).format(first_col, col.column_number),
+								message,
 								row=row.row_number,
 								col=col.column_number,
 							)
@@ -309,7 +345,16 @@ def _validate_cells(source):
 	if not quantity_columns:
 		source.warnings.append(api._sales_import_warning(_("Map a quantity column for the item rows.")))
 		return
+	discount_cols = [
+		c.index
+		for c in source.columns
+		if not c.skip_import
+		and c.df
+		and c.df.parent == item_type
+		and c.df.fieldname in ("discount_percentage", "discount_amount")
+	]
 	for row in source.data:
+		row.has_sales_discount = any(api._excel_text(row.get(i)) for i in discount_cols)
 		if hasattr(row, "sales_item_input") and not any(
 			api._excel_text(row.get(c.index)) for c in quantity_columns
 		):
@@ -358,7 +403,7 @@ def _only_available_company(*, lock=False):
 	return companies[0] if len(companies) == 1 else None
 
 
-def _group_rows(source, doctype, columns, number_field):
+def _group_rows(source, doctype, columns, number_field, legacy_rows=None):
 	"""Use native header/continuations, then merge numbered headers across the file."""
 	is_order = doctype == "Sales Order"
 	company_name = cache(lambda value: frappe.db.get_value("Company", value, "name"))
@@ -431,6 +476,9 @@ def _group_rows(source, doctype, columns, number_field):
 			scopes[number].add(scope)
 
 	groups = {}
+	original = {row: group[0] for group in legacy_rows or [] for row in group}
+	if legacy_rows and set(original) != {r.row_number for r in source.data}:
+		frappe.throw(api._sales_import_retry_file_message())
 	for block in blocks:
 		number, scope = block.number, block.scope
 		if number:
@@ -451,13 +499,14 @@ def _group_rows(source, doctype, columns, number_field):
 			scope = tuple(
 				v or (next(iter(c)) if len(c) == 1 else None) for v, c in zip(scope, choices, strict=True)
 			)
-		key = (number, scope) if number else (None, block.rows[0].row_number)
+		key = (number, scope if number else block.rows[0].row_number, original.get(block.rows[0].row_number))
 		groups.setdefault(key, []).append(block)
 
 	payloads = []
 	only_company = cache(_only_available_company)
 	company_col = next((c.column_number for c in columns if c.df.fieldname == "company"), None)
-	for (number, scope), members in groups.items():
+	number_col = next((c.column_number for c in columns if c.df.fieldname == number_field), None)
+	for (number, scope, _original), members in groups.items():
 		first = members[0]
 		doc = first.doc
 		# Native handles defaults and child field types. Merge only supplied parent cells.
@@ -499,9 +548,16 @@ def _group_rows(source, doctype, columns, number_field):
 				)
 			)
 		rows = [row for b in members for row in b.rows]
+		item_rows = []
 		for child, df in source.header.doctypes:
 			if df:
-				children = [item for row in rows if (item := row.parse_doc(child, doc, df)) is not None]
+				children = []
+				for row in rows:
+					item = row.parse_doc(child, doc, df)
+					if item is not None:
+						children.append(item)
+						if df.fieldname == "items":
+							item_rows.append(row)
 				if children:
 					doc[df.fieldname] = children
 		if not doc.get("items") and not any(row.warnings for row in rows):
@@ -513,10 +569,20 @@ def _group_rows(source, doctype, columns, number_field):
 				doc=doc,
 				rows=rows,
 				number=number,
+				number_col=number_col,
+				item_rows=item_rows,
+				explicit_companies={b.scope[0] for b in members if b.scope[0]},
+				explicit_customers={
+					p for b in members for field, raw in b.party_inputs if (p := resolve_customer(field, raw))
+				},
 				uses_only_company=needs_company,
 				party_inputs=set().union(*(block.party_inputs for block in members)),
 			)
 		)
+	if legacy_rows and {tuple(r.row_number for r in p.rows) for p in payloads} != {
+		tuple(rows) for rows in legacy_rows
+	}:
+		frappe.throw(api._sales_import_retry_file_message())
 	return payloads
 
 
@@ -543,10 +609,11 @@ def _issues(payload, source):
 	return list(issues.values())
 
 
-def prepare(doc):
-	source_file(doc)
-	doc.set_delimiters_flag()
-	importer = doc.get_importer()
+def prepare(doc, importer=None):
+	if importer is None:
+		source_file(doc)
+		doc.set_delimiters_flag()
+		importer = doc.get_importer()
 	source = importer.import_file
 	raw = {row.row_number: list(row.data) for row in source.data}
 	if uneven := next((r for r in source.data if len(r.data) != len(source.columns)), None):
@@ -572,30 +639,45 @@ def prepare(doc):
 			sorted((source.delivery_number_formats or {}).items()),
 		]
 	)
+	if source.review_unnumbered:
+		signature = api._import_fingerprint([signature, NUMBERED_SOURCE])
+	# Frappe skips identical headings. Restore each explicitly mapped quantity, price or
+	# warehouse before collecting columns, so every supplied cell participates in validation.
+	for index, col in enumerate(source.columns):
+		if col.skip_import and col.map_to_field in (
+			"items.qty",
+			"items.rate",
+			"items.warehouse",
+			"set_warehouse",
+		):
+			source.columns[index] = Column(
+				index, col.header_title, doc.reference_doctype, col.column_values, col.map_to_field
+			)
 	parents = source.header.get_columns(source.header.get_column_indexes(doc.reference_doctype))
 	is_order = doc.reference_doctype == "Sales Order"
 	number_field = "po_no" if is_order else "custom_excel_delivery_no"
 	api._apply_delivery_number_formats(source, parents, number_field)
 	if is_order:
 		api._normalize_sales_order_type(parents, source.data)
-	# Frappe skips repeated header titles even when both are explicitly mapped to quantity.
-	# Include those cells in the comparison and in native parsing if only one is filled.
-	for index, col in enumerate(source.columns):
-		if col.skip_import and col.map_to_field == "items.qty":
-			source.columns[index] = Column(
-				index, col.header_title, doc.reference_doctype, col.column_values, col.map_to_field
-			)
 	models = api._sales_order_model_columns(source, sales_insert=True)
 	_resolve_rows(importer, models)
 	_validate_cells(source)
-	payloads = _group_rows(source, doc.reference_doctype, parents, number_field)
+	options = frappe.parse_json(doc.template_options or "{}")
+	legacy_rows = (options.get(BATCH) or {}).get("legacy_rows")
+	payloads = _group_rows(source, doc.reference_doctype, parents, number_field, legacy_rows)
 	if not is_order:
 		api._normalize_delivery_notes(importer, payloads, parents, use_legacy_company_default=False)
-	api._normalize_import_payloads(doc.reference_doctype, payloads, doc.import_file)
+	api._normalize_import_payloads(
+		doc.reference_doctype, payloads, doc.import_file, resolve_sales_warehouses=False
+	)
+	checks.prepare_warehouses(source, payloads)
+	reviews = checks.document_reviews(doc, payloads, signature, review_unnumbered=source.review_unnumbered)
 	if not is_order:
 		api._check_repeated_delivery_items(source, payloads)
 	global_errors = list(source.warnings)
-	manifest = {"source": signature, "groups": []}
+	manifest = {"source": signature, "groups": [], "checks_version": 2}
+	if legacy_rows:
+		manifest["legacy_rows"] = legacy_rows
 	warnings = {(w.get("row"), w.get("col"), w["message"]): w for w in global_errors}
 	for payload in payloads:
 		errors = _issues(payload, source)
@@ -619,22 +701,34 @@ def prepare(doc):
 			)
 		)
 		group = {"rows": rows, "number": payload.number, "digest": digest, "errors": errors}
+		if payload.collision:
+			group["collision"] = payload.collision.evidence
 		manifest["groups"].append(group)
 		warnings.update({(w.get("row"), w.get("col"), w["message"]): w for w in errors})
-	eligible = sum(bool(g["digest"]) for g in manifest["groups"])
+	decisions = options.get(DECISIONS) or {}
+	eligible = sum(
+		bool(g["digest"]) and not p.identity_errors and all(key in decisions for key in p.required_reviews)
+		for g, p in zip(manifest["groups"], payloads, strict=True)
+	)
 	count = len(payloads)
 	summary = {"total": count, "eligible": eligible, "blocked": count - eligible, "successful": 0}
 	return frappe._dict(
 		importer=importer,
 		payloads=payloads,
 		model_columns=models,
+		reviews=reviews,
+		decisions=decisions,
 		globals=global_errors,
 		raw=raw,
 		headers=headers,
 		manifest=manifest,
 		sales_summary=summary,
 		warnings=list(warnings.values()),
-		revision=api._import_fingerprint(manifest) if eligible else None,
+		revision=api._import_fingerprint(
+			[manifest, sorted(reviews), sorted(decisions.keys() & reviews.keys())]
+		)
+		if eligible
+		else None,
 		delivery_note_summary=(
 			{"document_count": count, "item_count": sum(len(p.doc.get("items") or []) for p in payloads)}
 			if not is_order and eligible
@@ -647,6 +741,38 @@ def successes(doc):
 	return {
 		tuple(frappe.parse_json(log.row_indexes)) for log in api._sales_import_logs(doc, success_only=True)
 	}
+
+
+def preserve_legacy_choices(plan, legacy, done):
+	"""A successful legacy revision certified the resolved lines as well as their row numbers."""
+	plan.manifest["legacy_choices_checked"] = True
+	by_rows = {tuple(r.row_number for r in p.rows): p.doc for p in legacy.payloads}
+	for group, payload in zip(plan.manifest["groups"], plan.payloads, strict=True):
+		key = tuple(group["rows"])
+		if key in done:
+			continue
+		old = by_rows[key]
+		items = payload.doc.get("items") or []
+		old_items = old.get("items") or []
+		row = key[0]
+		if (old.company, old.customer) == (payload.doc.company, payload.doc.customer) and len(
+			old_items
+		) == len(items):
+			for source, before, after in zip(payload.item_rows, old_items, items, strict=True):
+				if any(before.get(f) != after.get(f) for f in ("item_code", "uom", "warehouse")):
+					row = source.row_number
+					break
+			else:
+				continue
+		group["digest"] = None
+		group["errors"].append(
+			api._sales_import_warning(
+				_(
+					"The customer, company, item, unit or warehouse differs from the approved legacy import. Download this document, verify its lines and preview it in a new task."
+				),
+				row=row,
+			)
+		)
 
 
 def compare(plan, approved, succeeded):
@@ -663,12 +789,33 @@ def compare(plan, approved, succeeded):
 				for w in [*group["errors"], *(current_group.get("errors") or ())]
 			}.values()
 		)
+		if approved.get("legacy_rows") and not approved.get("legacy_choices_checked"):
+			errors.append(
+				api._sales_import_warning(
+					_(
+						"This legacy task has no verified item and warehouse snapshot. Verify the remaining documents in a new import."
+					),
+					row=rows[0],
+				)
+			)
 		if (
 			not errors
 			and not plan.globals
 			and (not group["digest"] or group["digest"] != current_group.get("digest"))
 		):
 			errors = [api._sales_import_warning(api._sales_import_changed_message(), row=rows[0])]
+		if payload:
+			if group.get("collision") and not payload.collision:
+				errors.append(api._sales_import_warning(api._sales_import_changed_message(), row=rows[0]))
+			errors.extend(payload.identity_errors)
+			for key in payload.required_reviews:
+				if key not in plan.decisions:
+					review = plan.reviews[key]
+					errors.append(
+						api._sales_import_warning(
+							review["message"], row=review["row"], col=review["col"], sales_review_id=key
+						)
+					)
 		result.append((group, payload, [] if rows in succeeded else errors))
 	return result
 
@@ -676,11 +823,20 @@ def compare(plan, approved, succeeded):
 def record_preview(doc, options, plan, *, replacing=False):
 	previous = options.get(BATCH)
 	done = successes(doc)
+	plan.decisions = {k: v for k, v in plan.decisions.items() if k in plan.reviews}
+	options[DECISIONS] = plan.decisions
 	if done:
 		if not previous or replacing:
 			frappe.throw(api._sales_import_retry_file_message())
 		if previous.get("source") != plan.manifest["source"]:
 			frappe.throw(api._sales_import_retry_file_message())
+		current = {tuple(g["rows"]): g for g in plan.manifest["groups"]}
+		# Preserve the approved item and warehouse digests on historical partial imports, too.
+		previous["checks_version"] = plan.manifest["checks_version"]
+		for old in previous["groups"]:
+			current_group = current.get(tuple(old["rows"]))
+			if current_group and not current_group.get("collision"):
+				old.pop("collision", None)
 	else:
 		if not previous or replacing or previous != plan.manifest:
 			options[api.SALES_LOG_FROM_KEY] = now()
@@ -694,18 +850,20 @@ def record_preview(doc, options, plan, *, replacing=False):
 
 def apply_approval(doc, plan, done=None):
 	options = frappe.parse_json(doc.template_options or "{}")
-	approved = options.get(BATCH)
-	if not approved:
-		return plan
+	approved = options.get(BATCH) or plan.manifest
 	done = successes(doc) if done is None else done
 	groups = compare(plan, approved, done)
 	warnings = {(w.get("row"), w.get("col"), w["message"]): w for w in plan.globals}
-	eligible = blocked = 0
+	eligible = blocked = review_count = 0
+	pending = set()
 	for group, _payload, errors in groups:
 		if tuple(group["rows"]) in done:
 			continue
 		if errors or plan.globals:
 			blocked += 1
+			pending.update(w["sales_review_id"] for w in errors if w.get("sales_review_id"))
+			if not plan.globals and all(w.get("sales_review_id") for w in errors):
+				review_count += 1
 			warnings.update({(w.get("row"), w.get("col"), w["message"]): w for w in errors})
 		else:
 			eligible += 1
@@ -716,7 +874,14 @@ def apply_approval(doc, plan, done=None):
 		"blocked": blocked,
 		"successful": len(done),
 	}
-	plan.revision = options.get(api.SALES_PREVIEW_KEY)
+	plan.review_count = review_count
+	plan.completed_rows = {row for rows in done for row in rows}
+	plan.pending_reviews = [{"id": key, **review} for key, review in plan.reviews.items() if key in pending]
+	plan.review_revision = api._import_fingerprint(
+		[doc.name, plan.manifest, sorted(pending), sorted(plan.decisions), sorted(done)]
+	)
+	if options.get(BATCH):
+		plan.revision = options.get(api.SALES_PREVIEW_KEY)
 	return plan
 
 
@@ -729,6 +894,17 @@ def check_start(doc, revision):
 	if not approved_revision or not options.get(BATCH) or not plan.sales_summary["eligible"]:
 		frappe.throw(plan.warnings[0]["message"] if plan.warnings else api._sales_import_changed_message())
 	return approved_revision
+
+
+def _check_locked_document(doctype, payload):
+	initial = payload.collision
+	checks.collisions(doctype, [payload], lock=True)
+	if payload.collision != initial:
+		frappe.throw(_("The existing documents for this number have changed. Review this group again."))
+	lines, errors = checks.WarehouseChoices([payload], lock=True).resolve(payload, doctype)
+	if errors or lines != payload.warehouse_lines:
+		frappe.throw(_("The warehouse selection has changed. Reload the import preview."))
+	_check_locked_matches(doctype, payload)
 
 
 def _check_locked_matches(doctype, payload):
@@ -758,22 +934,74 @@ def _lock_same_task(doc, options):
 		frappe.throw(api._sales_import_changed_message())
 
 
+def _save_document(importer, payload):
+	prices = []
+	for index, (source, item) in enumerate(
+		zip(payload.item_rows, payload.doc.get("items") or [], strict=True)
+	):
+		if not hasattr(source, "sales_rate"):
+			continue
+		rate, col = source.sales_rate
+		prices.append((index, source.row_number, col, item.item_code, rate))
+		if rate == 0 and not source.has_sales_discount:
+			# ERPNext represents a zero selling rate against a price list as a full discount.
+			item.discount_percentage = 100
+	if not prices:
+		return importer.process_doc(payload.doc)
+
+	def check_prices(created):
+		items = created.get("items") or []
+		for index, row, col, code, rate in prices:
+			actual = items[index] if index < len(items) else None
+			if actual and actual.item_code == code and actual.rate == flt(rate, actual.precision("rate")):
+				continue
+			message = _(
+				"The saved unit price differs from the price in Excel row {0}, column {1}. Check the price and discount."
+			).format(row, col)
+			error = frappe.ValidationError(message)
+			error.sales_import_warning = api._sales_import_warning(message, row=row, col=col)
+			raise error
+
+	# Keep native insert and submit validations. Check pricing before submit hooks can run.
+	submit = importer.data_import.submit_after_import
+	importer.data_import.submit_after_import = 0
+	try:
+		created = importer.process_doc(payload.doc)
+	finally:
+		importer.data_import.submit_after_import = submit
+	check_prices(created)
+	if cint(submit):
+		created.submit()
+		check_prices(created)
+	return created
+
+
 def run_console(importer):
 	"""Run the native local-file reader/writer with a journal belonging only to this command."""
 	# Frappe's normal retry query uses data_import.name. For an unsaved console task it
 	# would skip rows from unrelated files whose logs also have a NULL task name.
 	try:
 		importer.before_import()
-		payloads = importer.import_file.get_payloads_for_import()
-		warnings = [w for w in importer.import_file.get_warnings() if w.get("type") != "info"]
-		if warnings:
-			importer.print_grouped_warnings(warnings)
+		source = importer.import_file
+		mapping = api.map_import_headers(importer.doctype, source.header.data, sales_insert=True)
+		mapping.update(getattr(source, "correction_columns", {}))
+		mapping.update(source.column_to_field_map or {})
+		source.column_to_field_map = mapping
+		source.parse_data_from_template()
+		plan = prepare(importer.data_import, importer)
+		groups = compare(plan, plan.manifest, set())
+		importer.data_import.payload_count = len(groups)
+		if plan.globals:
+			importer.print_grouped_warnings(plan.globals)
 			return
 		logs = []
-		for index, payload in enumerate(payloads):
+		for index, (_group, payload, errors) in enumerate(groups):
 			log = frappe._dict(row_indexes=[r.row_number for r in payload.rows], success=False)
 			try:
-				created = importer.process_doc(payload.doc)
+				if errors:
+					frappe.throw("\n".join(_plain(e["message"]) for e in errors))
+				_check_locked_document(importer.doctype, payload)
+				created = _save_document(importer, payload)
 				frappe.db.commit()
 			except (frappe.QueryDeadlockError, frappe.QueryTimeoutError, frappe.RetryBackgroundJobError):
 				frappe.db.rollback()
@@ -790,9 +1018,9 @@ def run_console(importer):
 				log.update(success=True, docname=created.name)
 			logs.append(log)
 			update_progress_bar(
-				_("Importing {0}: {1} records").format(_(importer.doctype), len(payloads)),
+				_("Importing {0}: {1} records").format(_(importer.doctype), len(groups)),
 				index,
-				len(payloads),
+				len(groups),
 			)
 		importer.print_import_log(logs)
 	finally:
@@ -824,10 +1052,12 @@ def run(doc, revision):
 		if frappe.db.get_value("Data Import Log", log_key, "name", for_update=True):
 			continue
 		traceback = None
+		save_attempted = False
 		if not errors:
 			try:
-				_check_locked_matches(doc.reference_doctype, payload)
-				created = plan.importer.process_doc(payload.doc)
+				_check_locked_document(doc.reference_doctype, payload)
+				save_attempted = True
+				created = _save_document(plan.importer, payload)
 				create_import_log(
 					doc.name, index, {"success": True, "docname": created.name, "row_indexes": rows}
 				)
@@ -846,10 +1076,19 @@ def run(doc, revision):
 					message = str(exc)
 				else:
 					message = _("The document could not be saved. See the data import log for details.")
-				errors = [api._sales_import_warning(message, row=rows[0])]
+				errors = [
+					getattr(exc, "sales_import_warning", None)
+					or api._sales_import_warning(message, row=rows[0])
+				]
 				_lock_same_task(doc, initial)
 		messages = [
-			{**w, "sales_document_error": True, "message": escape_html(_plain(w["message"]))} for w in errors
+			{
+				**w,
+				"sales_document_error": True,
+				"sales_save_attempted": save_attempted,
+				"message": escape_html(_plain(w["message"])),
+			}
+			for w in errors
 		]
 		create_import_log(
 			doc.name,
@@ -870,20 +1109,34 @@ def _plain(message):
 	return unescape(strip_html(re.sub(r"<br\s*/?>", " ", str(message), flags=re.I)))
 
 
+def save_failures(doc):
+	"""Preflight reasons are reproducible. Retain only the latest actual save failures."""
+	latest = {}
+	for log in api._sales_import_logs(doc, include_messages=True, include_failure_origin=True):
+		rows = tuple(frappe.parse_json(log.row_indexes or "[]") or ())
+		if log.success:
+			latest.pop(rows, None)
+			continue
+		reasons = [
+			w
+			for w in frappe.parse_json(log.messages or "[]")
+			if isinstance(w, dict)
+			and w.get("sales_document_error")
+			and w.get("sales_save_attempted", log.had_exception)
+			and not w.get("sales_review_id")
+		]
+		if reasons:
+			latest[rows] = reasons
+	return latest
+
+
 def export(doc):
 	doc.check_permission("read")
 	plan = prepare(doc)
 	options = frappe.parse_json(doc.template_options or "{}")
 	done = successes(doc)
 	groups = compare(plan, options.get(BATCH), done)
-	latest = {}
-	for log in api._sales_import_logs(doc, include_messages=True):
-		if not log.success:
-			latest[tuple(frappe.parse_json(log.row_indexes))] = [
-				w
-				for w in frappe.parse_json(log.messages or "[]")
-				if isinstance(w, dict) and w.get("sales_document_error")
-			]
+	latest = save_failures(doc)
 	failed = set()
 	book = Workbook()
 	book.epoch = plan.importer.import_file.excel_epoch
@@ -892,6 +1145,9 @@ def export(doc):
 	reasons = book.create_sheet(_("Failure reasons"))
 	book.properties.category = CORRECTION
 	book.properties.subject = doc.reference_doctype
+	if plan.importer.import_file.review_unnumbered or any(p.number for p in plan.payloads):
+		# The numbered groups may all have succeeded and be absent from this correction file.
+		book.properties.keywords = NUMBERED_SOURCE
 	book.properties.description = json.dumps(
 		{
 			"headers": api._import_fingerprint(plan.headers),
@@ -917,7 +1173,11 @@ def export(doc):
 			continue
 		issues = {
 			(w.get("row"), w.get("col"), _plain(w["message"])): w
-			for w in [*plan.globals, *errors, *latest.get(rows, ())]
+			for w in [
+				*plan.globals,
+				*errors,
+				*latest.get(rows, ()),
+			]
 		}
 		if not issues:
 			continue

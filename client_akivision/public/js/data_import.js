@@ -7,6 +7,7 @@ frappe.ui.form.on("Data Import", {
 			const wrapper = form.get_field("import_preview").$wrapper;
 			wrapper.siblings(".sales-document-summary").remove();
 			if (!preview?.sales_summary) return show_preview(form, preview);
+			form.remove_custom_button(__("Export Errored Rows"));
 			frappe.require("data_import_tools.bundle.js", () => {
 				if (form.sales_document_preview !== preview) return;
 				form.import_preview = client_akivision.make_import_preview({
@@ -20,16 +21,35 @@ frappe.ui.form.on("Data Import", {
 					},
 				});
 			});
-			const {total, eligible, blocked, successful} = preview.sales_summary;
+			const {blocked, eligible} = preview.sales_summary;
 			const panel = $("<div>", {class: "sales-document-summary alert alert-info"}).insertBefore(wrapper);
-			$("<span>", {text: __("Total {0} · Ready {1} · Blocked {2} · Already imported {3}", [total, eligible, blocked, successful])}).appendTo(panel);
+			$("<span>", {text: client_akivision.sales_summary_text(preview)}).appendTo(panel);
+			client_akivision.render_sales_checks(panel, preview, form.doc.reference_doctype, async (id) => {
+				if (form.is_dirty() || form.import_in_progress || form.sales_document_preview !== preview) return;
+				try {
+					await frappe.call({method: "client_akivision.client_akivision.api.data_import.confirm_sales_import_review",
+						args: {data_import: form.doc.name, review_revision: preview.review_revision, review_id: id}});
+				} finally {
+					await form.reload_doc();
+				}
+			});
 			if (preview.sales_issue_count > preview.warnings.length) {
 				$("<div>", {class: "small", text: __("Showing {0} of {1} issues. The download contains all reasons.",
 					[preview.warnings.length, preview.sales_issue_count])}).appendTo(panel);
 			}
-			if (blocked || ["Partial Success", "Error"].includes(form.doc.status)) {
+			if (preview.sales_has_failed_documents) {
 				$("<button>", {type: "button", class: "btn btn-default btn-xs ml-2", text: __("Download failed documents")})
 					.on("click", () => form.trigger("export_errored_rows")).appendTo(panel);
+			}
+			if (blocked || (eligible && !preview.preview_revision)) {
+				$("<button>", {type: "button", class: "btn btn-default btn-xs ml-2", text: __("Preview Again")})
+					.on("click", async function () {
+						if (form.is_dirty() || form.import_in_progress || form.sales_document_preview !== preview) return;
+						const {name, import_file, import_type, mute_emails, submit_after_import} = form.doc;
+						await frappe.call({method: "client_akivision.client_akivision.api.data_import.preview_inline_import",
+							args: {data_import: name, import_file, import_type, mute_emails, submit_after_import}, btn: $(this)});
+						await form.reload_doc();
+					}).appendTo(panel);
 			}
 			form.trigger("update_primary_action");
 		};
@@ -49,7 +69,7 @@ frappe.ui.form.on("Data Import", {
 			args: {data_import: frm.doc.name, preview_revision: preview.preview_revision},
 			btn: frm.page.btn_primary,
 		}));
-		frm.page.btn_primary.prop("disabled", !eligible || !!frm.import_in_progress);
+		frm.page.btn_primary.prop("disabled", !eligible || !preview.preview_revision || !!frm.import_in_progress);
 	},
 	refresh(frm) {
 		client_akivision.render_import_selector(frm);

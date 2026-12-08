@@ -4,6 +4,11 @@ from frappe import _
 from frappe.utils import flt
 
 EPSILON = 0.000001
+AVAILABLE_STOCK_STATE = "Available"
+
+
+def requires_available_sales_stock(doctype, is_return):
+	return doctype in ("Delivery Note", "Sales Invoice") and not is_return
 
 
 def enabled(company):
@@ -13,8 +18,8 @@ def enabled(company):
 
 def state(warehouse):
 	if not warehouse or not frappe.get_meta("Warehouse").has_field("custom_aki_stock_state"):
-		return "Available"
-	return frappe.get_cached_value("Warehouse", warehouse, "custom_aki_stock_state") or "Available"
+		return AVAILABLE_STOCK_STATE
+	return frappe.get_cached_value("Warehouse", warehouse, "custom_aki_stock_state") or AVAILABLE_STOCK_STATE
 
 
 def warehouse_allowed(warehouse, company, expected=None):
@@ -152,11 +157,9 @@ def validate_transfer(doc, method=None):
 			limit = flt(qi.get("custom_accepted_qty" if kind == "Accepted" else "custom_rejected_qty"))
 			if used[kind] <= 0 or used[kind] + used_release(qi.name, kind, doc.name) > limit + EPSILON:
 				frappe.throw(_("Release quantity exceeds the remaining inspection allowance."))
-	elif doc.doctype in ("Delivery Note", "Sales Invoice"):
-		if doc.get("is_return"):
-			return
+	elif requires_available_sales_stock(doc.doctype, doc.get("is_return")):
 		for row in doc.get("items", []) + doc.get("packed_items", []):
-			if row.get("warehouse") and state(row.warehouse) != "Available":
+			if row.get("warehouse") and state(row.warehouse) != AVAILABLE_STOCK_STATE:
 				frappe.throw(_("Quarantine and rejected stock cannot be sold."))
 	elif doc.doctype == "Stock Reservation Entry":
 		warehouse_allowed(doc.warehouse, doc.company, "Available")

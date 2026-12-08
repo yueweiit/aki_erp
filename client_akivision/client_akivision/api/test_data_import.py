@@ -345,6 +345,52 @@ class TestDataImportWizard(IntegrationTestCase):
 				frappe.db.delete("Item", {"name": competing})
 				frappe.db.commit()
 
+	def test_concurrent_number_checks_serialize_the_first_delivery_note(self):
+		checks = data_import.sales_batch.checks
+		number = "QA-DN-RACE-" + uuid4().hex
+		company = frappe.db.get_value("Company", {}, "name")
+		payload = frappe._dict(
+			number=number, doc=frappe._dict(company=company), rows=[frappe._dict(row_number=2)]
+		)
+		with self.primary_connection(), self.secondary_connection():
+			try:
+				with self.primary_connection():
+					checks.collisions("Delivery Note", [payload], lock=True)
+					self.assertIsNone(payload.collision)
+				with self.secondary_connection():
+					checks.collisions("Delivery Note", [payload])
+					self.assertIsNone(payload.collision)
+					# The other worker already holds the identity scope even with no matching row.
+					with self.assertRaises((frappe.QueryTimeoutError, frappe.QueryDeadlockError)):
+						frappe.db.get_value("Company", company, "name", for_update=True, wait=False)
+				with self.primary_connection():
+					frappe.get_doc(
+						{
+							"doctype": "Delivery Note",
+							"name": number,
+							"company": company,
+							"custom_excel_delivery_no": number,
+						}
+					).db_insert()
+					frappe.db.commit()
+				with self.secondary_connection():
+					try:
+						checks.collisions("Delivery Note", [payload], lock=True)
+					except frappe.QueryDeadlockError as exc:
+						# MariaDB can reject an obsolete snapshot before returning the new row.
+						self.assertEqual(exc.__cause__.args[0], data_import.ER.CHECKREAD)
+						frappe.db.rollback()
+						checks.collisions("Delivery Note", [payload], lock=True)
+					self.assertFalse(payload.collision.can_confirm)
+					self.assertEqual(payload.collision.documents, [number])
+			finally:
+				with self.secondary_connection():
+					frappe.db.rollback()
+				with self.primary_connection():
+					frappe.db.rollback()
+					frappe.db.delete("Delivery Note", {"name": number})
+					frappe.db.commit()
+
 	def test_purchase_receipt_defaults_keep_stock_values(self):
 		groups = {group["key"]: group for group in data_import.get_import_fields("purchase_receipt")}
 		head_fields = {field["fieldname"]: field for field in groups["Purchase Receipt"]["fields"]}
@@ -564,6 +610,46 @@ class TestSalesDocumentImport(TestCase):
 		customer.db_insert()
 		return customer
 
+	def add_sales_warehouse(self, suffix, *, company=None, **fields):
+		name = self.prefix + suffix
+		frappe.get_doc(
+			{
+				"doctype": "Warehouse",
+				"name": name,
+				"warehouse_name": name,
+				"company": company or self.company,
+				"is_group": 0,
+				**fields,
+			}
+		).db_insert()
+		return name
+
+	def draft_customer_and_item(self):
+		customer = self.add_customer("-draft")
+		frappe.db.set_value(
+			"Customer",
+			customer.name,
+			{
+				"customer_type": "Company",
+				"customer_group": frappe.db.get_value("Customer Group", {"is_group": 0}),
+				"territory": frappe.db.get_value("Territory", {"is_group": 0}),
+			},
+		)
+		code = self.add_item(self.prefix, "Item")
+		frappe.db.set_value("Item", code, {"stock_uom": "Nos", "is_stock_item": 1, "is_sales_item": 1})
+		return customer, code
+
+	def write_drafts(self, task, revision):
+		# Exercise native saves and whole-document rollback while retaining this test's fixtures.
+		savepoint = "sales_import_native_document"
+		frappe.db.savepoint(savepoint)
+		rollback = frappe.db.rollback
+		with (
+			patch.object(frappe.db, "commit", side_effect=lambda: frappe.db.savepoint(savepoint)),
+			patch.object(frappe.db, "rollback", side_effect=lambda: rollback(save_point=savepoint)),
+		):
+			return data_import.run_inline_import(task, revision)
+
 	def order_workbook(self, rows):
 		if not hasattr(self, "order_customer"):
 			self.order_customer = self.add_customer("-orders")
@@ -574,9 +660,17 @@ class TestSalesDocumentImport(TestCase):
 	def orders(self, rows, suffix):
 		return self.attachment(self.order_workbook([["order_type", "po_no", "items.item_code", "items.qty"], *rows]), suffix)
 
-	def run_worker(self, task, revision, process_doc):
+	def run_worker(self, task, revision, process_doc=None):
 		# The mock saves no document when it raises, so the outer savepoint can
 		# retain the fixtures and both attempts' logs for the retry assertions.
+		if process_doc is None:
+
+			def process_doc(source):
+				doc = frappe.new_doc(frappe.db.get_value("Data Import", task, "reference_doctype"))
+				doc.update(source)
+				doc.name = self.prefix
+				return doc
+
 		with (
 			patch.object(Importer, "process_doc", side_effect=process_doc) as process,
 			patch.object(frappe.db, "commit"),
@@ -963,7 +1057,7 @@ class TestSalesDocumentImport(TestCase):
 		with patch.object(frappe, "enqueue") as enqueue:
 			self.assertTrue(data_import.start_inline_import(task, preview.preview_revision)["queued"])
 			enqueue.assert_called_once()
-		result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		result, notes = self.run_worker(task, preview.preview_revision)
 		self.assertEqual(result["status"], "Success")
 		self.assertEqual([(item.item_code, item.qty) for item in notes[0]["items"]], [(finished, 2), (preferred, 3)])
 
@@ -1315,7 +1409,7 @@ class TestSalesDocumentImport(TestCase):
 		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
 		preview = data_import.preview_inline_import(task, file)
 		self.assertEqual(preview.delivery_note_summary, {"document_count": 1, "item_count": 2})
-		result, notes = self.run_worker(task, preview.preview_revision, lambda note: frappe._dict(name=self.prefix))
+		result, notes = self.run_worker(task, preview.preview_revision)
 		self.assertEqual(result["status"], "Success")
 		self.assertEqual([item.item_code for item in notes[0]["items"]], [code, code])
 
@@ -1485,8 +1579,9 @@ class TestSalesDocumentImport(TestCase):
 				headers = ["company", "customer", date_field, "currency", "conversion_rate", "产品代码（明细）",
 					"数量", "items.rate", "items.uom", number_field]
 				rows = [headers]
+				offset = 10 if native else 0  # Both entry points write real drafts.
 				for number, model in [(7, codes[0]), (8, codes[0]), (7, "unknown-" + self.prefix), (9, codes[2]), (7, codes[2])]:
-					rows.append([company, customer.name, date(2026, 11, 30), currency, 1, model, 1, 10, "Nos", number])
+					rows.append([company, customer.name, date(2026, 11, 30), currency, 1, model, 1, 10, "Nos", number + offset])
 				tag = doctype.replace(" ", "-") + str(native)
 				url = self.attachment(self.workbook(rows, formats={f"J{r}": "0000" for r in range(2, 7)}), tag)
 
@@ -1514,7 +1609,7 @@ class TestSalesDocumentImport(TestCase):
 							result = data_import.run_inline_import(name, preview.preview_revision)
 						self.assertEqual(result["status"], "Partial Success", data_import.get_inline_import_status(name))
 						logs = frappe.get_all("Data Import Log", {"data_import": name, "success": 1}, pluck="docname")
-						self.assertEqual(sorted(frappe.db.get_value(doctype, key, number_field) for key in logs), ["0008", "0009"])
+						self.assertEqual(sorted(frappe.db.get_value(doctype, key, number_field) for key in logs), [f"{n + offset:04}" for n in (8, 9)])
 					download_errored_template(name)
 					book = load_workbook(BytesIO(frappe.response["filecontent"]))
 					self.assertEqual(len(book.worksheets), 2)
@@ -1534,7 +1629,7 @@ class TestSalesDocumentImport(TestCase):
 					final = data_import.run_inline_import(retry, valid.preview_revision)
 				self.assertEqual(final["status"], "Success", data_import.get_inline_import_status(retry))
 				saved = frappe.get_doc(doctype, frappe.db.get_value("Data Import Log", {"data_import": retry, "success": 1}, "docname"))
-				self.assertEqual(saved.get(number_field), "0007")
+				self.assertEqual(saved.get(number_field), f"{7 + offset:04}")
 				self.assertEqual([item.item_code for item in saved.get("items")], codes)
 				self.assertEqual(saved.docstatus, 0)
 				with self.assertRaisesRegex(frappe.ValidationError, "no failed documents"):
@@ -1620,8 +1715,16 @@ class TestSalesDocumentImport(TestCase):
 		data, reasons = load_workbook(BytesIO(frappe.response.filecontent)).worksheets
 		self.assertEqual([r[1] for r in list(data.values)[1:]], ["changed", "blocked"])
 		self.assertEqual({r[0] for r in list(reasons.values)[1:]}, {"changed", "blocked"})
+		# A task approved by the previous grouped importer keeps its original material choices on refresh.
+		task = frappe.get_doc("Data Import", name)
+		options = frappe.parse_json(task.template_options)
+		options[data_import.sales_batch.BATCH].pop("checks_version")
+		task.db_set("template_options", json.dumps(options))
+		retry = data_import.preview_inline_import(name, url)
+		self.assertEqual(retry.sales_summary, {"total": 3, "eligible": 0, "blocked": 2, "successful": 1})
 
 	def test_sales_order_groups_use_customer_and_company_and_block_only_ambiguous_scopes(self):
+		frappe.db.set_single_value("Selling Settings", "allow_against_multiple_purchase_orders", 0)
 		first, second = self.add_customer("-1"), self.add_customer("-2")
 		code = self.add_item(self.prefix + "-ok", "Ready")
 		companies = []
@@ -1636,15 +1739,15 @@ class TestSalesDocumentImport(TestCase):
 			[a, second.name, "other", code, 2]]
 		name = data_import.create_inline_import("Sales Order")["name"]
 		preview = data_import.preview_inline_import(name, self.attachment(self.workbook(rows), "scopes"))
-		self.assertEqual(preview.sales_summary["eligible"], 4)
+		self.assertEqual(preview.sales_summary["eligible"], 2)
+		self.assertEqual([w["row"] for w in preview.warnings if "disallow splitting" in w["message"]], [2, 4])
 		preview = data_import.preview_inline_import(name, self.attachment(self.workbook([
 			*rows, [a, None, "shared", code, 1],
 		]), "ambiguous"))
-		self.assertEqual(preview.sales_summary["eligible"], 2)
+		self.assertEqual(preview.sales_summary["eligible"], 1)
 		result, docs = self.run_worker(name, preview.preview_revision, lambda _: frappe._dict(name=self.prefix))
 		self.assertEqual(result["status"], "Partial Success")
-		self.assertEqual([(doc.company, doc.customer, doc.po_no) for doc in docs], [
-			(b, first.name, "shared"), (a, second.name, "other")])
+		self.assertEqual([(doc.company, doc.customer, doc.po_no) for doc in docs], [(a, second.name, "other")])
 
 	def test_item_name_conflicts_and_fallback_are_independent_of_column_order(self):
 		customer = self.add_customer()
@@ -1675,6 +1778,7 @@ class TestSalesDocumentImport(TestCase):
 			self.assertEqual(list(sheet.values)[1:], [tuple(rows[i]) for i in (1, 4, 5)])
 
 	def test_conflicting_customer_fields_hold_each_possible_order_until_correction(self):
+		frappe.db.set_single_value("Selling Settings", "allow_against_multiple_purchase_orders", 1)
 		a, b, c = [self.add_customer(suffix) for suffix in ("-A", "-B", "-C")]
 		other_company = self.prefix + "-company"
 		frappe.get_doc({"doctype": "Company", "name": other_company, "company_name": other_company}).db_insert()
@@ -1691,6 +1795,9 @@ class TestSalesDocumentImport(TestCase):
 		]
 		task = data_import.create_inline_import("Sales Order")["name"]
 		preview = data_import.preview_inline_import(task, self.attachment(self.workbook(rows), "parties"))
+		self.assertEqual((preview.sales_summary["eligible"], preview.sales_summary["blocked"]), (2, 3))
+		split = next(review for review in preview.sales_reviews if review["row"] == 5)
+		preview = data_import.confirm_sales_import_review(task, preview.review_revision, split["id"])
 		self.assertEqual(preview.sales_summary, {"total": 5, "eligible": 3, "blocked": 2, "successful": 0})
 		result, orders = self.run_worker(task, preview.preview_revision, lambda _: frappe._dict(name=self.prefix))
 		self.assertEqual(result["status"], "Partial Success")
@@ -1715,7 +1822,7 @@ class TestSalesDocumentImport(TestCase):
 		rows[6][2] = b.name
 		task = data_import.create_inline_import("Sales Order")["name"]
 		preview = data_import.preview_inline_import(task, self.attachment(self.workbook(rows), "customer-alias"))
-		self.assertEqual((preview.sales_summary["eligible"], preview.sales_summary["blocked"]), (3, 2))
+		self.assertEqual((preview.sales_summary["eligible"], preview.sales_summary["blocked"]), (2, 3))
 
 	def test_company_must_be_unique_for_numbered_and_unnumbered_sales_documents(self):
 		customer = self.add_customer()
@@ -1730,6 +1837,7 @@ class TestSalesDocumentImport(TestCase):
 			task = data_import.create_inline_import(doctype)["name"]
 			with patch.dict(frappe.local.new_doc_templates[doctype], company=None):
 				preview = data_import.preview_inline_import(task, file)
+				preview = data_import.confirm_sales_import_review(task, preview.review_revision, preview.sales_reviews[0]["id"])
 				self.assertEqual((preview.sales_summary["eligible"], preview.sales_summary["blocked"]), (1, 2))
 				self.assertEqual([(w["row"], w["col"]) for w in preview.warnings], [(2, 1), (4, 1)])
 				result, saved = self.run_worker(task, preview.preview_revision, lambda _: frappe._dict(name=self.prefix))
@@ -1737,6 +1845,7 @@ class TestSalesDocumentImport(TestCase):
 				self.assertEqual([d.company for d in saved], [other])
 			task = data_import.create_inline_import(doctype)["name"]
 			preview = data_import.preview_inline_import(task, file)
+			preview = data_import.confirm_sales_import_review(task, preview.review_revision, preview.sales_reviews[0]["id"])
 			self.assertEqual(preview.sales_summary["eligible"], 3)
 			_, saved = self.run_worker(task, preview.preview_revision, lambda _: frappe._dict(name=self.prefix))
 			self.assertEqual([d.company for d in saved], [self.company, other, self.company])
@@ -1769,16 +1878,17 @@ class TestSalesDocumentImport(TestCase):
 	def test_quantity_columns_are_compared_per_item_and_manual_exclusions_are_respected(self):
 		customer = self.add_customer()
 		code = self.add_item(self.prefix, "Item")
+		other_code = self.add_item(self.prefix + "-line", "Another item")
 		for doctype, number in (("Sales Order", "po_no"), ("Delivery Note", "送货单号")):
 			for first in ("items.qty", "数量"):
 				rows = [["customer", number, "产品代码", first, "数量"],
 					[customer.name, "conflict", code, 2, 20], [customer.name, "blank", code, None, None],
 					[customer.name, "equal", code, "2.00", 2], [customer.name, "right", code, None, 3],
-					[customer.name, "left", code, 4, None], [customer.name, "conflict", code, 5, 5]]
+					[customer.name, "left", code, 4, None], [customer.name, "conflict", other_code, 5, 5]]
 				task = data_import.create_inline_import(doctype)["name"]
 				preview = data_import.preview_inline_import(task, self.attachment(self.workbook(rows), doctype + first))
 				self.assertEqual((preview.sales_summary["eligible"], preview.sales_summary["blocked"]), (3, 2))
-				self.assertEqual([(w["row"], w["col"]) for w in preview.warnings], [(2, 5), (3, 4)])
+				self.assertEqual([(w["row"], w["col"]) for w in preview.warnings], [(2, 5), (3, 4)], preview.warnings)
 				native_data_import.download_errored_template(task)
 				data, reasons = load_workbook(BytesIO(frappe.response.filecontent)).worksheets
 				self.assertEqual(list(data.values), [tuple(rows[i]) for i in (0, 1, 2, 6)])
@@ -1844,7 +1954,19 @@ class TestSalesDocumentImport(TestCase):
 		from frappe.core.doctype.data_import.importer import create_import_log
 
 		item = self.add_item(self.prefix + "-legacy", "Legacy")
-		url = self.orders([["SO", "same", item, 1], ["SO", "same", item, 2]], "old-partial")
+		customer = self.add_customer()
+		wh = self.add_sales_warehouse("-old")
+		url = self.attachment(
+			self.workbook(
+				[
+					["company", "customer", "po_no", "items.item_code", "items.qty", "items.warehouse"],
+					[self.company, customer.name, "same", item, 1, wh],
+					[self.company, customer.name, "same", item, 2, wh],
+				]
+			),
+			"old-partial",
+		)
+		frappe.db.set_single_value("Selling Settings", "allow_against_multiple_purchase_orders", 1)
 		name = data_import.create_inline_import("Sales Order")["name"]
 		task = frappe.get_doc("Data Import", name)
 		task.import_file = url
@@ -1853,12 +1975,805 @@ class TestSalesDocumentImport(TestCase):
 		legacy = data_import._prepare_sales_import(task)
 		self.assertEqual(len(legacy.payloads), 2)
 		options[data_import.SALES_PREVIEW_KEY] = legacy.revision
-		task.db_set({"template_options": json.dumps(options), "import_file": url, "status": "Partial Success"})
+		task.db_set(
+			{"template_options": json.dumps(options), "import_file": url, "status": "Partial Success"}
+		)
 		create_import_log(name, 0, {"success": True, "docname": self.prefix, "row_indexes": [2]})
+		frappe.get_doc(
+			{
+				"doctype": "Sales Order",
+				"name": self.prefix,
+				"company": self.company,
+				"customer": customer.name,
+				"po_no": "same",
+			}
+		).db_insert()
 		preview = data_import.preview_inline_import(name, url)
-		self.assertIsNone(preview.sales_summary)
+		(review,) = preview.sales_reviews
+		self.assertEqual((review["kind"], review["row"]), ("split_order", 3))
+		preview = data_import.confirm_sales_import_review(name, preview.review_revision, review["id"])
+		self.assertEqual(preview.sales_summary, {"total": 2, "eligible": 1, "blocked": 0, "successful": 1})
 		with patch.object(frappe, "enqueue"):
-			self.assertTrue(data_import.start_inline_import(name, legacy.revision)["queued"])
-		result, docs = self.run_worker(name, legacy.revision, lambda _: frappe._dict(name=self.prefix))
+			self.assertTrue(data_import.start_inline_import(name, preview.preview_revision)["queued"])
+		result, docs = self.run_worker(
+			name, preview.preview_revision, lambda _: frappe._dict(name=self.prefix)
+		)
 		self.assertEqual(result["status"], "Success")
 		self.assertEqual([[row.qty for row in doc.get("items")] for doc in docs], [[2]])
+
+	def test_legacy_partial_import_keeps_approved_material_and_warehouse(self):
+		from frappe.core.doctype.data_import.importer import create_import_log
+
+		customer, exact = self.draft_customer_and_item()
+		model_match = self.add_item(self.prefix + "-model", "Other finished good", internal_model=exact)
+		unchanged = self.add_item(self.prefix + "-fixed", "Unambiguous")
+		frappe.db.set_value("Item", unchanged, {"stock_uom": "Nos", "is_stock_item": 1, "is_sales_item": 1})
+		frappe.db.set_value("Item", model_match, "stock_uom", "Nos")
+		warehouses = [self.add_sales_warehouse("-" + suffix) for suffix in ("one", "two")]
+		for dt, field in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			rows = [
+				["company", "customer", field, "items.item_code", "items.qty", "items.warehouse"],
+				[self.company, customer.name, "done", unchanged, 1, warehouses[0]],
+				[self.company, customer.name, "material", exact, 1, warehouses[0]],
+				[self.company, customer.name, "warehouse", unchanged, 1],
+				[self.company, customer.name, "ready", unchanged, 2, warehouses[0]],
+			]
+			url = self.attachment(self.workbook(rows), dt + "-legacy-choices")
+			task = frappe.get_doc("Data Import", data_import.create_inline_import(dt)["name"])
+			options = {"column_to_field_map": data_import._source_column_map(dt, url)}
+			task.update({"import_file": url, "template_options": json.dumps(options)})
+			old = data_import._prepare_sales_import(task)
+			self.assertTrue(old.revision, old.warnings)
+			self.assertEqual(old.payloads[1].doc.get("items")[0].item_code, exact)
+			original = old.payloads[2].doc.get("items")[0].warehouse
+			new = next(wh for wh in warehouses if wh != original)
+			default = frappe.get_doc(
+				{
+					"doctype": "Item Default",
+					"parent": unchanged,
+					"parenttype": "Item",
+					"parentfield": "item_defaults",
+					"company": self.company,
+					"default_warehouse": new,
+				}
+			)
+			default.db_insert()
+			options[data_import.SALES_PREVIEW_KEY] = old.revision
+			task.db_set(
+				{"template_options": json.dumps(options), "import_file": url, "status": "Partial Success"}
+			)
+			create_import_log(
+				task.name, 0, {"success": True, "docname": self.prefix + "-done", "row_indexes": [2]}
+			)
+			for _attempt in range(2):
+				p = data_import.preview_inline_import(task.name, url)
+				self.assertEqual(
+					p.sales_summary, {"total": 4, "eligible": 1, "blocked": 2, "successful": 1}, p.warnings
+				)
+				self.assertEqual(
+					[w["row"] for w in p.warnings if "approved legacy import" in w["message"]], [3, 4]
+				)
+			self.assertEqual(self.write_drafts(task.name, p.preview_revision)["status"], "Partial Success")
+			self.assertEqual(frappe.get_all(dt, filters={"customer": customer.name}, pluck=field), ["ready"])
+			native_data_import.download_errored_template(task.name)
+			sheet, reasons = load_workbook(BytesIO(frappe.response.filecontent)).worksheets
+			self.assertEqual([r[2] for r in list(sheet.values)[1:]], ["material", "warehouse"])
+			self.assertEqual([r[1] for r in list(reasons.values)[1:]], [3, 4])
+			frappe.db.delete("Item Default", {"name": default.name})
+
+	def test_in_file_order_split_approvals_survive_this_tasks_own_writes(self):
+		frappe.db.set_single_value("Selling Settings", "allow_against_multiple_purchase_orders", 1)
+		company = self.prefix + "-other"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company}).db_insert()
+		customer, other = self.add_customer(), self.add_customer("-other")
+		code, number = self.add_item(self.prefix, "Item"), self.prefix + "-po"
+		variant = number.upper() if frappe.db.db_type == "mariadb" else number
+		rows = [
+			["company", "customer", "po_no", "items.item_code", "items.qty"],
+			[self.company, customer.name, number, code, 1],
+			[company, customer.name, variant, code, 2],
+			[self.company, other.name, number, code, 3],
+		]
+		url = self.attachment(self.workbook(rows), "split-in-file")
+		task = data_import.create_inline_import("Sales Order")["name"]
+		p = data_import.preview_inline_import(task, url)
+		self.assertEqual(p.sales_summary["eligible"], 1)
+		self.assertEqual([r["row"] for r in p.sales_reviews], [2, 3])
+		self.assertTrue(all("2, 3" in r["message"] for r in p.sales_reviews))
+
+		# Persist the native lookup fields so subsequent groups and retries see the earlier order in the database.
+		def save(doc):
+			created = frappe.get_doc(
+				{
+					"doctype": "Sales Order",
+					"name": self.prefix + str(doc.get("items")[0].qty),
+					"company": doc.company,
+					"customer": doc.customer,
+					"po_no": doc.po_no,
+				}
+			)
+			created.db_insert()
+			return created
+
+		first, second = [r["id"] for r in p.sales_reviews]
+		p = data_import.confirm_sales_import_review(task, p.review_revision, first)
+		result, docs = self.run_worker(task, p.preview_revision, save)
+		self.assertEqual(
+			(result["status"], [d.customer for d in docs]), ("Partial Success", [customer.name, other.name])
+		)
+		p = data_import.preview_inline_import(task, url)
+		self.assertEqual([r["id"] for r in p.sales_reviews], [second])
+		p = data_import.confirm_sales_import_review(task, p.review_revision, second)
+		self.assertEqual((p.sales_summary["eligible"], p.sales_has_failed_documents), (1, False))
+		with self.assertRaisesRegex(frappe.ValidationError, "no failed documents"):
+			native_data_import.download_errored_template(task)
+		external = frappe.get_doc(
+			{
+				"doctype": "Sales Order",
+				"name": self.prefix + "-external",
+				"company": company,
+				"customer": customer.name,
+				"po_no": number,
+			}
+		)
+		external.db_insert()
+		earlier = frappe.db.get_value(
+			"Sales Order", {"customer": customer.name, "company": self.company, "po_no": number}
+		)
+		frappe.db.set_value("Sales Order", earlier, "title", "Changed after import")
+		result, docs = self.run_worker(task, p.preview_revision, save)
+		self.assertEqual((result["status"], docs), ("Partial Success", []))
+		p = data_import.preview_inline_import(task, url)
+		(review,) = p.sales_reviews
+		self.assertNotEqual(review["id"], second)
+		self.assertEqual(set(review["documents"]), {external.name, earlier})
+		p = data_import.confirm_sales_import_review(task, p.review_revision, review["id"])
+		result, docs = self.run_worker(task, p.preview_revision, save)
+		self.assertEqual((result["status"], [d.company for d in docs]), ("Success", [company]))
+
+	def test_missing_number_holds_possible_documents_until_individually_confirmed(self):
+		customer, other = self.add_customer(), self.add_customer("-other")
+		codes = [self.add_item(self.prefix + c, "Item " + c) for c in "ABC"]
+		for dt, number in (("Sales Order", "po_no"), ("Delivery Note", "送货单号")):
+			header = ["customer", number, "产品代码", "数量"]
+			rows = [
+				header,
+				[customer.name, "SOURCE-A", codes[0], 1],
+				[customer.name, None, codes[1], 1],
+				[None, None, codes[2], 1],
+				[other.name, "SOURCE-B", codes[0], 1],
+			]
+			url = self.attachment(self.workbook(rows), dt + "-mixed")
+			task = data_import.create_inline_import(dt)["name"]
+			p = data_import.preview_inline_import(task, url)
+			self.assertEqual(p.sales_summary, {"total": 3, "eligible": 1, "blocked": 2, "successful": 0})
+			self.assertEqual(p.sales_review_count, 2)
+			(review,) = p.sales_reviews
+			self.assertEqual((review["row"], review["numbers"]), (3, ["SOURCE-A"]))
+			with self.assertRaises(frappe.ValidationError):
+				data_import.confirm_sales_import_review(task, "stale", review["id"])
+			native_data_import.download_errored_template(task)
+			self.assertEqual(
+				list(load_workbook(BytesIO(frappe.response.filecontent)).worksheets[0].values),
+				[tuple(r) for r in rows[:4]],
+			)
+			result, saved = self.run_worker(
+				task, p.preview_revision, lambda d: frappe._dict(name=self.prefix)
+			)
+			self.assertEqual(
+				(result["status"], [d.customer for d in saved]), ("Partial Success", [other.name])
+			)
+			p = native_data_import.get_preview_from_template(task, url)
+			self.assertEqual((p.sales_summary["eligible"], p.sales_review_count), (0, 2))
+			p = data_import.confirm_sales_import_review(task, p.review_revision, p.sales_reviews[0]["id"])
+			self.assertEqual(p.sales_summary, {"total": 3, "eligible": 2, "blocked": 0, "successful": 1})
+			result, saved = self.run_worker(
+				task, p.preview_revision, lambda d: frappe._dict(name=self.prefix)
+			)
+			self.assertEqual([len(d["items"]) for d in saved], [1, 2])
+			self.assertEqual(result["status"], "Success")
+
+	def test_correction_file_retains_the_missing_number_review_after_numbered_orders_succeed(self):
+		first, second = self.add_customer(), self.add_customer("-other")
+		code = self.add_item(self.prefix, "Item")
+		rows = [
+			["customer", "po_no", "items.item_code", "items.qty"],
+			[first.name, self.prefix + "-ok", code, 1],
+			[second.name, None, code, 1],
+		]
+		task = data_import.create_inline_import("Sales Order")["name"]
+		preview = data_import.preview_inline_import(task, self.attachment(self.workbook(rows), "mixed"))
+		result, _saved = self.run_worker(
+			task, preview.preview_revision, lambda _: frappe._dict(name=self.prefix)
+		)
+		self.assertEqual(result["status"], "Partial Success")
+		native_data_import.download_errored_template(task)
+		content = frappe.response.filecontent
+		book = load_workbook(BytesIO(content))
+		self.assertEqual(list(book.worksheets[0].values), [tuple(rows[0]), tuple(rows[2])])
+		retry = data_import.create_inline_import("Sales Order")["name"]
+		preview = data_import.preview_inline_import(retry, self.attachment(content, "correction"))
+		self.assertEqual((preview.sales_summary["eligible"], preview.sales_review_count), (0, 1))
+		book.worksheets[0]["B2"] = self.prefix + "-fixed"
+		output = BytesIO()
+		book.save(output)
+		preview = data_import.preview_inline_import(
+			retry, self.attachment(output.getvalue(), "corrected-number")
+		)
+		self.assertEqual((preview.sales_summary["eligible"], preview.sales_reviews), (1, []))
+
+	def test_sale_prices_checkbox_and_warehouses_on_saved_drafts(self):
+		customer, code = self.draft_customer_and_item()
+		wh = []
+		for suffix in ("head", "line", "configured", "disabled"):
+			name = self.prefix + suffix
+			frappe.get_doc(
+				{
+					"doctype": "Warehouse",
+					"name": name,
+					"warehouse_name": name,
+					"company": self.company,
+					"disabled": int(suffix == "disabled"),
+					"is_group": 0,
+				}
+			).db_insert()
+			wh.append(name)
+		frappe.get_doc(
+			{
+				"doctype": "Item Default",
+				"parent": code,
+				"parenttype": "Item",
+				"parentfield": "item_defaults",
+				"company": self.company,
+				"default_warehouse": wh[2],
+			}
+		).db_insert()
+		for dt, number in (("Sales Order", "po_no"), ("Delivery Note", "送货单号")):
+			is_order = dt == "Sales Order"
+			header = [
+				"customer",
+				number,
+				"产品代码",
+				"数量",
+				"set_warehouse",
+				"items.warehouse",
+				"First price",
+				"Other price",
+			]
+			if is_order:
+				header.append("是否高新收入")
+			rows = [header]
+			examples = [
+				("head", wh[0], None, 10, "10.00", "是"),
+				("line", wh[0], wh[1], 0, None, "否"),
+				("default", None, None, None, 12, "Yes"),
+				("prices", None, None, 10, 99, "1"),
+				("disabled", wh[3], wh[1], 3, 3, "0"),
+			]
+			if is_order:
+				examples.append(("flag", wh[0], None, 1, 1, "填错"))
+			for label, head, line, left, right, flag in examples:
+				rows.append(
+					[customer.name, self.prefix + label, code, 1, head, line, left, right]
+					+ ([flag] if is_order else [])
+				)
+			task = data_import.create_inline_import(dt)["name"]
+			url = self.attachment(self.workbook(rows), dt + "-values")
+			data_import.preview_inline_import(task, url)
+			p = data_import.update_inline_import_template_options(
+				task, {"column_to_field_map": {"6": "items.rate", "7": "items.rate"}}
+			)
+			self.assertEqual(p.sales_summary["eligible"], 3, p.warnings)
+			self.assertEqual(
+				p.sales_warehouses[:3], [(2, wh[0], "header"), (3, wh[1], "line"), (4, wh[2], "item")]
+			)
+			self.assertTrue(
+				any(w["row"] == 5 and "10" in w["message"] and "99" in w["message"] for w in p.warnings)
+			)
+			native_data_import.download_errored_template(task)
+			reasons = list(load_workbook(BytesIO(frappe.response.filecontent)).worksheets[1].values)
+			self.assertIn((5, "Other price", 99), [r[1:4] for r in reasons])
+			if is_order:
+				self.assertIn((7, "是否高新收入", "填错"), [r[1:4] for r in reasons])
+			with patch.object(frappe.db, "commit"):
+				self.assertEqual(
+					data_import.run_inline_import(task, p.preview_revision)["status"], "Partial Success"
+				)
+			names = frappe.get_all(
+				"Data Import Log",
+				filters={"data_import": task, "success": 1},
+				pluck="docname",
+				order_by="log_index",
+			)
+			docs = [frappe.get_doc(dt, name) for name in names]
+			self.assertEqual(
+				[(d.items[0].warehouse, d.items[0].rate) for d in docs], list(zip(wh[:3], [10, 0, 12]))
+			)
+			if is_order:
+				self.assertEqual([d.custom_is_high_tech_revenue for d in docs], [1, 0, 1])
+
+	def test_existing_numbers_need_current_permission_and_explicit_split(self):
+		customer, code = self.add_customer(), self.add_item(self.prefix, "Item")
+		number = self.prefix + "-source"
+		for dt, field in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			existing = frappe.get_doc(
+				{
+					"doctype": dt,
+					"name": self.prefix,
+					"company": self.company,
+					"customer": customer.name,
+					field: number,
+				}
+			)
+			existing.db_insert()
+			task = data_import.create_inline_import(dt)["name"]
+			url = self.attachment(
+				self.workbook([["customer", field, "产品代码", "数量"], [customer.name, number, code, 2]]),
+				dt + "-dupe",
+			)
+			frappe.db.set_single_value("Selling Settings", "allow_against_multiple_purchase_orders", 0)
+			p = data_import.preview_inline_import(task, url)
+			self.assertEqual((p.sales_summary["eligible"], p.sales_reviews), (0, []))
+			self.assertEqual(p.sales_existing_documents[0]["documents"], [existing.name])
+			frappe.db.set_single_value("Selling Settings", "allow_against_multiple_purchase_orders", 1)
+			p = data_import.preview_inline_import(task, url)
+			self.assertEqual(p.sales_summary["eligible"], 0)
+			if dt == "Delivery Note":
+				self.assertFalse(p.sales_reviews)
+				frappe.db.set_value(dt, existing.name, "docstatus", 2)
+				self.assertEqual(data_import.preview_inline_import(task, url).sales_summary["eligible"], 1)
+				continue
+			(review,) = p.sales_reviews
+			original_permission = frappe.has_permission
+			with patch.object(
+				frappe,
+				"has_permission",
+				side_effect=lambda *args, **kwargs: False
+				if kwargs.get("doc") == existing.name
+				else original_permission(*args, **kwargs),
+			):
+				hidden = native_data_import.get_preview_from_template(task, url)
+				self.assertEqual(
+					(hidden.sales_summary["eligible"], hidden.sales_reviews, hidden.sales_existing_documents),
+					(0, [], []),
+				)
+				with self.assertRaises(frappe.ValidationError):
+					data_import.confirm_sales_import_review(task, p.review_revision, review["id"])
+			approved = data_import.confirm_sales_import_review(task, p.review_revision, review["id"])
+			self.assertEqual(approved.sales_summary["eligible"], 1)
+			frappe.get_doc(
+				{
+					"doctype": dt,
+					"name": self.prefix + "-another",
+					"company": self.company,
+					"customer": customer.name,
+					field: number,
+				}
+			).db_insert()
+			result, saved = self.run_worker(
+				task, approved.preview_revision, lambda d: frappe._dict(name=self.prefix)
+			)
+			self.assertEqual((result["status"], saved), ("Error", []))
+			p = data_import.preview_inline_import(task, url)
+			self.assertNotEqual(p.sales_reviews[0]["id"], review["id"])
+			p = data_import.confirm_sales_import_review(task, p.review_revision, p.sales_reviews[0]["id"])
+			result, saved = self.run_worker(
+				task, p.preview_revision, lambda d: frappe._dict(name=self.prefix)
+			)
+			self.assertEqual(
+				(result["status"], len(saved)), ("Success", 1), data_import.get_inline_import_status(task)
+			)
+
+	def test_explicit_zero_survives_native_pricing_and_conflicts_roll_back_the_document(self):
+		customer, code = self.draft_customer_and_item()
+		wh = self.add_sales_warehouse("-available")
+		for dt, field in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			header = [
+				"customer",
+				field,
+				"items.item_code",
+				"items.qty",
+				"items.rate",
+				"items.price_list_rate",
+				"items.discount_percentage",
+				"items.warehouse",
+			]
+			rows = [
+				header,
+				[customer.name, "free", code, 2, 0, 100, None, wh],
+				[customer.name, "list", code, 2, None, 100, None, wh],
+				[customer.name, "conflict", code, 2, 20, 20, None, wh],
+				[None, None, code, 2, 0, 100, 50, wh],
+			]
+			frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+			task = data_import.create_inline_import(dt)["name"]
+			url = self.attachment(self.workbook(rows), dt + "-zero-rate")
+			p = data_import.preview_inline_import(task, url)
+			self.assertEqual(p.sales_summary["eligible"], 3, p.warnings)
+			self.assertEqual(self.write_drafts(task, p.preview_revision)["status"], "Partial Success")
+			saved = {
+				d.get(field): frappe.get_doc(dt, d.name).items[0]
+				for d in frappe.get_all(dt, filters={"customer": customer.name}, fields=["name", field])
+			}
+			self.assertEqual(set(saved), {"free", "list"})
+			self.assertEqual(
+				(saved["free"].rate, saved["free"].amount, saved["free"].discount_percentage), (0, 0, 100)
+			)
+			self.assertEqual((saved["list"].rate, saved["list"].amount), (100, 200))
+			again = data_import.preview_inline_import(task, url)
+			self.assertTrue(again.sales_has_failed_documents)
+			native_data_import.download_errored_template(task)
+			data, reasons = load_workbook(BytesIO(frappe.response.filecontent)).worksheets
+			self.assertEqual(list(data.values), [tuple(rows[i]) for i in (0, 3, 4)])
+			(warning,) = list(reasons.values)[1:]
+			self.assertEqual(warning[1:4], (5, "items.rate", 0))
+			self.assertIn("saved unit price", warning[4])
+
+	def test_submit_after_import_keeps_verified_expressly_zero_rate(self):
+		customer, code = self.draft_customer_and_item()
+		frappe.db.set_value("Item", code, "is_stock_item", 0)
+		frappe.get_doc(
+			{
+				"doctype": "Sales Person",
+				"name": self.prefix,
+				"sales_person_name": self.prefix,
+				"is_group": 0,
+				"enabled": 1,
+			}
+		).db_insert()
+		frappe.db.set_value("Customer", customer.name, "custom_responsible_sales_person", self.prefix)
+		wh = self.add_sales_warehouse("-available")
+		for dt, field in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			task = data_import.create_inline_import(dt, submit_after_import=1)["name"]
+			url = self.attachment(
+				self.workbook(
+					[
+						[
+							"customer",
+							field,
+							"items.item_code",
+							"items.qty",
+							"items.rate",
+							"items.price_list_rate",
+							"items.warehouse",
+						],
+						[customer.name, self.prefix, code, 2, 0, 100, wh],
+					]
+				),
+				dt + "-submit",
+			)
+			p = data_import.preview_inline_import(task, url, submit_after_import=1)
+			# The submitted documents are rolled back; their asynchronous fulfilment jobs must stay in this test.
+			with patch.object(frappe, "enqueue"):
+				result = self.write_drafts(task, p.preview_revision)
+			self.assertEqual(
+				result["status"], "Success", data_import.get_inline_import_status(task)["failures"]
+			)
+			doc = frappe.get_doc(dt, {"customer": customer.name, field: self.prefix})
+			self.assertEqual((doc.docstatus, doc.items[0].rate, doc.items[0].amount), (1, 0, 0))
+
+	def test_identical_warehouse_headings_validate_each_mapped_source_cell(self):
+		customer, code = self.draft_customer_and_item()
+		a, b = self.add_sales_warehouse("-first"), self.add_sales_warehouse("-second")
+		for dt, field in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			header = [
+				"customer",
+				field,
+				"items.item_code",
+				"items.qty",
+				"items.warehouse",
+				"items.warehouse",
+				"set_warehouse",
+				"set_warehouse",
+			]
+			rows = [
+				header,
+				[customer.name, "line", code, 1, None, b, None, None],
+				[customer.name, "matched", code, 2, a, a, None, None],
+				[customer.name, "header", code, 3, None, None, None, a],
+				[customer.name, "line-conflict", code, 4, a, b, None, None],
+				[customer.name, "header-conflict", code, 5, None, None, a, b],
+			]
+			task = data_import.create_inline_import(dt)["name"]
+			url = self.attachment(self.workbook(rows), dt + "-duplicate-warehouses")
+			p = data_import.preview_inline_import(task, url)
+			self.assertEqual(p.sales_summary["eligible"], 3, p.warnings)
+			self.assertEqual([(w["row"], w["col"]) for w in p.warnings], [(5, 6), (6, 8)])
+			self.assertEqual(self.write_drafts(task, p.preview_revision)["status"], "Partial Success")
+			saved = {
+				d.get(field): frappe.get_doc(dt, d.name).items[0].warehouse
+				for d in frappe.get_all(dt, filters={"customer": customer.name}, fields=["name", field])
+			}
+			self.assertEqual(saved, {"line": b, "matched": a, "header": a})
+			native_data_import.download_errored_template(task)
+			data, reasons = load_workbook(BytesIO(frappe.response.filecontent)).worksheets
+			self.assertEqual(list(data.values), [tuple(r) for r in (header, *rows[-2:])])
+			self.assertEqual(
+				[r[1:4] for r in list(reasons.values)[1:]],
+				[(5, "items.warehouse", b), (6, "set_warehouse", b)],
+			)
+
+	def test_service_warehouse_defaults_and_outgoing_quality_state(self):
+		company = self.prefix + "-company"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company}).db_insert()
+		customer = self.add_customer()
+		stock, service = (
+			self.add_item(self.prefix + "-stock", "Stock"),
+			self.add_item(self.prefix + "-service", "Service"),
+		)
+		frappe.db.set_value("Item", stock, "is_stock_item", 1)
+		frappe.db.set_value("Item", service, "is_stock_item", 0)
+		active, quarantine, rejected = [
+			self.add_sales_warehouse("-" + state, company=company, custom_aki_stock_state=state)
+			for state in ("Available", "Quarantine", "Rejected")
+		]
+		disabled = self.add_sales_warehouse("-disabled", company=company, disabled=1)
+		header = [
+			"company",
+			"customer",
+			"custom_excel_delivery_no",
+			"items.item_code",
+			"items.qty",
+			"items.warehouse",
+			"set_warehouse",
+			"is_return",
+		]
+		rows = [
+			header,
+			[company, customer.name, "default", stock, 1],
+			[company, customer.name, "line", stock, 1, quarantine],
+			[company, customer.name, "header", stock, 1, None, rejected],
+			[company, customer.name, "return", stock, -1, quarantine, None, 1],
+		]
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		p = data_import.preview_inline_import(task, self.attachment(self.workbook(rows), "quality"))
+		self.assertEqual(p.sales_summary["eligible"], 2, p.warnings)
+		self.assertEqual(p.sales_warehouses, [(2, active, "only"), (5, quarantine, "line")])
+		self.assertEqual(
+			[(w["row"], w["col"]) for w in p.warnings if "cannot be sold" in w["message"]], [(3, 6), (4, 7)]
+		)
+		frappe.db.set_value("Warehouse", active, "custom_aki_stock_state", "Quarantine")
+		result, docs = self.run_worker(task, p.preview_revision)
+		self.assertEqual(
+			(result["status"], [d.custom_excel_delivery_no for d in docs]), ("Partial Success", ["return"])
+		)
+		frappe.db.set_value("Warehouse", active, "custom_aki_stock_state", "Available")
+		for dt, field in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			rows = [
+				["company", "customer", field, "items.item_code", "items.qty", "items.warehouse"],
+				[company, customer.name, "no-default", service, 1],
+				[company, customer.name, "override", service, 1, active],
+			]
+			task = data_import.create_inline_import(dt)["name"]
+			url = self.attachment(self.workbook(rows), dt + "-service")
+			p = data_import.preview_inline_import(task, url)
+			self.assertEqual(p.sales_summary["eligible"], 2, p.warnings)
+			settings = frappe.get_doc(
+				{
+					"doctype": "Item Default",
+					"parent": service,
+					"parenttype": "Item",
+					"parentfield": "item_defaults",
+					"company": company,
+					"default_warehouse": disabled,
+				}
+			)
+			settings.db_insert()
+			p = data_import.preview_inline_import(task, url)
+			self.assertEqual(p.sales_summary["eligible"], 1, p.warnings)
+			self.assertTrue(any(w["row"] == 2 and disabled in w["message"] for w in p.warnings))
+			self.assertEqual(p.sales_warehouses, [(3, active, "line")])
+			frappe.db.delete("Item Default", {"name": settings.name})
+
+	def test_failed_file_drops_resolved_duplicate_and_retains_native_save_failure(self):
+		customer, code = self.add_customer(), self.add_item(self.prefix, "Item")
+		rows = [
+			["customer", "custom_excel_delivery_no", "items.item_code", "items.qty"],
+			[customer.name, "duplicate", code, 1],
+			[customer.name, "save-error", code, 1],
+			[customer.name, "ok", code, 1],
+		]
+		existing = frappe.get_doc(
+			{
+				"doctype": "Delivery Note",
+				"name": self.prefix,
+				"company": self.company,
+				"customer": customer.name,
+				"custom_excel_delivery_no": "duplicate",
+			}
+		)
+		existing.db_insert()
+		url = self.attachment(self.workbook(rows), "resolved-duplicate")
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		p = data_import.preview_inline_import(task, url)
+
+		def save(doc):
+			if doc.custom_excel_delivery_no == "save-error":
+				frappe.throw("Native document validation")
+			return frappe._dict(name=self.prefix + "-ok")
+
+		result, _ = self.run_worker(task, p.preview_revision, save)
+		self.assertEqual(result["status"], "Partial Success")
+		# A blocked retry has no new save result and must preserve the previous native validation.
+		other = frappe.get_doc(
+			{
+				"doctype": "Delivery Note",
+				"name": self.prefix + "-second",
+				"company": self.company,
+				"customer": customer.name,
+				"custom_excel_delivery_no": "save-error",
+			}
+		)
+		other.db_insert()
+		result, docs = self.run_worker(task, p.preview_revision, save)
+		self.assertEqual((result["status"], docs), ("Partial Success", []))
+		frappe.db.set_value("Delivery Note", other.name, "docstatus", 2)
+		frappe.db.set_value("Delivery Note", existing.name, "docstatus", 2)
+		p = data_import.preview_inline_import(task, url)
+		self.assertEqual(
+			(p.sales_summary["eligible"], p.sales_summary["blocked"], p.sales_has_failed_documents),
+			(2, 0, True),
+		)
+		native_data_import.download_errored_template(task)
+		data, reasons = load_workbook(BytesIO(frappe.response.filecontent)).worksheets
+		self.assertEqual(list(data.values), [tuple(rows[0]), tuple(rows[2])])
+		self.assertEqual(
+			[(r[1], r[4]) for r in list(reasons.values)[1:]], [(3, "Native document validation")]
+		)
+		result, docs = self.run_worker(task, p.preview_revision)
+		self.assertEqual(
+			(result["status"], [d.custom_excel_delivery_no for d in docs]),
+			("Success", ["duplicate", "save-error"]),
+		)
+		self.assertFalse(native_data_import.get_preview_from_template(task, url).sales_has_failed_documents)
+		with self.assertRaisesRegex(frappe.ValidationError, "no failed documents"):
+			native_data_import.download_errored_template(task)
+
+	def test_warehouse_ambiguity_and_warehouse_change_after_approval(self):
+		company = self.prefix + "-company"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company}).db_insert()
+		customer, code = self.add_customer(), self.add_item(self.prefix, "Stock item")
+		frappe.db.set_value("Item", code, "is_stock_item", 1)
+
+		def warehouse(suffix, **values):
+			name = self.prefix + suffix
+			frappe.get_doc(
+				{"doctype": "Warehouse", "name": name, "warehouse_name": name, "company": company, **values}
+			).db_insert()
+			return name
+
+		first = warehouse("-WH1")
+		header = ["company", "customer", "送货单号", "产品代码", "数量", "items.warehouse"]
+		task = data_import.create_inline_import("Delivery Note")["name"]
+		url = self.attachment(
+			self.workbook([header, [company, customer.name, self.prefix, code, 1, None]]), "warehouses"
+		)
+		p = data_import.preview_inline_import(task, url)
+		self.assertEqual(p.sales_warehouses, [(2, first, "only")])
+		warehouse("-WH2")
+		result, saved = self.run_worker(task, p.preview_revision, lambda doc: frappe._dict(name=self.prefix))
+		self.assertEqual((result["status"], saved), ("Error", []))
+		p = data_import.preview_inline_import(task, url)
+		self.assertTrue(
+			any("No unique usable warehouse" in w["message"] and w["row"] == 2 for w in p.warnings)
+		)
+		for supplied in (
+			warehouse("-GROUP", is_group=1),
+			frappe.db.get_value("Warehouse", {"company": self.company, "is_group": 0}, "name"),
+		):
+			p = data_import.preview_inline_import(
+				task,
+				self.attachment(
+					self.workbook([header, [company, customer.name, self.prefix, code, 1, supplied]]),
+					"invalid-" + frappe.generate_hash(length=6),
+				),
+			)
+			self.assertEqual(p.sales_summary["eligible"], 0)
+			self.assertTrue(
+				any(w.get("col") == 6 and "warehouse you can access" in w["message"] for w in p.warnings)
+			)
+
+	def test_price_mapping_order_and_explicit_exclusion(self):
+		customer, code = self.add_customer(), self.add_item(self.prefix, "Item")
+		for reverse in (False, True):
+			prices = [("Original price", 10), ("Verified price", 99)]
+			if reverse:
+				prices.reverse()
+			task = data_import.create_inline_import("Sales Order")["name"]
+			rows = [
+				["customer", "po_no", "items.item_code", "items.qty", *[p[0] for p in prices]],
+				[customer.name, self.prefix, code, 1, *[p[1] for p in prices]],
+			]
+			data_import.preview_inline_import(
+				task, self.attachment(self.workbook(rows), "price" + str(reverse))
+			)
+			p = data_import.update_inline_import_template_options(
+				task, {"column_to_field_map": {"4": "items.rate", "5": "items.rate"}}
+			)
+			self.assertEqual(p.sales_summary["eligible"], 0)
+			self.assertTrue(
+				all(
+					text in p.warnings[0]["message"]
+					for text in ("Original price", "10", "Verified price", "99")
+				)
+			)
+			p = data_import.update_inline_import_template_options(
+				task, {"column_to_field_map": {str(5 if reverse else 4): "Don't Import"}}
+			)
+			result, docs = self.run_worker(task, p.preview_revision)
+			self.assertEqual(result["status"], "Success")
+			self.assertEqual(docs[0]["items"][0].rate, 99)
+
+	def test_import_warehouse_selection_obeys_user_permissions(self):
+		code = self.add_item(self.prefix, "Stock item")
+		frappe.db.set_value("Item", code, "is_stock_item", 1)
+		allowed, other = self.prefix + "-allowed", self.prefix + "-other"
+		for name in (allowed, other):
+			frappe.get_doc(
+				{"doctype": "Warehouse", "name": name, "warehouse_name": name, "company": self.company}
+			).db_insert()
+		user = frappe.get_doc(
+			{
+				"doctype": "User",
+				"email": self.prefix.lower() + "@example.invalid",
+				"first_name": "Warehouse QA",
+				"user_type": "System User",
+				"send_welcome_email": 0,
+				"roles": [{"role": "Stock User"}],
+			}
+		).insert()
+		self.addCleanup(frappe.clear_cache, user=user.name)
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.get_doc(
+			{
+				"doctype": "User Permission",
+				"user": user.name,
+				"allow": "Warehouse",
+				"for_value": allowed,
+				"apply_to_all_doctypes": 1,
+				"hide_descendants": 1,
+			}
+		).insert()
+		payload = frappe._dict(
+			doc=frappe._dict(company=self.company, items=[frappe._dict(item_code=code)]),
+			header_warehouses=[],
+			line_warehouse_cells=[(2, 3, other)],
+		)
+		frappe.set_user(user.name)
+		choices = data_import.sales_batch.checks.WarehouseChoices
+		for lock in (False, True):
+			payload.line_warehouse_cells = [(2, 3, other)]
+			lines, errors = choices([payload], lock=lock).resolve(payload, "Delivery Note")
+			self.assertEqual(lines, [(2, None, None)])
+			self.assertEqual([(w["row"], w["col"]) for w in errors], [(2, 3)])
+			payload.line_warehouse_cells = [(2, 3, None)]
+			lines, errors = choices([payload], lock=lock).resolve(payload, "Delivery Note")
+			self.assertEqual((lines, errors), ([(2, allowed, "only")], []))
+
+	def test_console_reports_unconfirmed_documents_and_writes_the_independent_order(self):
+		customer, other = self.add_customer(), self.add_customer("-other")
+		code = self.add_item(self.prefix, "Item")
+		rows = [
+			["customer", "po_no", "产品代码（明细）", "数量", "是否高新收入"],
+			[customer.name, "order-A", code, 1, "是"],
+			[customer.name, None, code, 1, "是"],
+			[other.name, "order-B", code, 2, "是"],
+		]
+		with (
+			NamedTemporaryFile(suffix=".xlsx") as file,
+			patch.object(
+				Importer, "process_doc", autospec=True, return_value=frappe._dict(name=self.prefix)
+			) as save,
+			patch.object(Importer, "print_import_log", autospec=True) as report,
+			patch.object(data_import.sales_batch, "update_progress_bar"),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.db, "rollback"),
+		):
+			file.write(self.workbook(rows))
+			file.flush()
+			native_data_import.import_file("Sales Order", file.name, "Insert", console=True)
+			self.assertEqual(
+				[(l.row_indexes, l.success) for l in report.call_args.args[1]],
+				[([2], False), ([3], False), ([4], True)],
+			)
+			self.assertEqual(save.call_args.args[1].custom_is_high_tech_revenue, 1)
