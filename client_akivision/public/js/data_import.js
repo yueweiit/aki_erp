@@ -2,7 +2,15 @@ frappe.ui.form.on("Data Import", {
 	setup(frm) {
 		const show_preview = frm.events.show_import_preview;
 		frm.events.show_import_preview = (form, preview) => {
-			if (preview?.sales_summary && (preview.sales_task !== form.doc.name || preview.sales_file !== form.doc.import_file)) return;
+			if ((preview?.sales_summary || preview?.sales_staging) &&
+				(preview.sales_task !== form.doc.name || preview.sales_file !== form.doc.import_file)) return;
+			if (preview?.sales_staging) {
+				form.sales_document_preview = null;
+				const wrapper = form.get_field("import_preview").$wrapper.empty();
+				wrapper.siblings(".sales-document-summary").remove();
+				form.remove_custom_button(__("Export Errored Rows"));
+				return form.trigger("update_primary_action");
+			}
 			form.sales_document_preview = preview?.sales_summary ? preview : null;
 			const wrapper = form.get_field("import_preview").$wrapper;
 			wrapper.siblings(".sales-document-summary").remove();
@@ -55,6 +63,11 @@ frappe.ui.form.on("Data Import", {
 		};
 	},
 	update_primary_action(frm) {
+		if (frm.doc.__onload?.sales_staging && !frm.is_dirty()) {
+			const label = frm.doc.__onload.sales_staging === "closed" ? __("View staging records") : __("Stage and edit");
+			frm.page.set_primary_action(label, () => client_akivision.open_sales_staging(frm)).prop("disabled", false);
+			return;
+		}
 		const preview = frm.sales_document_preview;
 		if (frm.is_dirty() || frm.doc.status === "Success") return;
 		if (!preview || preview.sales_task !== frm.doc.name || preview.sales_file !== frm.doc.import_file) {
@@ -72,6 +85,11 @@ frappe.ui.form.on("Data Import", {
 		frm.page.btn_primary.prop("disabled", !eligible || !preview.preview_revision || !!frm.import_in_progress);
 	},
 	refresh(frm) {
+		if (["open", "closed"].includes(frm.doc.__onload?.sales_staging)) {
+			for (const field of ["import_file", "import_type", "reference_doctype", "submit_after_import", "google_sheets_url"]) {
+				frm.set_df_property(field, "read_only", 1);
+			}
+		}
 		client_akivision.render_import_selector(frm);
 		client_akivision.render_reference_preflight(frm);
 	},

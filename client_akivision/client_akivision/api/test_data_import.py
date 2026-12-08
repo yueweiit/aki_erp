@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 from datetime import date, time, timedelta
 from io import BytesIO
 from tempfile import NamedTemporaryFile
@@ -649,6 +650,455 @@ class TestSalesDocumentImport(TestCase):
 			patch.object(frappe.db, "rollback", side_effect=lambda: rollback(save_point=savepoint)),
 		):
 			return data_import.run_inline_import(task, revision)
+
+	def make_staging_task(self, dt, content, suffix, mapping=None):
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		task = data_import.create_inline_import(dt)["name"]
+		file = frappe.get_doc(
+			{
+				"doctype": "File",
+				"is_private": 1,
+				"attached_to_doctype": "Data Import",
+				"attached_to_name": task,
+				"file_name": self.prefix + suffix + ".xlsx",
+				"content": content,
+			}
+		).insert()
+		frappe.db.set_value(
+			"Data Import",
+			task,
+			{
+				"import_file": file.file_url,
+				"template_options": json.dumps({"column_to_field_map": mapping or {}}),
+			},
+		)
+		self.addCleanup(frappe.db.delete, "Data Import Log", {"data_import": task})
+		self.enterContext(patch.dict(stage.TASKS, {(frappe.local.site, task): dt}))
+		return task
+
+	def test_staging_commits_completion_with_draft_and_recovers_interrupted_worker(self):
+		from frappe.core.doctype.data_import.importer import create_import_log
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		customer, code = self.draft_customer_and_item()
+		wh = self.add_sales_warehouse("-atomic")
+		for dt, number in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			with self.subTest(dt=dt):
+				task = self.make_staging_task(
+					dt,
+					self.workbook(
+						[
+							[
+								"customer",
+								number,
+								"items.item_code",
+								"items.qty",
+								"items.warehouse",
+								"items.rate",
+							],
+							[customer.name, self.prefix, code, 1, wh, 5],
+						]
+					),
+					dt,
+				)
+				v = stage.open_sheet(task)["version"]
+				p = stage.review(task, v)
+				with patch.object(frappe, "enqueue"):
+					stage.generate_drafts(task, v, p["revision"])
+				frappe.db.savepoint("before_staging_commit")
+				with (
+					patch.object(frappe.db, "commit", side_effect=KeyboardInterrupt()),
+					self.assertRaises(KeyboardInterrupt),
+				):
+					data_import.run_inline_import(task, p["revision"])
+				frappe.db.rollback(save_point="before_staging_commit")
+				self.assertEqual(frappe.db.count(dt, {"customer": customer.name}), 0)
+				self.assertEqual(frappe.db.count("Data Import Log", {"data_import": task, "success": 1}), 0)
+				# A pre-upgrade MyISAM success log may survive even when its document never committed.
+				create_import_log(
+					task, 0, {"success": True, "docname": "MISSING-" + self.prefix, "row_indexes": [2]}
+				)
+				with patch.object(data_import, "get_job_status", return_value="failed"):
+					sheet = stage.open_sheet(task)
+					self.assertFalse(sheet["rows"][0]["locked"])
+					self.assertTrue(sheet["job_failed"])
+					self.assertTrue(sheet["job_warnings"])
+					self.assertEqual(data_import.get_import_status(task)["success"], 0)
+				with self.assertRaises(frappe.ValidationError):
+					stage.close_sheet(task, v)
+				# Even a crash after the SQL commit but before publishing the native success log is retryable.
+				with patch.object(
+					data_import.sales_batch, "create_import_log", side_effect=RuntimeError("log offline")
+				):
+					with self.assertRaisesRegex(RuntimeError, "log offline"):
+						self.write_drafts(task, p["revision"])
+				self.assertEqual(frappe.db.count(dt, {"customer": customer.name}), 1)
+				self.assertTrue(stage.open_sheet(task)["rows"][0]["locked"])
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Success")
+				self.assertEqual(frappe.db.count(dt, {"customer": customer.name}), 1)
+				self.assertEqual(data_import.get_import_status(task)["success"], 1)
+				draft = stage.open_sheet(task)["rows"][0]["document"]
+				self.assertEqual(
+					frappe.db.count("Data Import Log", {"data_import": task, "success": 1, "docname": draft}),
+					1,
+				)
+				stage.close_sheet(task, v)
+
+	def test_staging_recovers_incorrectly_closed_legacy_task(self):
+		from frappe.core.doctype.data_import.importer import create_import_log
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		customer, code = self.draft_customer_and_item()
+		wh = self.add_sales_warehouse("-legacy-stage")
+		for dt, number in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			with self.subTest(dt=dt):
+				content = self.workbook(
+					[
+						["customer", number, "items.item_code", "items.qty", "items.warehouse", "items.rate"],
+						[customer.name, "0001", code, 1, wh, 5],
+						[customer.name, "0002", "MISSING-" + code, 1, wh, 5],
+					]
+				)
+				task = self.make_staging_task(dt, content, dt)
+				v = stage.open_sheet(task)["version"]
+				p = stage.review(task, v)
+				with patch.object(frappe, "enqueue"):
+					stage.generate_drafts(task, v, p["revision"])
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Partial Success")
+				options = frappe.parse_json(frappe.db.get_value("Data Import", task, "template_options"))
+				del options[stage.KEY]["documents"], options[stage.KEY]["formulas"]
+				options[stage.KEY]["closed"] = True
+				frappe.db.set_value(
+					"Data Import", task, {"template_options": json.dumps(options), "status": "Success"}
+				)
+				create_import_log(
+					task, 1, {"success": True, "docname": "MISSING-" + self.prefix, "row_indexes": [3]}
+				)
+				sheet = stage.open_sheet(task)
+				self.assertFalse(sheet["closed"])
+				self.assertEqual([row["locked"] for row in sheet["rows"]], [True, False])
+				self.assertEqual(sheet["version"], v + 1)
+				with self.assertRaises(frappe.ValidationError):
+					stage.close_sheet(task, sheet["version"])
+				v = stage.save_cells(task, sheet["version"], [{"row": 3, "col": 3, "value": code}])
+				p = stage.review(task, v)
+				with patch.object(frappe, "enqueue"):
+					stage.generate_drafts(task, v, p["revision"])
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Success")
+				self.assertEqual(data_import.get_import_status(task)["success"], 2)
+				self.assertEqual(frappe.db.count(dt, {"customer": customer.name}), 2)
+				stage.close_sheet(task, v)
+
+	def test_staging_requires_current_formula_results_and_keeps_other_groups_ready(self):
+		import xlsxwriter
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		customer, code = self.draft_customer_and_item()
+		wh = self.add_sales_warehouse("-formula")
+		for dt, number in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			with self.subTest(dt=dt):
+				stream = BytesIO()
+				formula = "=IF(VALUE(D2)>=3,8,10)"
+				with xlsxwriter.Workbook(stream, {"in_memory": True}) as book:
+					sheet = book.add_worksheet()
+					sheet.write_row(
+						0,
+						0,
+						["customer", number, "items.item_code", "items.qty", "items.warehouse", "items.rate"],
+					)
+					sheet.write_row(1, 0, [customer.name, "0001", code, 2, wh])
+					sheet.write_formula(1, 5, formula, None, 10)
+					sheet.write_row(2, 0, [customer.name, "0002", code, 1, wh, 5])
+				task = self.make_staging_task(dt, stream.getvalue(), dt)
+				v = stage.open_sheet(task)["version"]
+				initial = stage.review(task, v)
+				self.assertEqual(initial["summary"]["eligible"], 2)
+				v = stage.save_cells(task, v, [{"row": 2, "col": 4, "value": "3"}])
+				copy = stage.state_of(frappe.get_doc("Data Import", task))["revision_file"]
+				with closing(load_workbook(BytesIO(frappe.get_doc("File", copy).get_content()))) as book:
+					self.assertEqual(book.active["F2"].value, formula)
+				p = stage.review(task, v)
+				self.assertEqual((p["summary"]["eligible"], p["summary"]["blocked"]), (1, 1))
+				self.assertTrue(
+					any(w["row"] == 2 and w["col"] == 6 and "F2" in w["message"] for w in p["warnings"])
+				)
+				self.assertEqual(stage.open_sheet(task)["rows"][0]["values"][5], "10")
+				with patch.object(frappe, "enqueue"):
+					stage.generate_drafts(task, v, p["revision"])
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Partial Success")
+				self.assertFalse(stage.open_sheet(task)["rows"][0]["locked"])
+				v = stage.save_cells(task, v, [{"row": 2, "col": 6, "value": "8", "confirm": True}])
+				v = stage.save_cells(task, v, [{"row": 2, "col": 4, "value": "4"}])
+				self.assertEqual(stage.review(task, v)["summary"]["eligible"], 0)
+				# The checked price is still 8 at quantity 4. Confirming the unchanged cell must work.
+				v = stage.save_cells(task, v, [{"row": 2, "col": 6, "value": "8", "confirm": True}])
+				p = stage.review(task, v)
+				with patch.object(frappe, "enqueue"):
+					stage.generate_drafts(task, v, p["revision"])
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Success")
+				name = stage.open_sheet(task)["rows"][0]["document"]
+				line = frappe.get_doc(dt, name).items[0]
+				self.assertEqual((line.qty, line.rate), (4, 8))
+				self.assertEqual(data_import.get_import_status(task)["success"], 2)
+				self.assertEqual(data_import.get_inline_import_status(task)["failed"], 0)
+
+	def test_staging_repairs_mapping_before_first_draft(self):
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		customer, code = self.draft_customer_and_item()
+		wh = self.add_sales_warehouse("-map")
+		for dt, number in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			with self.subTest(dt=dt):
+				task = self.make_staging_task(
+					dt,
+					self.workbook(
+						[
+							[
+								"customer",
+								number,
+								"QA product reference",
+								"items.qty",
+								"items.warehouse",
+								"items.rate",
+								"内部机种",
+							],
+							[customer.name, self.prefix, code, 1, wh, 5],
+						]
+					),
+					dt,
+					{"2": "Don't Import"},
+				)
+				sheet = stage.open_sheet(task)
+				v = sheet["version"]
+				self.assertTrue(sheet["can_remap"])
+				self.assertEqual(sheet["lookup_columns"], [6])
+				self.assertEqual(stage.review(task, v)["summary"]["eligible"], 0)
+				self.assertIn("items.item_code", stage.mapping_fields(task))
+				for changes in ({"2": "docstatus"}, {"9": "items.item_code"}, {"6": "items.item_code"}):
+					with self.assertRaises(frappe.ValidationError):
+						stage.update_mapping(task, v, changes)
+				new_v = stage.update_mapping(task, v, {"2": "items.item_code"})
+				with self.assertRaises(frappe.ValidationError):
+					stage.update_mapping(task, v, {"2": "Don't Import"})
+				p = stage.review(task, new_v)
+				self.assertEqual(p["summary"]["eligible"], 1)
+				with patch.object(frappe, "enqueue"):
+					stage.generate_drafts(task, new_v, p["revision"])
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Success")
+				self.assertFalse(stage.open_sheet(task)["can_remap"])
+				with self.assertRaises(frappe.ValidationError):
+					stage.update_mapping(task, new_v, {"2": "Don't Import"})
+
+	def test_staging_generates_complete_drafts_in_two_passes(self):
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		customer, code = self.draft_customer_and_item()
+		second = self.add_item(self.prefix + "-second", "Second staging item")
+		frappe.db.set_value("Item", second, {"stock_uom": "Nos", "is_stock_item": 1, "is_sales_item": 1})
+		warehouse = self.add_sales_warehouse("-staging")
+		for dt, number in (("Sales Order", "po_no"), ("Delivery Note", "custom_excel_delivery_no")):
+			with self.subTest(dt=dt):
+				task = data_import.create_inline_import(dt, submit_after_import=1)["name"]
+				content = self.workbook(
+					[
+						["customer", number, "items.item_code", "items.qty", "items.warehouse", "items.rate"],
+						[customer.name, "0007", code, 1, warehouse, 5],
+						[customer.name, "0008", code, 1, warehouse, 5],
+						[None, None, "missing-" + self.prefix, 2, warehouse, 5],
+					]
+				)
+				file = frappe.get_doc(
+					{
+						"doctype": "File",
+						"is_private": 1,
+						"attached_to_doctype": "Data Import",
+						"attached_to_name": task,
+						"file_name": self.prefix + dt + ".xlsx",
+						"content": content,
+					}
+				).insert()
+				frappe.db.set_value("Data Import", task, "import_file", file.file_url)
+				# Data Import Log can use a non-transactional engine.
+				self.addCleanup(frappe.db.delete, "Data Import Log", {"data_import": task})
+				with self.assertRaises(frappe.PermissionError):
+					stage.open_sheet(task)
+				self.enterContext(patch.dict(stage.TASKS, {(frappe.local.site, task): dt}))
+				sheet = stage.open_sheet(task)
+				self.assertEqual([r["row"] for r in sheet["rows"]], [2, 3, 4])
+				self.assertEqual(frappe.db.get_value("Data Import", task, "submit_after_import"), 0)
+				self.assertEqual(frappe.db.count(dt, {"customer": customer.name}), 0)
+				p = stage.review(task, sheet["version"])
+				self.assertEqual((p["summary"]["total"], p["summary"]["eligible"]), (2, 1), p)
+				with self.assertRaises(frappe.ValidationError):
+					data_import.start_inline_import(task)
+				with patch.object(frappe, "enqueue") as enqueue:
+					stage.generate_drafts(task, sheet["version"], p["revision"])
+					self.assertEqual(enqueue.call_args.kwargs["sales_preview_revision"], p["revision"])
+				with patch.object(data_import, "is_job_enqueued", return_value=True):
+					with self.assertRaises(frappe.ValidationError):
+						stage.save_cells(task, sheet["version"], [])
+					with self.assertRaises(frappe.ValidationError):
+						stage.generate_drafts(task, sheet["version"], p["revision"])
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Partial Success")
+				sheet = stage.open_sheet(task)
+				one, two, three = sheet["rows"]
+				self.assertTrue(one["document"])
+				self.assertFalse(two["locked"] or three["locked"])
+				with self.assertRaises(frappe.ValidationError):
+					stage.save_cells(task, sheet["version"], [{"row": 2, "col": 3, "value": code}])
+				with self.assertRaises(frappe.ValidationError):
+					stage.close_sheet(task, sheet["version"])
+				# An edit to an unfinished row must never turn it into a continuation of a saved draft.
+				version = stage.save_cells(
+					task,
+					sheet["version"],
+					json.dumps([{"row": 3, "col": 1, "value": ""}, {"row": 3, "col": 2, "value": ""}]),
+				)
+				self.assertIn("regroup", stage.review(task, version)["problem"])
+				with self.assertRaises(frappe.ValidationError):
+					self.write_drafts(task, p["revision"])
+				sheet["version"] = stage.save_cells(
+					task,
+					version,
+					[{"row": 3, "col": 1, "value": customer.name}, {"row": 3, "col": 2, "value": "0008"}],
+				)
+				change = [{"row": 4, "col": 3, "value": second}]
+				version = stage.save_cells(task, sheet["version"], change)
+				with self.assertRaises(frappe.ValidationError):
+					stage.save_cells(task, sheet["version"], change)
+				with self.assertRaises(frappe.ValidationError):
+					stage.generate_drafts(task, version, p["revision"])
+				sheet = stage.open_sheet(task)
+				self.assertEqual(sheet["rows"][-1]["original"][2], "missing-" + self.prefix)
+				self.assertEqual(sheet["rows"][-1]["values"][2], second)
+				self.assertEqual(file.get_content(), content)
+				p = stage.review(task, version)
+				self.assertEqual((p["summary"]["successful"], p["summary"]["eligible"]), (1, 1), p)
+				with patch.object(frappe, "enqueue"):
+					stage.generate_drafts(task, version, p["revision"])
+				self.assertEqual(
+					self.write_drafts(task, p["revision"])["status"],
+					"Success",
+					data_import.get_inline_import_status(task)["failures"],
+				)
+				self.assertEqual(self.write_drafts(task, p["revision"])["status"], "Success")
+				names = frappe.get_all(dt, filters={"customer": customer.name}, pluck="name")
+				self.assertEqual(len(names), 2)
+				drafts = [frappe.get_doc(dt, n) for n in names]
+				self.assertEqual(
+					sorted((d.get(number), d.docstatus, len(d.items)) for d in drafts),
+					[("0007", 0, 1), ("0008", 0, 2)],
+				)
+				self.assertFalse(frappe.db.count("Stock Ledger Entry", {"voucher_no": ["in", names]}))
+				stage.close_sheet(task, version)
+				final = stage.open_sheet(task)
+				self.assertTrue(final["closed"])
+				self.assertEqual({r["document"] for r in final["rows"]}, set(names))
+				self.assertEqual([r["number"] for r in final["rows"]], ["0007", "0008", "0008"])
+				with self.assertRaises(frappe.ValidationError):
+					stage.save_cells(task, final["version"], change)
+
+	def test_staging_bulk_edits_privacy_and_permissions(self):
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		task = data_import.create_inline_import("Sales Order")["name"]
+		url = self.attachment(
+			self.workbook(
+				[["customer", "po_no"], ["Unmatched", 7], ["Unmatched", 8]],
+				formats={"B2": "0000", "B3": "0000"},
+			),
+			"staging-access",
+		)
+		frappe.db.set_value("Data Import", task, "import_file", url)
+		doc = frappe.get_doc("Data Import", task)
+		self.enterContext(patch.dict(stage.TASKS, {(frappe.local.site, task): "Sales Order"}))
+		with self.assertRaisesRegex(frappe.ValidationError, "private XLSX"):
+			stage.open_sheet(task)
+		content = frappe.get_doc("File", {"file_url": url}).get_content()
+		file = frappe.get_doc(
+			{
+				"doctype": "File",
+				"is_private": 1,
+				"file_name": self.prefix + "-source.xlsx",
+				"content": content,
+				"attached_to_doctype": "Data Import",
+				"attached_to_name": task,
+			}
+		).insert()
+		doc.db_set("import_file", file.file_url)
+		sheet = stage.open_sheet(task)
+		self.assertEqual([r["values"][1] for r in sheet["rows"]], ["0007", "0008"])
+		with (
+			patch.object(frappe, "has_permission", return_value=False),
+			self.assertRaises(frappe.PermissionError),
+		):
+			stage.open_sheet(task)
+		frappe.db.set_value("Data Import", task, "owner", "qa-other@example.invalid")
+		with patch.object(frappe, "get_roles", return_value=[]), self.assertRaises(frappe.PermissionError):
+			stage.save_cells(task, sheet["version"], [])
+		frappe.db.set_value("Data Import", task, "owner", "Administrator")
+		# One invalid edit rolls back the whole request before a new File is created.
+		with self.assertRaises(frappe.ValidationError):
+			stage.save_cells(
+				task, 1, [{"row": 2, "col": 1, "value": "other"}, {"row": 1, "col": 1, "value": "header"}]
+			)
+		self.assertEqual(stage.open_sheet(task)["version"], 1)
+		version = stage.save_cells(
+			task, 1, json.dumps([{"row": n, "col": 1, "value": "=1+2"} for n in (2, 3)])
+		)
+		sheet = stage.open_sheet(task)
+		self.assertTrue(
+			all(r["original"][0] == "Unmatched" and r["values"][0] == "=1+2" for r in sheet["rows"])
+		)
+		meta = stage.state_of(frappe.get_doc("Data Import", task))
+		revision = frappe.get_doc("File", meta["revision_file"])
+		self.assertEqual((revision.is_private, revision.attached_to_name, version), (1, task, 2))
+		with closing(load_workbook(BytesIO(revision.get_content()))) as workbook:
+			self.assertEqual(workbook.active["A2"].data_type, "s")
+
+	def test_staging_confirms_only_the_current_workbook_revision(self):
+		from client_akivision.client_akivision.api import sales_import_staging as stage
+
+		customer, code = self.draft_customer_and_item()
+		wh = self.add_sales_warehouse("-review")
+		task = data_import.create_inline_import("Sales Order")["name"]
+		content = self.workbook(
+			[
+				["customer", "po_no", "items.item_code", "items.qty", "items.warehouse"],
+				[customer.name, self.prefix, code, 1, wh],
+				[customer.name, None, code, 2, wh],
+			]
+		)
+		file = frappe.get_doc(
+			{
+				"doctype": "File",
+				"is_private": 1,
+				"file_name": self.prefix + "-review.xlsx",
+				"content": content,
+				"attached_to_doctype": "Data Import",
+				"attached_to_name": task,
+			}
+		).insert()
+		frappe.db.set_value("Data Import", task, "import_file", file.file_url)
+		self.enterContext(patch.dict(stage.TASKS, {(frappe.local.site, task): "Sales Order"}))
+		v = stage.open_sheet(task)["version"]
+		p = stage.review(task, v)
+		(decision,) = p["reviews"]
+		self.assertEqual((decision["kind"], decision["row"]), ("independent", 3))
+		with self.assertRaises(frappe.ValidationError):
+			stage.confirm_review(task, v, p["revision"], "wrong-review")
+		v = stage.confirm_review(task, v, p["revision"], decision["id"])
+		p = stage.review(task, v)
+		self.assertEqual((p["reviews"], p["summary"]["eligible"]), ([], 2))
+		v = stage.save_cells(task, v, [{"row": 3, "col": 4, "value": "3"}])
+		self.assertEqual(len(stage.review(task, v)["reviews"]), 1)
+		with self.assertRaises(frappe.ValidationError):
+			stage.generate_drafts(task, v, p["revision"])
+		# A replaced original URI cannot be approved using the saved revision.
+		frappe.db.set_value("Data Import", task, "import_file", "/private/files/replaced.xlsx")
+		with self.assertRaisesRegex(frappe.ValidationError, "original workbook"):
+			stage.open_sheet(task)
 
 	def order_workbook(self, rows):
 		if not hasattr(self, "order_customer"):

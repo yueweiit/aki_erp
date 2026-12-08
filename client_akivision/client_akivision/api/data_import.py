@@ -36,6 +36,7 @@ from pypika.functions import Cast
 from pypika.terms import Case, Function
 
 from client_akivision.client_akivision.api import sales_document_batch as sales_batch
+from client_akivision.client_akivision.api import sales_import_staging as staging
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
 from client_akivision.utils.data_import_template import (
@@ -244,8 +245,25 @@ class _SalesDocumentImporter(_frappe_importer.Importer):
 
 
 class AKIDataImportMixin:
+	def onload(self):
+		if parent_onload := getattr(super(), "onload", None):
+			parent_onload()
+		if staging.can_offer(self):
+			state = staging.state_of(self)
+			mode = "available"
+			if state:
+				mode = "closed" if state["closed"] else "open"
+			self.set_onload("sales_staging", mode)
+
 	def validate(self):
 		before = self.get_doc_before_save()
+		if staging.in_scope(self):
+			if before:
+				staging.use_workspace(before)
+			options = frappe.parse_json(self.template_options or "{}")
+			if staging.KEY in options:
+				del options[staging.KEY]
+				self.template_options = json.dumps(options, ensure_ascii=False)
 		if (self.flags.inline_delivery_note_count is not None or self.flags.saving_sales_preview
 			or (self.reference_doctype not in SALES_IMPORT_DOCTYPES and not (before and before.reference_doctype in SALES_IMPORT_DOCTYPES))):
 			return super().validate()
@@ -299,17 +317,22 @@ class AKIDataImportMixin:
 			super().set_payload_count(importer)
 
 	def start_import(self):
+		staging.use_workspace(self)
 		if sales_batch.applies(self) or _has_inline_sales_plan(self):
 			return start_inline_import(self.name)["queued"]
 		return super().start_import()
 
 	def export_errored_rows(self):
+		staging.use_workspace(self)
 		if sales_batch.BATCH in frappe.parse_json(self.template_options or "{}"):
 			return sales_batch.export(_get_inline_import_task(self.name, for_update=True))
 		return super().export_errored_rows()
 
 	@frappe.whitelist()
 	def get_preview_from_template(self, import_file=None, google_sheets_url=None):
+		if staging.state_of(self) or (staging.can_offer(self) and (not import_file or import_file == self.import_file)):
+			return {"sales_staging": True, "sales_task": self.name, "sales_file": self.import_file,
+				"columns": [], "data": [], "warnings": []}
 		if self.reference_doctype in SALES_IMPORT_DOCTYPES and self.import_type == "Insert New Records" and not google_sheets_url and (import_file or self.import_file):
 			task = _get_inline_import_task(self.name)
 			current = task.import_file == (import_file or self.import_file)
@@ -338,6 +361,8 @@ class AKIDataImportMixin:
 		return _get_inline_import_preview(self, _prepare_sales_import(self))
 
 	def get_importer(self):
+		if staging.state_of(self):
+			return staging.importer(self)
 		if sales_batch.applies(self) or _has_inline_sales_plan(self):
 			return _SalesDocumentImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
 		if self.reference_doctype in FLAT_LEDGER_DOCTYPES:
@@ -2397,7 +2422,14 @@ def _sales_import_logs(doc, *, success_only=False, for_update=False, include_mes
 def _sales_import_outcomes(doc, *, for_update=False, include_messages=False):
 	"""Keep the success or the latest failure for each original document in this file."""
 	outcomes = {}
+	staged = staging.state_of(doc)
+	if staged:
+		# Revision dates limit failures only. A draft is successful across every subsequent revision.
+		for rows in staging.completed_documents(doc, lock=for_update):
+			outcomes[rows] = frappe._dict(success=1, row_indexes=json.dumps(rows))
 	for log in _sales_import_logs(doc, for_update=for_update, include_messages=include_messages):
+		if staged and log.success:
+			continue
 		rows = tuple(frappe.parse_json(log.row_indexes or "[]") or ())
 		key = rows or ("log", log.log_index)
 		if key not in outcomes or not outcomes[key].success:
@@ -2411,7 +2443,9 @@ def get_import_status(data_import_name: str):
 	from frappe.core.doctype.data_import.data_import import get_import_status as native_status
 
 	doc = frappe.get_doc("Data Import", data_import_name)
-	if not _uses_sales_import(doc) or sales_batch.BATCH not in frappe.parse_json(doc.template_options or "{}"):
+	if not _uses_sales_import(doc) or not (
+		staging.state_of(doc) or sales_batch.BATCH in frappe.parse_json(doc.template_options or "{}")
+	):
 		return native_status(data_import_name)
 	doc.check_permission("read")
 	outcomes = _sales_import_outcomes(doc)
@@ -2786,6 +2820,7 @@ def preview_inline_import(
 ):
 	"""Save the uploaded file and return the standard importer preview for the modal."""
 	doc = _get_inline_import_task(data_import, for_update=True)
+	staging.use_workspace(doc)
 	if import_type not in ("Insert New Records", "Update Existing Records", "Insert or Update Records"):
 		frappe.throw(_("无效的导入方式。"))
 	meta = _validate_inline_import_target(doc.reference_doctype)
@@ -2883,6 +2918,7 @@ def preview_inline_import(
 def update_inline_import_template_options(data_import, template_options):
 	"""Persist column remapping made from the modal preview."""
 	doc = _get_inline_import_task(data_import, for_update=True)
+	staging.use_workspace(doc)
 	_check_inline_import_idle(doc)
 	options = frappe.parse_json(template_options or "{}")
 	if not isinstance(options, dict):
@@ -2907,6 +2943,7 @@ def update_inline_import_template_options(data_import, template_options):
 def confirm_sales_import_review(data_import: str, review_revision: str, review_id: str):
 	"""Approve one currently visible decision without altering the frozen source or row groups."""
 	doc = _get_inline_import_task(data_import, for_update=True)
+	staging.use_workspace(doc)
 	doc.check_permission("write")
 	_check_inline_import_idle(doc)
 	options = frappe.parse_json(doc.template_options or "{}")
@@ -2926,6 +2963,7 @@ def confirm_sales_import_review(data_import: str, review_revision: str, review_i
 def start_inline_import(data_import, preview_revision=None):
 	"""Queue the import task while keeping the user on the current list view."""
 	doc = _get_inline_import_task(data_import, for_update=True)
+	staging.use_workspace(doc)
 	if not doc.import_file:
 		frappe.throw(_("请先上传 CSV 或 Excel 文件。"))
 	reply = {"queued": True, "name": doc.name}
@@ -2957,6 +2995,10 @@ def start_inline_import(data_import, preview_revision=None):
 			frappe.throw(warnings[0]["message"])
 	elif _inline_import_has_success(doc):
 		frappe.throw(_("This import has successful rows. Start a new task containing only the remaining rows."))
+	return _enqueue_inline_job(doc, **sales_options)
+
+
+def _enqueue_inline_job(doc, **sales_options):
 	# Publish the job under the same row lock used by edits and starts.
 	frappe.enqueue(
 		"client_akivision.client_akivision.api.data_import.run_inline_import",
@@ -2966,7 +3008,7 @@ def start_inline_import(data_import, preview_revision=None):
 		deduplicate=True,
 		**sales_options,
 	)
-	return reply
+	return {"queued": True, "name": doc.name}
 
 
 def _import_customer_row(importer, payload):
@@ -3087,6 +3129,7 @@ def run_inline_import(data_import, sales_preview_revision=None):
 		return _fail_sales_import(doc, [_sales_import_warning(_sales_import_changed_message())])
 	if doc.status == "Success":
 		return {"name": doc.name, "status": doc.status}
+	staging.check_worker(doc, sales_preview_revision)
 	if (_uses_sales_import(doc) and doc.import_type == "Insert New Records" and not sales_batch.applies(doc)
 		and _inline_import_has_success(doc)):
 		return _fail_sales_import(doc, [_sales_import_warning(_sales_import_changed_message())])
@@ -3417,7 +3460,9 @@ def get_inline_import_status(data_import):
 	if not running and status != "Success":
 		if warnings:
 			status = "Error"
-		elif job_state in ("failed", "stopped", "canceled") or (job_state == "finished" and status == "Pending"):
+		elif (not staging.state_of(doc) or frappe.parse_json(doc.template_options).get(SALES_PREVIEW_KEY)) and (
+			job_state in ("failed", "stopped", "canceled") or (job_state == "finished" and status == "Pending")
+		):
 			status = "Error"
 			warnings = [_sales_import_warning(
 				_("The background import stopped before completion. Check the import log and retry this task.")
@@ -3429,6 +3474,7 @@ def get_inline_import_status(data_import):
 		"success": success,
 		"failed": failed,
 		"running": running,
+		"job_state": job_state,
 		"warnings": warnings,
 		"failures": failures,
 		"retryable": retryable,
@@ -3439,6 +3485,7 @@ def get_inline_import_status(data_import):
 def discard_inline_import(data_import):
 	"""Remove an abandoned, still-pending modal task created before upload."""
 	doc = _get_inline_import_task(data_import, for_update=True)
+	staging.use_workspace(doc)
 	_check_inline_import_idle(doc)
 	if doc.status != "Pending":
 		return {"discarded": False}

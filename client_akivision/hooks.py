@@ -102,7 +102,7 @@ doctype_js = {
 	"User": "public/js/user_form.js",
 	"Payment Entry": "public/js/payment_entry_layout.js",
 	"Company": "public/js/company.js",
-	"Data Import": "public/js/data_import.js",
+	"Data Import": ["public/js/data_import.js", "public/js/sales_import_staging.js"],
 	"Asset": "public/js/asset_import_labels.js",
 	"Supplier Scorecard": "public/js/supplier_scorecard.js",
 	"Material Request": "public/js/material_request.js",

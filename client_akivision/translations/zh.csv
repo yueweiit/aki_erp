@@ -1582,3 +1582,62 @@ Sales Order Selected on Work Order,工单手工选定销售订单
 Choose the matching sales order line for this finished item.,请选择该成品对应的销售订单明细行。
 Sales order line {0},销售明细第 {0} 行
 Confirm the sales order line for existing work orders before replanning item {0}.,物料 {0} 已有工单只关联了销售订单，请先核对销售明细行再重新排产。
+Use the staging workspace for this import task.,请在此导入任务的暂存页面操作。
+Staging is not available for this task.,此任务未开放暂存。
+This staging workspace is not open for editing.,此任务的暂存记录当前不可编辑。
+The staging copy changed. Reload it before saving your changes.,暂存内容已被修改，请刷新后核对并重新保存。
+This workspace requires the original private XLSX attachment.,此任务需要已上传的原始私有 XLSX 附件。
+The original workbook has changed. Check the attachment before continuing.,原始工作簿已改变，请核对附件后再继续。
+The staging attachment does not belong to this task.,此修订附件不属于当前任务。
+The staging attachment has changed. Check the revision before continuing.,暂存修订附件已改变，请核实版本后再继续。
+The staging attachment could not be opened as an XLSX workbook.,无法打开该 XLSX 附件，请检查工作簿格式。
+The workbook must contain a header and at least one data row.,工作簿需要包含表头和至少一行数据。
+The earlier successful rows cannot be verified against this workbook.,无法将历史成功记录与当前工作簿对应，请核对原附件。
+Invalid staging cell.,暂存修改包含无效的单元格或内容。
+Edit the top-left cell of the merged range in Excel row {0}.,Excel 第 {0} 行含合并单元格，请编辑该合并区域的左上角。
+Excel row {0} already belongs to a generated document.,Excel 第 {0} 行已生成单据，无法再修改。
+Keep at least one value in original Excel row {0}.,请在原始 Excel 第 {0} 行保留至少一个值，以便继续追踪该行。
+These edits regroup rows of a document already generated. Correct the remaining rows.,这些修改改变了已生成单据的明细分组，请核对剩余行的单号和归属。
+You need create permission to generate drafts.,生成草稿需要相应单据的创建权限。
+There are no complete documents ready to generate.,当前没有通过校验的完整单据可生成草稿。
+Generate all remaining documents before closing staging.,请先处理全部剩余单据，再关闭暂存。
+Stage and edit,暂存并编辑
+View staging records,查看暂存记录
+The workbook is staged. Review could not finish. Correct the data and refresh.,工作簿已暂存，本次预检未完成，请查看提示并刷新重试。
+Generating drafts. The sheet will refresh when the job finishes.,正在生成草稿，任务完成后表格会自动刷新。
+Staging is closed. You can view the source values and generated documents.,暂存已关闭，可以查看原值、修正值和已生成单据。
+Save changes,保存修改
+Discard your unsaved edits and load the latest revision?,放弃尚未保存的修改并加载最新版本？
+Generate {0} ready drafts,生成可录入的 {0} 张草稿
+Close staging,关闭暂存
+Close this completed staging workspace?,此任务已全部处理，确认关闭暂存？
+Column to edit,要编辑的列
+Rows with issues,仅显示问题行
+Select all with this value,全选本列相同值
+Edit selected rows ({0}),批量修改选中的 {0} 行
+New value,新值
+Change {0} selected rows in this column,修改本列选中的 {0} 行
+Working value,修正值
+Select row {0},选择第 {0} 行
+Edit Excel row {0},编辑 Excel 第 {0} 行
+Already imported,已录入
+Discard your unsaved staging changes?,放弃尚未保存的暂存修改？
+Checking documents. You can already edit the sheet.,正在核对整单，现在即可编辑暂存数据。
+Refresh to check whether draft generation has finished.,请点击刷新，查看草稿生成进度。
+Check row {0} of this document.,请核对本单第 {0} 行的问题。
+Ready to generate,可生成草稿
+Verify the Excel formula result in cell {0} before generating this document.,生成此单据前，请核对 Excel 单元格 {0} 的公式结果。
+Enter a calculated value for Excel cell {0}.,请在 Excel 单元格 {0} 填入核实后的计算结果。
+Column mapping is locked after the first draft is generated.,首张草稿生成后，列映射已锁定。
+Invalid staging column mapping.,此暂存列或目标字段不可用于映射。
+The internal model column is used for item lookup.,内部机种列专用于查找物料。
+Map column {0},设置列 {0} 的映射
+Import field,导入字段
+Edit column mapping,编辑列映射
+Draft generation is queued and waiting for a background worker.,已排队，等待后台进程生成草稿。
+Draft generation failed,草稿生成失败
+Check the row errors or the import log before retrying.,请查看行错误或导入日志后重试。
+Retry {0} ready drafts,重试生成 {0} 张草稿
+Formula result verified,公式结果已核对
+Verify formula result,核对公式结果
+Verified formula result,已核实的公式结果

@@ -42,7 +42,7 @@ def applies(doc):
 		return False
 	options = frappe.parse_json(doc.template_options or "{}")
 	# Tasks that already wrote documents before this feature must keep their old grouping.
-	return BATCH in options or not api._inline_import_has_success(doc)
+	return BATCH in options or bool(api.staging.state_of(doc)) or not api._inline_import_has_success(doc)
 
 
 def source_file(doc):
@@ -738,6 +738,8 @@ def prepare(doc, importer=None):
 
 
 def successes(doc):
+	if api.staging.state_of(doc):
+		return set(api.staging.completed_documents(doc, lock=True))
 	return {
 		tuple(frappe.parse_json(log.row_indexes)) for log in api._sales_import_logs(doc, success_only=True)
 	}
@@ -930,8 +932,10 @@ def _check_locked_matches(doctype, payload):
 
 def _lock_same_task(doc, options):
 	locked = api._get_inline_import_task(doc.name, for_update=True)
-	if locked.template_options != options or locked.import_file != doc.import_file:
+	snapshot = api.staging.approval_snapshot(locked) if isinstance(options, dict) else locked.template_options
+	if snapshot != options or locked.import_file != doc.import_file:
 		frappe.throw(api._sales_import_changed_message())
+	return locked
 
 
 def _save_document(importer, payload):
@@ -1027,6 +1031,13 @@ def run_console(importer):
 		importer.after_import()
 
 
+def _publish_staged_success(task, index, rows, name):
+	# Both normal completion and recovery hold the task lock here.
+	filters = {"data_import": task, "row_indexes": json.dumps(rows), "docname": name, "success": 1}
+	if not frappe.db.get_value("Data Import Log", filters, "name", for_update=True):
+		create_import_log(task, index, {"success": True, "docname": name, "row_indexes": rows})
+
+
 def run(doc, revision):
 	options = frappe.parse_json(doc.template_options or "{}")
 	try:
@@ -1042,15 +1053,25 @@ def run(doc, revision):
 		return api._fail_sales_import(
 			doc, plan.warnings or [api._sales_import_warning(api._sales_import_changed_message())]
 		)
-	initial = doc.template_options
+	staged = bool(api.staging.state_of(doc))
+	initial = api.staging.approval_snapshot(doc) if staged else doc.template_options
+	previously_completed = set(options[BATCH].get("completed_before_run", ())) if staged else set()
 	for index, (group, payload, errors) in enumerate(groups):
 		rows = group["rows"]
 		# Release master-data locks after each document. Re-lock this task before
 		# each write so a duplicate worker cannot insert the same source group.
-		_lock_same_task(doc, initial)
-		log_key = {"data_import": doc.name, "row_indexes": json.dumps(rows), "success": 1}
-		if frappe.db.get_value("Data Import Log", log_key, "name", for_update=True):
+		locked = _lock_same_task(doc, initial)
+		if staged:
+			already_saved = api.staging.group_completed(locked, rows)
+		else:
+			log_key = {"data_import": doc.name, "row_indexes": json.dumps(rows), "success": 1}
+			already_saved = frappe.db.get_value("Data Import Log", log_key, "name", for_update=True)
+		if already_saved:
+			if staged:
+				_publish_staged_success(doc.name, index, rows, already_saved)
 			continue
+		if rows[0] in previously_completed:
+			errors = [api._sales_import_warning(api._sales_import_changed_message(), row=rows[0])]
 		traceback = None
 		save_attempted = False
 		if not errors:
@@ -1058,11 +1079,13 @@ def run(doc, revision):
 				_check_locked_document(doc.reference_doctype, payload)
 				save_attempted = True
 				created = _save_document(plan.importer, payload)
-				create_import_log(
-					doc.name, index, {"success": True, "docname": created.name, "row_indexes": rows}
-				)
+				success_log = {"success": True, "docname": created.name, "row_indexes": rows}
+				if staged:
+					# This marker and the draft commit (or roll back) in the same transaction.
+					api.staging.record_document(locked, rows, created.name)
+				else:
+					create_import_log(doc.name, index, success_log)
 				frappe.db.commit()
-				continue
 			except Exception as exc:
 				traceback = frappe.get_traceback()
 				frappe.db.rollback()
@@ -1081,6 +1104,12 @@ def run(doc, revision):
 					or api._sales_import_warning(message, row=rows[0])
 				]
 				_lock_same_task(doc, initial)
+			else:
+				if staged:
+					# The native log can be MyISAM. Publish it only after the draft is durable.
+					_lock_same_task(doc, initial)
+					_publish_staged_success(doc.name, index, rows, created.name)
+				continue
 		messages = [
 			{
 				**w,
@@ -1097,8 +1126,8 @@ def run(doc, revision):
 		)
 		frappe.clear_messages()
 		frappe.db.commit()
-	_lock_same_task(doc, initial)
-	done = successes(doc)
+	locked = _lock_same_task(doc, initial)
+	done = successes(locked)
 	status = "Success" if len(done) == len(groups) else ("Partial Success" if done else "Error")
 	doc.db_set({"status": status, "payload_count": len(groups), "template_warnings": ""})
 	api._publish_inline_delivery_note_result(doc)
