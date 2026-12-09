@@ -340,8 +340,10 @@ def _sales_card(card, filters):
 		"filters": data.filters,
 		"sales_summary": {
 			"amounts": amounts,
+			"official_count": official_count,
 			"archive_count": archive_count,
 			"review_count": sum(bool(row.issue) for row in data.history),
+			"review_counted": sum(bool(row.issue) and row.counted for row in data.history),
 			"history_unavailable": data.unavailable,
 			"company": scope.company,
 			"fiscal_year": scope.fiscal_year,

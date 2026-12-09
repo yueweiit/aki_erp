@@ -1679,12 +1679,18 @@ Excel row {0},原 Excel 第 {0} 行
 Check the match with a submitted document,核对与正式单据的对应关系
 Check the amount or currency,核对金额或币种
 {0} archived records to review,{0} 笔归档记录待核对
+"{0} submitted orders, {1} archived orders",正式订单 {0} 笔，历史订单 {1} 笔
+"{0} archived records to review, {1} included in the order count",{0} 笔归档待核对（其中 {1} 笔已计入订单数）
+{0} archived records to review before including their amounts,{0} 笔归档待核对（金额待确认）
+Included in the order count,已计入订单数
+Order count pending review,订单计数待核对
 Sales archive could not be read,历史归档暂时无法读取
 The sales totals could not be loaded. Try again.,暂时无法读取销售统计，请重试。
 You are not permitted to view these sales documents.,你没有权限查看这些销售单据。
 Invalid sales data source.,无效的销售数据来源。
 Sales document number,销售单据号
 Sales statistics filters,销售统计筛选
+Filter,筛选,Sales dashboard
 Transaction currency,单据币种
 The customer code and name identify different or ambiguous customers,客户编码和名称的对应关系冲突或不明确
 Confirm sales archive currency,确认归档币种

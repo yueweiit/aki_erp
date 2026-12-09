@@ -146,6 +146,11 @@ try {
 		["PO-0007", "", "2024-08-07 13:04:09", ""]);
 	assert.equal((await values(1)).at(-1), "0 原表空白");
 	assert.equal((await values(2)).at(-1), "0");
+	await button("查看全部原列").click();
+	const rate_index = order.indexOf("含税单价 (明细) [items.rate]");
+	assert.equal((await values(1))[rate_index], "");
+	assert.equal((await values(2))[rate_index], "0");
+	await button("返回常用明细").click();
 	assert.equal(await page.locator(".aki-history-grid b").count(), 0);
 	assert.equal(await page.locator(".page-form").isVisible(), false);
 	assert.equal(await page.locator(".standard-actions").isVisible(), false);
@@ -348,7 +353,7 @@ try {
 	await page.evaluate(() => reviewArchivedWorkbook());
 	await search.press("Enter");
 	await button("确认归档币种").waitFor();
-	assert.equal((await values(1))[9], "0 原表空白");
+	assert.equal((await values(1))[9], "");
 	assert.equal((await values(2))[9], "0");
 	await button("确认归档币种").click();
 	const currency = page.getByRole("dialog", {name: "确认归档币种"});

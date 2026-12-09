@@ -297,8 +297,8 @@ def _cell_text(cell, cached):
 	return getattr(cell.value, "text", None) or _("Excel formula result unavailable")
 
 
-def _mark_zero_rates(rows, columns, sheet):
-	"""Track default rates alongside the original cell text."""
+def _mark_blank_rates(rows, columns, sheet):
+	"""Identify unmerged blank rates that can be checked against the whole document."""
 	rate_columns = [index for index, field in columns if field == "items.rate"]
 	detail_columns = {index for index, field in columns if field in ("detail", "items.qty")}
 	if not rate_columns or not detail_columns:
@@ -324,7 +324,11 @@ def _mark_zero_rates(rows, columns, sheet):
 			covered_through = max(covered_through, region[1])
 			region = next(merged_rows, None)
 		if row["row"] > covered_through:
-			row["zero_rate_columns"] = rate_columns
+			row["blank_rate_columns"] = rate_columns
+
+
+def _matches_search(row_values, search):
+	return not search or any(search in value.casefold() for value in row_values)
 
 
 def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE, include_numbers=False, archive_doctype=None):
@@ -356,7 +360,7 @@ def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE, include_numbers=
 				if len(values) > len(columns):
 					columns.extend([""] * (len(values) - len(columns)))
 				total += 1
-				if search and not any(search in value.casefold() for value in values):
+				if not _matches_search(values, search):
 					continue
 				if matched >= start and (limit is None or matched < start + limit):
 					entry = {"row": row, "values": values}
@@ -369,7 +373,7 @@ def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE, include_numbers=
 			sheet_name = sheet.title
 			epoch = original.epoch
 			if archive_doctype and rows:
-				_mark_zero_rates(rows, source_columns(archive_doctype, columns), sheet)
+				_mark_blank_rates(rows, source_columns(archive_doctype, columns), sheet)
 	except BadZipFile, KeyError, ValueError, ParseError:
 		frappe.throw(_("The workbook attachment could not be opened as an XLSX workbook."))
 	if not total:
@@ -385,6 +389,23 @@ def currency_confirmation(state):
 	return {"revision": len(records), **(records[-1] if records else {"currency": ""})}
 
 
+def _read_archived_page(content, doctype, state, start, search):
+	from client_akivision.utils.sales_dashboard_history import confirmed_zero_rate_rows
+
+	book = _read_rows(content, limit=None, include_numbers=True, archive_doctype=doctype)
+	matches = [row for row in book["rows"] if _matches_search(row["values"], search)]
+	rows = matches[start : start + PAGE_SIZE]
+	page_candidates = {row["row"] for row in rows if row.get("blank_rate_columns")}
+	confirmed = confirmed_zero_rate_rows(doctype, book, currency_confirmation(state)["currency"], page_candidates)
+	for row in rows:
+		columns = row.pop("blank_rate_columns", ())
+		row.pop("numbers", None)
+		if row["row"] in confirmed:
+			row["zero_rate_columns"] = columns
+	return {"sheet": book["sheet"], "columns": book["columns"], "total": book["total"],
+		"matched": len(matches), "rows": rows}
+
+
 @frappe.whitelist(methods=["GET"])
 def get_history(data_import: str, start: int = 0, search: str = ""):
 	"""Authorize against the task before previewing its attachment or reading its private snapshot."""
@@ -392,11 +413,13 @@ def get_history(data_import: str, start: int = 0, search: str = ""):
 	state = state_of(doc)
 	file_name, content = _workbook(doc, state)
 	start = max(0, cint(start))
+	search = (search or "").strip().casefold()
+	page = (
+		_read_archived_page(content, doc.reference_doctype, state, start, search)
+		if state else _read_rows(content, start=start, search=search)
+	)
 	return {
-		**_read_rows(
-			content, start=start, search=(search or "").strip().casefold(),
-			archive_doctype=doc.reference_doctype if state else None,
-		),
+		**page,
 		"file_name": file_name,
 		"source_hash": state["source_hash"] if state else hashlib.sha256(content).hexdigest(),
 		"archived": bool(state),

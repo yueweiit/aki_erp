@@ -880,15 +880,25 @@ class TestSalesDocumentImport(TestCase):
 			count = metrics.get_order_card(count_doc.name, **all_years)
 			amount = metrics.get_order_card(sum_doc.name, **all_years)
 			details = metrics.get_sales_dashboard_details(all_years, card_name=count_doc.name)
+			review = metrics.get_sales_dashboard_details(all_years, card_name=count_doc.name, source="review")
 			archived_year = metrics.get_order_card(count_doc.name, company=company, fiscal_year="2021")
 			with patch.object(metrics, "get_permitted_fields", return_value=["name"]):
+				without_amounts_count = metrics.get_order_card(count_doc.name, **all_years)
 				without_amounts = metrics.get_sales_dashboard_details(all_years, card_name=count_doc.name)
 				self.assertFalse(without_amounts["read_amounts"])
 				self.assertTrue(all(row.amount is None for row in without_amounts["rows"]))
 				self.assertEqual(metrics.get_order_trend(chart, all_years), {})
 
 		self.assertEqual(count["value"], 6)
+		self.assertEqual(count["sales_summary"]["official_count"], 3)
+		self.assertEqual(count["sales_summary"]["archive_count"], 3)
 		self.assertEqual(count["sales_summary"]["review_count"], 3)
+		self.assertEqual(count["sales_summary"]["review_counted"], 1)
+		self.assertEqual(without_amounts_count["value"], 6)
+		self.assertEqual(without_amounts_count["sales_summary"]["review_count"], 2)
+		self.assertEqual(without_amounts_count["sales_summary"]["review_counted"], 0)
+		self.assertEqual(review["total"], 3)
+		self.assertEqual({row.number for row in review["rows"] if row.counted}, {"NO-CURRENCY"})
 		self.assertEqual(archived_year["value"], 4)
 		self.assertEqual(amount["sales_summary"]["amounts"], [
 			{"currency": "CNY", "value": 170}, {"currency": "USD", "value": 110},
@@ -950,7 +960,7 @@ class TestSalesDocumentImport(TestCase):
 
 				book = self.workbook([
 					["公司", "客户名称", number_column, "日期", "币种", "货物名称 [items.item_name]", "数量", rate_column,
-						"含税金额", "不含税单价", "明细税额", subtotal_column],
+						"含税金额", "不含税单价", "明细税额", subtotal_column, "税额", "含税总计"],
 					[*header("MIXED"), "商品甲", 1, 1200],
 					[*([None] * 5), "商品乙", 1, 2350],
 					[*([None] * 5), "商品丙", 1],
@@ -966,6 +976,16 @@ class TestSalesDocumentImport(TestCase):
 					[*header("NO-QTY"), "商品"],
 					[*header("NO-DETAIL")],
 					[*header("NO-CURRENCY", None), "商品", 1],
+					[*header("HEADER-TAX"), *([None] * 7), 13],
+					[*([None] * 5), "单头税额的续行商品", 2],
+					[*header("UNALLOCATED-TAX"), "已填价明细", 1, 100, None, None, None, None, 13],
+					[*([None] * 5), "含税单价留空的续行", 1],
+					[*header("LINE-TAX"), "已知明细税额", 1, 113, None, None, 13],
+					[*([None] * 5), "可按零的续行", 1],
+					[*header("HEADER-TOTAL"), *([None] * 8), 80],
+					[*([None] * 5), "有总计的续行商品", 2],
+					[*header("HEADER-LINE-AMOUNT"), None, None, None, 80],
+					[*([None] * 5), "单头金额的续行商品", 2],
 				])
 				task = self.make_staging_task(doctype, book, "-zero-rate-" + doctype.replace(" ", "-"))
 				preview = history.get_history(task)
@@ -973,8 +993,15 @@ class TestSalesDocumentImport(TestCase):
 				history.archive_source(task, preview["source_hash"])
 				rows = {row["row"]: row for row in history.get_history(task)["rows"]}
 				self.assertEqual({line for line, row in rows.items() if row.get("zero_rate_columns") == [7]},
-					{4, 5, 7, 9, 12, 14, 16})
+					{4, 5, 7, 22})
 				self.assertEqual((rows[4]["values"][7], rows[5]["values"][7]), ("", ""))
+				taxed_row, = history.get_history(task, search="单头税额的续行商品")["rows"]
+				self.assertEqual(taxed_row["values"][7], "")
+				self.assertNotIn("zero_rate_columns", taxed_row)
+				self.assertEqual(history.get_history(task, start=16)["rows"][0], taxed_row)
+				zero_row, = history.get_history(task, search="可按零的续行")["rows"]
+				self.assertEqual(zero_row["zero_rate_columns"], [7])
+				self.assertEqual(zero_row["values"][7], "")
 				with patch.object(frappe.local, "response", frappe._dict()):
 					history.download_source(task)
 					self.assertEqual(frappe.response.filecontent, book)
@@ -983,9 +1010,11 @@ class TestSalesDocumentImport(TestCase):
 				self.assertFalse(unavailable)
 				self.assertEqual({row.number: row.amount for row in records if not row.issue}, {
 					"MIXED": 8000, "ALL-ZERO": 0, "EXPLICIT-ZERO": 0, "GROSS": 80, "NET-TAX": 113,
+					"LINE-TAX": 113, "HEADER-TOTAL": 80,
 				})
 				self.assertEqual({row.number for row in records if row.issue == "amount"}, {
 					"UNKNOWN-TAX", "SUBTOTAL", "INVALID-RATE", "NO-QTY", "NO-DETAIL", "NO-CURRENCY",
+					"HEADER-TAX", "UNALLOCATED-TAX", "HEADER-LINE-AMOUNT",
 				})
 
 	def test_history_preserves_review_for_other_unit_prices_and_merged_rates(self):

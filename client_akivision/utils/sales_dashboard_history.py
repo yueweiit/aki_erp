@@ -98,13 +98,6 @@ def _source_rows(doctype, book):
 					if day:
 						value = day.isoformat()
 				values[key].append(value)
-		# A zero fallback must agree with any recorded net price or tax.
-		if row.get("zero_rate_columns") and all(
-			_decimal(value) == 0
-			for key in ("net_rate", "net_amount", "line_tax", "unclassified_tax")
-			for value in values[key]
-		):
-			values["items.rate"].append("0")
 		if values:
 			yield row["row"], values
 
@@ -192,6 +185,11 @@ def _group_rows(doctype, rows, companies, customers):
 	return groups.values()
 
 
+def _workbook_groups(doctype, book, companies):
+	rows = list(_source_rows(doctype, book))
+	return _group_rows(doctype, rows, companies, _customers(rows))
+
+
 def _single_amount(values):
 	numbers = {_decimal(value) for value in values}
 	return next(iter(numbers)) if len(numbers) == 1 else None
@@ -222,36 +220,93 @@ def _line_amount(row, *, only_detail):
 	return gross
 
 
-def _amount(rows, base_currency, valid_currencies, confirmed_currency=""):
+def _amount(rows, base_currency, valid_currencies, confirmed_currency="", *, blank_rate_rows=frozenset()):
 	currency, conflict = _collapse(
 		CURRENCY_ALIASES.get(_identity(value), _identity(value).upper())
 		for _, row in rows for value in row["currency"]
 	)
 	if conflict:
-		return None, ""
+		return None, "", set()
 	source_currency = currency
 	currency = currency or confirmed_currency
 	gross_totals = [v for _, row in rows for v in row["grand_total"]]
 	base_totals = [v for _, row in rows for v in row["base_grand_total"]]
 	if not gross_totals and base_totals and source_currency in ("", base_currency) and base_currency in valid_currencies:
-		return _single_amount(base_totals), base_currency
+		return _single_amount(base_totals), base_currency, set()
 	if currency not in valid_currencies:
-		return None, ""
+		return None, "", set()
 	if gross_totals:
-		return _single_amount(gross_totals), currency
+		return _single_amount(gross_totals), currency, set()
 
-	details = [
-		row for _, row in rows if any(row[key] for key in (
-			"detail", "items.qty", "items.rate", "net_rate", "unclassified_rate",
-			"gross_amount", "net_amount", "unclassified_amount",
-		))
-	]
-	values = [_line_amount(row, only_detail=len(details) == 1) for row in details]
-	if not values or any(value is None for value in values):
-		return None, currency
-	total = sum(values, Decimal(0))
+	line_fields = ("detail", "items.qty", "items.rate", "net_rate", "unclassified_rate")
+	amount_fields = ("gross_amount", "net_amount", "unclassified_amount")
+	detail_fields = (*line_fields, *amount_fields)
+	details = {number: row for number, row in rows if any(row[key] for key in detail_fields)}
+	if not details:
+		return None, currency, set()
+
+	only_detail = len(details) == 1
+	allow_zero = bool(blank_rate_rows)
+	if allow_zero:
+		# Header amounts and unallocated taxes cannot establish the price of an empty line.
+		unallocated = [
+			value for _, row in rows if not any(row[key] for key in line_fields)
+			for key in (*amount_fields, "line_tax", "unclassified_tax") for value in row[key]
+		]
+		if not only_detail:
+			unallocated.extend(value for row in details.values() for value in row["unclassified_tax"])
+		allow_zero = all(_decimal(value) == 0 for value in [*base_totals, *unallocated])
+
+	total = Decimal(0)
+	defaulted = set()
+	for number, row in details.items():
+		amount = _line_amount(row, only_detail=only_detail)
+		if (
+			amount is None
+			and allow_zero
+			and number in blank_rate_rows
+			and _single_amount(row["items.qty"]) is not None
+			and all(
+				_decimal(value) == 0
+				for key in ("gross_amount", "net_rate", "net_amount", "line_tax", "unclassified_tax", "unclassified_amount")
+				for value in row[key]
+			)
+		):
+			amount = Decimal(0)
+			defaulted.add(number)
+		if amount is None:
+			return None, currency, set()
+		total += amount
 	unclassified_totals = [value for _, row in rows for value in row["unclassified_total"]]
-	return (None if unclassified_totals and _single_amount(unclassified_totals) != total else total), currency
+	if unclassified_totals and _single_amount(unclassified_totals) != total:
+		return None, currency, set()
+	return total, currency, defaulted
+
+
+def confirmed_zero_rate_rows(doctype, book, confirmed_currency, page_candidates):
+	"""Identify display defaults from the same whole-document amount calculation."""
+	if not page_candidates:
+		return set()
+	companies = {
+		row.name: row.default_currency for row in frappe.get_all("Company", fields=["name", "default_currency"])
+	}
+	currencies = set(frappe.get_all("Currency", pluck="name"))
+	blank_rate_rows = {row["row"] for row in book["rows"] if row.get("blank_rate_columns")}
+	defaulted = set()
+	for members in _workbook_groups(doctype, book, list(companies)):
+		if any(m.conflict or m.unassigned or m.customer_conflict for m in members):
+			continue
+		company = next((m.company for m in members if m.company), "")
+		group_rows = [row for block in members for row in block.rows]
+		origins = {number for number, _ in group_rows}
+		if not company or not page_candidates.intersection(origins):
+			continue
+		_, _, defaulted_rows = _amount(
+			group_rows, companies[company], currencies, confirmed_currency,
+			blank_rate_rows=origins.intersection(blank_rate_rows),
+		)
+		defaulted.update(defaulted_rows)
+	return defaulted
 
 
 def get_archive_orders(doctype, company, base_currency, *, include_closed=False, read_amounts=True):
@@ -273,10 +328,9 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 	except OSError:
 		return [], True
 
-	rows = list(_source_rows(doctype, book))
 	companies = frappe.get_all("Company", pluck="name")
-	customers = _customers(rows)
-	groups = _group_rows(doctype, rows, companies, customers)
+	groups = _workbook_groups(doctype, book, companies)
+	blank_rate_rows = {row["row"] for row in book["rows"] if row.get("blank_rate_columns")}
 	date_field, number_field = DOCUMENT_FIELDS[doctype]
 	completed = staging.completed_documents(task)
 	finalized = set()
@@ -335,7 +389,12 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		):
 			issue = "header"
 
-		amount, currency = _amount(group_rows, base_currency, currencies, confirmed_currency) if read_amounts and not issue else (None, "")
+		amount, currency = None, ""
+		if read_amounts and not issue:
+			amount, currency, _ = _amount(
+				group_rows, base_currency, currencies, confirmed_currency,
+				blank_rate_rows=origins.intersection(blank_rate_rows),
+			)
 		result.append(frappe._dict(
 			source="archive", task=task.name, row=min(origins), date=day, number=first.number,
 			customer=label, currency=currency, amount=amount, counted=not issue,

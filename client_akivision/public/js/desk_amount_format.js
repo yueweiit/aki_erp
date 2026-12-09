@@ -7,13 +7,27 @@
 	const trend_source = "Order Amount by Fiscal Period";
 	const sales_details_method = "client_akivision.utils.order_dashboard_metrics.get_sales_dashboard_details";
 
-	function order_scope(filters = {}) {
-		return {
+	function order_scope(filters = {}, card_name) {
+		const scope = {
 			company: filters.company || frappe.defaults.get_user_default("Company"),
 			fiscal_year: filters.fiscal_year || "",
 			all_years: cint(filters.all_years),
 			include_closed_orders: cint(filters.include_closed_orders),
 		};
+		if (card_name === "Total Sales Amount" || card_name === "总销售额") {
+			scope.fiscal_year = "";
+			scope.all_years = 1;
+		} else if (card_name === "Annual Sales" && scope.all_years) {
+			scope.fiscal_year = "";
+			scope.all_years = 0;
+		}
+		return scope;
+	}
+
+	function format_sales_amount(value, currency) {
+		const precision = frappe.boot.sysdefaults.currency_precision || null;
+		const amount = format_number(value, get_number_format(currency), precision);
+		return currency ? currency + " " + amount : amount;
 	}
 
 	function sales_notes(result) {
@@ -23,7 +37,7 @@
 		].filter(Boolean);
 	}
 
-	function show_sales_details(filters, card_name) {
+	function show_sales_details(filters, card_name, initial_source = "all") {
 		let start = 0, request = 0, closed = false, ready = false;
 		const issues = {
 			header: __("Check the original company, document number, customer or date"),
@@ -40,7 +54,7 @@
 					{value: "formal", label: __("Submitted documents")},
 					{value: "archive", label: __("Historical archive")},
 					{value: "review", label: __("Needs review")},
-				], default: "all", onchange: () => { if (ready) load(0); }},
+				], default: initial_source, onchange: () => { if (ready) load(0); }},
 				{fieldtype: "HTML", fieldname: "details"},
 			],
 			onhide: () => { closed = true; },
@@ -61,7 +75,7 @@
 			grid.empty();
 			status.text(__("Loading..."));
 			return frappe.xcall(sales_details_method, {
-				filters, card_name, start: offset, source: dialog.get_value("source") || "all",
+				filters, card_name, start: offset, source: dialog.get_value("source") || initial_source,
 			}).then(result => {
 				if (id !== request || closed) return;
 				start = offset;
@@ -93,9 +107,12 @@
 					$("<td>", {text: row.customer || ""}).appendTo(tr);
 					$("<td>", {text: row.date ? frappe.datetime.str_to_user(row.date) : ""}).appendTo(tr);
 					if (result.read_amounts) {
-						$("<td>", {text: row.amount == null ? "" : row.currency + " " + format_currency(row.amount, row.currency)}).appendTo(tr);
+						$("<td>", {text: row.amount == null ? "" : format_sales_amount(row.amount, row.currency)}).appendTo(tr);
 					}
 					const notes = [archived && __("Excel row {0}", [row.row]), issues[row.issue]];
+					if (archived && row.issue && result.doctype === "Sales Order") {
+						notes.push(row.counted ? __("Included in the order count") : __("Order count pending review"));
+					}
 					$("<td>", {text: notes.filter(Boolean).join(" · ")}).appendTo(tr);
 				}
 				previous.prop("disabled", start === 0).off("click").on("click", () => load(start - result.page_size));
@@ -175,8 +192,11 @@
 			if (!this.is_order_card()) return super.get_data();
 
 			this.order_filters = [];
-			const is_sales = this.card_doc.document_type === "Sales Order" && sales_card_names.has(this.card_doc.name);
-			const scope = order_scope(is_sales ? this.widget.closest(".page-container").data("aki-sales-scope") : undefined);
+			const name = this.card_doc.name;
+			const is_sales = this.card_doc.document_type === "Sales Order" && sales_card_names.has(name);
+			const scope = is_sales
+				? order_scope(this.widget.closest(".page-container").data("aki-sales-scope"), name)
+				: order_scope();
 			if (is_sales) {
 				this.sales_card_pending = true;
 				this.widget.addClass("aki-sales-total-card")
@@ -184,7 +204,7 @@
 			}
 			const request = this.order_card_request = {};
 			const { value, filters, sales_summary } = await frappe.xcall(order_card_method, {
-				name: this.card_doc.name,
+				name,
 				...scope,
 			}).catch(error => {
 				if (!is_sales) throw error;
@@ -194,7 +214,9 @@
 			this.sales_card_pending = false;
 			this.filters = this.order_filters = filters;
 			this.sales_summary = sales_summary;
-			this.sales_detail_scope = scope;
+			this.sales_detail_scope = sales_summary ? {
+				...scope, company: sales_summary.company, fiscal_year: sales_summary.fiscal_year || "",
+			} : null;
 			if (sales_summary?.amounts.length) {
 				this.number = value;
 				this.formatted_number = "";
@@ -228,16 +250,37 @@
 			if (summary.amounts.length) {
 				number.empty();
 				for (const {currency, value} of summary.amounts) {
-					$("<div>", {text: currency + " " + format_currency(value, currency)}).appendTo(number);
+					$("<div>", {text: format_sales_amount(value, currency)}).appendTo(number);
 				}
 			}
-			const notes = [summary.company, summary.fiscal_year || __("All years"), ...sales_notes(summary)].filter(Boolean);
-			$("<div>", {class: "text-muted small", text: notes.join(" · ")}).appendTo(this.body);
-			$("<button>", {type: "button", class: "btn btn-link btn-xs p-0", text: __("View details")})
-				.appendTo(this.body).on("click", event => {
-					event.stopPropagation();
-					this.set_route();
-				});
+			const is_count = this.card_doc.function === "Count";
+			const info = $("<div>", {class: "text-muted small"}).appendTo(this.body);
+			const scope = [summary.company, summary.fiscal_year || __("All years")].filter(Boolean);
+			$("<div>", {text: scope.join(" · ")}).appendTo(info);
+			if (is_count && summary.official_count != null) {
+				$("<div>", {text: __("{0} submitted orders, {1} archived orders", [
+					summary.official_count, summary.archive_count,
+				])}).appendTo(info);
+			}
+			if (summary.history_unavailable) {
+				$("<div>", {text: __("Sales archive could not be read")}).appendTo(info);
+			}
+			const actions = [{source: "all", label: __("View details")}];
+			if (summary.review_count > 0) {
+				const label = is_count && summary.review_counted != null
+					? __("{0} archived records to review, {1} included in the order count", [
+						summary.review_count, summary.review_counted,
+					])
+					: __("{0} archived records to review before including their amounts", [summary.review_count]);
+				actions.push({source: "review", label});
+			}
+			for (const {source, label} of actions) {
+				$("<button>", {type: "button", class: "btn btn-link btn-xs d-block p-0 text-left text-wrap", text: label})
+					.appendTo(info).on("click", event => {
+						event.stopPropagation();
+						if (!this.sales_card_pending) show_sales_details(this.sales_detail_scope, this.card_doc.name, source);
+					});
+			}
 		}
 
 		render_stats() {
@@ -338,6 +381,7 @@
 			super.setup_filter_button();
 			if (!this.is_sales_trend() || !this.filter_button) return;
 			const label = __("Sales statistics filters");
+			$("<span>", {class: "ml-1", text: __("Filter", null, "Sales dashboard")}).appendTo(this.filter_button);
 			this.filter_button.attr({role: "button", tabindex: 0, title: label, "aria-label": label})
 				.on("keydown", event => {
 					if (event.key !== "Enter" && event.key !== " ") return;

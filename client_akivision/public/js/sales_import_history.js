@@ -313,7 +313,7 @@ client_akivision.sales_history = (function () {
 		const body = $("<tbody>").appendTo(table);
 		for (const row of data.rows) {
 			const tr = $("<tr>", {"data-row": row.row}).appendTo(body);
-			const zero_rates = row.zero_rate_columns || [];
+			const zero_rates = common ? row.zero_rate_columns || [] : [];
 			const values = zero_rates.length ? row.values.slice() : row.values;
 			for (const index of zero_rates) values[index] = "0";
 			for (const col of columns) {
@@ -327,7 +327,7 @@ client_akivision.sales_history = (function () {
 					$("<span>", {class: "aki-history-name", text: value}).appendTo(td);
 				} else {
 					td.text(value);
-					if (zero_rates.includes(common ? col.indices[0] : col.index)) {
+					if (common && zero_rates.includes(col.indices[0])) {
 						$("<small>", {class: "text-muted", text: " " + __("Blank in original")}).appendTo(td);
 					}
 				}
