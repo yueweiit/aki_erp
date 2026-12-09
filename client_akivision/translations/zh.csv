@@ -1653,6 +1653,7 @@ Delivery Note Date,送货日期,Sales history
 Product Name,商品名称,Sales history
 Unit Price,单价,Sales history
 Tax Exclusive Price,不含税单价,Sales history
+Blank in original,原表空白
 Quantity / Unit,数量 / 单位
 "Search orders, customers or items",搜索单号、客户或商品
 Show common columns,返回常用明细

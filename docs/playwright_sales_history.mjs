@@ -46,7 +46,10 @@ const books = {
 			values[1] = "";
 			values[3] = "2024-08-07 13:04:09";
 			values[5] = "";
+			values[9] = "";
+			return {row: i + 2, values, zero_rate_columns: [9]};
 		}
+		if (i === 2) values[9] = "0";
 		if (i >= 53) values[10] = "";
 		return {row: i + 2, values};
 	})},
@@ -141,6 +144,8 @@ try {
 	assert.deepEqual(await values(), ["PO-0007", customer, "2024-08-07", "001034", "<b>镜头</b>", "0 Pcs", "570.00"]);
 	assert.deepEqual((await page.locator(".aki-history-table tbody tr").nth(1).locator("td").allTextContents()).slice(0, 4),
 		["PO-0007", "", "2024-08-07 13:04:09", ""]);
+	assert.equal((await values(1)).at(-1), "0 原表空白");
+	assert.equal((await values(2)).at(-1), "0");
 	assert.equal(await page.locator(".aki-history-grid b").count(), 0);
 	assert.equal(await page.locator(".page-form").isVisible(), false);
 	assert.equal(await page.locator(".standard-actions").isVisible(), false);
@@ -295,8 +300,9 @@ try {
 			}
 			if (args.search === "retry") throw new Error("fixture read error");
 			if (args.start === 50) size = 8;
+			const rows = book.rows.slice(0, size).slice(args.start, args.start + 50);
 			return {message: {...book, sheet: "原表", file_name: "预览.xlsx", total: size,
-				rows: book.rows.slice(0, size).slice(args.start, args.start + 50), matched: size,
+				rows: archived ? rows : rows.map(row => ({row: row.row, values: row.values})), matched: size,
 					start: args.start, page_size: 50, archived, can_archive: !archived, can_confirm_currency: archived,
 					source_hash: "fixture-hash", currency_confirmation: confirmation}};
 		};
@@ -327,6 +333,7 @@ try {
 	await range("归档 56 行");
 	assert.equal((await headers())[0], "原 Excel 行号");
 	assert.equal((await values()).at(-1), "预览中的末列");
+	assert.equal((await values(1))[9], "");
 	assert.equal(await page.getByRole("link", {name: "下载 Excel 原件"}).isVisible(), false);
 	await button("下一页").click();
 	await range("第 1–8 条，共 8 条");
@@ -340,6 +347,9 @@ try {
 	assert.equal(await button("确认归档币种").isVisible(), false);
 	await page.evaluate(() => reviewArchivedWorkbook());
 	await search.press("Enter");
+	await button("确认归档币种").waitFor();
+	assert.equal((await values(1))[9], "0 原表空白");
+	assert.equal((await values(2))[9], "0");
 	await button("确认归档币种").click();
 	const currency = page.getByRole("dialog", {name: "确认归档币种"});
 	await currency.getByRole("textbox", {name: "货币"}).fill("CNY");

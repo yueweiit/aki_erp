@@ -19,82 +19,13 @@ DOCUMENT_FIELDS = {
 	"Sales Order": ("transaction_date", "po_no"),
 	"Delivery Note": ("posting_date", "custom_excel_delivery_no"),
 }
-COMMON_HEADERS = {
-	"company": ("公司", "Company"),
-	"customer": ("客户", "Customer"),
-	"customer_code": ("客户代码", "Customer Code", "custom_excel_customer_code"),
-	"customer_name": ("客户名称", "Customer Name", "custom_excel_customer_name"),
-	"currency": ("货币", "币种", "单据币种", "交易币种", "Document Currency", "Transaction Currency"),
-	"status": ("状态", "单据状态", "订单状态", "订单完成状态", "Status", "custom_excel_order_status"),
-	"docstatus": ("单据状态代码", "Document Status"),
-	"grand_total": ("含税总计", "整单含税金额", "Grand Total"),
-	"base_grand_total": ("本位币含税总计", "Grand Total (Company Currency)"),
-	"unclassified_total": ("整单金额", "整单总额", "Total Document Amount"),
-	"items.qty": ("数量", "发货数量", "送货数量", "Qty", "Quantity"),
-	"items.rate": ("含税单价", "单价(含税)", "Tax Inclusive Price", "Tax Inclusive Unit Price", "Unit Price (Incl. Tax)"),
-	"net_rate": ("不含税单价", "未含税单价", "未税单价", "税前单价", "单价(不含税)", "单价(未税)",
-		"Tax Exclusive Price", "Tax Exclusive Unit Price", "Unit Price (Excl. Tax)"),
-	"gross_amount": ("含税金额", "明细含税金额", "含税明细金额", "Tax Inclusive Amount", "Amount (Incl. Tax)"),
-	"net_amount": ("不含税金额", "明细不含税金额", "未税金额", "税前金额", "Tax Exclusive Amount", "Amount (Excl. Tax)"),
-	"line_tax": ("明细税额", "该行税额", "Line Tax Amount", "items.tax_amount"),
-	"unclassified_tax": ("税额", "Tax Amount"),
-	"detail": ("items.item_code", "items.item_name", "items.custom_excel_goods_name", "items.custom_internal_model",
-		"产品代码", "物料编码", "货物名称", "商品名称", "内部机种", "Item Code", "Item Name"),
-}
-ORDER_HEADERS = {
-	"po_no": ("客户订单号", "客户采购订单号", "Customer Order No", "Customer PO No", "Customer's Purchase Order No"),
-	"transaction_date": ("日期", "订单日期", "Date", "Order Date", "Transaction Date"),
-	"gross_amount": (*COMMON_HEADERS["gross_amount"], "订单含税金额", "Tax Inclusive Order Amount"),
-	"unclassified_amount": ("订单金额", "明细金额", "订单明细金额", "Order Amount", "Line Amount", "items.custom_excel_order_amount"),
-}
-DELIVERY_HEADERS = {
-	"custom_excel_delivery_no": ("送货单号", "原送货单号", "Delivery Note No", "Original Delivery Note No"),
-	"posting_date": ("日期", "送货日期", "发货日期", "过账日期", "Date", "Delivery Date", "Posting Date", "Delivery Note Date"),
-	"gross_amount": (*COMMON_HEADERS["gross_amount"], "送货含税金额", "出货含税金额", "Tax Inclusive Delivery Amount"),
-	"unclassified_amount": ("送货金额", "出货金额", "发货金额", "Delivery Amount", "items.delivery_amount"),
-}
 CUSTOMER_FIELDS = ("customer", "customer_code", "customer_name")
-FIELD_SUFFIX = re.compile(r"\s*\[([\w.]+)\]$")
-TABLE_SUFFIX = re.compile(
-	r"\s*\((?:明细|销售出库明细|销售订单明细|items|sales order items?|delivery note items?|yyyy-mm-dd)\)$", re.I,
-)
 DECIMAL_TEXT = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d{1,2})?")
 CANCELLED = {"cancelled", "canceled", "void", "voided", "已取消", "取消", "已作废", "作废", "已撤销", "撤销"}
 CLOSED = {"closed", "已关闭", "关闭"}
 CURRENCY_ALIASES = {
 	"人民币": "CNY", "rmb": "CNY", "美元": "USD", "欧元": "EUR", "港币": "HKD", "港元": "HKD", "日元": "JPY",
 }
-
-
-def _header(text):
-	return re.sub(r"\s+", "", TABLE_SUFFIX.sub("", text)).lower().replace("’", "'").replace("tax-", "tax")
-
-
-def _source_columns(doctype, headers):
-	aliases = {**COMMON_HEADERS, **(ORDER_HEADERS if doctype == "Sales Order" else DELIVERY_HEADERS)}
-	keys = {_header(label): field for field, labels in aliases.items() for label in (field, *labels)}
-	keys.update({
-		"custom_excel_customer_name": "customer_name", "items.amount": "unclassified_amount", "items.net_amount": "net_amount",
-	})
-	columns = []
-	for index, title in enumerate(headers):
-		title = normalize("NFKC", title).strip()
-		field = FIELD_SUFFIX.search(title)
-		caption = FIELD_SUFFIX.sub("", title)
-		by_caption = keys.get(_header(caption))
-		key = keys.get(field[1].lower()) if field else by_caption
-		if key == "items.rate":
-			# A qualified rate field still needs a clear tax label.
-			key = by_caption if by_caption in ("items.rate", "net_rate") and _header(caption) != "items.rate" else None
-		elif key == "unclassified_amount" and by_caption in ("gross_amount", "net_amount"):
-			key = by_caption
-		elif key == "unclassified_tax" and TABLE_SUFFIX.search(caption):
-			key = "line_tax"
-		elif key in ("grand_total", "base_grand_total") and re.search(r"不含税|未税|tax[- ]exclusive|excl\.? tax", caption, re.I):
-			key = "unclassified_total"
-		if key:
-			columns.append((index, key))
-	return columns
 
 
 def _date(value):
@@ -156,7 +87,7 @@ def _can_use_archive(doctype, company):
 
 
 def _source_rows(doctype, book):
-	columns = _source_columns(doctype, book["columns"])
+	columns = archive.source_columns(doctype, book["columns"])
 	date_field = DOCUMENT_FIELDS[doctype][0]
 	for row in book["rows"]:
 		values = defaultdict(list)
@@ -167,6 +98,13 @@ def _source_rows(doctype, book):
 					if day:
 						value = day.isoformat()
 				values[key].append(value)
+		# A zero fallback must agree with any recorded net price or tax.
+		if row.get("zero_rate_columns") and all(
+			_decimal(value) == 0
+			for key in ("net_rate", "net_amount", "line_tax", "unclassified_tax")
+			for value in values[key]
+		):
+			values["items.rate"].append("0")
 		if values:
 			yield row["row"], values
 
@@ -304,7 +242,8 @@ def _amount(rows, base_currency, valid_currencies, confirmed_currency=""):
 
 	details = [
 		row for _, row in rows if any(row[key] for key in (
-			"detail", "items.qty", "items.rate", "net_rate", "gross_amount", "net_amount", "unclassified_amount",
+			"detail", "items.qty", "items.rate", "net_rate", "unclassified_rate",
+			"gross_amount", "net_amount", "unclassified_amount",
 		))
 	]
 	values = [_line_amount(row, only_detail=len(details) == 1) for row in details]
@@ -324,7 +263,7 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		task = archive._task(source["data_import"])
 		state = archive.state_of(task)
 		_, content = archive._workbook(task, state)
-		book = archive._read_rows(content, limit=None, include_numbers=True)
+		book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=doctype)
 	except frappe.PermissionError:
 		frappe.clear_last_message()
 		return [], False

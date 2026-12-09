@@ -7,6 +7,7 @@ import posixpath
 import re
 from contextlib import closing
 from pathlib import Path
+from unicodedata import normalize
 from urllib.parse import unquote
 from uuid import uuid4
 from xml.etree.ElementTree import ParseError
@@ -18,10 +19,85 @@ from frappe.utils import cint, now
 
 from client_akivision.client_akivision.api import data_import as api
 from client_akivision.client_akivision.api import sales_import_staging as staging
+from client_akivision.client_akivision.api.sales_staging_workbook import merged_ranges
 
 KEY = "aki_sales_history"
 PAGE_SIZE = 50
 SNAPSHOT_DIRECTORY = ".aki-sales-history"
+
+COMMON_HEADERS = {
+	"company": ("公司", "Company"),
+	"customer": ("客户", "Customer"),
+	"customer_code": ("客户代码", "Customer Code", "custom_excel_customer_code"),
+	"customer_name": ("客户名称", "Customer Name", "custom_excel_customer_name"),
+	"currency": ("货币", "币种", "单据币种", "交易币种", "Document Currency", "Transaction Currency"),
+	"status": ("状态", "单据状态", "订单状态", "订单完成状态", "Status", "custom_excel_order_status"),
+	"docstatus": ("单据状态代码", "Document Status"),
+	"grand_total": ("含税总计", "整单含税金额", "Grand Total"),
+	"base_grand_total": ("本位币含税总计", "Grand Total (Company Currency)"),
+	"unclassified_total": ("整单金额", "整单总额", "Total Document Amount"),
+	"items.qty": ("数量", "发货数量", "送货数量", "Qty", "Quantity"),
+	"items.rate": ("含税单价", "单价(含税)", "Tax Inclusive Price", "Tax Inclusive Unit Price", "Unit Price (Incl. Tax)"),
+	"unclassified_rate": ("单价", "Unit Price", "Rate"),
+	"net_rate": ("不含税单价", "未含税单价", "未税单价", "税前单价", "单价(不含税)", "单价(未税)",
+		"Tax Exclusive Price", "Tax Exclusive Unit Price", "Unit Price (Excl. Tax)"),
+	"gross_amount": ("含税金额", "明细含税金额", "含税明细金额", "Tax Inclusive Amount", "Amount (Incl. Tax)"),
+	"net_amount": ("不含税金额", "明细不含税金额", "未税金额", "税前金额", "Tax Exclusive Amount", "Amount (Excl. Tax)"),
+	"line_tax": ("明细税额", "该行税额", "Line Tax Amount", "items.tax_amount"),
+	"unclassified_tax": ("税额", "Tax Amount"),
+	"detail": ("items.item_code", "items.item_name", "items.custom_excel_goods_name", "items.custom_internal_model",
+		"产品代码", "物料编码", "货物名称", "商品名称", "内部机种", "Item Code", "Item Name"),
+}
+ORDER_HEADERS = {
+	"po_no": ("客户订单号", "客户采购订单号", "Customer Order No", "Customer PO No", "Customer's Purchase Order No"),
+	"transaction_date": ("日期", "订单日期", "Date", "Order Date", "Transaction Date"),
+	"gross_amount": (*COMMON_HEADERS["gross_amount"], "订单含税金额", "Tax Inclusive Order Amount"),
+	"unclassified_amount": ("订单金额", "明细金额", "订单明细金额", "Order Amount", "Line Amount", "items.custom_excel_order_amount"),
+}
+DELIVERY_HEADERS = {
+	"custom_excel_delivery_no": ("送货单号", "原送货单号", "Delivery Note No", "Original Delivery Note No"),
+	"posting_date": ("日期", "送货日期", "发货日期", "过账日期", "Date", "Delivery Date", "Posting Date", "Delivery Note Date"),
+	"gross_amount": (*COMMON_HEADERS["gross_amount"], "送货含税金额", "出货含税金额", "Tax Inclusive Delivery Amount"),
+	"unclassified_amount": ("送货金额", "出货金额", "发货金额", "Delivery Amount", "items.delivery_amount"),
+}
+FIELD_SUFFIX = re.compile(r"\s*\[([\w.]+)\]$")
+TABLE_SUFFIX = re.compile(
+	r"\s*\((?:明细|销售出库明细|销售订单明细|items|sales order items?|delivery note items?|yyyy-mm-dd)\)$", re.I,
+)
+
+
+def _header(text):
+	return re.sub(r"\s+", "", TABLE_SUFFIX.sub("", text)).lower().replace("’", "'").replace("tax-", "tax")
+
+
+def source_columns(doctype, headers):
+	aliases = {**COMMON_HEADERS, **(ORDER_HEADERS if doctype == "Sales Order" else DELIVERY_HEADERS)}
+	keys = {_header(label): field for field, labels in aliases.items() for label in (field, *labels)}
+	keys.update({
+		"custom_excel_customer_name": "customer_name", "items.amount": "unclassified_amount", "items.net_amount": "net_amount",
+	})
+	columns = []
+	for index, title in enumerate(headers):
+		title = normalize("NFKC", title).strip()
+		field = FIELD_SUFFIX.search(title)
+		caption = FIELD_SUFFIX.sub("", title)
+		heading = _header(caption)
+		by_caption = keys.get(heading)
+		key = keys.get(field[1].lower()) if field else by_caption
+		if key in ("items.rate", "unclassified_rate"):
+			# Keep undetermined rates visible to the zero-price check.
+			key = by_caption if by_caption in ("items.rate", "net_rate") and heading != "items.rate" else "unclassified_rate"
+		elif key is None and by_caption == "unclassified_rate":
+			key = by_caption
+		elif key == "unclassified_amount" and by_caption in ("gross_amount", "net_amount"):
+			key = by_caption
+		elif key == "unclassified_tax" and TABLE_SUFFIX.search(caption):
+			key = "line_tax"
+		elif key in ("grand_total", "base_grand_total") and re.search(r"不含税|未税|tax[- ]exclusive|excl\.? tax", caption, re.I):
+			key = "unclassified_total"
+		if key:
+			columns.append((index, key))
+	return columns
 
 
 def state_of(doc):
@@ -221,7 +297,37 @@ def _cell_text(cell, cached):
 	return getattr(cell.value, "text", None) or _("Excel formula result unavailable")
 
 
-def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE, include_numbers=False):
+def _mark_zero_rates(rows, columns, sheet):
+	"""Track default rates alongside the original cell text."""
+	rate_columns = [index for index, field in columns if field == "items.rate"]
+	detail_columns = {index for index, field in columns if field in ("detail", "items.qty")}
+	if not rate_columns or not detail_columns:
+		return
+	price_columns = {index for index, field in columns if field in ("items.rate", "net_rate", "unclassified_rate")}
+	candidates = []
+	for row in rows:
+		populated = {index for index, value in enumerate(row["values"]) if value.strip()}
+		if populated.isdisjoint(price_columns) and not populated.isdisjoint(detail_columns):
+			candidates.append(row)
+	if not candidates:
+		return
+
+	merged_rows = iter(sorted(
+		(top, bottom)
+		for left, top, right, bottom in merged_ranges(sheet)
+		if any(left <= index + 1 <= right for index in price_columns)
+	))
+	region = next(merged_rows, None)
+	covered_through = 0
+	for row in candidates:
+		while region and region[0] <= row["row"]:
+			covered_through = max(covered_through, region[1])
+			region = next(merged_rows, None)
+		if row["row"] > covered_through:
+			row["zero_rate_columns"] = rate_columns
+
+
+def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE, include_numbers=False, archive_doctype=None):
 	"""Read the source sheet as cells and row numbers. Formula results are never recalculated."""
 	try:
 		with (
@@ -262,6 +368,8 @@ def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE, include_numbers=
 				matched += 1
 			sheet_name = sheet.title
 			epoch = original.epoch
+			if archive_doctype and rows:
+				_mark_zero_rates(rows, source_columns(archive_doctype, columns), sheet)
 	except BadZipFile, KeyError, ValueError, ParseError:
 		frappe.throw(_("The workbook attachment could not be opened as an XLSX workbook."))
 	if not total:
@@ -285,7 +393,10 @@ def get_history(data_import: str, start: int = 0, search: str = ""):
 	file_name, content = _workbook(doc, state)
 	start = max(0, cint(start))
 	return {
-		**_read_rows(content, start=start, search=(search or "").strip().casefold()),
+		**_read_rows(
+			content, start=start, search=(search or "").strip().casefold(),
+			archive_doctype=doc.reference_doctype if state else None,
+		),
 		"file_name": file_name,
 		"source_hash": state["source_hash"] if state else hashlib.sha256(content).hexdigest(),
 		"archived": bool(state),

@@ -573,7 +573,7 @@ class TestSalesDocumentImport(TestCase):
 		if tasks:
 			frappe.db.delete("Data Import Log", {"data_import": ["in", tasks]})
 
-	def workbook(self, rows, *, other_tab=False, epoch=WINDOWS_EPOCH, formats=None):
+	def workbook(self, rows, *, other_tab=False, epoch=WINDOWS_EPOCH, formats=None, merges=()):
 		book = Workbook()
 		book.epoch = epoch
 		sheet = book.create_sheet("Data") if other_tab else book.active
@@ -581,6 +581,8 @@ class TestSalesDocumentImport(TestCase):
 			sheet.append(row)
 		for cell, format_string in (formats or {}).items():
 			sheet[cell].number_format = format_string
+		for region in merges:
+			sheet.merge_cells(region)
 		buffer = BytesIO()
 		book.save(buffer)
 		return buffer.getvalue()
@@ -933,6 +935,103 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual([(row.number, row.amount, row.date) for row in rows if row.counted and row.amount is not None],
 			[("SHARED", 339, day), ("VERIFIED-TAX", 113, day)])
 		self.assertEqual({row.number for row in rows if row.issue == "amount"}, {"UNKNOWN-TAX", "AMBIGUOUS-SUBTOTAL"})
+
+	def test_history_defaults_blank_tax_inclusive_rates_to_zero_on_detail_rows(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.utils.sales_dashboard_history import get_archive_orders
+
+		for doctype, number_column, rate_column, subtotal_column in (
+			("Sales Order", "客户订单号", "含税单价 (明细) [items.rate]", "订单金额"),
+			("Delivery Note", "送货单号", "Tax-Inclusive Unit Price (Delivery Note Item)", "送货金额"),
+		):
+			with self.subTest(doctype=doctype):
+				def header(number, currency="CNY"):
+					return [self.company, "QA Customer", number, "2021-12-07", currency]
+
+				book = self.workbook([
+					["公司", "客户名称", number_column, "日期", "币种", "货物名称 [items.item_name]", "数量", rate_column,
+						"含税金额", "不含税单价", "明细税额", subtotal_column],
+					[*header("MIXED"), "商品甲", 1, 1200],
+					[*([None] * 5), "商品乙", 1, 2350],
+					[*([None] * 5), "商品丙", 1],
+					[*([None] * 5), "商品丁", 1, '=""'],
+					[*([None] * 5), "商品戊", 1, 4450],
+					[*header("ALL-ZERO"), "商品", 2, " ", None, None, 0],
+					[*header("EXPLICIT-ZERO"), "商品", 2, 0],
+					[*header("GROSS"), "商品", 1, None, 80],
+					[*header("NET-TAX"), "商品", 1, None, None, 100, 13],
+					[*header("UNKNOWN-TAX"), "商品", 1, None, None, 100],
+					[*header("SUBTOTAL"), "商品", 1, None, None, None, None, 25],
+					[*header("INVALID-RATE"), "商品", 1, "待核对"],
+					[*header("NO-QTY"), "商品"],
+					[*header("NO-DETAIL")],
+					[*header("NO-CURRENCY", None), "商品", 1],
+				])
+				task = self.make_staging_task(doctype, book, "-zero-rate-" + doctype.replace(" ", "-"))
+				preview = history.get_history(task)
+				self.assertTrue(all("zero_rate_columns" not in row for row in preview["rows"]))
+				history.archive_source(task, preview["source_hash"])
+				rows = {row["row"]: row for row in history.get_history(task)["rows"]}
+				self.assertEqual({line for line, row in rows.items() if row.get("zero_rate_columns") == [7]},
+					{4, 5, 7, 9, 12, 14, 16})
+				self.assertEqual((rows[4]["values"][7], rows[5]["values"][7]), ("", ""))
+				with patch.object(frappe.local, "response", frappe._dict()):
+					history.download_source(task)
+					self.assertEqual(frappe.response.filecontent, book)
+
+				records, unavailable = get_archive_orders(doctype, self.company, "CNY")
+				self.assertFalse(unavailable)
+				self.assertEqual({row.number: row.amount for row in records if not row.issue}, {
+					"MIXED": 8000, "ALL-ZERO": 0, "EXPLICIT-ZERO": 0, "GROSS": 80, "NET-TAX": 113,
+				})
+				self.assertEqual({row.number for row in records if row.issue == "amount"}, {
+					"UNKNOWN-TAX", "SUBTOTAL", "INVALID-RATE", "NO-QTY", "NO-DETAIL", "NO-CURRENCY",
+				})
+
+	def test_history_preserves_review_for_other_unit_prices_and_merged_rates(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.utils.sales_dashboard_history import get_archive_orders
+
+		for doctype, number_column, rate_column, other_rate in (
+			("Sales Order", "客户订单号", "含税单价 (明细)", "单价 (明细) [items.rate]"),
+			("Delivery Note", "原送货单号", "含税单价 (销售出库明细)", "Unit Price (Delivery Note Item)"),
+		):
+			with self.subTest(doctype=doctype):
+				def header(number):
+					return [self.company, "QA Customer", number, "2021-12-07", "CNY"]
+
+				continuation = [None] * 5
+				book = self.workbook([
+					["公司", "客户", number_column, "日期", "币种", "货物名称", "数量",
+						rate_column, other_rate, "含税金额", "备注", ""],
+					[*header("OTHER-RATE"), "有单价", 2, None, 100],
+					[*header("MERGED-RATE"), "合并单价首行", 2, 100],
+					[*continuation, "合并单价续行", 3],
+					[*header("CLEAR"), "空白单价", 1],
+					[*header("KNOWN-TOTAL"), "有含税金额", 3, None, 100, 300],
+					[*header("MERGED-OTHER"), "其他单价首行", 1, None, 50],
+					[*continuation, "其他单价续行", 2],
+					[*header("UNRELATED-MERGE"), "合并备注", 1, None, None, None, "备注内容"],
+				], merges=("H3:H4", "I7:I8", "K9:L9"))
+				task = self.make_staging_task(doctype, book, "-check-price-" + doctype.replace(" ", "-"))
+				history.archive_source(task, history.get_history(task)["source_hash"])
+				preview = history.get_history(task)
+				self.assertEqual({row["row"] for row in preview["rows"] if row.get("zero_rate_columns") == [7]}, {5, 9})
+				continuation_row, = history.get_history(task, search="合并单价续行")["rows"]
+				self.assertEqual((continuation_row["row"], continuation_row["values"][7]), (4, ""))
+				self.assertNotIn("zero_rate_columns", continuation_row)
+				with patch.object(frappe.local, "response", frappe._dict()):
+					history.download_source(task)
+					self.assertEqual(frappe.response.filecontent, book)
+
+				records, unavailable = get_archive_orders(doctype, self.company, "CNY")
+				self.assertFalse(unavailable)
+				self.assertEqual({row.number: row.amount for row in records if not row.issue}, {
+					"CLEAR": 0, "KNOWN-TOTAL": 300, "UNRELATED-MERGE": 0,
+				})
+				self.assertEqual({row.number for row in records if row.counted and row.issue == "amount"}, {
+					"OTHER-RATE", "MERGED-RATE", "MERGED-OTHER",
+				})
 
 	def test_history_currency_confirmation_is_audited_without_changing_archive_cells(self):
 		from client_akivision.client_akivision.api import sales_import_history as history
