@@ -1645,6 +1645,13 @@ Archive original workbook,按原表归档
 View historical records,查看历史台账
 History archived,历史已归档
 Historical sales records,销售历史台账
+Sales data scope,数据范围
+Current sales records,现有
+Archived sales records,历史
+Historical workbook not archived yet,尚未归档
+Open import task,打开导入任务
+Loading historical records...,正在读取历史台账…
+The historical records could not be loaded. Try again.,暂时无法读取历史台账，请重试。
 Search original values,搜索原表内容
 Download original workbook,下载 Excel 原件
 "Workbook {0}, worksheet {1}",文件 {0} · 工作表 {1}

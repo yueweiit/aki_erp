@@ -58,7 +58,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
 ]
 app_include_css = [
-	"/assets/client_akivision/css/desk_layout.css?v=2026112703",
+	"/assets/client_akivision/css/desk_layout.css?v=2026120901",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
 	"/assets/client_akivision/css/hide_fieldname_tooltips.css?v=2026102201",
@@ -153,7 +153,10 @@ doctype_list_js = {
 	"UOM": "public/js/uom_list.js",
 	"Material Request": "public/js/material_request_list.js",
 	"Purchase Order": "public/js/purchase_order_list.js",
-	"Delivery Note": ["public/js/delivery_note_list.js", "public/js/auto_draft_read_badge.js"],
+	"Delivery Note": [
+		"public/js/delivery_note_list.js", "public/js/auto_draft_read_badge.js",
+		"public/js/sales_import_history.js", "public/js/sales_history_list.js",
+	],
 	"Supplier": ["public/js/party_list_codes.js", "public/js/supplier_list.js"],
 	"Customer": ["public/js/party_list_codes.js", "public/js/customer_list.js"],
 	"Finished Goods Status": "public/js/finished_goods_status_list.js",
@@ -163,7 +166,10 @@ doctype_list_js = {
 	"Purchase Receipt": "public/js/document_export_list.js",
 	"Item": ["public/js/document_export_list.js", "public/js/sales_product_item_list.js"],
 	"Project": "public/js/document_export_list.js",
-	"Sales Order": ["public/js/document_export_list.js", "public/js/sales_order_products_list.js"],
+	"Sales Order": [
+		"public/js/document_export_list.js", "public/js/sales_order_products_list.js",
+		"public/js/sales_import_history.js", "public/js/sales_history_list.js",
+	],
 	"Price List": "public/js/document_export_list.js",
 	"Asset": "public/js/document_export_list.js",
 	"BOM": ["public/js/document_export_list.js", "public/js/bom_list.js"],

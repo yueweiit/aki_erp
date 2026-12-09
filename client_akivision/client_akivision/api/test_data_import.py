@@ -713,9 +713,17 @@ class TestSalesDocumentImport(TestCase):
 			"GL Entry",
 		)
 
+		self.enterContext(patch.dict(stage.TASKS, {}, clear=True))
+		self.assertIsNone(history.get_list_history_source("Item"))
 		for doctype in ("Sales Order", "Delivery Note"):
 			with self.subTest(doctype=doctype):
 				task = self.make_staging_task(doctype, content, doctype + "-history")
+				self.assertEqual(
+					history.get_list_history_source(doctype),
+					{"data_import": task, "archived": False, "can_archive": True},
+				)
+				with patch.dict(stage.TASKS, {(f"other.{frappe.local.site}", task): doctype}, clear=True):
+					self.assertIsNone(history.get_list_history_source(doctype))
 				before = {dt: frappe.db.count(dt) for dt in doctypes}
 				sheet = stage.open_sheet(task)
 				stage.save_cells(task, sheet["version"], [{"row": 2, "col": 2, "value": "暂存修正值"}])
@@ -747,6 +755,10 @@ class TestSalesDocumentImport(TestCase):
 				self.assertEqual(snapshot.read_bytes(), content)
 				self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
 				self.assertEqual(history.action_for(doc), "archived")
+				self.assertEqual(
+					history.get_list_history_source(doctype),
+					{"data_import": task, "archived": True, "can_archive": False},
+				)
 				self.assertEqual(doc.status, "Pending")
 				self.assertEqual(frappe.db.count("Data Import Log", {"data_import": task}), 0)
 				self.assertEqual({dt: frappe.db.count(dt) for dt in doctypes}, before)
@@ -834,6 +846,7 @@ class TestSalesDocumentImport(TestCase):
 		other_task = data_import.create_inline_import("Delivery Note")["name"]
 		with self.assertRaises(frappe.PermissionError):
 			history.get_history(other_task)
+		self.enterContext(patch.dict(stage.TASKS, {(frappe.local.site, task): "Delivery Note"}, clear=True))
 		user = frappe.get_doc(
 			{
 				"doctype": "User",
@@ -847,6 +860,7 @@ class TestSalesDocumentImport(TestCase):
 		self.addCleanup(frappe.clear_cache, user=user.name)
 		self.addCleanup(frappe.set_user, "Administrator")
 		frappe.set_user(user.name)
+		self.assertIsNone(history.get_list_history_source("Delivery Note"))
 		with self.assertRaises(frappe.PermissionError):
 			history.get_history(task)
 		frappe.set_user("Administrator")
@@ -861,12 +875,20 @@ class TestSalesDocumentImport(TestCase):
 		frappe.set_user(user.name)
 		preview = history.get_history(task)
 		self.assertFalse(preview["can_archive"])
+		self.assertEqual(
+			history.get_list_history_source("Delivery Note"),
+			{"data_import": task, "archived": False, "can_archive": False},
+		)
 		with self.assertRaises(frappe.PermissionError):
 			history.archive_source(task, preview["source_hash"])
 		frappe.set_user("Administrator")
 		history.archive_source(task, preview["source_hash"])
 		frappe.set_user(user.name)
 		self.assertTrue(history.get_history(task)["archived"])
+		self.assertEqual(
+			history.get_list_history_source("Delivery Note"),
+			{"data_import": task, "archived": True, "can_archive": False},
+		)
 		with patch.object(frappe.local, "response", frappe._dict()):
 			history.download_source(task)
 			self.assertEqual(frappe.response.filecontent, content)

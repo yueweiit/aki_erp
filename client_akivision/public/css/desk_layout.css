@@ -24,3 +24,16 @@
 	width: 100% !important;
 	max-width: 100%;
 }
+
+.aki-sales-history-active .page-form > :not(.aki-sales-history-scope),
+.aki-sales-history-active .page-actions > .filters,
+.aki-sales-history-active .page-actions > .standard-actions,
+.aki-sales-history-active .page-actions > .custom-actions,
+.aki-sales-history-active .page-actions > .custom-mobile-actions,
+.aki-sales-history-active .layout-main-list > .frappe-list {
+	display: none !important;
+}
+
+.aki-sales-history-scope .form-control {
+	width: auto;
+}

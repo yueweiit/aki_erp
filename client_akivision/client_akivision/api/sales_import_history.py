@@ -86,6 +86,29 @@ def action_for(doc):
 		return "available" if staging.can_offer(doc) else "preview"
 
 
+@frappe.whitelist(methods=["GET"])
+def get_list_history_source(reference_doctype: str):
+	"""Resolve the site's configured import task without exposing workbook content."""
+	name = next(
+		(
+			task
+			for (site, task), doctype in staging.TASKS.items()
+			if site == frappe.local.site and doctype == reference_doctype
+		),
+		None,
+	)
+	if not name or not frappe.has_permission(reference_doctype, "read"):
+		return
+	try:
+		doc = frappe.get_doc("Data Import", name)
+	except frappe.DoesNotExistError:
+		return
+
+	action = action_for(doc)
+	if action:
+		return {"data_import": name, "archived": action == "archived", "can_archive": action == "available"}
+
+
 def _task(name, *, lock=False):
 	if (frappe.local.site, name) not in staging.TASKS:
 		frappe.throw(_("Historical records are unavailable for this import task."), frappe.PermissionError)
