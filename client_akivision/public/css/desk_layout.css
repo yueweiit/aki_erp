@@ -25,7 +25,7 @@
 	max-width: 100%;
 }
 
-.aki-sales-history-active .page-form > :not(.aki-sales-history-scope),
+.aki-sales-history-active .layout-main-list > .page-form,
 .aki-sales-history-active .page-actions > .filters,
 .aki-sales-history-active .page-actions > .standard-actions,
 .aki-sales-history-active .page-actions > .custom-actions,
@@ -34,6 +34,220 @@
 	display: none !important;
 }
 
-.aki-sales-history-scope .form-control {
-	width: auto;
+.aki-sales-history-scope {
+	display: flex;
+	gap: 1.25rem;
+	padding-inline: var(--padding-md);
+	border-bottom: 1px solid var(--border-color);
+}
+
+.aki-sales-history-scope button {
+	background: transparent;
+	border: 0;
+	border-bottom: 2px solid transparent;
+	padding: .65rem .125rem;
+	color: var(--text-muted);
+	font-weight: 500;
+}
+
+.aki-sales-history-scope button[aria-selected="true"] {
+	border-bottom-color: currentColor;
+	color: var(--text-color);
+}
+
+.aki-sales-history-scope button:focus-visible,
+.aki-history-name:focus-visible,
+.aki-history-grid:focus-visible {
+	outline: 2px solid var(--primary);
+	outline-offset: -2px;
+}
+
+.aki-sales-history-panel {
+	min-width: 0;
+	padding: var(--padding-md);
+}
+
+.aki-history-meta,
+.aki-history-toolbar,
+.aki-history-search,
+.aki-history-buttons,
+.aki-history-footer {
+	display: flex;
+	align-items: center;
+	gap: .5rem;
+}
+
+.aki-history-meta,
+.aki-history-toolbar,
+.aki-history-buttons,
+.aki-history-footer {
+	flex-wrap: wrap;
+}
+
+.aki-history-meta,
+.aki-history-footer {
+	font-size: var(--text-sm);
+	color: var(--text-muted);
+}
+
+.aki-history-meta > * {
+	overflow-wrap: anywhere;
+}
+
+.aki-history-meta strong {
+	color: var(--text-color);
+}
+
+.aki-history-meta > :empty {
+	display: none;
+}
+
+.aki-history-meta > :not(:empty) ~ :not(:empty)::before {
+	content: "·";
+	padding-inline-end: .5rem;
+}
+
+.aki-history-toolbar,
+.aki-history-footer {
+	justify-content: space-between;
+}
+
+.aki-history-toolbar {
+	margin-block: .75rem;
+}
+
+.aki-history-search {
+	flex: 0 1 23rem;
+	min-width: 0;
+	margin: 0;
+}
+
+.aki-history-search input {
+	min-width: 0;
+}
+
+.aki-history-toolbar .btn,
+.aki-history-footer .btn {
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+.aki-history-grid {
+	/* A wide worksheet must not contribute its intrinsic width to Desk's flex layout. */
+	contain: inline-size;
+	max-width: 100%;
+	max-height: 65vh;
+	overflow: auto;
+	isolation: isolate;
+}
+
+.aki-history-table {
+	width: 100%;
+	border-collapse: separate;
+	border-spacing: 0;
+	color: var(--text-color);
+	font-size: var(--text-sm);
+	line-height: 1.45;
+}
+
+.aki-history-table th,
+.aki-history-table td {
+	padding: .5rem .65rem;
+	border-bottom: 1px solid var(--border-color);
+	text-align: start;
+	vertical-align: top;
+}
+
+.aki-history-table thead th {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	background: var(--subtle-fg);
+	font-weight: 600;
+	white-space: nowrap;
+}
+
+.aki-history-table tbody tr:hover {
+	background: var(--subtle-fg);
+}
+
+.aki-history-common th {
+	min-width: var(--aki-column-width);
+	width: var(--aki-column-width);
+}
+
+.aki-history-col-reference { --aki-column-width: 9rem; }
+.aki-history-col-name { --aki-column-width: 11.5rem; }
+.aki-history-col-date { --aki-column-width: 7.25rem; }
+.aki-history-col-code { --aki-column-width: 6.5rem; }
+.aki-history-col-measure { --aki-column-width: 7rem; }
+
+/* Long values wrap or truncate within the width of their localized heading. */
+.aki-history-common td {
+	max-width: 0;
+}
+
+.aki-history-common td,
+.aki-history-original td {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.aki-history-table .aki-history-number {
+	text-align: end;
+	font-variant-numeric: tabular-nums;
+}
+
+.aki-history-name {
+	display: block;
+	width: 100%;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	color: inherit;
+	font: inherit;
+	text-align: start;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+.aki-history-name[aria-expanded="true"] {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.aki-history-original {
+	width: max-content;
+	min-width: 100%;
+}
+
+.aki-history-original td {
+	min-width: 7rem;
+	max-width: 24rem;
+}
+
+.aki-history-original tr > :first-child {
+	position: sticky;
+	inset-inline-start: 0;
+	background: var(--card-bg);
+	box-shadow: inset -1px 0 var(--border-color);
+	font-variant-numeric: tabular-nums;
+	z-index: 1;
+}
+
+.aki-history-original thead tr > :first-child {
+	z-index: 3;
+	background: var(--subtle-fg);
+}
+
+.aki-history-footer {
+	padding-top: .75rem;
+}
+
+.aki-history-empty {
+	margin: 0;
+	padding: 1.5rem 0;
+	text-align: center;
+	color: var(--text-muted);
 }

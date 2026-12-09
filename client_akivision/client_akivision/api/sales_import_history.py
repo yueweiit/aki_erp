@@ -246,6 +246,9 @@ def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE):
 				if columns is None:
 					columns = values
 					continue
+				# Streamed XLSX rows can extend past the header, even outside this page or search.
+				if len(values) > len(columns):
+					columns.extend([""] * (len(values) - len(columns)))
 				total += 1
 				if search and not any(search in value.casefold() for value in values):
 					continue

@@ -17,61 +17,192 @@ client_akivision.sales_history = (function () {
 		return (await response.json()).message;
 	}
 
-	function mount(root, {task, dialog, frm, signal}) {
+	const field_suffix = /\s*\[([\w.]+)\]$/;
+	const item_suffix = /\s*\((?:明细|销售出库明细|销售订单明细|items|sales order items?|delivery note items?|yyyy-mm-dd)\)$/i;
+	const tax_inclusive = ["含税单价", "单价(含税)", "Tax Inclusive Price", "Tax Inclusive Unit Price", "Unit Price (Incl. Tax)"];
+	const tax_exclusive = ["不含税单价", "未含税单价", "未税单价", "税前单价", "单价(不含税)", "单价(未税)",
+		"Tax Exclusive Price", "Tax Exclusive Unit Price", "Unit Price (Excl. Tax)"];
+
+	function header_label(title) {
+		return title.normalize("NFKC").trim().replace(field_suffix, "").replace(item_suffix, "")
+			.toLowerCase().replace(/tax-(inclusive|exclusive)/g, "tax$1")
+			.replace(/\s+/g, "").replace(/’/g, "'").replace(/\.$/, "");
+	}
+
+	function common_columns(doctype, headers) {
+		if (!["Sales Order", "Delivery Note"].includes(doctype)) return [];
+		const positions = new Map();
+		headers.forEach((title, index) => {
+			const field = title.normalize("NFKC").trim().match(field_suffix);
+			const key = field ? field[1].toLowerCase() : header_label(title);
+			// An ambiguous heading stays available by position in the original view.
+			positions.set(key, positions.has(key) ? null : index);
+		});
+		function find(...keys) {
+			const indices = new Set();
+			for (const key of keys) {
+				const index = positions.get(header_label(key));
+				if (Number.isInteger(index)) indices.add(index);
+			}
+			return [...indices];
+		}
+		const columns = [];
+		function add(label, kind, indices, extra) {
+			if (indices.length) columns.push({label, kind, indices, ...extra});
+		}
+
+		const po = find("po_no", "客户订单号", "客户采购订单号", "Customer PO No", "Customer Order No",
+			"Customer's Purchase Order", "Customer's Purchase Order No");
+		const delivery = doctype === "Delivery Note";
+		if (delivery) {
+			add(__("Delivery Note No"), "reference", find("custom_excel_delivery_no",
+				"送货单号", "原送货单号", "Delivery Note No", "Original Delivery Note No"));
+		} else {
+			add(__("Customer PO No"), "reference", po);
+		}
+		add(__("Customer Name"), "name", find("customer_name", "custom_excel_customer_name",
+			"客户名称", "Customer Name", "customer", "客户"));
+		if (delivery) {
+			add(__("Delivery Note Date", null, "Sales history"), "date", find("posting_date",
+				"送货日期", "发货日期", "过账日期", "Posting Date", "Delivery Note Date", "Delivery Date", "日期", "Date"));
+			add(__("Customer PO No"), "reference", po);
+		} else {
+			add(__("Order Date", null, "Sales history"), "date", find("transaction_date",
+				"订单日期", "Order Date", "日期", "Date"));
+		}
+		add(__("Product Code"), "code", find("items.item_code", "item_code",
+			"产品代码", "物料编码", "产品编码", "Product Code", "Item Code"));
+		add(__("Internal Model"), "code", find("items.custom_internal_model", "内部机种", "内部型号", "Internal Model"));
+		add(__("Product Name", null, "Sales history"), "name", find("items.item_name", "items.custom_excel_goods_name",
+			"item_name", "货物名称", "物料名称", "商品名称", "产品名称", "Goods Name", "Item Name", "Product Name"));
+		const qty = find("items.qty", "qty", "数量", "Quantity");
+		const unit = find("items.uom", "items.custom_excel_unit", "uom", "单位", "Unit");
+		if (!qty.length) add(__("UOM"), "measure", unit);
+		else add(unit.length ? __("Quantity / Unit") : __("Quantity"), "measure", qty, {unit});
+		const [rate] = find("items.rate", "rate", ...tax_inclusive, ...tax_exclusive, "单价", "Unit Price");
+		if (rate !== undefined) {
+			const caption = header_label(headers[rate]);
+			let label = __("Unit Price", null, "Sales history");
+			if (tax_exclusive.some(alias => header_label(alias) === caption)) {
+				label = __("Tax Exclusive Price", null, "Sales history");
+			} else if (tax_inclusive.some(alias => header_label(alias) === caption)) {
+				label = __("Tax Inclusive Price");
+			}
+			const currency = find("currency", "货币", "币种", "交易币种", "单据币种", "Document Currency", "Transaction Currency");
+			add(label, "measure", [rate], {currency});
+		}
+		return columns;
+	}
+
+	function first_value(values, indices) {
+		for (const index of indices) {
+			const value = String(values[index] ?? "");
+			if (value.trim()) return value;
+		}
+		return "";
+	}
+
+	function common_value(values, column) {
+		const value = column.kind === "name"
+			? first_value(values, column.indices)
+			: String(values[column.indices[0]] ?? "");
+		if (column.kind === "date") return value.replace(/^(\d{4}-\d{2}-\d{2})[ T]00:00:00$/, "$1");
+		const suffix = column.unit ?? (value.trim() ? column.currency : undefined);
+		if (!suffix?.length) return value;
+		return [value, first_value(values, suffix)].filter(Boolean).join(" ");
+	}
+
+	function mount(root, {task, doctype, dialog, frm, signal}) {
 		const call = async (method, options = {}, type = "GET") => {
 			const args = {data_import: task, ...options};
 			if (!dialog) return read(method, args, signal);
 			return (await frappe.call({method: api + method, type, args})).message;
 		};
 
-		const source = $("<div>", {class: "text-muted mb-2"}).appendTo(root);
-		const status = $("<div>", {class: "mb-2", role: "status"}).appendTo(root);
-		const toolbar = $("<div>", {class: "d-flex flex-wrap align-items-center mb-2"}).appendTo(root);
-		const filters = $("<form>", {class: "d-flex align-items-center mr-3 mb-1"}).appendTo(toolbar);
+		const meta = $("<div>", {class: "aki-history-meta"}).appendTo(root);
+		const source = $("<strong>").appendTo(meta);
+		const sheet = $("<span>").appendTo(meta);
+		const status = $("<span>", {role: "status"}).appendTo(meta);
+		const toolbar = $("<div>", {class: "aki-history-toolbar"}).appendTo(root);
+		const filters = $("<form>", {class: "aki-history-search", role: "search"}).appendTo(toolbar);
 		const input = $("<input>", {
-			type: "search", class: "form-control input-sm mr-2",
-			placeholder: __("Search original values"), "aria-label": __("Search original values"),
+			type: "search", class: "form-control input-sm",
+			placeholder: __("Search orders, customers or items"), "aria-label": __("Search original values"),
 		}).appendTo(filters);
-		$("<button>", {type: "submit", class: "btn btn-default btn-xs", text: __("Search")}).appendTo(filters);
-
-		const button = (label, click) => $("<button>", {
-			type: "button", class: "btn btn-default btn-xs mr-2 mb-1", text: label,
-		}).on("click", click).appendTo(toolbar);
-		const previous = button(__("Previous"), () => perform(() => load(data.start - data.page_size, search)));
-		const pages = $("<span>", {class: "mr-2 mb-1"}).appendTo(toolbar);
-		const next = button(__("Next"), () => perform(() => load(data.start + data.page_size, search)));
+		$("<button>", {type: "submit", class: "btn btn-default btn-sm", text: __("Search")}).appendTo(filters);
+		const tools = $("<div>", {class: "aki-history-buttons"}).appendTo(toolbar);
+		const toggle = $("<button>", {type: "button", class: "btn btn-default btn-sm"}).hide().appendTo(tools);
 		const download = $("<a>", {
-			class: "btn btn-default btn-xs mr-2 mb-1",
+			class: "btn btn-default btn-sm",
 			text: __("Download original workbook"),
 			href: url("download_source", {data_import: task}),
-		}).hide().appendTo(toolbar);
-		const grid = $("<div>", {class: "table-responsive"}).css("max-height", "55vh").appendTo(root);
+		}).hide().appendTo(tools);
+		const grid = $("<div>", {
+			class: "aki-history-grid", role: "region", tabindex: 0, "aria-label": __("Historical sales records"),
+		}).appendTo(root);
+		const refresh_names = () => update_name_buttons(grid[0]);
+		const resize = new ResizeObserver(refresh_names);
+		resize.observe(grid[0]);
+		const stop_observing = () => resize.disconnect();
+		signal?.addEventListener("abort", stop_observing, {once: true});
+		dialog?.$wrapper.one("hidden.bs.modal", stop_observing);
+		const footer = $("<div>", {class: "aki-history-footer"}).hide().appendTo(root);
+		const pages = $("<span>", {role: "status"}).appendTo(footer);
+		const pager = $("<div>", {class: "aki-history-buttons"}).appendTo(footer);
+		const page_button = (label, direction) => $("<button>", {
+			type: "button", class: "btn btn-default btn-sm", text: label,
+		}).on("click", () => perform(() => load(data.start + direction * data.page_size, search))).appendTo(pager);
+		const previous = page_button(__("Previous page", null, "Sales history"), -1);
+		const next = page_button(__("Next page", null, "Sales history"), 1);
 		let busy = false, data, search = "";
+		let original = Boolean(dialog), columns = [];
+
+		function display() {
+			const show_original = original || !columns.length;
+			toggle.toggle(Boolean(columns.length))
+				.text(show_original ? __("Show common columns") : __("Show all original columns"));
+			render_rows(grid, data, show_original ? null : columns);
+			if (!show_original) {
+				refresh_names();
+				if (document.fonts?.status === "loading") document.fonts.ready.then(refresh_names);
+			}
+		}
+		toggle.on("click", () => {
+			original = !original;
+			display();
+		});
 
 		function actions() {
 			filters.find("button").prop("disabled", busy);
+			toggle.prop("disabled", busy || !data);
 			previous.prop("disabled", busy || !data || data.start === 0);
 			next.prop("disabled", busy || !data || data.start + data.page_size >= data.matched);
-			dialog?.get_primary_btn().prop("disabled", busy);
+			dialog?.get_primary_btn().prop("disabled", busy || !data);
 		}
 
 		async function load(start = 0, term = "") {
 			const result = await call("get_history", {start, search: term});
 			if (signal?.aborted) return;
 			if (!dialog && !result?.archived) throw new Error("An archived workbook is required");
+			// The workbook in an unarchived task can shrink between page requests.
+			if (result.matched > 0 && result.start >= result.matched) {
+				return load(Math.floor((result.matched - 1) / result.page_size) * result.page_size, term);
+			}
 			data = result;
 			search = term;
-			source.text(__("Workbook {0}, worksheet {1}", [data.file_name, data.sheet]));
-			const caption = data.archived ? __("Archived {0} Excel rows", [data.total]) : __("Workbook contains {0} Excel rows", [data.total]);
-			status.text(search ? caption + " · " + __("Found {0} matching rows", [data.matched]) : caption);
-			const page = Math.floor(data.start / data.page_size) + 1;
-			pages.text(data.matched ? page + " / " + Math.ceil(data.matched / data.page_size) : "");
-			download.toggle(data.archived);
+			columns = common_columns(doctype, data.columns);
+			source.text(data.file_name);
+			sheet.text(__("Worksheet {0}", [data.sheet]));
+			status.text(data.archived
+				? __("{0} archived detail rows", [data.total]) : __("Workbook contains {0} Excel rows", [data.total]));
+			footer.toggle(Boolean(data.matched));
+			pages.text(data.matched ? __("Rows {0}–{1} of {2}", [data.start + 1, data.start + data.rows.length, data.matched]) : "");
+			download.toggle(Boolean(data.archived));
 			if (dialog) {
 				if (data.can_archive) dialog.set_primary_action(__("Archive {0} rows", [data.total]), archive);
-				else dialog.get_primary_btn().hide();
+				else dialog.get_primary_btn().addClass("hide");
 			}
-			render_rows(grid, data);
+			display();
 		}
 
 		async function perform(fn) {
@@ -82,13 +213,14 @@ client_akivision.sales_history = (function () {
 				await fn();
 			} catch {
 				if (signal?.aborted) return;
-				if (!dialog) {
-					data = null;
-					source.empty();
-					pages.empty();
-					download.hide();
-					grid.empty();
-				}
+				data = null;
+				source.empty();
+				sheet.empty();
+				footer.hide();
+				toggle.hide();
+				download.hide();
+				grid.empty();
+				dialog?.get_primary_btn().addClass("hide");
 				status.text(__("The historical records could not be loaded. Search again to refresh."));
 			} finally {
 				busy = false;
@@ -100,7 +232,7 @@ client_akivision.sales_history = (function () {
 			return perform(async () => {
 				const count = await call("archive_source", {source_hash: data.source_hash}, "POST");
 				frappe.show_alert({message: __("Archived {0} Excel rows", [count]), indicator: "green"});
-				dialog.get_primary_btn().hide();
+				dialog.get_primary_btn().addClass("hide");
 				if (frm.doc.name === task) await frm.reload_doc();
 				await load(data.start, search);
 			});
@@ -114,23 +246,70 @@ client_akivision.sales_history = (function () {
 		return perform(load);
 	}
 
-	function render_rows(grid, data) {
-		grid.empty();
+	function render_rows(grid, data, common) {
+		grid.empty().scrollTop(0).scrollLeft(0);
 		if (!data.rows.length) {
-			$("<p>", {class: "text-muted", text: __("No matching Excel rows")}).appendTo(grid);
+			$("<p>", {class: "aki-history-empty", role: "status", text: __("No matching Excel rows")}).appendTo(grid);
 			return;
 		}
-		const table = $("<table>", {class: "table table-sm table-bordered"}).appendTo(grid);
+		// Older responses may have a shorter header than the rows on this page.
+		const width = Math.max(data.columns.length, ...data.rows.map(row => row.values.length));
+		const columns = common || [
+			{kind: "row", label: __("Excel row")},
+			...Array.from({length: width}, (_, index) => ({
+				index, label: data.columns[index] || __("Column {0}", [index + 1]),
+			})),
+		];
+		const table = $("<table>", {class: "aki-history-table " + (common ? "aki-history-common" : "aki-history-original")});
 		const head = $("<tr>").appendTo($("<thead>").appendTo(table));
-		$("<th>", {scope: "col", text: __("Excel row")}).appendTo(head);
-		for (const [i, title] of data.columns.entries()) {
-			$("<th>", {scope: "col", text: title || __("Column {0}", [i + 1])}).appendTo(head);
+		for (const col of columns) {
+			const th = $("<th>", {scope: "col", text: col.label}).appendTo(head);
+			if (common) th.addClass("aki-history-col-" + col.kind).toggleClass("aki-history-number", col.kind === "measure");
 		}
 		const body = $("<tbody>").appendTo(table);
 		for (const row of data.rows) {
 			const tr = $("<tr>", {"data-row": row.row}).appendTo(body);
-			$("<th>", {scope: "row", text: row.row}).appendTo(tr);
-			for (const value of row.values) $("<td>", {text: value}).css("white-space", "pre-wrap").appendTo(tr);
+			for (const col of columns) {
+				if (col.kind === "row") {
+					$("<th>", {scope: "row", text: row.row}).appendTo(tr);
+					continue;
+				}
+				const value = common ? common_value(row.values, col) : row.values[col.index] ?? "";
+				const td = $("<td>").toggleClass("aki-history-number", col.kind === "measure").appendTo(tr);
+				if (col.kind === "name" && value) {
+					$("<span>", {class: "aki-history-name", text: value}).appendTo(td);
+				} else td.text(value);
+			}
+		}
+		table.on("click", "button.aki-history-name", function () {
+			this.setAttribute("aria-expanded", String(this.getAttribute("aria-expanded") !== "true"));
+		});
+		grid.append(table);
+	}
+
+	function update_name_buttons(grid) {
+		const names = grid.querySelectorAll(".aki-history-name");
+		if (!names.length || !grid.clientWidth) return;
+		// Read the layout before replacing any elements. A wrapped, expanded name can still collapse.
+		const changes = [];
+		for (const name of names) {
+			const wraps = name.getAttribute("aria-expanded") === "true"
+				&& name.clientHeight > Math.ceil(parseFloat(getComputedStyle(name).lineHeight));
+			const clipped = wraps || name.scrollWidth > name.clientWidth;
+			if (clipped !== (name.tagName === "BUTTON")) changes.push({name, clipped});
+		}
+		for (const {name, clipped} of changes) {
+			const focused = name === document.activeElement;
+			const next = document.createElement(clipped ? "button" : "span");
+			next.className = name.className;
+			next.textContent = name.textContent;
+			if (clipped) {
+				next.type = "button";
+				next.title = name.textContent;
+				next.setAttribute("aria-expanded", "false");
+			} else if (focused) next.tabIndex = -1;
+			name.replaceWith(next);
+			if (focused) next.focus({preventScroll: true});
 		}
 	}
 
@@ -149,6 +328,6 @@ client_akivision.open_sales_history = function (frm) {
 	});
 	dialog.show();
 	return client_akivision.sales_history.mount(dialog.fields_dict.history.$wrapper, {
-		task: frm.doc.name, dialog, frm,
+		task: frm.doc.name, doctype: frm.doc.reference_doctype, dialog, frm,
 	});
 };

@@ -1646,8 +1646,22 @@ View historical records,查看历史台账
 History archived,历史已归档
 Historical sales records,销售历史台账
 Sales data scope,数据范围
-Current sales records,现有
-Archived sales records,历史
+Current sales records,现有单据
+Archived sales records,历史台账
+Order Date,订单日期,Sales history
+Delivery Note Date,送货日期,Sales history
+Product Name,商品名称,Sales history
+Unit Price,单价,Sales history
+Tax Exclusive Price,不含税单价,Sales history
+Quantity / Unit,数量 / 单位
+"Search orders, customers or items",搜索单号、客户或商品
+Show common columns,返回常用明细
+Show all original columns,查看全部原列
+Previous page,上一页,Sales history
+Next page,下一页,Sales history
+Worksheet {0},工作表 {0}
+{0} archived detail rows,已归档 {0} 条明细
+Rows {0}–{1} of {2},第 {0}–{1} 条，共 {2} 条
 Historical workbook not archived yet,尚未归档
 Open import task,打开导入任务
 Loading historical records...,正在读取历史台账…

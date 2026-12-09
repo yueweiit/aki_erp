@@ -36,18 +36,28 @@
 	function mount_scope(listview) {
 		const {page} = listview;
 		const page_element = page.wrapper[0];
-		const scope = $("<label>", {class: "aki-sales-history-scope d-inline-flex align-items-center m-2"});
-		$("<span>", {class: "mr-2 text-nowrap", text: __("Sales data scope")}).appendTo(scope);
-		const select = $("<select>", {class: "form-control input-xs"}).appendTo(scope);
-		$("<option>", {value: "current", text: __("Current sales records")}).appendTo(select);
-		$("<option>", {value: "history", text: __("Archived sales records")}).appendTo(select);
-		scope.prependTo(page.page_form);
-
+		const id = "aki-sales-history-" + frappe.dom.get_unique_id();
+		const current_id = listview.$frappe_list.attr("id") || id + "-list";
+		const scope = $("<div>", {
+			class: "aki-sales-history-scope", role: "tablist", "aria-label": __("Sales data scope"),
+		}).insertBefore(page.page_form);
+		const make_tab = (name, label, controls) => $("<button>", {
+			type: "button", role: "tab", id: id + "-" + name, "aria-controls": controls, text: label,
+		}).appendTo(scope);
+		const current_tab = make_tab("current", __("Current sales records"), current_id);
+		const history_tab = make_tab("history", __("Archived sales records"), id + "-panel");
+		listview.$frappe_list.attr({id: current_id, role: "tabpanel", "aria-labelledby": current_tab.attr("id")});
 		const panel = $("<section>", {
-			class: "aki-sales-history-panel p-3",
-			"aria-label": __("Historical sales records"),
+			class: "aki-sales-history-panel", id: id + "-panel",
+			role: "tabpanel", "aria-labelledby": history_tab.attr("id"),
 		}).hide().insertAfter(listview.$frappe_list);
 		let history_request;
+
+		function select_tab(active) {
+			for (const tab of [current_tab, history_tab]) {
+				tab.attr({"aria-selected": String(tab === active), tabindex: tab === active ? 0 : -1});
+			}
+		}
 
 		function resize_current_list() {
 			if (listview.$frappe_list.is(":visible")) listview.set_result_height();
@@ -65,7 +75,7 @@
 			history_request?.abort();
 			history_request = null;
 			document.removeEventListener("keydown", suppress_list_shortcut);
-			select.val("current");
+			select_tab(current_tab);
 			page.wrapper.removeClass("aki-sales-history-active");
 			panel.empty().hide();
 			resize_current_list();
@@ -75,6 +85,7 @@
 			history_request?.abort();
 			history_request = new AbortController();
 			const {signal} = history_request;
+			select_tab(history_tab);
 			page.wrapper.addClass("aki-sales-history-active");
 			document.addEventListener("keydown", suppress_list_shortcut);
 			panel.empty().show();
@@ -86,12 +97,15 @@
 				if (!source) {
 					show_current();
 					scope.remove();
+					panel.remove();
+					page.wrapper.off(".akiSalesHistory");
+					listview.$frappe_list.removeAttr("role aria-labelledby");
 					frappe.show_alert(__("Historical records are unavailable for this import task."));
 					return;
 				}
 				if (source.archived) {
 					panel.empty();
-					return history.mount(panel, {task: source.data_import, signal});
+					return history.mount(panel, {task: source.data_import, doctype: listview.doctype, signal});
 				}
 
 				status.text(__("Historical workbook not archived yet"));
@@ -109,7 +123,20 @@
 			}
 		}
 
-		select.on("change", () => select.val() === "history" ? show_history() : show_current());
+		select_tab(current_tab);
+		current_tab.on("click", () => { if (history_request) show_current(); });
+		history_tab.on("click", () => { if (!history_request) show_history(); });
+		scope.on("keydown", '[role="tab"]', (event) => {
+			let tab;
+			if (event.key === "Home") tab = current_tab;
+			else if (event.key === "End") tab = history_tab;
+			else if (["ArrowLeft", "ArrowRight"].includes(event.key)) {
+				tab = event.currentTarget === current_tab[0] ? history_tab : current_tab;
+			} else return;
+			event.preventDefault();
+			event.stopPropagation();
+			tab.trigger("focus").trigger("click");
+		});
 		page.wrapper.on("hide.akiSalesHistory", (event) => {
 			if (event.target === page_element) show_current();
 		});

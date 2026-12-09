@@ -780,6 +780,32 @@ class TestSalesDocumentImport(TestCase):
 					self.assertEqual(frappe.response.filecontent, content)
 					self.assertEqual(frappe.response.type, "download")
 
+	def test_history_keeps_unnamed_trailing_columns_across_pages_and_searches(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+
+		with closing(Workbook(write_only=True)) as book:
+			sheet = book.create_sheet("History")
+			sheet.append(["Order", "Customer"])
+			for index in range(history.PAGE_SIZE):
+				sheet.append([f"PO-{index}", "First page"])
+			sheet.append(["PO-last", None, None, "Unnamed value"])
+			buffer = BytesIO()
+			book.save(buffer)
+
+		task = self.make_staging_task("Sales Order", buffer.getvalue(), "-history-unnamed")
+		columns = ["Order", "Customer", "", ""]
+		preview = history.get_history(task)
+		self.assertEqual(preview["columns"], columns)
+		self.assertEqual(preview["rows"][0]["values"], ["PO-0", "First page"])
+		self.assertEqual(history.get_history(task, search="First page")["columns"], columns)
+		history.archive_source(task, preview["source_hash"])
+		last_page = history.get_history(task, start=history.PAGE_SIZE)
+		match = history.get_history(task, search="Unnamed value")
+		self.assertEqual(last_page["columns"], columns)
+		self.assertEqual(match["columns"], columns)
+		self.assertEqual(match["rows"], last_page["rows"])
+		self.assertEqual(match["rows"][0]["values"], ["PO-last", "", "", "Unnamed value"])
+
 	def test_history_archive_requires_current_readable_workbook_and_idle_task(self):
 		import hashlib
 
