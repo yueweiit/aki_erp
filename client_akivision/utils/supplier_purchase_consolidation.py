@@ -51,6 +51,13 @@ def create_purchase_requests_for_shortages(source_doctype, source_name, shortage
 	else:
 		work_order = source.name
 		company = source.company
+	if work_order and all(isinstance(row, dict) for row in shortages):
+		from client_akivision.utils.supply_view import manual_shortages
+		wo = source if source_doctype == "Work Order" else frappe.get_doc("Work Order", work_order)
+		links = manual_shortages(wo, shortages)
+		if links is not None:
+			return {"created": [{"item_code": r["item_code"], "material_request": r["name"], "status": "existing"}
+				for r in links if r["doctype"] == "Material Request"], "failures": []}
 	created, failures = [], []
 	for idx, shortage in enumerate(shortages, 1):
 		frappe.db.savepoint(f"shortage_mr_{idx}")
@@ -123,11 +130,13 @@ def get_pending_sources(company=None, supplier=None):
 	filters = ["mr.docstatus=1", "mr.custom_production_shortage_request=1", "mri.item_code is not null",
 		"pc.docstatus < 2", "pcr.selected=1", "pcr.supplier is not null", "pcr.recommended_rate is not null"]
 	values = {}
+	managed = "mr.custom_aki_supply_demand" if frappe.get_meta("Material Request").has_field("custom_aki_supply_demand") else "NULL"
 	for key in ("company",):
 		if locals()[key]: filters.append(f"mr.{key}=%({key})s"); values[key] = locals()[key]
 	if supplier: filters.append("pcr.supplier=%(supplier)s"); values["supplier"] = supplier
 	rows = frappe.db.sql(f"""select mr.company, mr.name material_request, mri.name material_request_item,
-		pc.name purchase_comparison, pcr.name comparison_row, pcr.supplier, pcr.supplier_name,
+		pc.name purchase_comparison, pc.status comparison_status, {managed} supply_demand,
+		pcr.name comparison_row, pcr.supplier, pcr.supplier_name,
 		mri.item_code, mri.item_name, mri.warehouse, mri.schedule_date, mri.stock_qty, mri.conversion_factor,
 		coalesce(pcr.order_qty,pcr.recommended_qty,mri.qty) ordered_qty,
 		pcr.recommended_rate rate, pcr.supplier_quotation, pcr.quote_valid_till, pcr.item_supplier_pricing_rule,
@@ -143,11 +152,22 @@ def get_pending_sources(company=None, supplier=None):
 		and not exists (select 1 from `tabPurchase Comparison` newer where newer.material_request=mr.name
 			and newer.docstatus<2 and (newer.creation>pc.creation or (newer.creation=pc.creation and newer.name>pc.name)))
 		where {' and '.join(filters)} order by pcr.supplier, mr.name""", values, as_dict=True)
+	from client_akivision.utils.supply_buying import orders_by_request
+	readable = {mr for mr in {r.material_request for r in rows} if frappe.has_permission("Material Request", "read", mr)}
+	rows = [r for r in rows if r.material_request in readable]
+	ordered_by_row = {}
+	for r in orders_by_request({row.material_request_item for row in rows if row.supply_demand and row.comparison_status != "PO Created"}):
+		ordered_by_row[r.request_row] = ordered_by_row.get(r.request_row, 0) + flt(r.stock_qty)
 	result = []
 	for row in rows:
-		if not frappe.has_permission("Material Request", "read", row.material_request):
-			continue
-		remaining = max(min(flt(row.ordered_qty), flt(row.stock_qty) / flt(row.conversion_factor or 1)) - flt(row.ordered_source_qty), 0)
+		status = row.pop("comparison_status")
+		if row.pop("supply_demand"):
+			if status == "PO Created":
+				continue
+			ordered = ordered_by_row.get(row.material_request_item, 0)
+			remaining = min(flt(row.ordered_qty), max(flt(row.stock_qty) - ordered, 0) / (flt(row.conversion_factor) or 1))
+		else:
+			remaining = max(min(flt(row.ordered_qty), flt(row.stock_qty) / flt(row.conversion_factor or 1)) - flt(row.ordered_source_qty), 0)
 		if remaining:
 			row.available_qty = remaining
 			result.append(row)
@@ -167,11 +187,16 @@ def create_supplier_purchase_order(supplier, allocations):
 	if any(not name for name in comparison_rows) or len(set(comparison_rows)) != len(comparison_rows):
 		frappe.throw(_("同一采购需求不能重复选择。"))
 	# Serialize orders for all affected requests before calculating the available quantities.
-	requests = frappe.db.sql("""select distinct pc.material_request from `tabPurchase Comparison Row` pcr
+	requests = frappe.db.sql("""select distinct pc.material_request,pc.company from `tabPurchase Comparison Row` pcr
 		join `tabPurchase Comparison` pc on pc.name=pcr.parent where pcr.name in %(names)s""",
 		{"names": tuple(comparison_rows)}, as_dict=True)
 	if len(requests) != len(comparison_rows):
 		frappe.throw(_("采购需求已变化，请刷新列表。"))
+	from client_akivision.utils import supply_buying, supply_setup
+	from client_akivision.utils.supply_stock import lock_company
+	managed_companies = {r.company for r in requests if supply_setup.enabled(r.company)}
+	for company in sorted(managed_companies):
+		lock_company(company)
 	for request_name in sorted(row.material_request for row in requests):
 		frappe.db.sql("select name from `tabMaterial Request` where name=%s for update", request_name)
 	all_rows = {row.comparison_row: row for row in get_pending_sources(supplier=supplier)}
@@ -195,8 +220,15 @@ def create_supplier_purchase_order(supplier, allocations):
 				frappe.throw(_("{0} 当前公式价格或起订数量发生变化，请重新比价。" ).format(row.item_code))
 		selected.append((row, qty))
 	po_by_company = {}
+	planned_orders = {}
 	for row, qty in selected:
 		company = row.company
+		if company in managed_companies and frappe.db.get_value("Material Request", row.material_request, "custom_aki_supply_demand"):
+			names = supply_buying.handle_request(row.material_request, selected_supplier=supplier,
+				requested_stock_qty=qty * (flt(row.conversion_factor) or 1), comparison_name=row.purchase_comparison)
+			for name in names:
+				planned_orders[name] = {"supplier": supplier, "company": company, "purchase_order": name}
+			continue
 		key = (company, row.supplier)
 		if key not in po_by_company:
 			existing = frappe.db.get_value("Purchase Order", {"supplier": supplier, "company": company, "docstatus": 0, "custom_supplier_consolidation": 1}, "name", order_by="creation desc")
@@ -218,7 +250,9 @@ def create_supplier_purchase_order(supplier, allocations):
 	for po in po_by_company.values():
 		if po.is_new(): po.insert()
 		else: po.save()
-	return [{"supplier": supplier, "company": key[0], "purchase_order": po.name} for key, po in po_by_company.items()]
+	for key, po in po_by_company.items():
+		planned_orders[po.name] = {"supplier": supplier, "company": key[0], "purchase_order": po.name}
+	return list(planned_orders.values())
 
 
 def sync_purchase_order_sources(doc, method=None):

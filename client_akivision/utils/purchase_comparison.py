@@ -24,21 +24,23 @@ COMPARISON_DOCTYPE = "Purchase Comparison"
 @frappe.whitelist()
 def create_from_material_request(mr_name):
 	"""Create (or reopen) a Purchase Comparison for a Material Request. Idempotent."""
-	existing = frappe.get_all(
+	mr = frappe.get_doc("Material Request", mr_name)
+	if mr.get("custom_aki_supply_demand"):
+		from client_akivision.utils.supply_stock import lock_company
+		mr.check_permission("read")
+		lock_company(mr.company)
+	existing = frappe.db.get_value(
 		COMPARISON_DOCTYPE,
-		filters={"material_request": mr_name, "status": ("!=", "PO Created")},
-		pluck="name",
-		order_by="creation desc",
-		limit=1,
+		{"material_request": mr_name, "status": ("!=", "PO Created"), "docstatus": ("<", 2)},
+		"name", order_by="creation desc,name desc", for_update=bool(mr.get("custom_aki_supply_demand")),
 	)
 	if existing:
-		comparison = frappe.get_doc(COMPARISON_DOCTYPE, existing[0])
+		comparison = frappe.get_doc(COMPARISON_DOCTYPE, existing)
 		preferred_supplier = frappe.db.get_value("Material Request", mr_name, "custom_preferred_supplier")
-		if comparison.get("custom_preferred_supplier") != preferred_supplier:
+		if not mr.get("custom_aki_supply_demand") and comparison.get("custom_preferred_supplier") != preferred_supplier:
 			comparison.db_set("custom_preferred_supplier", preferred_supplier or None, update_modified=False)
 		return comparison.name
 
-	mr = frappe.get_doc("Material Request", mr_name)
 	if mr.docstatus == 2:
 		frappe.throw(_("The selected Material Request is cancelled."))
 	if mr.docstatus != 1:
@@ -61,7 +63,7 @@ def create_from_material_request(mr_name):
 	for row in mr.items:
 		if not row.item_code:
 			continue
-		remaining_qty = _remaining_mr_qty(row)
+		remaining_qty = _remaining_mr_qty(row, mr)
 		if remaining_qty <= 0:
 			continue
 		doc.append(
@@ -135,13 +137,13 @@ def run_comparison_for(comparison_name):
 	}
 
 
-def run_comparison(doc):
+def run_comparison(doc, *, for_supply_plan=False):
 	"""Fill the comparison rows from the demand items via the report engine.
 
 	Only supplier rows with an actual price source are stored; the best-priced
 	row per item is pre-selected and flagged. Returns item codes with no quote.
 	"""
-	if doc.material_request:
+	if doc.material_request and not for_supply_plan:
 		_sync_remaining_mr_items(doc)
 	items = [
 		{"item_code": row.item_code, "item_name": row.item_name, "qty": flt(row.qty)}
@@ -158,10 +160,16 @@ def run_comparison(doc):
 		frappe.get_cached_value("Company", doc.company, "default_currency") if doc.company else None
 	)
 	item_codes = [item["item_code"] for item in items]
-	rules_by_item = engine._get_tier_rules_by_item(item_codes, doc.company, on_date)
-	quotes = engine._get_quotation_rows_by_item(item_codes)
-	prices = engine._get_item_prices_by_item(item_codes, on_date)
-	po_rates = engine._get_po_rates_by_item(item_codes)
+	if not for_supply_plan:
+		rules_by_item = engine._get_tier_rules_by_item(item_codes, doc.company, on_date)
+		quotes = engine._get_quotation_rows_by_item(item_codes)
+		prices = engine._get_item_prices_by_item(item_codes, on_date)
+		po_rates = engine._get_po_rates_by_item(item_codes)
+	else:
+		rules_by_item = engine._get_tier_rules_by_item(item_codes, doc.company, on_date, stock_units=True)
+		quotes = engine._get_quotation_rows_by_item(item_codes, company=doc.company, currency=company_currency, on_date=on_date)
+		prices = engine._get_item_prices_by_item(item_codes, on_date, stock_currency=company_currency)
+		po_rates = {}  # Historical transaction rates do not authorize an automatic purchase.
 	suppliers = engine._get_suppliers_universe(rules_by_item, quotes, prices)
 	formula_suppliers = _get_formula_supplier_names(item_codes, doc.company, on_date)
 	for supplier in frappe.get_all(
@@ -189,6 +197,13 @@ def run_comparison(doc):
 				company_currency,
 				on_date,
 			)
+			if for_supply_plan and row_data.get("price_source") == _("Supplier Quotation"):
+				quote = quotes[(item["item_code"], name)]
+				eligible = [r for r in quote["rows"] if flt(r.rate) == flt(row_data["recommended_rate"])
+					and (len(quote["rows"]) == 1 or flt(r.qty) <= flt(row_data["recommended_qty"]))]
+				if eligible:
+					source = max(eligible, key=lambda r: flt(r.qty))
+					row_data.update(supplier_quotation=source.quotation, quote_valid_till=source.valid_till)
 			if row_data.get("price_source") and row_data.get("recommended_total") is not None:
 				item_rows.append(row_data)
 
@@ -322,7 +337,7 @@ def _fetch_source_items(doc):
 		for row in mr.items:
 			if not row.item_code:
 				continue
-			remaining_qty = _remaining_mr_qty(row)
+			remaining_qty = _remaining_mr_qty(row, mr)
 			if remaining_qty <= 0:
 				continue
 			items.append(
@@ -358,11 +373,14 @@ def _fetch_source_items(doc):
 	return len(doc.get("items", []))
 
 
-def _remaining_mr_qty(row):
+def _remaining_mr_qty(row, mr=None):
 	"""Return the un-ordered quantity in the Material Request row's UOM."""
 	conversion = flt(row.get("conversion_factor")) or 1
 	stock_qty = flt(row.get("stock_qty")) or flt(row.get("qty")) * conversion
 	ordered_qty = flt(row.get("ordered_qty"))
+	if mr and mr.get("custom_aki_supply_demand"):
+		from client_akivision.utils.supply_buying import ordered_rows
+		ordered_qty = sum(flt(r.stock_qty) for r in ordered_rows(row.name))
 	return max(flt(stock_qty - ordered_qty) / conversion, 0)
 
 
@@ -417,7 +435,7 @@ def _build_formula_supplier_row(rule, supplier, item, company_currency):
 def _sync_remaining_mr_items(doc):
 	"""Refresh saved comparison demand from the linked MR before re-comparing."""
 	mr = frappe.get_doc("Material Request", doc.material_request)
-	remaining = {row.name: _remaining_mr_qty(row) for row in mr.items if row.item_code}
+	remaining = {row.name: _remaining_mr_qty(row, mr) for row in mr.items if row.item_code}
 	kept = []
 	for row in doc.get("items", []):
 		if row.material_request_item in remaining:
@@ -438,6 +456,14 @@ def create_po_drafts(comparison_name):
 	"""
 	doc = frappe.get_doc(COMPARISON_DOCTYPE, comparison_name)
 	doc.check_permission("write")
+	if (doc.material_request and frappe.get_meta("Material Request").has_field("custom_aki_supply_demand")
+		and frappe.db.get_value("Material Request", doc.material_request, "custom_aki_supply_demand")):
+		from client_akivision.utils.supply_buying import handle_request
+		suppliers = {r.supplier for r in doc.rows if r.selected}
+		supplier = doc.get("custom_preferred_supplier") or (suppliers.pop() if len(suppliers) == 1 else None)
+		if not supplier:
+			frappe.throw(_("Confirm a supplier on the request or supplier comparison."))
+		return handle_request(doc.material_request, selected_supplier=supplier, comparison_name=doc.name)
 
 	rows = [row for row in doc.get("rows", []) if row.selected]
 	preferred_supplier = doc.get("custom_preferred_supplier")

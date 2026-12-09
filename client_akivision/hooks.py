@@ -633,6 +633,7 @@ scheduler_events = {
 # 	"Task": "client_akivision.custom.task.CustomTaskMixin"
 # }
 extend_doctype_class = {
+	"Purchase Order": ["client_akivision.utils.supply_buying.SupplyPurchaseOrderMixin"],
 	"Work Order": ["client_akivision.utils.customer_order_reference.WorkOrderSalesLineMixin"],
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
 	"Data Import": ["client_akivision.client_akivision.api.data_import.AKIDataImportMixin"],
@@ -874,3 +875,37 @@ _aki_add_event("Stock Settings", "validate", "client_akivision.utils.access_poli
 for _dt, _event in (("Work Order", "on_update"), ("Work Order", "on_update_after_submit"),
 	("Work Order", "on_cancel"), ("Stock Entry", "on_submit"), ("Stock Entry", "on_cancel")):
 	_aki_add_event(_dt, _event, "client_akivision.utils.automatic_delivery.sync_production_task")
+
+after_install.append("client_akivision.utils.supply_setup.ensure_schema")
+after_migrate.append("client_akivision.utils.supply_setup.ensure_schema")
+scheduler_events["daily"].append("client_akivision.utils.supply_events.refresh_due_supply")
+_aki_add_event("Company", "validate", "client_akivision.utils.supply_setup.validate_company")
+_aki_add_event("Sales Order", "before_submit", "client_akivision.utils.supply_setup.stamp_order")
+for _dt in ("Work Order", "Material Request"):
+	_aki_add_event(_dt, "before_validate", "client_akivision.utils.supply_setup.protect_source")
+for _dt, _events in {
+	"Sales Order": ("on_change", "on_cancel"),
+	"Work Order": ("on_change", "on_trash"),
+	"Material Request": ("on_change", "on_trash"),
+	"Purchase Order": ("on_change", "on_trash"),
+	"Delivery Note": ("on_submit", "on_cancel"),
+	"Stock Entry": ("on_submit", "on_cancel"),
+	"Stock Reconciliation": ("on_submit", "on_cancel"),
+	"Purchase Receipt": ("on_submit", "on_cancel"),
+	"Quality Inspection": ("on_submit", "on_cancel"),
+}.items():
+	for _event in _events:
+		_aki_add_event(_dt, _event, "client_akivision.utils.supply_events.changed")
+for _dt in ("Material Request", "Purchase Comparison"):
+	_aki_add_event(_dt, "on_update", "client_akivision.utils.supply_buying.queue_purchase")
+_aki_add_event("Material Request", "on_update_after_submit", "client_akivision.utils.supply_buying.queue_purchase")
+for _dt in ("BOM", "Item", "Item Price", "Supplier Quotation", "Item Supplier Pricing Rule"):
+	for _event in ("on_update", "on_cancel"):
+		_aki_add_event(_dt, _event, "client_akivision.utils.supply_events.master_changed")
+_aki_add_event("Purchase Order", "validate", "client_akivision.utils.supply_buying.validate_order")
+for _dt in ("Work Order", "Material Request"):
+	_aki_add_event(_dt, "before_submit", "client_akivision.utils.supply_events.validate_source")
+for _dt in ("Sales Order", "Work Order", "Material Request"):
+	_aki_add_event(_dt, "onload", "client_akivision.utils.supply_view.show_plan_on_form")
+	_scripts = doctype_js.get(_dt, [])
+	doctype_js[_dt] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + ["public/js/sales_supply_plan.js"]

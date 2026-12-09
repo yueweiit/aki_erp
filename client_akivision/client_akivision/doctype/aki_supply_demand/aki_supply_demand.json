@@ -1,0 +1,159 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Supply Demand",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1
+  }
+ ],
+ "field_order": [
+  "company",
+  "sales_order",
+  "sales_order_item",
+  "work_order",
+  "item_code",
+  "warehouse",
+  "need_date",
+  "required_qty",
+  "stock_qty",
+  "soft_qty",
+  "incoming_qty",
+  "held_qty",
+  "arranged_qty",
+  "shortage_qty",
+  "route_choice",
+  "status",
+  "reason",
+  "buying_note",
+  "supplies"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "label": "Company",
+   "fieldtype": "Link",
+   "options": "Company",
+   "read_only": 1
+  },
+  {
+   "fieldname": "sales_order",
+   "label": "Sales Order",
+   "fieldtype": "Data",
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "sales_order_item",
+   "label": "Sales Order Item",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "work_order",
+   "label": "Work Order",
+   "fieldtype": "Data",
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "item_code",
+   "label": "Item",
+   "fieldtype": "Link",
+   "options": "Item",
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "warehouse",
+   "label": "Warehouse",
+   "fieldtype": "Link",
+   "options": "Warehouse",
+   "read_only": 1
+  },
+  {
+   "fieldname": "need_date",
+   "label": "Required By",
+   "fieldtype": "Date",
+   "read_only": 1
+  },
+  {
+   "fieldname": "required_qty",
+   "label": "Outstanding Demand",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "stock_qty",
+   "label": "Available Stock Allocated",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "soft_qty",
+   "label": "Planning Stock Allocation",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "incoming_qty",
+   "label": "Allocated Incoming Quantity",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "held_qty",
+   "label": "Awaiting Quality Release",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "arranged_qty",
+   "label": "Planned Supply",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "shortage_qty",
+   "label": "Unplanned Shortage",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "route_choice",
+   "label": "Selected Supply Method",
+   "fieldtype": "Select",
+   "options": "\nManufacture\nPurchase",
+   "read_only": 1
+  },
+  {
+   "fieldname": "status",
+   "label": "Status",
+   "fieldtype": "Select",
+   "options": "Open\nCovered\nChoose Source\nReview\nReleased",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reason",
+   "label": "Planning Note",
+   "fieldtype": "Small Text",
+   "read_only": 1
+  },
+  {
+   "fieldname": "buying_note",
+   "label": "Purchasing Note",
+   "fieldtype": "Small Text",
+   "read_only": 1
+  },
+  {
+   "fieldname": "supplies",
+   "label": "Supply References",
+   "fieldtype": "Table",
+   "options": "AKI Supply Allocation",
+   "read_only": 1
+  }
+ ]
+}

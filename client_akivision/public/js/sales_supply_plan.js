@@ -1,0 +1,69 @@
+(() => {
+	const api = "client_akivision.utils.supply_view.";
+	const escape = (value) => frappe.utils.escape_html(String(value ?? ""));
+	const amount = (value) => escape(format_number(value || 0, null, 4));
+
+	async function show_plan(frm) {
+		const show_sales_qty = frm.doctype === "Sales Order";
+		const source = {doctype: frm.doctype, name: frm.doc.name};
+		const rows = await frappe.xcall(api + "get_plan", source);
+		if (!rows?.length) {
+			frappe.msgprint(__("No supply demands have been planned for this document yet."));
+			return;
+		}
+		const dialog = new frappe.ui.Dialog({
+			title: __("Supply Plan"), size: "extra-large",
+			fields: [{fieldname: "detail", fieldtype: "HTML"}],
+		});
+		const body = rows.map((row, index) => {
+			const sales_qty = row.ordered_qty == null ? "" : amount(row.ordered_qty) + " / " + amount(row.delivered_qty);
+			const refs = row.references.map((ref) =>
+				frappe.utils.get_form_link(ref.doctype, ref.name, true, escape(ref.name))
+			).join("<br>");
+			const choice = row.can_choose ? '<button type="button" class="btn btn-xs btn-default" data-choose="' +
+				index + '">' + escape(__("Choose Source")) + '</button>' : "";
+			return '<tr><td>' + escape(row.customer_order_no) + '<br>' + escape(row.work_order || "") +
+				'</td><td>' + escape(row.item_code) + '<br>' + escape(row.warehouse) + '<br>' + escape(__(row.stock_uom || "")) +
+				'</td><td>' + escape(frappe.datetime.str_to_user(row.need_date)) +
+				(show_sales_qty ? '</td><td>' + sales_qty : '') +
+				'</td><td>' + amount(row.required_qty) + '</td><td>' + amount(row.stock_qty) +
+				'</td><td>' + amount(row.incoming_qty) + '</td><td>' + amount(row.held_qty) +
+				'</td><td>' + amount(row.arranged_qty) + '</td><td>' + amount(row.shortage_qty) +
+				'</td><td>' + escape(__(row.status)) + '<br>' + escape(__(row.reason || "")) +
+				'<br>' + escape(__(row.buying_note || "")) + '<br>' +
+				(row.next_actions || []).map((action) => escape(__(action))).join("<br>") + ' ' + choice + '</td><td>' + refs + '</td></tr>';
+		}).join("");
+		const labels = ["Customer Order / Work Order", "Item / Warehouse", "Required By", "Outstanding Demand",
+			"Available Stock Allocated", "Allocated Incoming Quantity", "Awaiting Quality Release",
+			"Planned Supply", "Unplanned Shortage", "Status", "Supply References"];
+		if (show_sales_qty) labels.splice(3, 0, "Ordered / Delivered");
+		const detail = dialog.fields_dict.detail.$wrapper;
+		detail.html('<div class="table-responsive"><table class="table table-bordered"><thead><tr>' +
+			labels.map((label) => "<th>" + escape(__(label)) + "</th>").join("") + "</tr></thead><tbody>" +
+			body + "</tbody></table></div>");
+		detail.on("click", "[data-choose]", function () {
+			const row = rows[Number(this.dataset.choose)];
+			const select = new frappe.ui.Dialog({
+				title: __("Choose Source"),
+				fields: [{fieldtype: "Select", fieldname: "route", label: __("Selected Supply Method"),
+					options: [{label: "", value: ""}, {label: __("Manufacture"), value: "Manufacture"},
+						{label: __("Purchase"), value: "Purchase"}], reqd: 1}],
+				primary_action_label: __("Confirm"),
+				async primary_action(values) {
+					await frappe.xcall(api + "choose_source", {...source, demand: row.name, route: values.route});
+					select.hide();
+					dialog.hide();
+					frappe.show_alert(__("Supply planning has been queued."));
+				},
+			});
+			select.show();
+		});
+		dialog.show();
+	}
+	for (const doctype of ["Sales Order", "Work Order", "Material Request"]) {
+		frappe.ui.form.on(doctype, {refresh(frm) {
+			if (frm.is_new() || !frm.doc.__onload?.aki_has_supply_plan) return;
+			frm.add_custom_button(__("Supply Plan"), () => show_plan(frm));
+		}});
+	}
+})();

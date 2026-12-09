@@ -1,0 +1,445 @@
+"""Stock-unit coverage for one sales or work-order demand, under the company planning lock."""
+
+from collections import defaultdict
+
+import frappe
+from frappe import _
+from frappe.utils import flt, getdate, today
+
+EPSILON = 0.000001
+
+# Ignore obsolete claims immediately, including records paused before the release hook existed.
+ACTIVE_CLAIM = """NOT EXISTS (SELECT 1 FROM `tabSales Order` so WHERE so.name=d.sales_order
+	AND (so.docstatus!=1 OR so.status IN ('Closed','On Hold','Cancelled') OR so.custom_aki_fulfilment_paused=1))"""
+
+
+def lock_company(company):
+	frappe.db.sql("SELECT name FROM tabCompany WHERE name=%s FOR UPDATE", company)
+
+
+def reference(kind, doctype, name, row="", qty=0, held=0, batch=""):
+	return frappe._dict(
+		kind=kind,
+		reference_type=doctype,
+		reference_name=name,
+		reference_row=row,
+		batch_key=batch,
+		qty=qty,
+		held_qty=held,
+	)
+
+
+def soft_claims(company, item, warehouse, *, demand="", sales_rows=()):
+	return flt(
+		frappe.db.sql(
+			f"""SELECT SUM(soft_qty) FROM `tabAKI Supply Demand` d
+		WHERE company=%s AND item_code=%s AND warehouse=%s AND status!='Released' AND name!=%s
+		AND NOT (sales_order_item IN %s AND COALESCE(work_order,'')='') AND {ACTIVE_CLAIM} FOR UPDATE""",
+			(company, item, warehouse, demand, tuple(sales_rows) or ("",)),
+		)[0][0]
+	)
+
+
+def available_stock(item, warehouse, work=None, sales_row=None):
+	actual = frappe.db.get_value(
+		"Bin", {"item_code": item, "warehouse": warehouse}, "actual_qty", for_update=True
+	)
+	reservations = frappe.db.sql(
+		"""SELECT voucher_type,voucher_no,voucher_detail_no,
+		GREATEST(reserved_qty-delivered_qty-transferred_qty-consumed_qty,0) qty
+		FROM `tabStock Reservation Entry` WHERE docstatus=1 AND item_code=%s AND warehouse=%s FOR UPDATE""",
+		(item, warehouse),
+		as_dict=True,
+	)
+	own = sum(
+		flt(r.qty)
+		for r in reservations
+		if (work and r.voucher_type == "Work Order" and r.voucher_no == work)
+		or (sales_row and r.voucher_type == "Sales Order" and r.voucher_detail_no == sales_row)
+	)
+	return flt(actual) - sum(flt(r.qty) for r in reservations), own
+
+
+def component_stock(demand, required=None):
+	free, own = available_stock(demand.item_code, demand.warehouse, demand.work_order)
+	other = soft_claims(demand.company, demand.item_code, demand.warehouse, demand=demand.name)
+	stock = min(demand.required_qty if required is None else required, own + max(free - other, 0))
+	return stock, max(stock - own, 0)
+
+
+def available_bins(company, item):
+	return frappe.db.sql(
+		"""SELECT b.warehouse FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
+		WHERE b.item_code=%s AND w.company=%s AND w.is_group=0 AND w.disabled=0
+		AND COALESCE(NULLIF(w.custom_aki_stock_state,''),'Available')='Available' AND b.actual_qty>0
+		ORDER BY b.warehouse FOR UPDATE""",
+		(item, company),
+		pluck=True,
+	)
+
+
+def component_remaining(work, row, unused_output=0):
+	required = flt(row.required_qty)
+	if unused_output > 0 and flt(work.qty) > 0:
+		required *= max(flt(work.qty) - unused_output, 0) / flt(work.qty)
+	issued = flt(row.consumed_qty) if work.skip_transfer else flt(row.transferred_qty) - flt(row.returned_qty)
+	return max(required - issued, 0)
+
+
+def current_demand_stock(demand, required, order):
+	"""Count usable stock once, including this line's own reservations, under the planning lock."""
+	if demand.work_order:
+		return component_stock(demand, required)[0]
+
+	from client_akivision.utils.automatic_delivery import drafts
+
+	open_drafts = drafts(order)
+	warehouses = [demand.warehouse]
+	if len(open_drafts) <= 1 and all(d.custom_auto_fulfilment for d in open_drafts):
+		warehouses = available_bins(demand.company, demand.item_code)
+	available = 0
+	for warehouse in warehouses:
+		free, own = available_stock(demand.item_code, warehouse, sales_row=demand.sales_order_item)
+		other = soft_claims(demand.company, demand.item_code, warehouse, demand=demand.name)
+		available += own + max(free - other, 0)
+	return min(required, available)
+
+
+def excess_supply(demand):
+	"""Guard approvals between an order change and its after-commit planning job."""
+	from client_akivision.utils.sales_order_auto_fulfilment import _get_pending_stock_qty
+
+	order = frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
+	row = next((r for r in order.items if r.name == demand.sales_order_item), None)
+	if not row:
+		frappe.throw(_("The source demand is inactive. Review its linked documents."))
+	pending = _get_pending_stock_qty(row)
+	work = None
+	if demand.work_order and pending > EPSILON:
+		root = frappe.db.get_value(
+			"AKI Supply Demand",
+			{
+				"sales_order_item": demand.sales_order_item,
+				"work_order": ["is", "not set"],
+				"status": ["!=", "Released"],
+			},
+			"required_qty",
+			for_update=True,
+		)
+		if root is None or pending + EPSILON < flt(root):
+			frappe.throw(
+				_("Recalculate supply after the sales quantity change before approving this document.")
+			)
+		work = frappe.get_doc("Work Order", demand.work_order, for_update=True)
+		pending = (
+			sum(
+				component_remaining(work, r)
+				for r in work.required_items
+				if r.item_code == demand.item_code
+				and (r.source_warehouse or work.source_warehouse) == demand.warehouse
+			)
+			if work.docstatus < 2 and work.status not in ("Closed", "Stopped", "Completed", "Cancelled")
+			else 0
+		)
+	live_required = min(flt(demand.required_qty), pending)
+	from client_akivision.utils.supply_planning import work_references
+
+	on_hand = current_demand_stock(demand, live_required, order)
+	ambiguous = sum(r.item_code == row.item_code for r in order.items) > 1
+	works = work_references(order, row, work, demand, ambiguous)
+	work_qty = sum(r.qty + r.held_qty for r in works)
+	refs = purchase_coverage(demand, live_required - on_hand - work_qty)
+	covered = on_hand + work_qty + sum(r.qty + r.held_qty for r in refs)
+	return max(covered - live_required, 0)
+
+
+def pending_quarantine_qty(source_type, qty):
+	# r is the receipt detail, p its parent. Both inspection and release quantities are stock units.
+	return f"""GREATEST({qty}
+		-COALESCE((SELECT SUM(q.custom_rejected_qty) FROM `tabQuality Inspection` q
+			WHERE q.docstatus=1 AND q.reference_type='{source_type}' AND q.reference_name=p.name
+			AND q.custom_aki_source_row=r.name),0)
+		-COALESCE((SELECT SUM(s.transfer_qty) FROM `tabStock Entry Detail` s WHERE s.docstatus=1
+			AND s.custom_aki_release_kind='Accepted' AND s.custom_aki_source_row=r.name),0),0)"""
+
+
+def purchase_rows(demand):
+	"""Read each PO item once, including native and consolidated MR attribution."""
+	requests = frappe.db.sql(
+		"""SELECT i.name, i.parent FROM `tabMaterial Request Item` i
+		JOIN `tabMaterial Request` m ON m.name=i.parent
+		WHERE m.company=%s AND i.item_code=%s AND i.warehouse=%s AND (m.custom_aki_supply_demand=%s
+			OR i.sales_order=%s OR i.sales_order_item=%s OR m.custom_shortage_source_sales_order=%s
+			OR %s IN (m.work_order,m.custom_shortage_source_work_order,m.custom_layered_work_order))
+			ORDER BY m.name,i.name FOR UPDATE""",
+		(
+			demand.company,
+			demand.item_code,
+			demand.warehouse,
+			demand.name,
+			demand.sales_order,
+			demand.sales_order_item,
+			demand.sales_order,
+			demand.work_order or None,
+		),
+		as_dict=True,
+	)
+	params = dict(
+		company=demand.company,
+		item=demand.item_code,
+		warehouse=demand.warehouse,
+		so=demand.sales_order,
+		line=demand.sales_order_item,
+		requests=tuple({r.parent for r in requests}) or (None,),
+		rows=tuple(r.name for r in requests) or (None,),
+	)
+	held = pending_quarantine_qty("Purchase Receipt", "r.stock_qty")
+	return frappe.db.sql(
+		f"""SELECT i.name, i.parent, i.stock_qty, i.qty, i.conversion_factor,
+		i.received_qty, i.warehouse, i.schedule_date, i.sales_order, i.sales_order_item,
+		i.material_request_item, i.material_request, i.project, po.project AS header_project,
+		po.docstatus, po.status, po.supplier
+		FROM `tabPurchase Order Item` i JOIN `tabPurchase Order` po ON po.name=i.parent
+		WHERE po.company=%(company)s AND po.docstatus<2 AND i.item_code=%(item)s AND i.warehouse=%(warehouse)s
+		AND COALESCE(i.delivered_by_supplier,0)=0 AND COALESCE(po.is_subcontracted,0)=0
+		AND (i.sales_order=%(so)s OR i.sales_order_item=%(line)s OR i.material_request IN %(requests)s
+			OR i.material_request_item IN %(rows)s OR EXISTS (SELECT 1 FROM `tabPurchase Order Source Allocation` a
+				WHERE a.purchase_order_item=i.name AND a.material_request_item IN %(rows)s)
+			OR (po.docstatus=1 AND ((po.status NOT IN ('Closed','On Hold') AND COALESCE(i.received_qty,0)<i.qty)
+				OR EXISTS (SELECT 1 FROM `tabPurchase Receipt Item` r JOIN `tabPurchase Receipt` p ON p.name=r.parent
+					WHERE r.purchase_order_item=i.name AND p.docstatus=1 AND p.is_return=0
+					AND p.custom_aki_quarantine_receipt=1 AND {held}>0))))
+		ORDER BY po.name,i.idx FOR UPDATE""",
+		params,
+		as_dict=True,
+	)
+
+
+def quarantine_quantities(source, names):
+	if not names:
+		return {}
+	# Both queries use stock units, including inspection quantities keyed to the original receipt row.
+	if source == "Purchase Order":
+		table, parent, key, qty = (
+			"Purchase Receipt Item",
+			"Purchase Receipt",
+			"r.purchase_order_item",
+			"r.stock_qty",
+		)
+		extra = "AND p.is_return=0"
+	else:
+		table, parent, key, qty = "Stock Entry Detail", "Stock Entry", "p.work_order", "r.transfer_qty"
+		extra = "AND r.is_finished_item=1"
+	rows = frappe.db.sql(
+		f"""SELECT {key} source, SUM({pending_quarantine_qty(parent, qty)}) held
+		FROM `tab{table}` r JOIN `tab{parent}` p ON p.name=r.parent
+		WHERE {key} IN %s AND p.docstatus=1 AND p.custom_aki_quarantine_receipt=1 {extra}
+		GROUP BY {key} FOR UPDATE""",
+		(tuple(names),),
+		as_dict=True,
+	)
+	return {row.source: flt(row.held) for row in rows}
+
+
+def delivery_lots(row, plans, held):
+	"""Consume posted receipts against delivery batches in date order, in stock units."""
+	factor = flt(row.conversion_factor) or 1
+	batches = [(p.name, getdate(p.planned_date), flt(p.planned_qty) * factor) for p in plans]
+	unplanned = flt(row.stock_qty) - sum(qty for _, _, qty in batches)
+	if unplanned > EPSILON and row.schedule_date:
+		batches.append(("", getdate(row.schedule_date), unplanned))
+	received = max(flt(row.received_qty) * factor, 0)
+	finished = max(received - held, 0)
+	for key, date, qty in sorted(batches, key=lambda b: (b[1], b[0])):
+		posted = min(qty, received)
+		done = min(posted, finished)
+		received -= posted
+		finished -= done
+		open_qty = 0 if row.status in ("Closed", "On Hold", "Cancelled") else qty - posted
+		yield date, key, open_qty, posted - done
+
+
+def purchase_coverage(demand, net_need):
+	"""Dedicated requests and their POs form one chain. Only unbound, submitted PO lots are shared."""
+	po_rows = purchase_rows(demand)
+	po_names = tuple(p.name for p in po_rows) or ("",)
+	held_by_po = quarantine_quantities("Purchase Order", [p.name for p in po_rows])
+	requests = frappe.db.sql(
+		"""SELECT i.name, i.parent, i.stock_qty, i.sales_order, i.sales_order_item,
+		mr.work_order, mr.custom_shortage_source_work_order AS source_work, mr.custom_layered_work_order AS layered_work,
+		mr.custom_aki_supply_demand AS demand, mr.custom_shortage_source_sales_order AS source_order,
+		mr.status, mr.docstatus, i.project
+		FROM `tabMaterial Request Item` i JOIN `tabMaterial Request` mr ON mr.name=i.parent
+		WHERE mr.company=%s AND mr.material_request_type='Purchase' AND i.item_code=%s AND i.warehouse=%s
+		AND (mr.custom_aki_supply_demand=%s OR i.sales_order=%s OR i.sales_order_item=%s OR mr.custom_shortage_source_sales_order=%s
+			OR %s IN (mr.work_order,mr.custom_shortage_source_work_order,mr.custom_layered_work_order)
+			OR i.name IN (SELECT material_request_item FROM `tabPurchase Order Item` WHERE name IN %s)
+			OR i.parent IN (SELECT material_request FROM `tabPurchase Order Item` WHERE name IN %s)
+			OR i.name IN (SELECT material_request_item FROM `tabPurchase Order Source Allocation` WHERE purchase_order_item IN %s))
+		ORDER BY mr.name,i.idx FOR UPDATE""",
+		(
+			demand.company,
+			demand.item_code,
+			demand.warehouse,
+			demand.name,
+			demand.sales_order,
+			demand.sales_order_item,
+			demand.sales_order,
+			demand.work_order or None,
+			po_names,
+			po_names,
+			po_names,
+		),
+		as_dict=True,
+	)
+
+	legacy = [
+		r
+		for r in (*requests, *po_rows)
+		if (r.get("sales_order") or r.get("source_order")) == demand.sales_order
+		and not r.get("sales_order_item")
+		and not (r.get("work_order") or r.get("source_work") or r.get("layered_work"))
+	]
+	legacy_line = None
+	if legacy and not demand.work_order:
+		matches = frappe.db.sql(
+			"""SELECT i.name FROM `tabSales Order Item` i JOIN `tabSales Order` s ON s.name=i.parent
+			WHERE i.parent=%s AND i.item_code=%s AND COALESCE(NULLIF(i.warehouse,''),s.set_warehouse)=%s FOR UPDATE""",
+			(demand.sales_order, demand.item_code, demand.warehouse),
+			pluck=True,
+		)
+		if len(matches) == 1:
+			legacy_line = matches[0]
+
+	def belongs(row):
+		if row.demand:
+			return row.demand == demand.name
+		if demand.work_order:
+			return demand.work_order in (row.work_order, row.source_work, row.layered_work)
+		return row.sales_order_item == demand.sales_order_item or (
+			row in legacy and legacy_line == demand.sales_order_item
+		)
+
+	own = {r.name: r for r in requests if belongs(r)}
+	bound = {
+		r.name
+		for r in requests
+		if r.demand
+		or r.sales_order
+		or r.source_order
+		or r.work_order
+		or r.source_work
+		or r.layered_work
+		or r.project
+	}
+	shares = defaultdict(dict)
+	plans = defaultdict(list)
+	if po_rows:
+		for r in frappe.db.sql(
+			"""SELECT purchase_order_item, material_request_item, SUM(qty) qty
+			FROM `tabPurchase Order Source Allocation` WHERE purchase_order_item IN %s
+		GROUP BY purchase_order_item,material_request_item FOR UPDATE""",
+			(po_names,),
+			as_dict=True,
+		):
+			shares[r.purchase_order_item][r.material_request_item] = flt(r.qty)
+		for r in frappe.db.sql(
+			"""SELECT name,purchase_order_item,planned_date,planned_qty
+			FROM `tabPurchase Order Delivery Plan` WHERE purchase_order_item IN %s FOR UPDATE""",
+			(po_names,),
+			as_dict=True,
+		):
+			plans[r.purchase_order_item].append(r)
+	ordered = defaultdict(float)
+	refs, lots = [], []
+	for p in po_rows:
+		sources = shares[p.name]
+		if p.material_request_item and not (set(sources) - {p.material_request_item}):
+			sources = {p.material_request_item: p.qty}
+		if p.material_request and not sources:
+			matches = [r for r in requests if r.parent == p.material_request]
+			if len(matches) == 1:
+				sources = {matches[0].name: p.qty}
+			elif any(r.name in bound for r in matches) or not matches:
+				if any(r.name in own for r in matches):
+					refs.append(reference("Unassigned", "Purchase Order", p.parent, p.name))
+				continue
+		covered = sum(flt(q) for key, q in sources.items() if key in own)
+		direct = not demand.work_order and (
+			p.sales_order_item == demand.sales_order_item
+			or (p in legacy and not sources and legacy_line == demand.sales_order_item)
+		)
+		fraction = 1 if direct else min(covered / p.qty, 1) if p.qty else 0
+		factor = flt(p.conversion_factor) or 1
+		for key, amount in sources.items():
+			if p.status != "Closed":
+				ordered[key] += flt(amount) * factor
+			else:
+				ordered[key] += min(flt(p.received_qty) / p.qty, 1) * flt(amount) * factor if p.qty else 0
+		held = held_by_po.get(p.name, 0)
+		if fraction:
+			open_qty = max(flt(p.stock_qty) - flt(p.received_qty) * factor, 0) if p.status != "Closed" else 0
+			refs.append(
+				reference(
+					"Dedicated", "Purchase Order", p.parent, p.name, open_qty * fraction, held * fraction
+				)
+			)
+		elif p.docstatus == 1 and not (
+			p.sales_order or p.project or p.header_project or bound.intersection(sources)
+		):
+			for date, batch, qty, quarantined in delivery_lots(p, plans[p.name], held):
+				if qty > EPSILON or quarantined > EPSILON:
+					lots.append((date, p.name, batch, p.parent, qty, quarantined))
+	for key, r in own.items():
+		unordered = (
+			max(flt(r.stock_qty) - ordered[key], 0)
+			if r.docstatus < 2 and r.status not in ("Stopped", "Cancelled")
+			else 0
+		)
+		refs.append(reference("Request", "Material Request", r.parent, key, unordered))
+	if not demand.work_order and not legacy_line:
+		for r in legacy:
+			if (
+				r.docstatus < 2
+				and r.status not in ("Closed", "Stopped", "Cancelled", "Received", "Completed")
+				and flt(r.stock_qty) > EPSILON
+			):
+				doctype = "Purchase Order" if r in po_rows else "Material Request"
+				refs.append(reference("Unassigned", doctype, r.parent, r.name))
+	# An unplaced request can still be reduced if another order releases a firm, timely PO lot.
+	remaining = max(net_need - sum(r.qty + r.held_qty for r in refs if r.kind != "Request"), 0)
+	if remaining <= EPSILON or not lots:
+		return refs
+	claimed = defaultdict(float)
+	earlier = defaultdict(float)
+	for r in frappe.db.sql(
+		f"""SELECT a.reference_row, a.batch_key, a.qty+a.held_qty qty,d.need_date,d.creation,d.name
+		FROM `tabAKI Supply Allocation` a JOIN `tabAKI Supply Demand` d ON d.name=a.parent
+		WHERE a.kind='Incoming' AND a.reference_row IN %s AND a.parent!=%s AND d.status!='Released' AND {ACTIVE_CLAIM}
+		ORDER BY d.need_date,d.creation,d.name FOR UPDATE""",
+		(po_names, demand.name),
+		as_dict=True,
+	):
+		key = (r.reference_row, r.batch_key or "")
+		claimed[key] += flt(r.qty)
+		if (getdate(r.need_date), str(r.creation), r.name) < (
+			getdate(demand.need_date),
+			str(demand.creation),
+			demand.name,
+		):
+			earlier[key] += flt(r.qty)
+	for date, row, batch, parent, qty, held in sorted(lots):
+		if date > getdate(demand.need_date) or date < getdate(today()):
+			qty = 0
+		other = claimed[(row, batch)]
+		free = max(qty + held - other, 0)
+		available_held = min(free, max(held - earlier[(row, batch)], 0))
+		available_incoming = free - available_held
+		take_held = min(remaining, available_held)
+		take = min(remaining - take_held, available_incoming)
+		if take + take_held > EPSILON:
+			refs.append(reference("Incoming", "Purchase Order", parent, row, take, take_held, batch))
+			remaining -= take + take_held
+		if remaining <= EPSILON:
+			break
+	return refs

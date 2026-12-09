@@ -1724,3 +1724,84 @@ This task is already archived. Refresh to view the saved workbook.,此任务已�
 You do not have permission to archive this import task.,当前账号没有归档此导入任务的权限。
 The original workbook changed. Reload the preview before archiving.,原工作簿已变更，请重新预览后再归档。
 Archive the workbook before downloading the saved original.,请先归档工作簿，再下载保存的原件。
+A valid supplier price is required for this purchase request.,该采购申请缺少有效的供应商价格。
+AKI Supply Allocation,AKI 供应分配
+AKI Supply Demand,AKI 备料需求
+Allocated Incoming Quantity,已分配在途量
+Allocation Type,分配类型
+An active submitted BOM for this item and company is required.,请为该物料维护本公司已提交并启用的 BOM。
+Approve purchase request,采购申请待确认
+Available Stock Allocated,已分配现货
+Awaiting Quality Release,待质检放行
+Awaiting receipt,待收货
+Choose Source,待选供应方式
+Choose whether to purchase or manufacture this shortage.,请选择这个缺口走外购还是自产。
+Confirm,确认
+Confirm a current delivery date on the purchase request.,请在采购申请上确认有效的交货日期。
+Confirm a supplier on the request or supplier comparison.,请在采购申请或比价单上确认供应商。
+Confirm the sales order line of existing work orders before planning.,请先确认已有工单对应的销售订单明细行。
+Confirm the sales order line of existing purchase documents before planning.,请先确认已有采购单据对应的销售订单明细行。
+Unassigned,待明确来源
+Confirm the supplier price in the purchase order currency.,请确认以采购订单币种计价的供应商价格。
+Covered,已安排
+Customer Order / Work Order,客户订单号／来源工单
+Dedicated,已关联采购
+Delivery Plan Batch,交货计划批次
+Demand ended. Review the linked production or purchasing documents.,需求已结束，请处理关联的生产或采购单据。
+Enable automatic delivery and layered manufacturing before enabling sales supply planning.,请先在公司启用自动送货和分层组装，再开启按销售订单自动备料。
+Enable purchasing for this item before creating a purchase request.,请先为该物料启用采购许可。
+Existing purchase orders already cover this request quantity.,已有关联采购订单，本次下单后数量将超过申请数量。
+Existing supply exceeds the outstanding demand. Review the linked documents.,已安排的供应超过剩余需求，请核对关联单据。
+Incoming,在途
+Item / Warehouse,物料／仓库
+No supply demands have been planned for this document yet.,这张单据暂时没有备料需求。
+Outstanding Demand,剩余需求
+Plan Supply from Sales Orders,按销售订单自动备料
+Planned Supply,已安排生产或采购
+Planning Note,备料说明
+Planning Stock Allocation,计划占用现货
+Production,生产
+Production in progress,生产执行中
+Production to release work order,生产员待下达工单
+Purchase,采购
+Purchasing Note,采购待办说明
+Purchasing to confirm terms,采购员待确认采购条件
+Purchasing to submit order,采购员待提交采购订单
+Refresh the supply plan before selecting a source.,请刷新备料进度后再选择供应方式。
+Released,已释放
+Request,申请
+Required By,需求日期
+Review,待处理
+Review the cyclic or excessively deep BOM before planning.,BOM 存在循环或层级过深，请核对后再安排。
+Review the first-level BOM and supply mode of the linked work order.,请核对关联工单的一级 BOM 和补料模式。
+Review the supply plan.,请核对备料进度。
+Sales Order Item,销售订单明细
+Sales Supply Demand,销售备料需求
+Sales Supply Planning,销售自动备料
+Select a single component BOM version for this item.,请为该组件明确一个子 BOM 版本。
+Selected Supply Method,选定供应方式
+Set the source warehouse on the demand before planning.,请先为这项需求指定发料仓库。
+Source Document,来源单据
+Source Row,来源明细
+Source Type,来源类型
+Stock Quantity,库存单位数量
+Supply Plan,备料进度
+Ordered / Delivered,订购量 / 已送货量
+Awaiting supply planning,待计算备料
+There is no open material demand for this work order.,此工单当前没有待安排的物料需求。
+Delivered,已送货
+Recalculate supply after the sales quantity change before approving this document.,销售订单数量已调整，请重算备料后再审批此单据。
+Supply References,关联供应单据
+Supply planning has been queued.,已提交重新计算备料的任务。
+The document exceeds the outstanding planned quantity. Recalculate supply and review its quantity.,单据数量超过当前备料缺口，请重新计算并核对数量。
+The request no longer matches its source material and warehouse.,采购申请的物料或仓库与来源需求不一致。
+The source demand is inactive. Review its linked documents.,来源需求已暂停或结束，请核对关联单据。
+The supplier quantity or price break differs from the shortage. Review purchasing terms.,供应商起订量或价格档位与本次缺口不符，请采购员确认。
+The work order no longer matches its source material and warehouse.,工单的成品或仓库与来源需求不一致。
+This demand is outside the selected document.,该需求不属于所选单据。
+Unplanned Shortage,待安排缺口
+Unsupported supply planning document.,该单据不支持查看备料进度。
+Work Order,生产工单
+Order quantity must be greater than zero.,下单数量必须大于零。
+The comparison unit does not match the purchase request.,比价单的单位与采购申请不一致。
+This purchase batch has been confirmed. Create a new comparison for the remaining quantity.,本批采购数量已确认。请为剩余数量新建比价单。

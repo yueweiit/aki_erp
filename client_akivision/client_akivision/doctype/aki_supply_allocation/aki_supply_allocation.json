@@ -1,0 +1,63 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Supply Allocation",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "istable": 1,
+ "editable_grid": 0,
+ "field_order": [
+  "kind",
+  "reference_type",
+  "reference_name",
+  "reference_row",
+  "batch_key",
+  "qty",
+  "held_qty"
+ ],
+ "fields": [
+  {
+   "fieldname": "kind",
+   "label": "Allocation Type",
+   "fieldtype": "Select",
+   "options": "Incoming\nDedicated\nProduction\nRequest\nUnassigned",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reference_type",
+   "label": "Source Type",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reference_name",
+   "label": "Source Document",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reference_row",
+   "label": "Source Row",
+   "fieldtype": "Data",
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "batch_key",
+   "label": "Delivery Plan Batch",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "qty",
+   "label": "Stock Quantity",
+   "fieldtype": "Float",
+   "read_only": 1
+  },
+  {
+   "fieldname": "held_qty",
+   "label": "Awaiting Quality Release",
+   "fieldtype": "Float",
+   "read_only": 1
+  }
+ ]
+}

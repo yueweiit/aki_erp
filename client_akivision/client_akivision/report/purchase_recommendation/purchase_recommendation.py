@@ -545,7 +545,7 @@ def _build_supplier_row(
 # --------------
 
 
-def _get_tier_rules_by_item(item_codes, company, on_date):
+def _get_tier_rules_by_item(item_codes, company, on_date, *, stock_units=False):
 	rules = frappe.get_all(
 		"Pricing Rule",
 		filters={
@@ -581,10 +581,12 @@ def _get_tier_rules_by_item(item_codes, company, on_date):
 	matched = frappe.get_all(
 		"Pricing Rule Item Code",
 		filters={"parent": ("in", [rule.name for rule in rules]), "item_code": ("in", item_codes)},
-		fields=["parent", "item_code"],
+		fields=["parent", "item_code", "uom"],
 	)
 	items_by_parent = {}
 	for row in matched:
+		if stock_units and row.uom and row.uom != frappe.get_cached_value("Item", row.item_code, "stock_uom"):
+			continue
 		items_by_parent.setdefault(row.parent, []).append(row.item_code)
 
 	rules_by_item = {code: [] for code in item_codes}
@@ -594,18 +596,21 @@ def _get_tier_rules_by_item(item_codes, company, on_date):
 	return rules_by_item
 
 
-def _get_quotation_rows_by_item(item_codes):
+def _get_quotation_rows_by_item(item_codes, *, company=None, on_date=None, currency=None):
 	"""Return quantity price points from every submitted Supplier Quotation, per (item, supplier)."""
+	scoped = "" if not company else """AND sq.company=%(company)s AND sq.currency=%(currency)s
+		AND sq.transaction_date<=%(on_date)s AND (sq.valid_till IS NULL OR sq.valid_till>=%(on_date)s)
+		AND sqi.uom=sqi.stock_uom"""
 	rows = frappe.db.sql(
-		"""
+		f"""
 		SELECT sq.supplier, sq.name AS quotation, sq.valid_till, sq.currency,
 			sqi.item_code, sqi.idx, sqi.qty, sqi.rate
 		FROM `tabSupplier Quotation` sq
 		JOIN `tabSupplier Quotation Item` sqi ON sqi.parent = sq.name
-		WHERE sq.docstatus = 1 AND sqi.item_code IN %(item_codes)s
+		WHERE sq.docstatus = 1 AND sqi.item_code IN %(item_codes)s {scoped}
 		ORDER BY sq.transaction_date DESC, sq.modified DESC, sqi.idx ASC
 		""",
-		{"item_codes": tuple(item_codes)},
+		{"item_codes": tuple(item_codes), "company": company, "on_date": on_date, "currency": currency},
 		as_dict=True,
 	)
 	by_item = {}
@@ -664,7 +669,7 @@ def _quotation_tiers(quote):
 	)
 
 
-def _get_item_prices_by_item(item_codes, on_date):
+def _get_item_prices_by_item(item_codes, on_date, *, stock_currency=None):
 	prices = frappe.get_all(
 		"Item Price",
 		filters={"item_code": ("in", item_codes), "buying": 1, "supplier": ("is", "set")},
@@ -672,6 +677,7 @@ def _get_item_prices_by_item(item_codes, on_date):
 			"supplier",
 			"item_code",
 			"price_list_rate",
+			"uom",
 			"currency",
 			"valid_from",
 			"valid_upto",
@@ -681,6 +687,10 @@ def _get_item_prices_by_item(item_codes, on_date):
 	)
 	latest = {}
 	for price in prices:
+		if stock_currency and (
+			price.currency != stock_currency or price.uom != frappe.get_cached_value("Item", price.item_code, "stock_uom")
+		):
+			continue
 		if price.valid_from and getdate(price.valid_from) > on_date:
 			continue
 		if price.valid_upto and getdate(price.valid_upto) < on_date:

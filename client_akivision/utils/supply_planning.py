@@ -1,0 +1,510 @@
+"""Plan purchase and manufacture drafts against actual sales rows and first-level BOM requirements."""
+
+import hashlib
+from collections import defaultdict
+from contextlib import contextmanager
+
+import frappe
+from frappe import _
+from frappe.utils import flt, getdate, nowdate
+
+from client_akivision.utils import sales_order_auto_fulfilment as fulfilment
+from client_akivision.utils import supply_stock as stock
+from client_akivision.utils.quality_release import warehouse_allowed
+
+DEMAND = "AKI Supply Demand"
+EPSILON = stock.EPSILON
+OPEN_WORK = ("Closed", "Stopped", "Completed", "Cancelled")
+MODES = {"外购": "Purchase", "自制": "Manufacture"}
+
+
+@contextmanager
+def creating_supply():
+	previous = frappe.flags.aki_building_supply
+	try:
+		frappe.flags.aki_building_supply = True
+		yield
+	finally:
+		frappe.flags.aki_building_supply = previous
+
+
+def demand_key(sales_row, work, item, warehouse):
+	parts = (sales_row, work or "", item, warehouse or "")
+	return hashlib.sha256(frappe.as_json(parts).encode()).hexdigest()[:32]
+
+
+def get_demand(order, row, work, item, warehouse):
+	key = demand_key(row.name, work and work.name, item, warehouse)
+	if frappe.db.get_value(DEMAND, key, "name", for_update=True):
+		return frappe.get_doc(DEMAND, key, for_update=True)
+	d = frappe.new_doc(DEMAND)
+	d.update(
+		dict(
+			company=order.company,
+			sales_order=order.name,
+			sales_order_item=row.name,
+			work_order=work and work.name,
+			item_code=item,
+			warehouse=warehouse,
+			status="Open",
+		)
+	)
+	d.insert(ignore_permissions=True, set_name=key)
+	return d
+
+
+def mark_review(d, reason):
+	d.status = "Review"
+	d.reason = reason
+
+
+def save_demand(d):
+	# Only internal planning metadata is maintained with elevated access. Business documents use native permissions.
+	d.save(ignore_permissions=True)
+	sync_review(d)
+
+
+def sync_review(d):
+	needed = (
+		d.status in ("Choose Source", "Review")
+		or (d.status == "Released" and bool(d.reason))
+		or bool(d.buying_note)
+	)
+	task = frappe.db.get_value(
+		"ToDo", {"custom_aki_supply_demand": d.name, "status": "Open"}, "name", for_update=True
+	)
+	if not needed:
+		if task:
+			frappe.db.set_value("ToDo", task, "status", "Closed")
+		return
+	target_type, target = ("Work Order", d.work_order) if d.work_order else ("Sales Order", d.sales_order)
+	if d.buying_note or d.status == "Released" or (d.status == "Review" and d.arranged_qty > d.required_qty):
+		ref = next(
+			(
+				r
+				for r in d.supplies
+				if r.reference_type in ("Material Request", "Work Order", "Purchase Order")
+			),
+			None,
+		)
+		if ref:
+			target_type, target = ref.reference_type, ref.reference_name
+	assigned = frappe.db.get_value(
+		"ToDo",
+		{
+			"reference_type": target_type,
+			"reference_name": target,
+			"status": "Open",
+			"allocated_to": ["is", "set"],
+		},
+		"allocated_to",
+	)
+	if (
+		not assigned
+		and target_type in ("Material Request", "Purchase Order")
+		and frappe.get_meta("Supplier").has_field("custom_responsible_buyer")
+	):
+		field = "supplier" if target_type == "Purchase Order" else "custom_preferred_supplier"
+		supplier = frappe.db.get_value(target_type, target, field)
+		if supplier:
+			assigned = frappe.db.get_value("Supplier", supplier, "custom_responsible_buyer")
+	assigned = assigned or frappe.db.get_value(target_type, target, "owner")
+	if not assigned or not frappe.has_permission(target_type, "read", doc=target, user=assigned):
+		assigned = frappe.session.user
+	values = dict(
+		reference_type=target_type,
+		reference_name=target,
+		allocated_to=assigned,
+		description=frappe.utils.escape_html(_(d.buying_note or d.reason or "Review the supply plan.")),
+	)
+	if task:
+		frappe.db.set_value("ToDo", task, values)
+	else:
+		frappe.get_doc(dict(doctype="ToDo", custom_aki_supply_demand=d.name, **values)).insert(
+			ignore_permissions=True
+		)
+
+
+def release(d, reason=None):
+	# A receipt, material issue or finished work order can end demand before the queued refresh runs.
+	# Retain only linked documents that still have an open commitment at the time of release.
+	refs = (
+		stock.purchase_coverage(d, 0) if any(r.kind in ("Request", "Dedicated") for r in d.supplies) else []
+	)
+	names = {r.reference_name for r in d.supplies if r.kind == "Production"}
+	if names:
+		held = stock.quarantine_quantities("Work Order", names)
+		for work in frappe.qb.get_query(
+			"Work Order",
+			filters={"name": ["in", list(names)], "docstatus": ["<", 2]},
+			fields=["name", "status", "qty", "produced_qty", "process_loss_qty"],
+			for_update=True,
+		).run(as_dict=True):
+			qty = (
+				0
+				if work.status in OPEN_WORK
+				else max(flt(work.qty) - flt(work.produced_qty) - flt(work.process_loss_qty), 0)
+			)
+			refs.append(
+				stock.reference("Production", "Work Order", work.name, qty=qty, held=held.get(work.name, 0))
+			)
+	executed = [r for r in refs if r.kind != "Incoming" and r.qty + r.held_qty > EPSILON]
+	d.set("supplies", executed)
+	d.update(
+		dict(
+			status="Released",
+			reason=reason or "",
+			soft_qty=0,
+			required_qty=0,
+			stock_qty=0,
+			incoming_qty=0,
+			held_qty=0,
+			arranged_qty=0,
+			shortage_qty=0,
+			buying_note="",
+		)
+	)
+	if executed:
+		d.reason = reason or _("Demand ended. Review the linked production or purchasing documents.")
+	save_demand(d)
+
+
+def release_unused(order, seen=(), sales_rows=None):
+	filters = {"sales_order": order.name, "status": ["!=", "Released"]}
+	if sales_rows is not None:
+		filters["sales_order_item"] = ["in", list(sales_rows)]
+	freed = set()
+	for name in frappe.get_all(DEMAND, filters=filters, pluck="name"):
+		if name in seen:
+			continue
+		d = frappe.get_doc(DEMAND, name, for_update=True)
+		if d.soft_qty or any(r.kind == "Incoming" and r.qty + r.held_qty > EPSILON for r in d.supplies):
+			freed.add(d.item_code)
+		release(d)
+	if freed:
+		from client_akivision.utils.supply_events import replan_affected
+
+		frappe.enqueue(
+			replan_affected,
+			company=order.company,
+			items=sorted(freed),
+			enqueue_after_commit=True,
+			queue="short",
+		)
+
+
+def work_references(order, row, parent, d, ambiguous):
+	if parent:
+		filters = {
+			"custom_parent_work_order": parent.name,
+			"production_item": d.item_code,
+			"fg_warehouse": d.warehouse,
+		}
+	else:
+		filters = {"sales_order": order.name, "production_item": row.item_code}
+	works = frappe.qb.get_query(
+		"Work Order",
+		filters={**filters, "docstatus": ["<", 2]},
+		fields=["name", "qty", "produced_qty", "process_loss_qty", "status", "sales_order_item"],
+		order_by="creation,name",
+		for_update=True,
+	).run(as_dict=True)
+	if not parent:
+		works = [
+			w for w in works if w.sales_order_item == row.name or (not w.sales_order_item and not ambiguous)
+		]
+	held = stock.quarantine_quantities("Work Order", [w.name for w in works])
+	refs = []
+	for w in works:
+		open_qty = (
+			0 if w.status in OPEN_WORK else max(flt(w.qty) - flt(w.produced_qty) - flt(w.process_loss_qty), 0)
+		)
+		if open_qty or held.get(w.name):
+			refs.append(
+				stock.reference("Production", "Work Order", w.name, qty=open_qty, held=held.get(w.name, 0))
+			)
+	return refs
+
+
+def component_bom(parent, item, default):
+	if not parent:
+		return default
+	bom = frappe.get_cached_doc("BOM", parent.bom_no)
+	candidates = {r.bom_no for r in bom.items if r.item_code == item and r.bom_no}
+	if len(candidates) > 1:
+		frappe.throw(_("Select a single component BOM version for this item."))
+	return next(iter(candidates), default)
+
+
+def create_request(d, order, info):
+	mr = frappe.new_doc("Material Request")
+	date = max(getdate(nowdate()), getdate(d.need_date))
+	mr.update(
+		dict(
+			company=d.company,
+			material_request_type="Purchase",
+			schedule_date=date,
+			custom_aki_supply_demand=d.name,
+			custom_production_shortage_request=1,
+			custom_layered_work_order=d.work_order,
+			custom_shortage_source_work_order=d.work_order,
+			custom_shortage_source_sales_order=order.name,
+		)
+	)
+	mr.custom_preferred_supplier = frappe.db.get_value(
+		"Item Default", {"parent": d.item_code, "company": d.company}, "default_supplier"
+	)
+	item = mr.append(
+		"items",
+		dict(
+			item_code=d.item_code,
+			qty=d.shortage_qty,
+			uom=info.stock_uom,
+			stock_uom=info.stock_uom,
+			conversion_factor=1,
+			warehouse=d.warehouse,
+			schedule_date=date,
+			project=order.project,
+		),
+	)
+	if not d.work_order:
+		item.sales_order, item.sales_order_item = order.name, d.sales_order_item
+	mr.append(
+		"custom_shortage_source_allocations",
+		dict(
+			source_doctype="Work Order" if d.work_order else "Sales Order",
+			source_name=d.work_order or order.name,
+			source_row=None if d.work_order else d.sales_order_item,
+			work_order=d.work_order,
+			item_code=d.item_code,
+			warehouse=d.warehouse,
+			qty=d.shortage_qty,
+		),
+	)
+	mr.insert()
+	return stock.reference("Request", "Material Request", mr.name, mr.items[0].name, d.shortage_qty)
+
+
+def create_work(d, order, row, parent, bom, result):
+	from erpnext.manufacturing.doctype.work_order.work_order import make_work_order
+
+	from client_akivision.utils.automatic_delivery import assign_production
+
+	if parent:
+		work = make_work_order(
+			bom,
+			d.item_code,
+			qty=d.shortage_qty,
+			company=d.company,
+			project=parent.project,
+			use_multi_level_bom=0,
+		)
+		work.update(
+			dict(
+				custom_aki_supply_demand=d.name,
+				custom_direct_component_supply=1,
+				custom_layered_mode=1,
+				custom_parent_work_order=parent.name,
+				custom_root_work_order=parent.custom_root_work_order or parent.name,
+				source_warehouse=parent.source_warehouse,
+				wip_warehouse=parent.wip_warehouse,
+				fg_warehouse=d.warehouse,
+				expected_delivery_date=d.need_date,
+			)
+		)
+		work.insert()
+	else:
+		work = fulfilment._create_draft_work_order(
+			order, row, d.shortage_qty, bom, ignore_permissions=False, supply_demand=d.name
+		)
+	assign_production(work, result)
+	result["work_orders"].append(work.name)
+	return stock.reference("Production", "Work Order", work.name, qty=d.shortage_qty)
+
+
+def arrange(d, order, row, work, ancestors, result):
+	info = frappe.get_cached_value(
+		"Item",
+		d.item_code,
+		["custom_supply_mode", "is_purchase_item", "stock_uom", "default_bom"],
+		as_dict=True,
+	)
+	route = MODES.get(info.custom_supply_mode) or d.route_choice
+	if not route:
+		d.status = "Choose Source"
+		d.reason = _("Choose whether to purchase or manufacture this shortage.")
+		return
+	if route == "Purchase":
+		if not info.is_purchase_item:
+			frappe.throw(_("Enable purchasing for this item before creating a purchase request."))
+		ref = create_request(d, order, info)
+	else:
+		bom = component_bom(work, d.item_code, (row.get("bom_no") if not work else None) or info.default_bom)
+		if not bom or not frappe.db.exists(
+			"BOM", dict(name=bom, company=d.company, item=d.item_code, docstatus=1, is_active=1)
+		):
+			frappe.throw(_("An active submitted BOM for this item and company is required."))
+		if bom in ancestors or len(ancestors) >= 20:
+			frappe.throw(_("Review the cyclic or excessively deep BOM before planning."))
+		ref = create_work(d, order, row, work, bom, result)
+	d.append("supplies", ref)
+	d.arranged_qty += ref.qty
+	d.shortage_qty = 0
+
+
+def plan_line(
+	order,
+	row,
+	work,
+	item,
+	wh,
+	required,
+	date,
+	seen,
+	result,
+	ancestors=(),
+	root_stock=0,
+	root_soft=0,
+	ambiguous=False,
+):
+	d = get_demand(order, row, work, item, wh)
+	seen.add(d.name)
+	d.update(
+		dict(
+			status="Covered",
+			reason="",
+			need_date=date,
+			required_qty=required,
+			stock_qty=0,
+			soft_qty=0,
+			incoming_qty=0,
+			held_qty=0,
+			arranged_qty=0,
+			shortage_qty=required,
+		)
+	)
+	d.set("supplies", [])
+	if not wh:
+		mark_review(d, _("Set the source warehouse on the demand before planning."))
+		save_demand(d)
+		return
+	try:
+		warehouse_allowed(wh, order.company, "Available")
+		if work:
+			d.stock_qty, d.soft_qty = stock.component_stock(d)
+		else:
+			d.stock_qty = min(required, root_stock)
+			d.soft_qty = min(d.stock_qty, root_soft)
+		production = work_references(order, row, work, d, ambiguous)
+		net = required - d.stock_qty - sum(r.qty + r.held_qty for r in production)
+		refs = production + stock.purchase_coverage(d, net)
+		for ref in refs:
+			d.append("supplies", ref)
+			d.held_qty += ref.held_qty
+			if ref.kind == "Incoming":
+				d.incoming_qty += ref.qty
+			else:
+				d.arranged_qty += ref.qty
+		net = required - d.stock_qty - d.arranged_qty - d.held_qty - d.incoming_qty
+		d.shortage_qty = max(net, 0)
+		if any(r.kind == "Unassigned" for r in refs):
+			mark_review(d, _("Confirm the sales order line of existing purchase documents before planning."))
+		elif ambiguous:
+			mark_review(d, _("Confirm the sales order line of existing work orders before planning."))
+		elif net < -EPSILON:
+			mark_review(d, _("Existing supply exceeds the outstanding demand. Review the linked documents."))
+		elif d.shortage_qty > EPSILON:
+			# One invalid BOM or supplier setup must not roll back another line's fulfilment.
+			frappe.db.savepoint("aki_supply_draft")
+			try:
+				with creating_supply():
+					arrange(d, order, row, work, ancestors, result)
+			except (frappe.ValidationError, frappe.PermissionError) as exc:
+				frappe.db.rollback(save_point="aki_supply_draft")
+				mark_review(d, frappe.utils.strip_html(str(exc)))
+	except (frappe.ValidationError, frappe.PermissionError) as exc:
+		mark_review(d, frappe.utils.strip_html(str(exc)))
+	save_demand(d)
+	production_budget = max(
+		d.required_qty
+		- d.stock_qty
+		- d.held_qty
+		- d.incoming_qty
+		- sum(r.qty for r in d.supplies if r.kind != "Production" and r.kind != "Incoming"),
+		0,
+	)
+	for ref in d.supplies:
+		if ref.kind != "Production" or ref.qty <= EPSILON:
+			continue
+		needed_work = min(ref.qty, production_budget)
+		production_budget -= needed_work
+		if needed_work <= EPSILON:
+			continue
+		child = frappe.get_doc("Work Order", ref.reference_name)
+		if (
+			child.bom_no in ancestors
+			or len(ancestors) >= 20
+			or not child.get("custom_direct_component_supply")
+		):
+			mark_review(d, _("Review the first-level BOM and supply mode of the linked work order."))
+			save_demand(d)
+			continue
+		material_date = (
+			getdate(child.planned_start_date)
+			if child.planned_start_date
+			and (
+				child.docstatus == 1
+				or not child.get("custom_aki_supply_demand")
+				or getdate(child.planned_start_date) != getdate(child.creation)
+			)
+			else getdate(date)
+		)
+		grouped = defaultdict(float)
+		for component in child.required_items:
+			if component.is_customer_provided_item or not frappe.get_cached_value(
+				"Item", component.item_code, "is_stock_item"
+			):
+				continue
+			remaining = stock.component_remaining(child, component, unused_output=ref.qty - needed_work)
+			grouped[(component.item_code, component.source_warehouse or child.source_warehouse)] += remaining
+		for (code, warehouse), qty in grouped.items():
+			if qty > EPSILON:
+				plan_line(
+					order,
+					row,
+					child,
+					code,
+					warehouse,
+					qty,
+					material_date,
+					seen,
+					result,
+					(*ancestors, child.bom_no),
+				)
+
+
+def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None):
+	seen = set()
+	for row in sorted(order.items, key=lambda r: (getdate(r.delivery_date or order.delivery_date), r.idx)):
+		if sales_rows is not None and row.name not in sales_rows:
+			continue
+		if not fulfilment._is_production_candidate(row):
+			continue
+		qty = fulfilment._get_pending_stock_qty(row)
+		if qty <= EPSILON:
+			continue
+		plan_line(
+			order,
+			row,
+			None,
+			row.item_code,
+			row.warehouse or order.set_warehouse,
+			qty,
+			row.delivery_date or order.delivery_date,
+			seen,
+			result,
+			root_stock=max(qty - shortages.get(row.name, qty), 0),
+			root_soft=unreserved.get(row.name, 0),
+			ambiguous=row.item_code in ambiguous,
+		)
+	release_unused(order, seen, sales_rows)

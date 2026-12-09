@@ -174,6 +174,9 @@ def _entry(entry):
 
 def _shortages(doc, wo):
     from erpnext.stock.utils import get_stock_balance
+    from client_akivision.utils.supply_stock import component_stock
+    from client_akivision.utils.supply_view import planned_components
+    planned = planned_components(wo)
     grouped = {}
     allowed = {r.item_code for r in wo.required_items}
     for r in doc.items:
@@ -198,10 +201,19 @@ def _shortages(doc, wo):
             from `tabStock Reservation Entry` where docstatus=1 and item_code=%s and warehouse=%s
             and not (voucher_type='Work Order' and voucher_no=%s)""", (item, warehouse, wo.name))[0][0]
         available = max(available - flt(reserved), 0)
+        supply = planned.get((item, warehouse))
+        if supply:
+            available_now, _ = component_stock(frappe._dict(name=supply.name, company=wo.company,
+                item_code=item, warehouse=warehouse, work_order=wo.name, required_qty=required))
+            available = min(available, available_now)
         shortage = max(required - available, 0)
         if shortage <= 1e-6:
             continue
-        pending, links = _pending(wo.name, item, warehouse)
+        if supply:
+            pending = supply.incoming_qty + supply.held_qty + supply.arranged_qty
+            links = [dict(doctype=r["doctype"], name=r["name"], pending_qty=0) for r in supply.references]
+        else:
+            pending, links = _pending(wo.name, item, warehouse)
         info = frappe.db.get_value("Item", item, ["item_name", "stock_uom", "custom_supply_mode", "default_bom", "is_purchase_item"], as_dict=True)
         bom = info.default_bom
         parent_bom = frappe.get_cached_doc("BOM", wo.bom_no) if wo.get("bom_no") else None
@@ -313,6 +325,12 @@ def allocate_direct_component_shortage(entry, decisions):
     doc, wo = _entry(entry)
     if not wo.get("custom_direct_component_supply"):
         frappe.throw("来源工单未启用一级组件补料模式")
+    from client_akivision.utils.supply_view import manual_shortages
+    decisions = frappe.parse_json(decisions) if isinstance(decisions, str) else decisions
+    if isinstance(decisions, list) and all(isinstance(d, dict) and d.get("create_work_order") in (True, False, 0, 1) for d in decisions):
+        links = manual_shortages(wo, decisions)
+        if links is not None:
+            return dict(created=[], existing=links, rows=_shortages(doc, wo))
     frappe.db.sql("select name from `tabWork Order` where name=%s for update", wo.name)
     rows = {(r["item_code"], r["warehouse"]): r for r in _shortages(doc, wo)}
     decisions = frappe.parse_json(decisions) if isinstance(decisions, str) else decisions

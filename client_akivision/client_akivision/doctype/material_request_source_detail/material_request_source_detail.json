@@ -1,7 +1,7 @@
 {
  "doctype":"DocType", "name":"Material Request Source Detail", "module":"Client Akivision", "istable":1,"editable_grid":1,
  "fields":[
-  {"fieldname":"source_doctype","label":"来源类型","fieldtype":"Select","options":"Stock Entry\nWork Order","reqd":1,"in_list_view":1},
+  {"fieldname":"source_doctype","label":"来源类型","fieldtype":"Select","options":"Stock Entry\nWork Order\nSales Order","reqd":1,"in_list_view":1},
   {"fieldname":"source_name","label":"来源单据","fieldtype":"Dynamic Link","options":"source_doctype","reqd":1,"in_list_view":1},
   {"fieldname":"source_row","label":"来源明细行","fieldtype":"Data","in_list_view":1},
   {"fieldname":"work_order","label":"生产工单","fieldtype":"Link","options":"Work Order","in_list_view":1},

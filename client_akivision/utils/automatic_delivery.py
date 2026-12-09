@@ -1,12 +1,14 @@
 """Opt-in sales fulfilment using native reservations and submitted Delivery Notes."""
 from collections import defaultdict
 from contextlib import contextmanager
+from itertools import groupby
 
 import frappe
 from frappe import _
 from frappe.utils import cint, flt, now_datetime
 
 from client_akivision.utils import sales_order_auto_fulfilment as legacy
+from client_akivision.utils import supply_setup, supply_stock
 from client_akivision.utils.quality_release import state, warehouse_allowed
 
 EPSILON = 0.000001
@@ -77,7 +79,7 @@ def reserved(doc, row):
 		(doc.name, row.name), as_dict=True)
 
 
-def allocate(doc, row, needed, reserve=True, planned=None):
+def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=()):
 	from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import get_available_qty_to_reserve
 	planned = {} if planned is None else planned
 	allocations = defaultdict(float)
@@ -87,15 +89,18 @@ def allocate(doc, row, needed, reserve=True, planned=None):
 	if sum(allocations.values()) > needed + EPSILON:
 		frappe.throw(_("Existing reservations exceed outstanding demand. Review them before retrying."))
 	left = max(needed - sum(allocations.values()), 0)
-	bins = frappe.db.sql("""SELECT b.name,b.warehouse FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
-		WHERE b.item_code=%s AND w.company=%s AND w.is_group=0 AND w.disabled=0
-		AND COALESCE(NULLIF(w.custom_aki_stock_state,''),'Available')='Available'
-		AND b.actual_qty>0 ORDER BY b.warehouse FOR UPDATE""", (row.item_code, doc.company), as_dict=True)
-	for bin_row in bins:
+	for warehouse in supply_stock.available_bins(doc.company, row.item_code):
 		if left <= EPSILON: break
-		warehouse_allowed(bin_row.warehouse, doc.company, "Available")
-		available = max(flt(get_available_qty_to_reserve(row.item_code, bin_row.warehouse)), 0)
-		key = (row.item_code, bin_row.warehouse)
+		if not reserve and doc.get("custom_aki_plan_supply") and warehouse != (row.warehouse or doc.set_warehouse):
+			continue
+		warehouse_allowed(warehouse, doc.company, "Available")
+		if supply_setup.enabled(doc.company):
+			free, _own_reserved = supply_stock.available_stock(row.item_code, warehouse)
+			other = supply_stock.soft_claims(doc.company, row.item_code, warehouse, sales_rows=sales_rows or (row.name,))
+			available = max(free - other, 0)
+		else:
+			available = max(flt(get_available_qty_to_reserve(row.item_code, warehouse)), 0)
+		key = (row.item_code, warehouse)
 		if not reserve:
 			available = max(available - planned.get(key, 0), 0)
 		qty = min(left, available)
@@ -104,17 +109,17 @@ def allocate(doc, row, needed, reserve=True, planned=None):
 			# Manual drafts are not supply. Share available stock across order rows
 			# for planning without changing the operator's reservation workflow.
 			planned[key] = planned.get(key, 0) + qty
-			allocations[bin_row.warehouse] += qty
+			allocations[warehouse] += qty
 			left -= qty
 			continue
 		props = frappe.get_cached_value("Item", row.item_code, ["has_serial_no", "has_batch_no"], as_dict=True)
 		sre = frappe.get_doc({"doctype": "Stock Reservation Entry", "item_code": row.item_code,
-			"warehouse": bin_row.warehouse, "voucher_type": "Sales Order", "voucher_no": doc.name,
+			"warehouse": warehouse, "voucher_type": "Sales Order", "voucher_no": doc.name,
 			"voucher_detail_no": row.name, "available_qty": available, "voucher_qty": row.stock_qty,
 			"reserved_qty": qty, "stock_uom": row.stock_uom, "company": doc.company, "project": doc.project,
 			"has_serial_no": props.has_serial_no, "has_batch_no": props.has_batch_no})
 		sre.insert(); sre.submit()
-		allocations[bin_row.warehouse] += qty
+		allocations[warehouse] += qty
 		left -= qty
 	return allocations
 
@@ -207,23 +212,76 @@ def finish(doc, result):
 	return result
 
 
-def process(sales_order, notify_user=None):
+def process(sales_order, notify_user=None, priority_after=None):
 	try:
-		return _process(sales_order, notify_user)
+		return _process(sales_order, notify_user, priority_after=priority_after)
 	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as error:
 		# Frappe converts driver errors; RQ retries RetryBackgroundJobError explicitly.
 		frappe.db.rollback()
 		raise frappe.RetryBackgroundJobError from error
 
 
-def _process(sales_order, notify_user=None):
+def process_earlier_lines(order, result, after):
+	from client_akivision.utils.supply_events import earlier_lines
+
+	rows = earlier_lines(order, after)
+	if not rows:
+		return False
+	page = rows[:20]
+
+	def priority(r):
+		return (str(r.need_date), r.sales_order, r.idx)
+
+	# Include our own earlier rows if this order has two dates on opposite sides of a competitor.
+	last_by_item = {(r.item_code, r.warehouse): priority(r) for r in page}
+	contenders = list(page)
+	for row in order.items:
+		last = last_by_item.get((row.item_code, row.warehouse or order.set_warehouse))
+		key = (str(row.delivery_date or order.delivery_date), order.name, row.idx)
+		if (
+			last and key < last and (not after or key > tuple(after))
+			and not row.delivered_by_supplier and legacy._get_pending_stock_qty(row) > EPSILON
+		):
+			contenders.append(frappe._dict(
+				name=row.name, sales_order=order.name, idx=row.idx, need_date=key[0]
+			))
+	for name, group in groupby(sorted(contenders, key=priority), key=lambda r: r.sales_order):
+		partial = _process(name, sales_rows={r.name for r in group})
+		if name == order.name and partial:
+			result["work_orders"].extend(partial.get("work_orders", []))
+			result["issues"].extend(partial.get("issues", []))
+			result["delivery_note"] = partial.get("delivery_note") or result["delivery_note"]
+			result["draft"] = partial.get("draft")
+	if len(rows) > len(page):
+		frappe.enqueue(
+			process, sales_order=order.name, priority_after=priority(page[-1]),
+			enqueue_after_commit=True, queue="short",
+		)
+		return True
+	return False
+
+
+def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=None):
 	company = frappe.db.get_value("Sales Order", sales_order, "company")
 	if not enabled(company): return None
 	with service_user(company):
+		if supply_setup.enabled(company):
+			supply_stock.lock_company(company)
 		frappe.db.sql("SELECT name FROM `tabSales Order` WHERE name=%s FOR UPDATE", sales_order)
 		doc = frappe.get_doc("Sales Order", sales_order, for_update=True); doc.check_permission("read")
+		managed = doc.get("custom_aki_plan_supply") and supply_setup.enabled(company)
 		if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled") or doc.get("custom_aki_fulfilment_paused"):
+			if managed:
+				from client_akivision.utils.supply_planning import release_unused
+				release_unused(doc)
 			return {"skipped": True}
+		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
+		if sales_rows is None and managed:
+			if process_earlier_lines(doc, result, priority_after):
+				return {**result, "queued": True}
+			doc.reload()
+			if doc.get("custom_aki_fulfilment_paused"):
+				return result
 		if not frappe.db.get_single_value("Stock Settings", "enable_stock_reservation") or not frappe.db.get_single_value("Stock Settings", "allow_partial_reservation"):
 			frappe.throw(_("Enable stock reservation and partial reservation first."))
 		if frappe.db.get_single_value("Stock Settings", "allow_negative_stock") or not frappe.get_cached_value("Company", company, "custom_aki_quality_hold"):
@@ -231,16 +289,21 @@ def _process(sales_order, notify_user=None):
 		open_drafts = drafts(doc)
 		delivery_blocked = any(not d.custom_auto_fulfilment for d in open_drafts) or len(open_drafts) > 1
 		existing = open_drafts[0].name if open_drafts and not delivery_blocked else None
-		pending, allocations, shortages = {}, {}, {}
+		pending, allocations, shortages, unreserved = {}, {}, {}, {}
 		for row in sorted(doc.items, key=lambda r: (r.item_code, r.idx)):
 			if not legacy._is_production_candidate(row): continue
 			needed = legacy._get_pending_stock_qty(row)
 			if needed <= EPSILON: continue
 			pending[row.name] = needed
-		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
 		if not pending:
+			if managed:
+				from client_akivision.utils.supply_planning import release_unused
+				release_unused(doc)
 			frappe.db.set_value("ToDo", {"reference_type": "Sales Order", "reference_name": doc.name,
 				"custom_aki_warehouse_task": 1}, "status", "Closed")
+			return result
+		recalculating = set(pending) if sales_rows is None else pending.keys() & sales_rows
+		if not recalculating:
 			return result
 		baseline = None
 		if delivery_blocked:
@@ -264,9 +327,19 @@ def _process(sales_order, notify_user=None):
 		frappe.db.savepoint("aki_delivery_allocation")
 		try:
 			planned = {}
-			for row in sorted(doc.items, key=lambda r: (r.item_code, r.idx)):
-				if row.name not in pending: continue
-				allocation = allocate(doc, row, pending[row.name], reserve=not delivery_blocked, planned=planned)
+			rows = sorted(
+				(r for r in doc.items if r.name in recalculating),
+				key=lambda r: (r.item_code, (r.delivery_date or doc.delivery_date) if managed else "", r.idx),
+			)
+			for row in rows:
+				allocation = allocate(
+					doc, row, pending[row.name], reserve=not delivery_blocked,
+					planned=planned, sales_rows=recalculating,
+				)
+				if delivery_blocked and doc.get("custom_aki_plan_supply"):
+					warehouse = row.warehouse or doc.set_warehouse
+					already_reserved = sum(flt(r.qty) for r in reserved(doc, row) if r.warehouse == warehouse)
+					unreserved[row.name] = max(allocation.get(warehouse, 0) - already_reserved, 0)
 				for wh, qty in allocation.items(): allocations[(row.name, wh)] = qty
 				shortages[row.name] = max(pending[row.name] - sum(allocation.values()), 0)
 		except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
@@ -321,6 +394,11 @@ def _process(sales_order, notify_user=None):
 			WHERE s.docstatus=1 AND s.custom_aki_quarantine_receipt=1 AND i.is_finished_item=1
 			AND wo.sales_order=%s GROUP BY wo.sales_order_item, wo.production_item""", doc.name, as_dict=True)
 		work_qty, unassigned = legacy.work_order_coverage(doc, [*work, *held], result["issues"])
+		if doc.get("custom_aki_plan_supply"):
+			if managed and not doc.get("custom_aki_fulfilment_paused"):
+				from client_akivision.utils.supply_planning import plan_order
+				plan_order(doc, shortages, unassigned, result, unreserved, sales_rows)
+			return finish(doc, result)
 		for name in frappe.get_all("Work Order", filters={"sales_order": doc.name, "custom_auto_fulfilment": 1,
 			"docstatus": ["<", 2], "status": ["not in", ["Closed", "Stopped", "Completed", "Cancelled"]]}, pluck="name"):
 			assign_production(frappe.get_doc("Work Order", name), result)
@@ -374,8 +452,7 @@ def replan_items(company, items, after=""):
 def delivery_cancelled(doc, method=None):
 	if not doc.get("custom_auto_fulfilment") and not enabled(doc.company): return
 	if not frappe.get_meta("Sales Order").has_field("custom_aki_fulfilment_paused"): return
-	for order in sorted({r.against_sales_order for r in doc.items if r.against_sales_order}):
-		frappe.db.set_value("Sales Order", order, "custom_aki_fulfilment_paused", 1)
+	pause_delivery_orders(doc)
 	frappe.db.set_value("ToDo", {"reference_type": "Delivery Note", "reference_name": doc.name,
 		"custom_aki_warehouse_task": 1}, "status", "Cancelled")
 
@@ -413,8 +490,15 @@ def confirm_dispatch(delivery_note):
 
 def pause_on_return(doc, method=None):
 	if doc.get("is_return") and enabled(doc.company):
-		for order in sorted({r.against_sales_order for r in doc.items if r.against_sales_order}):
-			frappe.db.set_value("Sales Order", order, "custom_aki_fulfilment_paused", 1)
+		pause_delivery_orders(doc)
+
+
+def pause_delivery_orders(doc):
+	if supply_setup.enabled(doc.company):
+		supply_stock.lock_company(doc.company)
+	for order in sorted({r.against_sales_order for r in doc.items if r.against_sales_order}):
+		# db_set runs Sales Order.on_change, including the release of shared supply.
+		frappe.get_doc("Sales Order", order, for_update=True).db_set("custom_aki_fulfilment_paused", 1)
 
 
 def order_status_changed(doc, method=None):

@@ -89,11 +89,13 @@ class TestNativeRollout(unittest.TestCase):
 		frappe.db.rollback(save_point="native_rollout_case")
 		frappe.clear_cache()
 
-	def receive(self, qty):
+	def receive(self, qty, *, posting_time=None):
 		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
 		entry = make_stock_entry(item_code=self.item.name, qty=qty, to_warehouse=self.warehouses["Quarantine"],
 			company=self.company.name, rate=20, do_not_save=True)
 		entry.stock_entry_type = "Material Receipt"
+		if posting_time:
+			entry.update(dict(set_posting_time=1, posting_time=posting_time))
 		entry.insert(); entry.submit()
 		return entry
 
@@ -107,8 +109,10 @@ class TestNativeRollout(unittest.TestCase):
 		qi.insert(); qi.submit()
 		return qi
 
-	def release(self, qi, qty):
+	def release(self, qi, qty, *, posting_time=None):
 		doc = frappe.get_doc(quality.make_release(qi.name, qty, accepted_warehouse=self.warehouses["Available"]))
+		if posting_time:
+			doc.update(dict(set_posting_time=1, posting_time=posting_time))
 		doc.insert(); doc.submit()
 		return doc
 
@@ -190,8 +194,9 @@ class TestNativeRollout(unittest.TestCase):
 		with self.assertRaises(frappe.ValidationError): quality.before_cancel(qi)
 
 	def test_reconciliation_replans_pending_sales_only_for_available_gains(self):
-		def reconciliation(warehouse, qty, rate, purpose="Stock Reconciliation"):
+		def reconciliation(warehouse, qty, rate, posting_time, purpose="Stock Reconciliation"):
 			doc = frappe.new_doc("Stock Reconciliation", company=self.company.name, purpose=purpose)
+			doc.update(dict(set_posting_time=1, posting_time=posting_time))
 			if purpose == "Opening Stock":
 				doc.expense_account = frappe.db.get_value("Account",
 					{"company": self.company.name, "account_type": "Temporary", "is_group": 0}, "name")
@@ -203,16 +208,16 @@ class TestNativeRollout(unittest.TestCase):
 		available = self.warehouses["Available"]
 		job = "client_akivision.utils.automatic_delivery.replan_items"
 		with patch("frappe.enqueue") as enqueue:
-			opening = reconciliation(available, 5, 20, purpose="Opening Stock").insert()
+			opening = reconciliation(available, 5, 20, "00:00:01", purpose="Opening Stock").insert()
 			self.assertFalse(any(call.args and call.args[0] == job for call in enqueue.call_args_list))
 			opening.submit()
 			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="short")
 			enqueue.reset_mock()
-			reconciliation(available, 5, 21).insert().submit()
-			reconciliation(available, 4, 21).insert().submit()
-			reconciliation(self.warehouses["Quarantine"], 2, 20).insert().submit()
+			reconciliation(available, 5, 21, "00:00:02").insert().submit()
+			reconciliation(available, 4, 21, "00:00:03").insert().submit()
+			reconciliation(self.warehouses["Quarantine"], 2, 20, "00:00:04").insert().submit()
 			self.assertFalse(any(call.args and call.args[0] == job for call in enqueue.call_args_list))
-			reconciliation(available, 6, 21).insert().submit()
+			reconciliation(available, 6, 21, "00:00:05").insert().submit()
 			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="short")
 			auto.replan_items(self.company.name, [self.item.name])
 			enqueue.assert_any_call("client_akivision.utils.automatic_delivery.process", sales_order=order.name,

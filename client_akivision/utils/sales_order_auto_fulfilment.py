@@ -49,6 +49,8 @@ def create_draft_fulfilment_documents(sales_order, notify_user=None):
 		return process(sales_order, notify_user)
 	frappe.db.sql("select name from `tabSales Order` where name = %s for update", sales_order)
 	doc = frappe.get_doc("Sales Order", sales_order)
+	if getattr(doc, "custom_aki_plan_supply", False):
+		return {"skipped": True}
 	if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled"):
 		return {"pick_list": None, "work_orders": [], "issues": []}
 
@@ -169,7 +171,7 @@ def _create_draft_delivery_note(sales_order_doc):
 	return delivery_note
 
 
-def _create_draft_work_order(sales_order_doc, item_row, qty, bom_no, ignore_permissions=True):
+def _create_draft_work_order(sales_order_doc, item_row, qty, bom_no, ignore_permissions=True, supply_demand=None):
 	work_order = frappe.new_doc("Work Order")
 	work_order.update(
 		{
@@ -196,6 +198,9 @@ def _create_draft_work_order(sales_order_doc, item_row, qty, bom_no, ignore_perm
 		if value and work_order.meta.has_field(fieldname):
 			work_order.set(fieldname, value)
 	_set_auto_fulfilment_source(work_order, sales_order_doc.name)
+	if supply_demand:
+		work_order.custom_aki_supply_demand = supply_demand
+		work_order.use_multi_level_bom = 0
 	if work_order.meta.has_field("custom_order_loss_rate_snapshot"):
 		work_order.custom_order_loss_rate_snapshot = flt(sales_order_doc.get("custom_order_loss_rate"))
 		work_order.custom_expected_loss_qty = flt(qty) * work_order.custom_order_loss_rate_snapshot / 100
