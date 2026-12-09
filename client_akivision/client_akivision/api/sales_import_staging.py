@@ -30,17 +30,20 @@ def in_scope(doc):
 	return (frappe.local.site, doc.name) in TASKS
 
 
-def can_offer(doc):
+def can_manage_task(doc):
 	return (
 		in_scope(doc)
 		and TASKS[frappe.local.site, doc.name] == doc.reference_doctype
 		and doc.import_type == "Insert New Records"
-		and doc.import_file
 		and not doc.google_sheets_url
 		and (doc.owner == frappe.session.user or "System Manager" in frappe.get_roles())
 		and doc.has_permission("write")
 		and api._can_import(doc.reference_doctype)
 	)
+
+
+def can_offer(doc):
+	return bool(doc.import_file and can_manage_task(doc))
 
 
 def state_of(doc):

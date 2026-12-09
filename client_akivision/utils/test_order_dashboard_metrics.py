@@ -6,6 +6,7 @@ from unittest.mock import Mock, call, patch
 import frappe
 
 from client_akivision.utils import order_dashboard_metrics as metrics
+from client_akivision.utils import sales_dashboard_history
 
 
 class TestOrderDashboardMetrics(TestCase):
@@ -93,10 +94,13 @@ class TestOrderDashboardMetrics(TestCase):
 		chart.name = "Sales Order Trends"
 		with (
 			patch.object(metrics.frappe, "get_doc", return_value=chart),
-			patch.object(metrics, "get_permitted_fields", return_value=[metrics.AMOUNT_FIELD]),
+			patch.object(metrics.frappe, "has_permission", return_value=True),
+			patch.object(metrics.frappe.db, "exists", return_value=True),
+			patch.object(metrics, "get_permitted_fields", return_value=[metrics.AMOUNT_FIELD, metrics.SALES_AMOUNT_FIELD, "currency"]),
 			patch.object(metrics, "get_fiscal_year", return_value=("2026", start_date, end_date)),
 			patch.object(metrics.frappe, "get_list", return_value=[]) as get_list,
 			patch.object(metrics.frappe, "get_cached_value", return_value="CNY"),
+			patch.object(metrics, "get_archive_orders", return_value=([], False)),
 		):
 			trend = metrics.get_order_trend(
 				"Sales Order Trends",
@@ -108,7 +112,9 @@ class TestOrderDashboardMetrics(TestCase):
 				},
 			)
 		self.assertTrue(trend["include_closed_orders"])
-		applied_filters = get_list.call_args.kwargs["filters"]
+		order_queries = [query for query in get_list.call_args_list if query.args == ("Sales Order",)]
+		self.assertEqual(len(order_queries), 1)
+		applied_filters = order_queries[0].kwargs["filters"]
 		self.assertIn(["Sales Order", "docstatus", "=", 1], applied_filters)
 		self.assertNotIn(["Sales Order", "status", "!=", "Closed"], applied_filters)
 
@@ -122,3 +128,21 @@ class TestOrderDashboardMetrics(TestCase):
 				metrics.get_order_trend("Sales Order Trends", {"company": "Other Company"})
 
 		get_list.assert_not_called()
+
+	def test_sales_archive_checks_document_and_company_scope_before_reading_workbook(self):
+		company = "Company B"
+		with (
+			patch.object(frappe, "session", frappe._dict(user="scoped@example.test")),
+			patch.object(sales_dashboard_history.access_policy, "condition", return_value=""),
+			patch.object(sales_dashboard_history.order_record_permissions, "is_scoped_user", return_value=False),
+			patch.object(sales_dashboard_history, "get_role_permissions", return_value={"read": 1}),
+			patch.object(sales_dashboard_history, "get_user_permissions", return_value={
+				"Company": [{"doc": "Company A", "applicable_for": "Sales Order"}],
+			}),
+			patch.object(sales_dashboard_history.archive, "get_list_history_source", return_value={
+				"archived": True, "data_import": "Private workbook",
+			}),
+			patch.object(sales_dashboard_history.archive, "_task") as read_task,
+		):
+			self.assertEqual(sales_dashboard_history.get_archive_orders("Sales Order", company, "CNY"), ([], False))
+			read_task.assert_not_called()

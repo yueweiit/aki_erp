@@ -221,7 +221,7 @@ def _cell_text(cell, cached):
 	return getattr(cell.value, "text", None) or _("Excel formula result unavailable")
 
 
-def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE):
+def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE, include_numbers=False):
 	"""Read the source sheet as cells and row numbers. Formula results are never recalculated."""
 	try:
 		with (
@@ -252,15 +252,29 @@ def _read_rows(content, *, start=0, search="", limit=PAGE_SIZE):
 				total += 1
 				if search and not any(search in value.casefold() for value in values):
 					continue
-				if start <= matched < start + limit:
-					rows.append({"row": row, "values": values})
+				if matched >= start and (limit is None or matched < start + limit):
+					entry = {"row": row, "values": values}
+					if include_numbers:
+						entry["numbers"] = {
+							index: cell.value for index, cell in enumerate(results) if type(cell.value) in (int, float)
+						}
+					rows.append(entry)
 				matched += 1
 			sheet_name = sheet.title
+			epoch = original.epoch
 	except BadZipFile, KeyError, ValueError, ParseError:
 		frappe.throw(_("The workbook attachment could not be opened as an XLSX workbook."))
 	if not total:
 		frappe.throw(_("The workbook must contain a header and at least one data row."))
-	return {"sheet": sheet_name, "columns": columns, "total": total, "matched": matched, "rows": rows}
+	data = {"sheet": sheet_name, "columns": columns, "total": total, "matched": matched, "rows": rows}
+	if include_numbers:
+		data["epoch"] = epoch
+	return data
+
+
+def currency_confirmation(state):
+	records = (state or {}).get("currency_confirmations") or []
+	return {"revision": len(records), **(records[-1] if records else {"currency": ""})}
 
 
 @frappe.whitelist(methods=["GET"])
@@ -276,6 +290,8 @@ def get_history(data_import: str, start: int = 0, search: str = ""):
 		"source_hash": state["source_hash"] if state else hashlib.sha256(content).hexdigest(),
 		"archived": bool(state),
 		"can_archive": not state and staging.can_offer(doc),
+		"can_confirm_currency": bool(state and staging.can_manage_task(doc)),
+		"currency_confirmation": currency_confirmation(state) if state else None,
 		"start": start,
 		"page_size": PAGE_SIZE,
 	}
@@ -301,6 +317,38 @@ def archive_source(data_import: str, source_hash: str):
 	row_count = _read_rows(content, limit=0)["total"]
 	_write_snapshot(doc, file_name, source_hash, row_count, content)
 	return row_count
+
+
+@frappe.whitelist(methods=["POST"])
+def confirm_archive_currency(data_import: str, source_hash: str, revision: int, reason: str, currency: str = ""):
+	"""Track the currency of missing source values without modifying the snapshot."""
+	doc = _task(data_import, lock=True)
+	state = state_of(doc)
+	if not state or not staging.can_manage_task(doc):
+		frappe.throw(_("You do not have permission to confirm the archive currency."), frappe.PermissionError)
+	if state["source_hash"] != source_hash:
+		frappe.throw(_("The original workbook changed. Reload the preview before archiving."))
+	_workbook(doc, state)
+
+	currency = (currency or "").strip().upper()
+	reason = reason.strip()
+	if currency and not frappe.db.exists("Currency", currency):
+		frappe.throw(_("Choose a valid currency for the historical archive."))
+	if not reason or len(reason) > 250:
+		frappe.throw(_("Enter a confirmation reason of up to 250 characters."))
+
+	current = currency_confirmation(state)
+	if current["currency"] == currency:
+		return current
+	if current["revision"] != revision:
+		frappe.throw(_("The archive currency changed. Reload the preview and try again."))
+
+	options = frappe.parse_json(doc.template_options)
+	options[KEY].setdefault("currency_confirmations", []).append({
+		"currency": currency, "confirmed_by": frappe.session.user, "confirmed_at": now(), "reason": reason,
+	})
+	doc.db_set("template_options", json.dumps(options, ensure_ascii=False))
+	return currency_confirmation(options[KEY])
 
 
 @frappe.whitelist(methods=["GET"])

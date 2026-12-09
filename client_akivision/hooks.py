@@ -53,7 +53,7 @@ app_include_js = [
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
 	"/assets/client_akivision/js/inline_data_import.js?v=2026120803",
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026101602",
-	"/assets/client_akivision/js/desk_amount_format.js?v=2026120706",
+	"/assets/client_akivision/js/desk_amount_format.js?v=2026120902",
 	"/assets/client_akivision/js/list_horizontal_scroll.js?v=2026112701",
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
 ]

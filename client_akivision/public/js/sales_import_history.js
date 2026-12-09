@@ -123,6 +123,7 @@ client_akivision.sales_history = (function () {
 		const source = $("<strong>").appendTo(meta);
 		const sheet = $("<span>").appendTo(meta);
 		const status = $("<span>", {role: "status"}).appendTo(meta);
+		const archive_currency = $("<span>").appendTo(meta);
 		const toolbar = $("<div>", {class: "aki-history-toolbar"}).appendTo(root);
 		const filters = $("<form>", {class: "aki-history-search", role: "search"}).appendTo(toolbar);
 		const input = $("<input>", {
@@ -136,6 +137,9 @@ client_akivision.sales_history = (function () {
 			class: "btn btn-default btn-sm",
 			text: __("Download original workbook"),
 			href: url("download_source", {data_import: task}),
+		}).hide().appendTo(tools);
+		const confirm_currency = $("<button>", {
+			type: "button", class: "btn btn-default btn-sm", text: __("Confirm sales archive currency"),
 		}).hide().appendTo(tools);
 		const grid = $("<div>", {
 			class: "aki-history-grid", role: "region", tabindex: 0, "aria-label": __("Historical sales records"),
@@ -175,6 +179,7 @@ client_akivision.sales_history = (function () {
 		function actions() {
 			filters.find("button").prop("disabled", busy);
 			toggle.prop("disabled", busy || !data);
+			confirm_currency.prop("disabled", busy || !data);
 			previous.prop("disabled", busy || !data || data.start === 0);
 			next.prop("disabled", busy || !data || data.start + data.page_size >= data.matched);
 			dialog?.get_primary_btn().prop("disabled", busy || !data);
@@ -198,6 +203,9 @@ client_akivision.sales_history = (function () {
 			footer.toggle(Boolean(data.matched));
 			pages.text(data.matched ? __("Rows {0}–{1} of {2}", [data.start + 1, data.start + data.rows.length, data.matched]) : "");
 			download.toggle(Boolean(data.archived));
+			const currency = data.currency_confirmation?.currency;
+			archive_currency.text(currency ? __("Blank currencies use {0}", [currency]) : "");
+			confirm_currency.toggle(Boolean(dialog && data.can_confirm_currency));
 			if (dialog) {
 				if (data.can_archive) dialog.set_primary_action(__("Archive {0} rows", [data.total]), archive);
 				else dialog.get_primary_btn().addClass("hide");
@@ -216,9 +224,11 @@ client_akivision.sales_history = (function () {
 				data = null;
 				source.empty();
 				sheet.empty();
+				archive_currency.empty();
 				footer.hide();
 				toggle.hide();
 				download.hide();
+				confirm_currency.hide();
 				grid.empty();
 				dialog?.get_primary_btn().addClass("hide");
 				status.text(__("The historical records could not be loaded. Search again to refresh."));
@@ -237,6 +247,40 @@ client_akivision.sales_history = (function () {
 				await load(data.start, search);
 			});
 		}
+
+		confirm_currency.on("click", () => {
+			if (!data?.can_confirm_currency || busy) return;
+			const {source_hash, currency_confirmation: confirmation} = data;
+			const settings = new frappe.ui.Dialog({
+				title: __("Confirm sales archive currency"),
+				fields: [
+					{fieldtype: "Link", options: "Currency", label: __("Currency"), fieldname: "currency",
+						default: confirmation.currency, description: __("Applies to archived amounts with a blank currency. Clear the field to remove the confirmation.")},
+					{fieldtype: "Small Text", label: __("Confirmation reason"), fieldname: "reason", reqd: 1},
+					{fieldtype: "HTML", fieldname: "audit"},
+				],
+				primary_action_label: __("Save confirmation"),
+				primary_action: async values => {
+					settings.get_primary_btn().prop("disabled", true);
+					try {
+						await call("confirm_archive_currency", {
+							...values, source_hash, revision: confirmation.revision, currency: values.currency || "",
+						}, "POST");
+					} catch {
+						return;
+					} finally {
+						settings.get_primary_btn().prop("disabled", false);
+					}
+					settings.hide();
+					await perform(() => load(data.start, search));
+				},
+			});
+			if (confirmation.confirmed_at) {
+				const audit = __("Last confirmation by {0} on {1}", [confirmation.confirmed_by, confirmation.confirmed_at]);
+				settings.fields_dict.audit.$wrapper.text([audit, confirmation.reason].filter(Boolean).join(" · "));
+			}
+			settings.show();
+		});
 
 		filters.on("submit", (event) => {
 			event.preventDefault();

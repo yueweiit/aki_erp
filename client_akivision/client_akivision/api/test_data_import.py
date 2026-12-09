@@ -76,6 +76,14 @@ class TestTemplateFieldMapping(TestCase):
 				self.assertTrue(is_document_template(doctype, headers))
 				self.assertFalse(is_document_template(doctype, legacy_headers))
 
+	def test_sales_import_presets_include_document_currency(self):
+		for sheet_id in ("sales_order", "delivery_note"):
+			for mode in ("Insert New Records", "Update Existing Records"):
+				with self.subTest(sheet_id=sheet_id, mode=mode):
+					parent = data_import.get_import_fields(sheet_id, import_type=mode)[0]
+					currency = next(field for field in parent["fields"] if field["fieldname"] == "currency")
+					self.assertTrue(currency["default_selected"])
+
 
 class TestImportExecutionSafety(TestCase):
 	def _importer(self, doctype, rows, *, workbook=None):
@@ -805,6 +813,178 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual(match["columns"], columns)
 		self.assertEqual(match["rows"], last_page["rows"])
 		self.assertEqual(match["rows"][0]["values"], ["PO-last", "", "", "Unnamed value"])
+
+	def test_history_combines_dashboard_cards_and_trends_with_submitted_sales(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.utils import order_dashboard_metrics as metrics
+
+		company = self.prefix + "-Dashboard"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company,
+			"abbr": self.prefix[-5:], "default_currency": "CNY"}).db_insert()
+
+		def formal(doctype, number, day, amount, status=1, *, currency="CNY", base_amount=None, display="QA Customer"):
+			date_field, number_field = metrics.DOCUMENT_FIELDS[doctype]
+			doc = frappe.get_doc({
+				"doctype": doctype, "name": f"{self.prefix}-{number}-{status}", "company": company,
+				"customer": "QA-Party", "customer_name": display, date_field: day, number_field: number,
+				"status": {0: "Draft", 1: "To Bill", 2: "Cancelled"}[status], "docstatus": status, "currency": currency,
+				"grand_total": amount, "base_grand_total": amount if base_amount is None else base_amount,
+			})
+			doc.db_insert()
+			return doc.name
+
+		submitted = formal("Sales Order", "LINKED", "2026-01-12", 100)
+		cancelled = formal("Sales Order", "CANCELLED-LINKED", "2026-01-13", 500, status=2)
+		formal("Sales Order", "COLLISION", "2021-12-07", 30, display=None)
+		formal("Sales Order", "HISTORY", "2021-12-07", 150, status=0)
+		formal("Sales Order", "CURRENT-USD", "2026-01-14", 100, currency="USD", base_amount=700)
+		formal("Delivery Note", "CURRENT-DN", "2026-01-12", 60)
+		formal("Delivery Note", "CURRENT-DN-USD", "2026-01-12", 60, currency="USD", base_amount=420)
+		order_task = self.make_staging_task("Sales Order", self.workbook([
+			["公司", "客户名称", "客户订单号", "订单日期", "货币", "数量 (明细)", "含税单价 (明细)",
+				"含税金额 (明细) [items.custom_excel_order_amount]", "订单完成状态"],
+			[company, "QA Customer", "LINKED", "2021-12-07", "CNY", 1, 5, 5],
+			[None, None, None, None, None, 1, 4, 4],
+			[company, "QA Customer", "HISTORY", to_excel(date(2021, 12, 7), epoch=MAC_EPOCH), "CNY", 2, 20, 25],
+			[None, None, None, None, None, 3, 5],
+			[company, "QA Customer", "FOREIGN", "2021-12-07", "美元", 1, 10, 10],
+			[company, "QA Customer", "NO-CURRENCY", "2021-12-07", "", 1, 5, 5],
+			[company, "QA-Party", "COLLISION", "2021-12-07", "CNY", 1, 10, 10],
+			[company, "QA Customer", "BAD-DATE", "bad date", "CNY", 1, 10, 10],
+			[company, "QA Customer", "CANCELLED", "2021-12-07", "CNY", 1, 10, 10, "已作废"],
+			[company, "QA Customer", "CANCELLED-LINKED", "2021-12-07", "CNY", 1, 13, 13],
+		], epoch=MAC_EPOCH), "-sales-dashboard")
+		for reference, rows in ((submitted, [2, 3]), (cancelled, [11])):
+			frappe.get_doc({"doctype": "Data Import Log", "name": reference + "-dashboard-log",
+				"data_import": order_task, "row_indexes": json.dumps(rows), "docname": reference, "success": 1,
+			}).db_insert()
+		delivery_task = self.make_staging_task("Delivery Note", self.workbook([
+			["公司", "客户", "送货单号", "日期", "货币", "数量 (销售出库明细)", "含税单价 (销售出库明细)", "订单金额 (销售出库明细)"],
+			[company, "QA Customer", "HISTORY-DN", "2021-12-08", "CNY", 5, 2, 999],
+			[company, "QA Customer", "HISTORY-DN", "2021-12-08", "CNY", 1, 3, 999],
+		]), "-delivery-dashboard")
+		for task in (order_task, delivery_task):
+			history.archive_source(task, history.get_history(task)["source_hash"])
+
+		count_doc = frappe.get_doc({"doctype": "Number Card", "name": "Sales Orders Count",
+			**metrics.get_order_card_values("Sales Order", "Count")})
+		sum_doc = frappe.get_doc({"doctype": "Number Card", "name": "Annual Sales",
+			**metrics.get_order_card_values("Sales Order", "Sum")})
+		chart = "Sales Order Trends"
+		all_years = {"company": company, "all_years": 1}
+		with patch.object(metrics, "_order_card", side_effect=lambda name: {
+			count_doc.name: count_doc, sum_doc.name: sum_doc,
+		}[name]):
+			count = metrics.get_order_card(count_doc.name, **all_years)
+			amount = metrics.get_order_card(sum_doc.name, **all_years)
+			details = metrics.get_sales_dashboard_details(all_years, card_name=count_doc.name)
+			archived_year = metrics.get_order_card(count_doc.name, company=company, fiscal_year="2021")
+			with patch.object(metrics, "get_permitted_fields", return_value=["name"]):
+				without_amounts = metrics.get_sales_dashboard_details(all_years, card_name=count_doc.name)
+				self.assertFalse(without_amounts["read_amounts"])
+				self.assertTrue(all(row.amount is None for row in without_amounts["rows"]))
+				self.assertEqual(metrics.get_order_trend(chart, all_years), {})
+
+		self.assertEqual(count["value"], 6)
+		self.assertEqual(count["sales_summary"]["review_count"], 3)
+		self.assertEqual(archived_year["value"], 4)
+		self.assertEqual(amount["sales_summary"]["amounts"], [
+			{"currency": "CNY", "value": 170}, {"currency": "USD", "value": 110},
+		])
+		self.assertEqual({row.number for row in details["rows"] if row.issue}, {"NO-CURRENCY", "COLLISION", "BAD-DATE"})
+		self.assertEqual([row.source for row in details["rows"] if row.number == "LINKED"], ["formal"])
+		self.assertFalse(any(row.number.startswith("CANCELLED") for row in details["rows"]))
+		trend = metrics.get_order_trend(chart, all_years)
+		self.assertEqual((trend["labels"][0], trend["labels"][-1]), ("2021", "2026"))
+		self.assertEqual(trend["datasets"][0]["values"], [70, 0, 0, 0, 0, 100])
+		usd = metrics.get_order_trend(chart, {**all_years, "currency": "USD"})
+		self.assertEqual(usd["datasets"][0]["values"], [10, 0, 0, 0, 0, 100])
+		usd_documents = metrics.get_sales_dashboard_details({**all_years, "currency": "USD"}, source="formal")
+		self.assertEqual([(row.number, row.currency, row.amount) for row in usd_documents["rows"]],
+			[("CURRENT-USD", "USD", 100)])
+		delivery = metrics.get_order_trend(chart, {**all_years, "sales_document": "Delivery Note"})
+		self.assertEqual(delivery["datasets"][0]["values"], [13, 0, 0, 0, 0, 60])
+		delivery_usd = metrics.get_order_trend(chart, {**all_years, "sales_document": "Delivery Note", "currency": "USD"})
+		self.assertEqual(delivery_usd["datasets"][0]["values"], [0, 0, 0, 0, 0, 60])
+
+	def test_history_conflicting_customers_and_unknown_tax_amounts_are_reviewed_as_whole_orders(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.utils.sales_dashboard_history import get_archive_orders
+
+		a, b, c = [self.add_customer(suffix) for suffix in ("-Archive-A", "-Archive-B", "-Archive-C")]
+		day = date(2021, 12, 7)
+		task = self.make_staging_task("Sales Order", self.workbook([
+			["公司", "客户 [customer]", "客户代码", "客户名称 [custom_excel_customer_name]", "客户订单号", "订单日期",
+				"货币", "数量", "不含税单价 (明细) [items.rate]", "明细金额", "税额"],
+			[self.company, a.name, a.custom_customer_code, a.customer_name, "SHARED", day, "CNY", 1, 100, 100, 13],
+			[self.company, b.name, b.custom_customer_code, b.customer_name, "SHARED", day, "CNY", 1, 110, 110, 14],
+			[self.company, a.name, a.custom_customer_code, b.customer_name, "SHARED", day, "CNY", 1, 200, 200, 26],
+			[self.company, c.name, c.custom_customer_code, c.customer_name, "SHARED", day, "CNY", 1, 300, 300, 39],
+			[self.company, a.name, a.custom_customer_code, a.customer_name, "VERIFIED-TAX",
+				to_excel(day, epoch=WINDOWS_EPOCH), "CNY", 1, 100, 100, 13],
+			[self.company, a.name, a.custom_customer_code, a.customer_name, "UNKNOWN-TAX", day, "CNY", 1, 100, 100],
+			[self.company, a.name, a.custom_customer_code, a.customer_name, "AMBIGUOUS-SUBTOTAL", day, "CNY", 1, 100, 90, 13],
+		]), "-archive-tax-and-identity")
+		history.archive_source(task, history.get_history(task)["source_hash"])
+		rows, unavailable = get_archive_orders("Sales Order", self.company, "CNY")
+		self.assertFalse(unavailable)
+		self.assertEqual([(row.customer, row.counted, row.amount) for row in rows if row.issue == "customer"],
+			[(a.customer_name, False, None), (b.customer_name, False, None)])
+		self.assertEqual([(row.number, row.amount, row.date) for row in rows if row.counted and row.amount is not None],
+			[("SHARED", 339, day), ("VERIFIED-TAX", 113, day)])
+		self.assertEqual({row.number for row in rows if row.issue == "amount"}, {"UNKNOWN-TAX", "AMBIGUOUS-SUBTOTAL"})
+
+	def test_history_currency_confirmation_is_audited_without_changing_archive_cells(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.client_akivision.api import sales_import_staging as staging
+		from client_akivision.utils.sales_dashboard_history import get_archive_orders
+
+		book = self.workbook([
+			["公司", "客户名称", "客户订单号", "日期", "币种", "数量", "含税单价"],
+			[self.company, "QA Customer", "BLANK", "2021-12-07", None, 3, 10],
+			[self.company, "QA Customer", "EXPLICIT", "2021-12-07", "USD", 1, 20],
+		])
+		task = self.make_staging_task("Sales Order", book, "-archive-currency")
+		source_hash = history.get_history(task)["source_hash"]
+		history.archive_source(task, source_hash)
+
+		def rows():
+			records, unavailable = get_archive_orders("Sales Order", self.company, "CNY")
+			self.assertFalse(unavailable)
+			return {row.number: row for row in records}
+
+		self.assertEqual(rows()["BLANK"].issue, "amount")
+		self.assertTrue(history.get_history(task)["can_confirm_currency"])
+		with patch.object(staging, "can_manage_task", return_value=False):
+			self.assertFalse(history.get_history(task)["can_confirm_currency"])
+			with self.assertRaises(frappe.PermissionError):
+				history.confirm_archive_currency(task, source_hash, 0, "Check contract", "CNY")
+
+		first = history.confirm_archive_currency(task, source_hash, 0, "Verified against contract", "CNY")
+		self.assertEqual(first["revision"], 1)
+		self.assertEqual(first["confirmed_by"], "Administrator")
+		self.assertTrue(first["confirmed_at"])
+		self.assertEqual(history.confirm_archive_currency(task, source_hash, 0, "Verified against contract", "CNY"), first)
+		with self.assertRaises(frappe.ValidationError):
+			history.confirm_archive_currency(task, source_hash, 0, "Conflicting edit", "USD")
+		with self.assertRaises(frappe.ValidationError):
+			history.confirm_archive_currency(task, source_hash, 1, "Unsupported currency", "NO-SUCH-CURRENCY")
+		with self.assertRaises(frappe.ValidationError):
+			history.confirm_archive_currency(task, source_hash, 1, " ", "USD")
+
+		records = rows()
+		self.assertEqual((records["BLANK"].currency, records["BLANK"].amount), ("CNY", 30))
+		self.assertEqual((records["EXPLICIT"].currency, records["EXPLICIT"].amount), ("USD", 20))
+		self.assertEqual(history.get_history(task)["rows"][0]["values"][4], "")
+		with patch.object(frappe.local, "response", frappe._dict()):
+			history.download_source(task)
+			self.assertEqual(frappe.response.filecontent, book)
+
+		history.confirm_archive_currency(task, source_hash, 1, "Withdraw unsupported basis")
+		self.assertIsNone(rows()["BLANK"].amount)
+		self.assertEqual(history.get_history(task)["currency_confirmation"]["revision"], 2)
+		state = history.state_of(frappe.get_doc("Data Import", task))
+		self.assertEqual([event["currency"] for event in state["currency_confirmations"]], ["CNY", ""])
 
 	def test_history_archive_requires_current_readable_workbook_and_idle_task(self):
 		import hashlib

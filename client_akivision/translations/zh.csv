@@ -1662,6 +1662,40 @@ Next page,下一页,Sales history
 Worksheet {0},工作表 {0}
 {0} archived detail rows,已归档 {0} 条明细
 Rows {0}–{1} of {2},第 {0}–{1} 条，共 {2} 条
+All years,全部年份
+Fiscal year or calendar year,财年或公历年份
+Sales measure,销售指标
+Delivery amount,送货金额
+Tax-inclusive Delivery Amount,送货含税金额
+Delivery Note Trends,销售送货趋势
+Sales totals details,销售统计明细
+All sources,全部来源
+Submitted documents,正式单据
+Historical archive,历史归档
+Needs review,待核对
+Excel row {0},原 Excel 第 {0} 行
+"Check the original company, document number, customer or date",核对原表的公司、单号、客户或日期
+Check the match with a submitted document,核对与正式单据的对应关系
+Check the amount or currency,核对金额或币种
+{0} archived records to review,{0} 笔归档记录待核对
+Sales archive could not be read,历史归档暂时无法读取
+The sales totals could not be loaded. Try again.,暂时无法读取销售统计，请重试。
+You are not permitted to view these sales documents.,你没有权限查看这些销售单据。
+Invalid sales data source.,无效的销售数据来源。
+Sales document number,销售单据号
+Sales statistics filters,销售统计筛选
+Transaction currency,单据币种
+The customer code and name identify different or ambiguous customers,客户编码和名称的对应关系冲突或不明确
+Confirm sales archive currency,确认归档币种
+Confirmation reason,核对依据
+Save confirmation,保存确认
+Applies to archived amounts with a blank currency. Clear the field to remove the confirmation.,仅用于原表未填写币种的归档金额。清空币种可撤销确认。
+Blank currencies use {0},原表空白币种已确认为 {0}
+Last confirmation by {0} on {1},最近确认人 {0} · {1}
+You do not have permission to confirm the archive currency.,你没有权限确认归档币种。
+Choose a valid currency for the historical archive.,请选择有效的归档币种。
+Enter a confirmation reason of up to 250 characters.,请填写 250 字以内的核对依据。
+The archive currency changed. Reload the preview and try again.,归档币种已更新，请重新打开预览后再试。
 Historical workbook not archived yet,尚未归档
 Open import task,打开导入任务
 Loading historical records...,正在读取历史台账…

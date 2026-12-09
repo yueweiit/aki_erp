@@ -283,23 +283,44 @@ try {
 	await open("Sales Order");
 	await page.evaluate(async book => {
 		let size = book.rows.length;
+		let archived = false;
+		let confirmation = {currency: "", revision: 0};
+		window.reviewArchivedWorkbook = () => { archived = true; };
 		book.rows[0].values.push("预览中的末列");
-		frappe.call = async ({args}) => {
+		frappe.call = async ({args, method, type}) => {
+			if (method.endsWith(".confirm_archive_currency")) {
+				window.currencyChange = {args, type};
+				confirmation = {currency: args.currency, reason: args.reason, revision: confirmation.revision + 1};
+				return {message: confirmation};
+			}
 			if (args.search === "retry") throw new Error("fixture read error");
 			if (args.start === 50) size = 8;
 			return {message: {...book, sheet: "原表", file_name: "预览.xlsx", total: size,
 				rows: book.rows.slice(0, size).slice(args.start, args.start + 50), matched: size,
-				start: args.start, page_size: 50, archived: false, can_archive: true}};
+					start: args.start, page_size: 50, archived, can_archive: !archived, can_confirm_currency: archived,
+					source_hash: "fixture-hash", currency_confirmation: confirmation}};
 		};
 		frappe.ui.Dialog = class {
-			constructor() {
-				this.$wrapper = $("<section>").appendTo("body");
-				this.fields_dict = {history: {$wrapper: this.$wrapper}};
-				this.primary = $("<button>").appendTo(this.fields_dict.history.$wrapper);
+			constructor(options) {
+				this.$wrapper = $("<section>", {role: "dialog", "aria-label": options.title}).appendTo("body");
+				this.fields_dict = {};
+				for (const field of options.fields) {
+					const wrapper = $("<div>").appendTo(this.$wrapper);
+					const input = field.fieldtype === "HTML" ? null : $("<input>", {"aria-label": field.label})
+						.val(field.default || "").appendTo(wrapper);
+					this.fields_dict[field.fieldname] = {$wrapper: wrapper, input};
+				}
+				this.primary = $("<button>").appendTo(this.$wrapper);
+				if (options.primary_action) {
+					this.set_primary_action(options.primary_action_label, () => options.primary_action({
+						currency: this.fields_dict.currency.input.val(), reason: this.fields_dict.reason.input.val(),
+					}));
+				}
 			}
 			show() {}
+			hide() { this.$wrapper.remove(); }
 			get_primary_btn() { return this.primary; }
-			set_primary_action(label) { this.primary.removeClass("hide").text(label); }
+			set_primary_action(label, action) { this.primary.removeClass("hide").text(label).off("click").on("click", action); }
 		};
 		await client_akivision.open_sales_history({doc: {name: "fixture", reference_doctype: "Sales Order"}});
 	}, books["Sales Order"]);
@@ -316,6 +337,25 @@ try {
 	await search.fill("");
 	await search.press("Enter");
 	await button("归档 8 行").waitFor();
+	assert.equal(await button("确认归档币种").isVisible(), false);
+	await page.evaluate(() => reviewArchivedWorkbook());
+	await search.press("Enter");
+	await button("确认归档币种").click();
+	const currency = page.getByRole("dialog", {name: "确认归档币种"});
+	await currency.getByRole("textbox", {name: "货币"}).fill("CNY");
+	await currency.getByRole("textbox", {name: "核对依据"}).fill("已核对原销售合同");
+	await currency.getByRole("button", {name: "保存确认"}).click();
+	await range("原表空白币种已确认为 CNY");
+	assert.deepEqual(await page.evaluate(() => currencyChange), {
+		type: "POST", args: {data_import: "fixture", currency: "CNY", reason: "已核对原销售合同",
+			source_hash: "fixture-hash", revision: 0},
+	});
+	await button("确认归档币种").click();
+	await currency.getByRole("textbox", {name: "货币"}).fill("");
+	await currency.getByRole("textbox", {name: "核对依据"}).fill("撤销币种确认");
+	await currency.getByRole("button", {name: "保存确认"}).click();
+	await page.getByText("原表空白币种已确认为 CNY", {exact: true}).waitFor({state: "hidden"});
+	assert.deepEqual(await page.evaluate(() => [currencyChange.args.currency, currencyChange.args.revision]), ["", 1]);
 	eligible = false;
 	await open("Sales Order");
 	await page.waitForFunction(() => view._aki_sales_history_scope.retry === null);

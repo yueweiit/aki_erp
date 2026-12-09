@@ -395,6 +395,14 @@ def _is_calendar_date_format(date_format):
 	return bool(date_format and "%d" in date_format and ("%Y" in date_format or "%y" in date_format))
 
 
+def _sales_excel_serial_date(value, epoch):
+	if isinstance(value, int | float) and not isinstance(value, bool) and value >= 1:
+		try:
+			return from_excel(value, epoch=epoch).date()
+		except (OverflowError, ValueError):
+			return None
+
+
 def _get_sales_import_date(row, value, column):
 	if isinstance(value, date):
 		return value
@@ -409,11 +417,8 @@ def _get_sales_import_date(row, value, column):
 		if _is_calendar_date_format(inferred_format):
 			return datetime.strptime(value, inferred_format).date()
 		time_only = bool(inferred_format)
-	elif isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 1:
-		try:
-			return from_excel(value, epoch=row.header.excel_epoch).date()
-		except (OverflowError, ValueError):
-			pass
+	elif parsed := _sales_excel_serial_date(value, row.header.excel_epoch):
+		return parsed
 
 	row_number, col_number = row.row_number, column.column_number
 	if time_only:
