@@ -45,6 +45,7 @@ function element() {
 		"attr",
 		"append",
 		"appendTo",
+		"prepend",
 		"show",
 		"hide",
 		"remove",
@@ -70,13 +71,22 @@ function deferred() {
 	return { promise, resolve, reject };
 }
 
-function setup({ total = 235, size = 20, saved, disable_count = false, doctype = "Item" } = {}) {
+function setup({
+	total = 235,
+	size = 20,
+	saved,
+	disable_count = false,
+	doctype = "Item",
+	kind = "List",
+	route,
+	virtual = false,
+} = {}) {
 	const state = {
 		total,
 		calls: [],
 		counts: [],
 		selection: [],
-		route: "List/" + doctype + "/List",
+		route: route ?? "List/" + doctype + "/" + kind,
 	};
 	const history = {
 		state: null,
@@ -87,6 +97,9 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 	class ListView {
 		constructor() {
 			this.doctype = doctype;
+			this.view_name = kind;
+			this.parent = { dataset: { pageRoute: state.route } };
+			this.meta = { is_virtual: virtual };
 			this.page_name = state.route;
 			this.page_length = size;
 			this.start = 0;
@@ -99,6 +112,8 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 			this.$result = element();
 			this.$no_result = element();
 			this.data = [];
+			this.menu_items = [{ label: "Export", action() {} }];
+			this.group_by_control = {};
 			this.filter_area = { trigger_refresh: true, debounced_refresh_list_view() {} };
 			this.settings = {};
 		}
@@ -107,6 +122,21 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 		}
 		clear_checked_items() {
 			state.selection = [];
+		}
+		setup_page() {}
+		setup_gallery() {
+			state.gallery_setups = (state.gallery_setups || 0) + 1;
+			this.gallery = { items: this.items, images_map: this.images_map };
+		}
+		render_image_view() {
+			this.items = this.data;
+			state.cards = this.items.map((row) => row.name);
+		}
+		on_row_checked() {
+			state.selection = [];
+		}
+		get_checked_items() {
+			return (this.datatable?.rowmanager.getCheckedRows() || []).map((i) => this.data[i]);
 		}
 		setup_paging_area() {
 			this.native_paging = true;
@@ -131,16 +161,20 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 			this.unsubscribed = true;
 			this.realtime_events_setup = false;
 		}
+		get_unique_cdt_in_view() {
+			return state.children || [];
+		}
 		get_call_args() {
+			return { method: "frappe.desk.reportview.get", args: this.get_args() };
+		}
+		get_args() {
 			return {
-				method: "frappe.desk.reportview.get",
-				args: {
-					doctype: this.doctype,
-					start: this.start,
-					page_length: this.page_length,
-					filters: [...this.filters],
-					order_by: this.sort_selector.sort_by + " " + this.sort_selector.sort_order,
-				},
+				doctype: this.doctype,
+				start: this.start,
+				page_length: this.page_length,
+				filters: [...this.filters],
+				order_by: this.sort_selector.sort_by + " " + this.sort_selector.sort_order,
+				...state.query,
 			};
 		}
 		prepare_data({ message }) {
@@ -178,6 +212,19 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 	}
 	const frappe = {
 		views: { ListView },
+		boot: { lang: "en" },
+		request: { url: "/" },
+		report_utils: {
+			get_export_dialog(_name, fields, submit) {
+				state.export_fields = fields;
+				return {
+					show: () => {
+						state.submit_export = submit;
+					},
+					hide() {},
+				};
+			},
+		},
 		session: { user: "test@example.com" },
 		get_route_str: () => state.route,
 		model: {
@@ -194,7 +241,16 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 			},
 		},
 		listview_settings: {},
-		call({ args }) {
+		call({ method, args }) {
+			if (method.endsWith("get_attached_images")) {
+				return state.attachments
+					? state.attachments(args.names)
+					: Promise.resolve({ message: {} });
+			}
+			if (method.endsWith("count_report_rows")) {
+				state.counts.push(args);
+				return Promise.resolve({ message: state.total });
+			}
 			state.calls.push(args);
 			return state.read ? state.read(args) : Promise.resolve(response(args));
 		},
@@ -209,11 +265,24 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 			},
 		},
 	};
+	const preferences = new Map();
+	const window = {
+		frappe,
+		history,
+		location: { href: "http://test.localhost/desk/item" },
+		localStorage: {
+			getItem: (key) => preferences.get(key),
+			setItem: (key, value) => preferences.set(key, value),
+		},
+	};
 	vm.runInNewContext(source, {
-		window: { frappe, history, location: { href: "http://test.localhost/desk/item" } },
+		window,
 		frappe,
 		$: element,
 		document: {},
+		open_url_post: (_url, args) => {
+			state.exported = JSON.parse(JSON.stringify(args));
+		},
 		format_number: String,
 		__: (key, args) => key.replace(/\{(\d+)\}/g, (_, index) => args[index]),
 		ResizeObserver: class {
@@ -230,9 +299,20 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 		},
 	});
 	const view = new ListView();
+	frappe.container = { page: view.parent };
+	view.setup_page();
 	view.setup_paging_area();
 	view.setup_realtime_updates();
-	return { state, view, pager: view.aki_pager, response, ListView, history, frappe };
+	return {
+		state,
+		view,
+		pager: view.aki_pager,
+		response,
+		ListView,
+		history,
+		frappe,
+		PagePager: window.client_akivision.PagePager,
+	};
 }
 
 test("resize the active list when its filters, header, footer or viewport changes", () => {
@@ -592,14 +672,16 @@ test("inactive routes discard pending data; realtime reloads offsets only on act
 	await view.process_document_refreshes();
 	assert.equal(state.calls.at(-1).start, 20);
 
-	class FileView extends ListView {}
-	const file = new FileView();
-	file.setup_paging_area();
-	file.process_document_refreshes();
-	assert.ok(file.native_paging && file.native_realtime);
-	assert.equal(file.aki_pager, undefined);
+	for (const kind of ["Calendar", "Kanban", "Dashboard"]) {
+		const visual = new ListView();
+		visual.view_name = kind;
+		visual.setup_paging_area();
+		visual.process_document_refreshes();
+		assert.ok(visual.native_paging && visual.native_realtime);
+	}
 	const embedded = new ListView();
 	embedded.page_name = "custom-page";
+	embedded.parent = { dataset: {} };
 	embedded.setup_paging_area();
 	assert.ok(embedded.native_paging);
 	view.setup_paging_area();
@@ -740,18 +822,23 @@ test("BOM recomputes representative versions for every page, size, refresh and c
 	assert.equal(pager.total, 0);
 });
 
-test("virtual DocTypes retain the native list controls and native realtime handling", () => {
-	const { ListView } = setup();
-	for (const name of ["Recorder", "Bulk Transaction Log"]) {
-		const virtual = new ListView();
-		virtual.doctype = name;
-		virtual.page_name = "List/" + name + "/List";
-		virtual.meta = { is_virtual: 1 };
-		virtual.setup_paging_area();
-		virtual.process_document_refreshes();
-		assert.ok(virtual.native_paging && virtual.native_realtime);
-		assert.equal(virtual.aki_pager, undefined);
-	}
+test("globally sorted virtual lists use one lookahead read per page", async () => {
+	const { state, view, pager } = setup({ virtual: true, doctype: "Recorder", total: 45 });
+	await view.refresh();
+	const first = new Set(view.data.map((row) => row.name));
+	await pager.go(2);
+	assert.ok(view.data.every((row) => !first.has(row.name)));
+	assert.deepEqual(
+		state.calls.map((a) => [a.start, a.page_length]),
+		[
+			[0, 21],
+			[20, 21],
+		]
+	);
+	assert.equal(state.calls[0].order_by, "modified desc");
+	await pager.go(3);
+	assert.equal(view.data.length, 5);
+	assert.equal(pager.total, 45);
 });
 
 test("other BOM views receive their original refresh options and current version filters", async () => {
@@ -773,4 +860,217 @@ test("other BOM views receive their original refresh options and current version
 	assert.equal(result.header, true);
 	assert.deepEqual(result.filters[0], original_filter);
 	assert.deepEqual(Array.from(result.filters[1][3]), [""]);
+});
+
+test("a full Desk list alias retains its business filters and owns its reload history", async () => {
+	const { state, view, pager, history } = setup({ route: "sales-products" });
+	history.state = {
+		aki_list_page: {
+			user: "test@example.com",
+			doctype: "Item",
+			route: "List/Item/List",
+			order: "modified desc, tabItem.name desc",
+			size: 20,
+			page: 4,
+		},
+	};
+	view.filters.push(["Item", "is_sales_item", "=", 1]);
+	await view.refresh();
+	assert.equal(pager.page, 1);
+	await pager.go(2);
+	assert.deepEqual(state.calls.at(-1).filters, view.filters);
+	assert.equal(history.state.aki_list_page.route, "sales-products");
+});
+
+test("special view renderers receive only visible rows and File uses the active folder", async () => {
+	for (const kind of ["File", "Image", "Inbox", "Map", "Gantt"]) {
+		const { view, pager, state, frappe } = setup(
+			kind === "File" ? { kind, doctype: "File", route: "List/File/Home" } : { kind }
+		);
+		let decoded = 0;
+		const prepare = view.prepare_data.bind(view);
+		view.prepare_data = (result) => {
+			decoded = result.message.values.length;
+			prepare(result);
+		};
+		if (kind === "File") {
+			state.route = "List/File";
+			view.sort_selector = {
+				sort_by: "file_name",
+				sort_order: "asc",
+				get_sql_string: () => "file_name asc, name asc",
+			};
+		}
+		await view.refresh();
+		assert.equal(decoded, 20);
+		await pager.go(2);
+		assert.equal(view.data[0].name, "item-21");
+		if (kind === "File") {
+			assert.match(state.calls[0].order_by, /is_folder desc, file_name asc/);
+			frappe.container.page = {};
+			await pager.go(3);
+			assert.equal(pager.page, 2);
+		}
+	}
+});
+
+test("report grouping, child counts, current-page exports and table selections use displayed rows", async () => {
+	const { view, pager, state } = setup({ kind: "Report" });
+	state.children = ["Item Price"];
+	let selected = [0];
+	view.datatable = { rowmanager: { getCheckedRows: () => selected } };
+	view.clear_checked_items = () => {
+		selected = [];
+	};
+	await view.refresh();
+	await pager.go(2);
+	assert.equal(state.calls.at(-1).start, 20);
+	assert.match(state.calls.at(-1).order_by, /tabItem Price.name asc$/);
+	assert.equal(state.counts.length, 1);
+	const action = view.menu_items[0].action;
+	action();
+	state.submit_export({ file_format: "CSV", export_all_rows: false });
+	assert.equal(state.exported.start, 20);
+	assert.equal(state.exported.page_length, 20);
+	action();
+	state.submit_export({ file_format: "CSV", export_all_rows: true });
+	assert.equal(state.exported.start, undefined);
+	assert.equal(state.exported.page_length, undefined);
+	selected = [1];
+	view.data[1]["Item Price:name"] = "price-54";
+	action();
+	state.submit_export({ file_format: "Excel" });
+	assert.deepEqual(state.exported.selected_rows, [
+		{ name: "item-22", "Item Price:name": "price-54" },
+	]);
+	assert.equal(state.exported.selected_items, undefined);
+	assert.equal(state.exported.start, undefined);
+	selected = [2];
+	state.query = {
+		fields: ["item_group"],
+		group_by: "item_group",
+		aggregate_function: "count",
+		order_by: "_aggregate_column desc",
+	};
+	await view.refresh();
+	assert.equal(pager.page, 1);
+	assert.deepEqual(selected, []);
+	assert.equal(state.counts.at(-1).group_by, "item_group");
+	assert.equal(state.calls.at(-1).order_by, "_aggregate_column desc, item_group asc");
+});
+
+test("BOM reports export the displayed representative filter in every scope", async () => {
+	const { state, view, pager } = setup({ doctype: "BOM", kind: "Report" });
+	let version = "V1";
+	pager.get_additional_filters = async () => [["BOM", "name", "in", [version]]];
+	await view.refresh();
+	await pager.go(2);
+	const action = view.menu_items[0].action;
+	for (const all of [false, true]) {
+		action();
+		state.submit_export({ file_format: "CSV", export_all_rows: all });
+		assert.deepEqual(state.exported.filters.at(-1), ["BOM", "name", "in", ["V1"]]);
+	}
+	view.datatable = { rowmanager: { getCheckedRows: () => [0] } };
+	action();
+	version = "V2";
+	await view.refresh();
+	state.submit_export({ file_format: "CSV" });
+	assert.deepEqual(state.exported.filters.slice(-2), [
+		["BOM", "name", "in", ["V1"]],
+		["BOM", "name", "in", ["item-21"]],
+	]);
+	assert.equal(state.exported.selected_items, undefined);
+});
+
+test("image page and gallery switch together and retire out-of-order attachment reads", async () => {
+	const { view, state, pager } = setup({ kind: "Image" });
+	await view.refresh();
+	const pending = new Map();
+	state.attachments = (names) => {
+		const wait = deferred();
+		pending.set(names[0], wait);
+		return wait.promise;
+	};
+	const old = pager.go(2);
+	await new Promise(setImmediate);
+	assert.equal(pager.page, 1);
+	state.selection = [state.cards[0]];
+	const current = pager.go(3);
+	await new Promise(setImmediate);
+	pending.get("item-41").resolve({ message: { "item-41": ["img3"] } });
+	await current;
+	assert.deepEqual(state.selection, []);
+	assert.deepEqual(
+		state.cards,
+		view.gallery.items.map((row) => row.name)
+	);
+	assert.equal(view.gallery.items[0].name, "item-41");
+	assert.equal(state.gallery_setups, 1);
+	pending.get("item-21").resolve({ message: { "item-21": ["img2"] } });
+	await old;
+	assert.deepEqual(view.gallery.images_map, { "item-41": ["img3"] });
+	assert.equal(pager.page, 3);
+	const failed = pager.go(4);
+	await new Promise(setImmediate);
+	pending.get("item-61").reject(new Error("unavailable"));
+	await failed;
+	assert.equal(pager.page, 3);
+	assert.equal(view.gallery.items[0].name, "item-41");
+});
+
+test("custom Desk pages discard stale filters, recover a deleted page and remember each user's size", async () => {
+	const { PagePager, state } = setup();
+	let total = 143;
+	let render;
+	let next;
+	const request = (page, size) => {
+		if (next) {
+			const result = next;
+			next = null;
+			return result.promise;
+		}
+		const start = (page - 1) * size;
+		return {
+			rows: Array.from(
+				{ length: Math.max(0, Math.min(size, total - start)) },
+				(_, i) => start + i
+			),
+			total,
+		};
+	};
+	const options = {
+		fetch: request,
+		render: (data) => {
+			render = data.rows;
+		},
+		clear: () => {
+			render = [];
+		},
+	};
+	const pager = new PagePager(element(), options);
+	await pager.load();
+	await pager.go(2);
+	assert.deepEqual(render.slice(0, 2), [20, 21]);
+	const gate = (next = deferred());
+	const late = pager.go(3);
+	await pager.reset();
+	gate.resolve({ rows: [999], total: 1000 });
+	await late;
+	assert.deepEqual(render.slice(0, 2), [0, 1]);
+	await pager.go(8);
+	total = 32;
+	await pager.load();
+	assert.equal(pager.page, 2);
+	const failure = (next = deferred());
+	const bad = pager.go(1);
+	failure.reject(new Error("offline"));
+	await bad;
+	assert.equal(pager.page, 2);
+	assert.match(pager.$feedback.content, /try again/);
+	await pager.load({ size: 100 });
+	assert.equal(pager.page, 1);
+	assert.equal(new PagePager(element(), options).size, 100);
+	state.route = "another-page";
+	assert.equal(new PagePager(element(), options).size, 20);
 });

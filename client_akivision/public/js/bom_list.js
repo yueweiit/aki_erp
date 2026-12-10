@@ -11,10 +11,12 @@
 			);
 			return [["BOM", "name", "in", names?.length ? names : [""]]];
 		};
-		if (listview.aki_pager) {
+		// Report Builder calls onload before creating its footer.
+		listview.aki_get_additional_filters = get_representative_filters;
+		if (listview.aki_pager || listview.view_name === "Report") {
 			// Resolve the versions for each page request. Only user filters belong in
 			// the URL and changing the representative of an item needn't reset its page.
-			listview.aki_pager.get_additional_filters = get_representative_filters;
+			if (listview.aki_pager) listview.aki_pager.get_additional_filters = get_representative_filters;
 			return;
 		}
 		let representative_filters = [["BOM", "name", "in", [""]]];

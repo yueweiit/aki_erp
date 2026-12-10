@@ -1,8 +1,15 @@
 """Permission-aware submitted business form overview for the KPI dashboard."""
 
+import csv
+from io import StringIO
+
 import frappe
 from frappe import _
+from frappe.query_builder.functions import Count
 from frappe.utils import cint, get_datetime, now_datetime
+from frappe.utils.response import build_response
+from pypika import Order
+from pypika.terms import ValueWrapper
 
 from client_akivision.utils.kpi_page_permissions import check_business_form_overview_access
 
@@ -80,16 +87,13 @@ def _business_duration(row, config):
 		return _duration(None, None, "暂无法计算")
 
 
-@frappe.whitelist()
-def get_business_form_overview(filters=None, page=1, page_size=20):
-	check_business_form_overview_access()
+def _form_sources(filters):
 	filters = frappe._dict(frappe.parse_json(filters) if isinstance(filters, str) else (filters or {}))
-	page = max(cint(page), 1)
-	page_size = min(max(cint(page_size) or 20, 1), 100)
 	category = filters.get("category")
 	doctype_filter = filters.get("doctype")
 	view = filters.get("view") or "all"
-	rows = []
+	sources = {}
+	combined = None
 	for config in _registry():
 		if category and config["category"] != category:
 			continue
@@ -97,7 +101,6 @@ def get_business_form_overview(filters=None, page=1, page_size=20):
 			continue
 		if not frappe.has_permission(config["doctype"], "read"):
 			continue
-		meta = frappe.get_meta(config["doctype"])
 		date_field = config["date"] if _field_exists(config["doctype"], config["date"]) else "creation"
 		status_field = config["status"] if _field_exists(config["doctype"], config["status"]) else "docstatus"
 		summary_field = config["summary"] if _field_exists(config["doctype"], config["summary"]) else "name"
@@ -117,37 +120,58 @@ def get_business_form_overview(filters=None, page=1, page_size=20):
 		or_filters = None
 		if view == "assigned":
 			or_filters = {"owner": frappe.session.user, "modified_by": frappe.session.user}
-		try:
-			for row in frappe.get_list(
-				config["doctype"],
-				filters=query_filters,
-				or_filters=or_filters,
-				fields=[
-					"name", "owner", "modified",
-					f"{date_field} as submitted_at",
-					f"{status_field} as business_status",
-					f"{summary_field} as summary",
-				],
-				order_by="modified desc",
-				limit_page_length=101,
-			):
-				row.update(_business_duration(row, config))
-				row.update({"doctype": config["doctype"], "form_label": config["label"], "category": config["category"]})
-				rows.append(row)
-		except Exception:
-			# A missing optional field or unavailable table must not break the existing dashboard.
+		doctype = config["doctype"]
+		# Each branch uses the same permission-aware list query as a single form.
+		# Only row keys participate in the union and its count.
+		query = frappe.get_list(
+			doctype, filters=query_filters, or_filters=or_filters, fields=["name", "modified"],
+			order_by=None, run=False,
+		).select(ValueWrapper(doctype).as_("form_type"))
+		combined = query if combined is None else combined.union_all(query)
+		sources[doctype] = (config, [
+			"name", "owner", "modified", f"{date_field} as submitted_at",
+			f"{status_field} as business_status", f"{summary_field} as summary",
+		])
+
+	return combined.as_("visible_forms") if combined is not None else None, sources
+
+
+def _form_rows(source, sources, start, page_size):
+	keys = (
+		frappe.qb.from_(source).select(source.form_type, source.name)
+		.orderby(source.modified, order=Order.desc).orderby(source.form_type)
+		.orderby(source.name, order=Order.desc).offset(start).limit(page_size)
+	).run()
+	by_key = {}
+	for doctype, (config, fields) in sources.items():
+		names = [name for kind, name in keys if kind == doctype]
+		if not names:
 			continue
-	rows.sort(key=lambda row: str(row.get("modified") or ""), reverse=True)
+		for row in frappe.get_list(doctype, filters={"name": ["in", names]}, fields=fields, limit=page_size):
+			row.update(_business_duration(row, config))
+			row.update({"doctype": doctype, "form_label": config["label"], "category": config["category"]})
+			by_key[doctype, row.name] = row
+	return [by_key[key] for key in keys if key in by_key]
+
+
+@frappe.whitelist()
+def get_business_form_overview(filters=None, page=1, page_size=20):
+	check_business_form_overview_access()
+	page = max(cint(page), 1)
+	page_size = min(max(cint(page_size) or 20, 1), 500)
+	source, sources = _form_sources(filters)
 	start = (page - 1) * page_size
+	total = frappe.qb.from_(source).select(Count("*")).run()[0][0] if source is not None else 0
+	rows = _form_rows(source, sources, start, page_size) if start < total else []
 	statuses = [
 		{"value": "1", "label": _("已提交")},
 		{"value": "Completed", "label": _("已完成")},
 		{"value": "To Deliver and Bill", "label": _("待交付和开票")},
 	]
 	return {
-		"rows": rows[start : start + page_size],
-		"total": len(rows),
-		"has_more": len(rows) > start + page_size,
+		"rows": rows,
+		"total": total,
+		"has_more": total > start + page_size,
 		"categories": sorted({x["category"] for x in _registry()}),
 		"forms": [{"doctype": x["doctype"], "label": x["label"], "category": x["category"]} for x in _registry()],
 		"statuses": statuses,
@@ -158,11 +182,29 @@ def get_business_form_overview(filters=None, page=1, page_size=20):
 def export_business_form_overview(filters=None):
 	"""Export only the same permission-filtered rows exposed by the list API."""
 	check_business_form_overview_access()
-	data = get_business_form_overview(filters=filters, page=1, page_size=100)
-	columns = ["提交时间", "持续时间", "完成时间", "分类", "具体表单", "单据编号", "提交人", "状态", "最后更新时间"]
-	rows = [[r.get("submitted_at"), r.get("duration_display"), r.get("duration_completed_at"), r.get("category"), r.get("form_label"), r.get("name"), r.get("owner"), r.get("business_status"), r.get("modified")] for r in data["rows"]]
-	from frappe.utils.response import build_response
-	frappe.response["filename"] = "业务表单总表.csv"
-	frappe.response["filecontent"] = "\ufeff" + "\n".join([",".join(map(str, columns))] + [",".join(map(lambda x: str(x or ""), row)) for row in rows])
+	source, sources = _form_sources(filters)
+	output = StringIO(newline="")
+	output.write("\ufeff")
+	writer = csv.writer(output)
+	columns = (
+		("submitted_at", _("Submitted At", context="Business Form Overview")),
+		("duration_display", _("Duration", context="Business Form Overview")),
+		("duration_completed_at", _("Completed At", context="Business Form Overview")),
+		("category", _("Category", context="Business Form Overview")),
+		("form_label", _("Form Type", context="Business Form Overview")),
+		("name", _("Document Number", context="Business Form Overview")),
+		("owner", _("Submitted By", context="Business Form Overview")),
+		("business_status", _("Status", context="Business Form Overview")),
+		("modified", _("Last Updated", context="Business Form Overview")),
+	)
+	writer.writerow([label for _, label in columns])
+	if source is not None:
+		batch_size = 500
+		total = frappe.qb.from_(source).select(Count("*")).run()[0][0]
+		for start in range(0, total, batch_size):
+			for row in _form_rows(source, sources, start, batch_size):
+				writer.writerow([row.get(field) for field, _ in columns])
+	frappe.response["filename"] = _("Business Form Overview") + ".csv"
+	frappe.response["filecontent"] = output.getvalue()
 	frappe.response["type"] = "download"
 	return build_response("download")

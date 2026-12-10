@@ -28,8 +28,16 @@ def get_purchase_items(txt="", start=0, page_length=20, item_group=None, quote_s
 	if txt:
 		search.append(["Item", "item_name", "like", f"%{txt}%"])
 	# Restrict both rows and counts to the user's permitted Item set.
-	items = frappe.get_list("Item", filters=filters, or_filters=search, fields=["name", "item_name", "description", "item_group", "stock_uom", "disabled", "is_sales_item", "is_stock_item", "safety_stock", "modified"], order_by="creation desc" if sort == "creation" else "modified desc", limit_page_length=0)
-	if stock_status in ("positive", "empty"):
+	filter_by_balance = stock_status in ("positive", "empty")
+	filter_after_query = filter_by_balance or bool(quote_status)
+	items = frappe.get_list(
+		"Item", filters=filters, or_filters=search,
+		fields=["name", "item_name", "description", "item_group", "stock_uom", "disabled",
+			"is_sales_item", "is_stock_item", "safety_stock", "modified"],
+		order_by="creation desc, name desc" if sort == "creation" else "modified desc, name desc",
+		offset=0 if filter_after_query else start, limit=None if filter_after_query else page_length,
+	)
+	if filter_by_balance:
 		warehouses = frappe.get_list("Warehouse", pluck="name", limit_page_length=0) if frappe.has_permission("Warehouse", "read") and frappe.has_permission("Bin", "read") else []
 		if not warehouses:
 			frappe.throw(_("Warehouse and Bin read permission is required to filter stock."), frappe.PermissionError)
@@ -42,8 +50,15 @@ def get_purchase_items(txt="", start=0, page_length=20, item_group=None, quote_s
 		# Date bounds are evaluated after fetching candidates to include open-ended rules.
 		active = {r.item_code for r in frappe.get_list("Item Supplier Pricing Rule", filters={"disabled": 0, "item_code": ["in", [i.name for i in items] or [""]]}, fields=["item_code", "valid_from", "valid_upto"], limit_page_length=0) if (not r.valid_from or str(r.valid_from) <= today()) and (not r.valid_upto or str(r.valid_upto) >= today())} if frappe.has_permission("Item Supplier Pricing Rule", "read") else set()
 		items = [i for i in items if (i.name in active) == (quote_status == "quoted")]
-	total = len(items)
-	rows = items[start:start + page_length]
+	if filter_after_query:
+		total = len(items)
+		rows = items[start:start + page_length]
+	else:
+		total = frappe.get_list(
+			"Item", filters=filters, or_filters=search, fields=[{"COUNT": "name", "as": "total"}],
+			order_by=None,
+		)[0].total
+		rows = items
 	names = [row.name for row in rows]
 	counts = frappe.db.sql("select parent, count(*) as count from `tabItem Supplier` where parent in %(names)s group by parent", {"names": names}, as_dict=True) if names else []
 	by_item = {r.parent: r.count for r in counts}

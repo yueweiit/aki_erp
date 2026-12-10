@@ -10,6 +10,11 @@
 	overflow-y: auto;
 }
 
+.aki-paged-list > .aki-page-results {
+	max-block-size: 65vh;
+	overflow: auto;
+}
+
 .aki-paged-list > .aki-list-pager {
 	position: relative;
 	z-index: 2;

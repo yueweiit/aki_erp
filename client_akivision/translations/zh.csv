@@ -1829,3 +1829,13 @@ Enter a page number from 1 to {0}.,请输入 1 到 {0} 之间的页码。
 This page has no records. The current page is still selected.,目标页没有记录，已保留当前页。
 Could not load the list page. Please try again.,列表加载失败，请重试。
 The total is unavailable. You can still change pages.,暂时无法获取总数，可以继续翻页。
+Business Form Overview,业务表单总表
+Submitted At,提交时间,Business Form Overview
+Duration,持续时间,Business Form Overview
+Completed At,完成时间,Business Form Overview
+Category,分类,Business Form Overview
+Form Type,具体表单,Business Form Overview
+Document Number,单据编号,Business Form Overview
+Submitted By,提交人,Business Form Overview
+Status,状态,Business Form Overview
+Last Updated,最后更新时间,Business Form Overview

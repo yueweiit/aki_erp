@@ -5,16 +5,31 @@ frappe.pages["business-form-overview"].on_page_load = function (wrapper) {
 class BusinessFormOverview {
 	constructor(wrapper) {
 		this.page = frappe.ui.make_app_page({ parent: wrapper, title: __("业务表单总表"), single_column: true });
-		this.page_no = 1;
-		this.page_size = 20;
 		this.forms = [];
-		this.loading = false;
-		this.page.set_primary_action(__("刷新"), () => this.load(), "refresh");
+		this.page.set_primary_action(__("刷新"), () => this.pager.load(), "refresh");
 		this.page.set_secondary_action(__("导出"), () => this.export_data(), "download");
 		this.$body = $("<div class='business-form-overview-page'></div>").appendTo(this.page.main);
 		this.render();
+		this.pager = new client_akivision.PagePager(this.$body.find(".bfo-list-shell"), {
+			fetch: async (page, size) => {
+				const { message } = await frappe.call({
+					method: "client_akivision.client_akivision.api.business_form_overview.get_business_form_overview",
+					args: { filters: this.filters(), page, page_size: size },
+				});
+				return message;
+			},
+			render: (data) => {
+				this.forms = data.forms || [];
+				this.populate_filters(data);
+				this.render_rows(data.rows);
+			},
+			clear: () => {
+				this.$body.find(".bfo-results").empty();
+				this.$body.find(".bfo-check-all").prop("checked", false);
+			},
+		});
 		this.bind_events();
-		this.load();
+		this.pager.load();
 	}
 
 	render() {
@@ -29,16 +44,11 @@ class BusinessFormOverview {
 				<button class="btn btn-default btn-sm bfo-clear">${frappe.utils.icon("filter", "sm")} ${__("清除筛选")}</button>
 			</div>
 			<div class="bfo-list-shell">
-				<div class="bfo-list-scroll">
+				<div class="bfo-list-scroll aki-page-results">
 					<div class="bfo-grid bfo-head">
 						<div><input class="bfo-check-all" type="checkbox" aria-label="${__("全选")}"></div><div>${__("单据编号")}</div><div>${__("具体表单")}</div><div>${__("分类")}</div><div>${__("状态")}</div><div>${__("提交时间")}</div><div>${__("持续时间")}</div><div>${__("提交人")}</div><div>${__("负责人")}</div><div>${__("最后更新时间")}</div>
 					</div>
 					<div class="bfo-results"></div>
-				</div>
-				<div class="bfo-footer">
-					<div class="bfo-page-sizes"><span>${__("每页")}</span>${[20, 50, 100].map((size) => `<button class="btn btn-xs ${size === this.page_size ? "btn-default active" : "btn-link"}" data-size="${size}">${size}</button>`).join("")}</div>
-					<div class="bfo-page-info"></div>
-					<div class="bfo-pager"><button class="btn btn-default btn-sm bfo-prev" title="${__("上一页")}">${frappe.utils.icon("left", "sm")}</button><button class="btn btn-default btn-sm bfo-next" title="${__("下一页")}">${frappe.utils.icon("right", "sm")}</button></div>
 				</div>
 			</div>`);
 	}
@@ -59,43 +69,15 @@ class BusinessFormOverview {
 			this.update_form_options();
 			this.reset_and_load();
 		});
-		this.$body.on("click", "[data-size]", (event) => {
-			this.page_size = Number(event.currentTarget.dataset.size);
-			this.$body.find("[data-size]").removeClass("btn-default active").addClass("btn-link");
-			$(event.currentTarget).removeClass("btn-link").addClass("btn-default active");
-			this.reset_and_load();
-		});
-		this.$body.on("click", ".bfo-prev", () => { if (this.page_no > 1) { this.page_no--; this.load(); } });
-		this.$body.on("click", ".bfo-next", () => { if (this.has_more) { this.page_no++; this.load(); } });
 		this.$body.on("change", ".bfo-check-all", (event) => this.$body.find(".bfo-row-check").prop("checked", event.currentTarget.checked));
 	}
 
-	reset_and_load() { this.page_no = 1; this.load(); }
+	reset_and_load() { this.pager.reset(); }
 
 	filters() {
 		const values = {};
 		this.$body.find("[data-filter]").each((_, element) => { values[element.dataset.filter] = $(element).val(); });
 		return values;
-	}
-
-	async load() {
-		if (this.loading) return;
-		this.loading = true;
-		this.$body.find(".bfo-results").html(`<div class="bfo-state">${frappe.utils.icon("spinner", "md")}<span>${__("正在加载...")}</span></div>`);
-		try {
-			const response = await frappe.call({ method: "client_akivision.client_akivision.api.business_form_overview.get_business_form_overview", args: { filters: this.filters(), page: this.page_no, page_size: this.page_size } });
-			const data = response.message || {};
-			this.has_more = Boolean(data.has_more);
-			this.total = Number(data.total || 0);
-			this.forms = data.forms || [];
-			this.populate_filters(data);
-			this.render_rows(data.rows || []);
-			this.render_pager();
-		} catch (error) {
-			this.$body.find(".bfo-results").html(`<div class="bfo-state bfo-error">${frappe.utils.icon("error", "md")}<span>${__("加载失败，请刷新重试")}</span></div>`);
-		} finally {
-			this.loading = false;
-		}
 	}
 
 	populate_filters(data) {
@@ -141,14 +123,6 @@ class BusinessFormOverview {
 		});
 	}
 
-	render_pager() {
-		const start = this.total ? (this.page_no - 1) * this.page_size + 1 : 0;
-		const end = Math.min(this.page_no * this.page_size, this.total);
-		this.$body.find(".bfo-page-info").text(`${start}-${end} / ${this.total}`);
-		this.$body.find(".bfo-prev").prop("disabled", this.page_no <= 1);
-		this.$body.find(".bfo-next").prop("disabled", !this.has_more);
-	}
-
 	status_display(value) {
 		const key = String(value ?? "").toLowerCase();
 		const labels = {
@@ -192,10 +166,8 @@ class BusinessFormOverview {
 		.bfo-document{display:block;color:var(--text-color);font-weight:500;cursor:pointer}.bfo-document:hover{color:var(--primary);text-decoration:underline}
 		.bfo-status{display:inline-flex;align-items:center;min-height:22px;padding:2px 9px;border-radius:11px;font-size:var(--text-xs);white-space:nowrap}.bfo-status.blue{color:var(--blue-700);background:var(--blue-100)}.bfo-status.green{color:var(--green-700);background:var(--green-100)}.bfo-status.orange{color:var(--orange-700);background:var(--orange-100)}.bfo-status.red{color:var(--red-700);background:var(--red-100)}.bfo-status.gray{color:var(--gray-700);background:var(--gray-100)}
 		.bfo-state{height:180px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;color:var(--text-muted)}.bfo-error{color:var(--red-600)}
-		.bfo-footer{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;min-height:52px;border-bottom:1px solid var(--border-color);color:var(--text-muted);font-size:var(--text-sm)}
-		.bfo-page-sizes,.bfo-pager{display:flex;align-items:center;gap:5px}.bfo-pager{justify-self:end}.bfo-page-info{justify-self:center}.bfo-page-sizes .btn{min-width:32px}.bfo-pager .btn{width:32px;height:30px;padding:4px}
 		@media(max-width:1100px){.bfo-filter-bar{grid-template-columns:repeat(3,minmax(140px,1fr))}.bfo-clear{justify-self:start}}
-		@media(max-width:650px){.bfo-filter-bar{grid-template-columns:1fr 1fr}.bfo-search{grid-column:1/-1}.bfo-footer{grid-template-columns:1fr auto}.bfo-page-info{display:none}}
+		@media(max-width:650px){.bfo-filter-bar{grid-template-columns:1fr 1fr}.bfo-search{grid-column:1/-1}}
 		`;
 	}
 }

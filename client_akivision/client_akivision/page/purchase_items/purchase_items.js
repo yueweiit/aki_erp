@@ -1,10 +1,8 @@
 frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 	const page = frappe.ui.make_app_page({ parent: wrapper, title: __('采购物料表'), single_column: true });
-	const state = { start: 0, page_length: 20, txt: '', item_group: '', quote_status: '', sort: 'creation' };
-	let loaded_rows = [];
-	let request_id = 0;
+	const state = { txt: '', item_group: '', quote_status: '', sort: 'creation' };
 	const $body = $('<div class="purchase-items-page">').appendTo(page.body);
-	$('<style>.purchase-items-page{padding:0 16px}.purchase-items-page .pi-toolbar{display:flex;justify-content:flex-end;gap:8px;margin:8px 0}.purchase-items-page .pi-filters{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr));max-width:1100px}.purchase-items-page .pi-filters .form-control{width:100%!important}.purchase-items-page .pi-pager{position:sticky;bottom:0;background:var(--bg-color,#fff);z-index:2;border-top:1px solid var(--border-color,#eee)}.purchase-items-page .pi-check{width:34px}.purchase-items-page tr.pi-selected{background:var(--control-bg,#f4f4f4)}.purchase-items-page .pi-size.active{background:var(--control-bg,#eee);font-weight:600}@media(max-width:700px){.purchase-items-page .pi-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.purchase-items-page .pi-toolbar{flex-wrap:wrap}.purchase-items-page{padding:0 8px}}</style>').appendTo($body);
+	$('<style>.purchase-items-page{padding:0 16px}.purchase-items-page .pi-toolbar{display:flex;justify-content:flex-end;gap:8px;margin:8px 0}.purchase-items-page .pi-filters{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr));max-width:1100px}.purchase-items-page .pi-filters .form-control{width:100%!important}.purchase-items-page .pi-check{width:34px}.purchase-items-page tr.pi-selected{background:var(--control-bg,#f4f4f4)}@media(max-width:700px){.purchase-items-page .pi-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.purchase-items-page .pi-toolbar{flex-wrap:wrap}.purchase-items-page{padding:0 8px}}</style>').appendTo($body);
 	const $toolbar = $('<div class="pi-toolbar">').appendTo($(wrapper).find('.page-actions'));
 	$('<select class="form-control" aria-label="视图" style="width:125px"><option>列表视图</option></select>').appendTo($toolbar);
 	const $saved = $('<select class="form-control" aria-label="已保存筛选器" style="width:170px"><option value="">已保存筛选器</option></select>').appendTo($toolbar);
@@ -15,7 +13,7 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 	render_saved();
 	$('<button class="btn btn-default" title="刷新" aria-label="刷新">').html(frappe.utils.icon('refresh', 'sm')).appendTo($toolbar).on('click', () => load());
 	const $more = $('<select class="form-control" aria-label="更多操作" style="width:80px"><option value="">⋯</option><option value="save">保存筛选</option><option value="reset">清空筛选</option></select>').appendTo($toolbar);
-	$('<style>.purchase-items-page .pi-filters{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0 18px}.purchase-items-page .pi-filters .form-control{width:180px;max-width:100%;background:var(--control-bg,#f4f4f4);border:0}.purchase-items-page table{min-width:1100px;margin:0}.purchase-items-page th{background:var(--control-bg,#f4f4f4);font-weight:500;white-space:nowrap}.purchase-items-page td{height:44px;vertical-align:middle;border-top:1px solid var(--border-color,#eee)}.purchase-items-page .pi-name{min-width:220px}.purchase-items-page .pi-number{text-align:right;font-variant-numeric:tabular-nums}.purchase-items-page .pi-status{background:#edf7ff;color:#1685cf;padding:3px 9px;border-radius:6px;white-space:nowrap}.purchase-items-page .pi-disabled{background:#fff0f0;color:#bf3434}.purchase-items-page .pi-pager{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:14px 0}.purchase-items-page .pi-pager span{margin-left:auto}</style>').appendTo($body);
+	$('<style>.purchase-items-page .pi-filters{display:flex;flex-wrap:wrap;gap:10px;margin:12px 0 18px}.purchase-items-page .pi-filters .form-control{width:180px;max-width:100%;background:var(--control-bg,#f4f4f4);border:0}.purchase-items-page table{min-width:1100px;margin:0}.purchase-items-page th{background:var(--control-bg,#f4f4f4);font-weight:500;white-space:nowrap}.purchase-items-page td{height:44px;vertical-align:middle;border-top:1px solid var(--border-color,#eee)}.purchase-items-page .pi-name{min-width:220px}.purchase-items-page .pi-number{text-align:right;font-variant-numeric:tabular-nums}.purchase-items-page .pi-status{background:#edf7ff;color:#1685cf;padding:3px 9px;border-radius:6px;white-space:nowrap}.purchase-items-page .pi-disabled{background:#fff0f0;color:#bf3434}</style>').appendTo($body);
 	const $filters = $('<div class="pi-filters">').appendTo($body);
 	const $search = $('<input class="form-control" aria-label="编号" placeholder="编号">').appendTo($filters);
 	const $name = $('<input class="form-control" aria-label="物料名称" placeholder="物料名称">').appendTo($filters);
@@ -26,7 +24,7 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 	const $filter_btn = $('<button class="btn btn-default">过滤条件</button>').appendTo($filters);
 	const $sort = $('<select class="form-control" aria-label="排序"><option value="creation">排序：创建时间</option><option value="">排序：最近修改</option></select>').appendTo($filters);
 	$stock.insertBefore($status);
-	$('<style>.purchase-items-page .pi-filters{grid-template-columns:1fr 1fr 1.15fr .85fr 1fr 1fr auto auto;max-width:none;gap:10px;margin:14px 0 20px}.purchase-items-page .pi-filters>*{min-width:0}.purchase-items-page .pi-name{min-width:0}.purchase-items-page table{table-layout:fixed;min-width:1050px}.purchase-items-page th{height:34px;padding:6px 8px;font-weight:400}.purchase-items-page td{height:46px;padding:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.purchase-items-page .pi-open{color:var(--text-color)}.purchase-items-page .pi-open strong{font-weight:600}.purchase-items-page table.table-hover tbody tr:hover{background:var(--control-bg,#f7f7f7)}.purchase-items-page .pi-pager{padding:6px 0}.pi-toolbar{display:flex;align-items:center;gap:8px}.pi-toolbar .form-control{height:32px;border:0;background:var(--control-bg,#f4f4f4)}@media(max-width:1100px){.purchase-items-page .pi-filters{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:700px){.purchase-items-page .pi-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.pi-toolbar{flex-wrap:wrap;justify-content:flex-end}.pi-toolbar .form-control{max-width:140px}}</style>').appendTo($body);
+	$('<style>.purchase-items-page .pi-filters{grid-template-columns:1fr 1fr 1.15fr .85fr 1fr 1fr auto auto;max-width:none;gap:10px;margin:14px 0 20px}.purchase-items-page .pi-filters>*{min-width:0}.purchase-items-page .pi-name{min-width:0}.purchase-items-page table{table-layout:fixed;min-width:1050px}.purchase-items-page th{height:34px;padding:6px 8px;font-weight:400}.purchase-items-page td{height:46px;padding:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.purchase-items-page .pi-open{color:var(--text-color)}.purchase-items-page .pi-open strong{font-weight:600}.purchase-items-page table.table-hover tbody tr:hover{background:var(--control-bg,#f7f7f7)}.pi-toolbar{display:flex;align-items:center;gap:8px}.pi-toolbar .form-control{height:32px;border:0;background:var(--control-bg,#f4f4f4)}@media(max-width:1100px){.purchase-items-page .pi-filters{grid-template-columns:repeat(4,minmax(0,1fr))}}@media(max-width:700px){.purchase-items-page .pi-filters{grid-template-columns:repeat(2,minmax(0,1fr))}.pi-toolbar{flex-wrap:wrap;justify-content:flex-end}.pi-toolbar .form-control{max-width:140px}}</style>').appendTo($body);
 	const $extra = $('<div class="mb-3" hidden>').appendTo($body);
 	$(`<style>
 		.purchase-items-page{padding:0 16px 16px}
@@ -39,13 +37,12 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 		.purchase-items-page td{height:48px;padding:6px 10px}
 		.purchase-items-page .pi-name .pi-open{display:block;overflow:hidden;text-overflow:ellipsis;line-height:18px}
 		.purchase-items-page .pi-name .small{overflow:hidden;text-overflow:ellipsis;font-size:11px;line-height:15px}
-		.purchase-items-page .pi-pager{position:static;padding:12px 0;border-top:0;gap:10px}
 		.purchase-items-page .pi-selection{display:flex;align-items:center;gap:16px;margin-bottom:12px;color:var(--text-muted,#667085);font-size:13px}
 		.purchase-items-page .pi-selection label{margin:0;display:flex;align-items:center;gap:8px}
 		.purchase-items-page input[type=checkbox]{cursor:pointer}
 		.purchase-items-page .pi-selected td{background:var(--control-bg,#edf7ff)}
 		@media(max-width:1200px){.purchase-items-page .pi-filters{grid-template-columns:repeat(4,minmax(0,1fr))}}
-		@media(max-width:700px){.purchase-items-page{padding:0 8px 12px}.purchase-items-page .pi-filters{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.purchase-items-page .pi-pager span{margin-left:0;width:100%}}
+		@media(max-width:700px){.purchase-items-page{padding:0 8px 12px}.purchase-items-page .pi-filters{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}}
 	</style>`).appendTo($body);
 	[[$search, '物料编码'], [$name, '物料名称'], [$stock, '库存数量'], [$status, '启用状态'], [$group, '物料组'], [$template, '物料类型'], [$sort, '排序方式']].forEach(([control, label]) => {
 		control.attr('aria-label', label);
@@ -57,61 +54,57 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 	const $selection = $('<div class="pi-selection">').appendTo($body);
 	$variants.removeClass('mb-3').appendTo($selection);
 	const $selected = $('<span aria-live="polite">点击物料名称查看供应商与报价</span>').appendTo($selection);
-	const $table = $('<div class="table-responsive">').appendTo($body);
-	const $pager = $('<div class="pi-pager">').appendTo($body);
-	const $sizes = $('<div class="btn-group">').appendTo($pager);
-	[20, 100, 500, 2500].forEach(size => $('<button class="btn btn-default btn-sm pi-size">').text(size).attr('data-size', size).toggleClass('active', size === 20).appendTo($sizes).on('click', () => { state.page_length = size; state.start = 0; $sizes.find('button').removeClass('active'); $sizes.find(`[data-size="${size}"]`).addClass('active'); load(); }));
-	const $total = $('<span>').appendTo($pager);
-	const $next = $('<button class="btn btn-default btn-sm">加载更多</button>').appendTo($pager);
-	$search.on('change', () => { state.txt = $search.val(); state.start = 0; load(); });
-	$group.on('change', () => { state.item_group = $group.val(); state.start = 0; load(); });
-	$name.on('change', () => { state.item_name = $name.val(); state.start = 0; load(); });
-	$status.on('change', () => { state.status = $status.val(); state.start = 0; load(); });
-	$sort.on('change', () => { state.sort = $sort.val(); state.start = 0; load(); });
-	$variants.find('input').on('change', function () { state.variants = this.checked ? 1 : 0; state.start = 0; load(); });
-	$quote.on('change', () => { state.quote_status = $quote.val(); state.start = 0; load(); });
-	$stock.on('change', () => { state.stock_status = $stock.val(); state.start = 0; load(); });
-	$template.on('change', () => { state.template = $template.val(); state.start = 0; load(); });
+	const $table = $('<div class="table-responsive aki-page-results">').appendTo($body);
+	const pager = new client_akivision.PagePager($body, {
+		fetch: async (page, size) => {
+			const args = { ...state, start: (page - 1) * size, page_length: size };
+			const { message } = await frappe.call({ method: 'client_akivision.api.purchase_items.get_purchase_items', args });
+			return message;
+		},
+		render: render_rows,
+		clear: () => { $table.empty(); $selected.empty(); },
+	});
+	$search.on('change', () => { state.txt = $search.val(); pager.reset(); });
+	$group.on('change', () => { state.item_group = $group.val(); pager.reset(); });
+	$name.on('change', () => { state.item_name = $name.val(); pager.reset(); });
+	$status.on('change', () => { state.status = $status.val(); pager.reset(); });
+	$sort.on('change', () => { state.sort = $sort.val(); pager.reset(); });
+	$variants.find('input').on('change', function () { state.variants = this.checked ? 1 : 0; pager.reset(); });
+	$quote.on('change', () => { state.quote_status = $quote.val(); pager.reset(); });
+	$stock.on('change', () => { state.stock_status = $stock.val(); pager.reset(); });
+	$template.on('change', () => { state.template = $template.val(); pager.reset(); });
 	function apply_filters(values) {
-		Object.assign(state, { txt: '', item_name: '', status: '', item_group: '', quote_status: '', stock_status: '', template: '', variants: 0, sort: 'creation' }, values, { start: 0 });
+		Object.assign(state, { txt: '', item_name: '', status: '', item_group: '', quote_status: '', stock_status: '', template: '', variants: 0, sort: 'creation' }, values);
+		// Older saved filters also contained the previous list position and row count.
+		delete state.start;
+		delete state.page_length;
 		[[ $search, 'txt' ], [ $name, 'item_name' ], [ $status, 'status' ], [ $group, 'item_group' ], [ $quote, 'quote_status' ], [ $stock, 'stock_status' ], [ $template, 'template' ], [ $sort, 'sort' ]].forEach(([control, key]) => control.val(state[key]));
-		$variants.find('input').prop('checked', !!state.variants); load();
+		$variants.find('input').prop('checked', !!state.variants); pager.reset();
 	}
 	$saved.on('change', () => { if (saved_filters[$saved.val()]) apply_filters(saved_filters[$saved.val()]); });
 	$more.on('change', () => {
 		if ($more.val() === 'reset') apply_filters({});
-		if ($more.val() === 'save') frappe.prompt({ fieldname: 'name', fieldtype: 'Data', label: __('筛选器名称'), reqd: 1 }, values => { saved_filters[values.name] = { ...state, start: 0 }; localStorage.setItem(storage_key, JSON.stringify(saved_filters)); render_saved(); }, __('保存筛选器'));
+		if ($more.val() === 'save') frappe.prompt({ fieldname: 'name', fieldtype: 'Data', label: __('筛选器名称'), reqd: 1 }, values => { saved_filters[values.name] = { ...state }; localStorage.setItem(storage_key, JSON.stringify(saved_filters)); render_saved(); }, __('保存筛选器'));
 		$more.val('');
 	});
-	$next.on('click', () => load(true));
-	function load(append = false) {
-		const id = ++request_id;
-		const args = { ...state, start: append ? loaded_rows.length : 0 };
-		$next.prop('disabled', true);
-		frappe.call({ method: 'client_akivision.api.purchase_items.get_purchase_items', args }).then(r => {
-			if (id !== request_id) return;
-			const { rows: incoming = [], total = 0 } = r.message || {};
-			loaded_rows = append ? loaded_rows.concat(incoming) : incoming;
-			const rows = loaded_rows;
-			const esc = value => frappe.utils.escape_html(String(value ?? ''));
-			$table.html(`<table class="table table-hover"><thead><tr><th class="pi-check"><input type="checkbox" class="pi-select-all" aria-label="选择本页全部物料"></th><th>${__('物料名称')}</th><th>${__('状态')}</th><th>${__('单位')}</th><th>${__('物料组')}</th><th>${__('目的')}</th><th>${__('类型')}</th><th class="pi-number">${__('安全库存')}</th><th class="pi-number" title="有权限仓库的实际库存减预留数量">${__('总可用数量')}</th></tr></thead><tbody>${rows.map(row => `<tr data-item="${esc(row.name)}"><td class="pi-check"><input type="checkbox" class="pi-select-row" aria-label="选择 ${esc(row.name)}"></td><td class="pi-name"><a href="#" class="pi-open"><strong>${esc(row.item_name || row.name)}</strong></a>${row.item_name !== row.name ? `<div class="text-muted small">${esc(row.name)}</div>` : ''}</td><td><span class="pi-status ${row.disabled ? 'pi-disabled' : ''}">${row.disabled ? __('停用') : __('启用')}</span></td><td>${esc(row.stock_uom)}</td><td>${esc(row.item_group)}</td><td>${row.is_sales_item ? __('销售与采购') : __('采购')}</td><td>${row.is_stock_item ? __('库存') : __('非库存')}</td><td class="pi-number">${Number(row.safety_stock || 0).toFixed(2)}</td><td class="pi-number">${row.available_qty == null ? '—' : Number(row.available_qty).toFixed(2)}</td></tr>`).join('') || '<tr><td colspan="9" class="text-center text-muted">无匹配物料</td></tr>'}</tbody></table>`);
-			$table.find('.pi-name').each(function () {
-				const $cell = $(this);
-				$cell.attr('title', `${$cell.find('strong').text()} · ${$cell.closest('tr').attr('data-item')}`);
-			});
-			$table.find('table').prepend('<colgroup><col style="width:34px"><col style="width:28%"><col style="width:8%"><col style="width:7%"><col style="width:11%"><col style="width:12%"><col style="width:8%"><col style="width:11%"><col></colgroup>');
-			$selected.text('点击物料名称查看供应商与报价');
-			$total.text(`已显示 ${rows.length} / 共 ${total} 条`);
-			$next.prop('disabled', rows.length >= total).text(rows.length >= total ? __('已全部加载') : __('加载更多'));
-			$table.find('.pi-open').on('click', function (e) { e.preventDefault(); open_dialog($(this).closest('[data-item]').attr('data-item')); });
-			$table.find('.pi-select-all').on('change', function () { $table.find('.pi-select-row').prop('checked', this.checked).trigger('change'); });
-			$table.find('.pi-select-row').on('change', function () {
-				$(this).closest('tr').toggleClass('pi-selected', this.checked);
-				const count = $table.find('.pi-select-row:checked').length;
-				$table.find('.pi-select-all').prop('checked', count === rows.length).prop('indeterminate', count > 0 && count < rows.length);
-				$selected.text(count ? `已选择 ${count} 条物料` : '点击物料名称查看供应商与报价');
-			});
-		}).catch(() => { if (id === request_id) $next.prop('disabled', false); });
+	function load() { return pager.load(); }
+	function render_rows({ rows }) {
+		const esc = value => frappe.utils.escape_html(String(value ?? ''));
+		$table.html(`<table class="table table-hover"><thead><tr><th class="pi-check"><input type="checkbox" class="pi-select-all" aria-label="选择本页全部物料"></th><th>${__('物料名称')}</th><th>${__('状态')}</th><th>${__('单位')}</th><th>${__('物料组')}</th><th>${__('目的')}</th><th>${__('类型')}</th><th class="pi-number">${__('安全库存')}</th><th class="pi-number" title="有权限仓库的实际库存减预留数量">${__('总可用数量')}</th></tr></thead><tbody>${rows.map(row => `<tr data-item="${esc(row.name)}"><td class="pi-check"><input type="checkbox" class="pi-select-row" aria-label="选择 ${esc(row.name)}"></td><td class="pi-name"><a href="#" class="pi-open"><strong>${esc(row.item_name || row.name)}</strong></a>${row.item_name !== row.name ? `<div class="text-muted small">${esc(row.name)}</div>` : ''}</td><td><span class="pi-status ${row.disabled ? 'pi-disabled' : ''}">${row.disabled ? __('停用') : __('启用')}</span></td><td>${esc(row.stock_uom)}</td><td>${esc(row.item_group)}</td><td>${row.is_sales_item ? __('销售与采购') : __('采购')}</td><td>${row.is_stock_item ? __('库存') : __('非库存')}</td><td class="pi-number">${Number(row.safety_stock || 0).toFixed(2)}</td><td class="pi-number">${row.available_qty == null ? '—' : Number(row.available_qty).toFixed(2)}</td></tr>`).join('') || '<tr><td colspan="9" class="text-center text-muted">无匹配物料</td></tr>'}</tbody></table>`);
+		$table.find('.pi-name').each(function () {
+			const $cell = $(this);
+			$cell.attr('title', `${$cell.find('strong').text()} · ${$cell.closest('tr').attr('data-item')}`);
+		});
+		$table.find('table').prepend('<colgroup><col style="width:34px"><col style="width:28%"><col style="width:8%"><col style="width:7%"><col style="width:11%"><col style="width:12%"><col style="width:8%"><col style="width:11%"><col></colgroup>');
+		$selected.text('点击物料名称查看供应商与报价');
+		$table.find('.pi-open').on('click', function (e) { e.preventDefault(); open_dialog($(this).closest('[data-item]').attr('data-item')); });
+		$table.find('.pi-select-all').on('change', function () { $table.find('.pi-select-row').prop('checked', this.checked).trigger('change'); });
+		$table.find('.pi-select-row').on('change', function () {
+			$(this).closest('tr').toggleClass('pi-selected', this.checked);
+			const count = $table.find('.pi-select-row:checked').length;
+			$table.find('.pi-select-all').prop('checked', count === rows.length).prop('indeterminate', count > 0 && count < rows.length);
+			$selected.text(count ? `已选择 ${count} 条物料` : '点击物料名称查看供应商与报价');
+		});
 	}
 	function open_dialog(item_code) {
 		frappe.call({ method: 'client_akivision.api.purchase_items.get_purchase_item_context', args: { item_code } }).then(r => {
