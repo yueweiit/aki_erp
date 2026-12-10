@@ -1,0 +1,130 @@
+.aki-paged-list {
+	container: aki-list / inline-size;
+}
+
+.aki-paged-list .list-count {
+	display: none;
+}
+
+.aki-paged-list > .aki-list-pager {
+	position: sticky;
+	bottom: 0;
+	z-index: 2;
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	flex-wrap: wrap;
+	gap: 6px 12px;
+	min-height: 44px;
+	padding: 6px 12px;
+	background: var(--card-bg);
+	color: var(--text-color);
+	font-size: var(--text-sm);
+}
+
+.aki-paged-list:has(> .result-container > .client-list-horizontal-scroll:not([hidden]))
+	> .aki-list-pager {
+	padding-bottom: 22px;
+}
+
+.aki-list-pager [hidden] {
+	display: none !important;
+}
+
+.aki-list-pager label,
+.aki-list-pager form {
+	margin: 0;
+}
+
+.aki-page-info,
+.aki-page-size,
+.aki-page-nav,
+.aki-page-numbers,
+.aki-page-jump,
+.aki-page-jump label {
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+	white-space: nowrap;
+}
+
+.aki-page-info {
+	margin-inline-end: auto;
+	color: var(--text-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.aki-list-pager .aki-page-total {
+	padding-inline: 4px;
+	color: var(--text-color);
+	text-decoration: underline;
+	text-underline-offset: 2px;
+}
+
+.aki-list-pager select,
+.aki-list-pager input {
+	height: 28px;
+	padding-inline: 6px;
+	color: var(--text-color);
+	background: var(--control-bg);
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius);
+}
+
+.aki-list-pager select {
+	min-width: 55px;
+	cursor: pointer;
+}
+
+.aki-page-jump input {
+	width: 4.5em;
+}
+
+.aki-page-nav .btn {
+	min-width: 28px;
+	font-variant-numeric: tabular-nums;
+}
+
+.aki-page-nav [aria-current="page"] {
+	color: var(--neutral);
+	background: var(--btn-primary);
+}
+
+.aki-page-nav .aki-page-current {
+	display: none;
+}
+
+.aki-page-gap {
+	color: var(--text-muted);
+}
+
+.aki-page-feedback {
+	flex-basis: 100%;
+	color: var(--text-on-orange);
+}
+
+@container aki-list (max-width: 820px) {
+	.aki-list-pager .aki-page-numbers,
+	.aki-list-pager .aki-page-jump {
+		display: none;
+	}
+
+	.aki-page-nav .aki-page-current,
+	.aki-jump-open .aki-page-jump {
+		display: inline-flex;
+	}
+
+	.aki-page-nav .btn {
+		min-height: 32px;
+	}
+}
+
+@container aki-list (max-width: 440px) {
+	.aki-list-pager .aki-page-info {
+		flex-basis: 100%;
+	}
+
+	.aki-list-pager .aki-page-size {
+		margin-inline-end: auto;
+	}
+}
