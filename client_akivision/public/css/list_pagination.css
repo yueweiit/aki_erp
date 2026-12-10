@@ -6,9 +6,12 @@
 	display: none;
 }
 
+.aki-paged-list > .result-container {
+	overflow-y: auto;
+}
+
 .aki-paged-list > .aki-list-pager {
-	position: sticky;
-	bottom: 0;
+	position: relative;
 	z-index: 2;
 	display: flex;
 	align-items: center;
@@ -122,9 +125,24 @@
 @container aki-list (max-width: 440px) {
 	.aki-list-pager .aki-page-info {
 		flex-basis: 100%;
+		flex-wrap: wrap;
+		white-space: normal;
 	}
 
 	.aki-list-pager .aki-page-size {
 		margin-inline-end: auto;
+	}
+
+	.aki-list-pager .aki-page-nav,
+	.aki-list-pager .aki-page-jump {
+		max-inline-size: 100%;
+	}
+
+	.aki-list-pager .aki-page-current {
+		white-space: normal;
+	}
+
+	.aki-list-pager .aki-page-jump {
+		flex-wrap: wrap;
 	}
 }

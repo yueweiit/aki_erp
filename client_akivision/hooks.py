@@ -55,7 +55,7 @@ app_include_js = [
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026101602",
 	"/assets/client_akivision/js/desk_amount_format.js?v=2026120904",
 	"/assets/client_akivision/js/list_horizontal_scroll.js?v=2026112701",
-	"/assets/client_akivision/js/list_pagination.js?v=2026121002",
+	"/assets/client_akivision/js/list_pagination.js?v=2026121005",
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
 ]
 app_include_css = [
@@ -77,7 +77,7 @@ app_include_css = [
 	"/assets/client_akivision/css/project_files.css?v=2026112701",
 	"/assets/client_akivision/css/sales_order_products.css?v=2026102102",
 	"/assets/client_akivision/css/list_field_selector_search.css?v=2026092301",
-	"/assets/client_akivision/css/list_pagination.css?v=2026121001",
+	"/assets/client_akivision/css/list_pagination.css?v=2026121004",
 	"/assets/client_akivision/css/white_form_controls.css?v=2026101301",
 	"/assets/client_akivision/css/work_order_form.css?v=2026101604",
 	"/assets/client_akivision/css/quality_inspection_layout.css?v=2026112701",

@@ -78,7 +78,8 @@
 			const set_height = view.set_result_height.bind(view);
 			view.set_result_height = () => {
 				set_height();
-				if (this.end === 0 && this.footer[0].offsetHeight) {
+				if (!this.footer[0].offsetHeight) return;
+				if (this.end === 0) {
 					const bottom = view.$frappe_list
 						.closest(".main-section")[0]
 						.getBoundingClientRect().bottom;
@@ -86,6 +87,19 @@
 					view.$no_result.height(
 						Math.max(0, bottom - top - this.footer[0].offsetHeight)
 					);
+				} else if (this.end > 0) {
+					// Let Desk scroll when the filters and pager leave less than one row.
+					const result = view.$result[0];
+					const first_row = result.querySelector(".list-row")?.closest(".list-row-container");
+					if (!first_row) return;
+					const header = result
+						.querySelector(".list-row-head")
+						?.closest(".list-row-container");
+					const header_height = header?.getBoundingClientRect().height ?? 0;
+					const min_height = Math.ceil(
+						header_height + first_row.getBoundingClientRect().height
+					);
+					result.parentElement.style.minHeight = `${min_height}px`;
 				}
 			};
 			this.mount();
@@ -440,14 +454,25 @@
 				}
 			});
 
-			// The native result height subtracts the footer. Recalculate when labels wrap,
-			// the compact jump field opens or the wide-table scrollbar becomes visible.
+			// Desk sizes the row scroller from its top to the bottom of the viewport.
+			// Filters and toolbar actions can wrap or collapse without a window resize.
 			const resize = new ResizeObserver(() => {
+				if (!this.footer[0].isConnected) {
+					resize.disconnect();
+					return;
+				}
 				if (this.footer[0].offsetHeight && frappe.get_route_str() === view.page_name) {
 					view.set_result_height();
 				}
 			});
-			resize.observe(this.footer[0], { box: "border-box" });
+			for (const area of [
+				this.footer,
+				view.page.page_form,
+				view.page.page_head,
+				view.$frappe_list.closest(".main-section"),
+			]) {
+				if (area[0]) resize.observe(area[0], { box: "border-box" });
+			}
 			this.draw();
 		}
 

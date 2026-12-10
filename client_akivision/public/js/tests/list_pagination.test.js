@@ -11,10 +11,13 @@ const bom_source = fs.readFileSync(require.resolve("../bom_list.js"), "utf8");
 function element() {
 	const nodes = new Map();
 	const el = {
-		0: { contains: () => false },
+		0: { contains: () => false, isConnected: true },
 		find(selector) {
 			if (!nodes.has(selector)) nodes.set(selector, element());
 			return nodes.get(selector);
+		},
+		closest(selector) {
+			return this.find(selector);
 		},
 		text(value) {
 			if (value === undefined) return this.content;
@@ -91,6 +94,7 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 			this.list_view_settings = { disable_count };
 			this.sort_selector = { sort_by: "modified", sort_order: "desc" };
 			this.filters = [[doctype, "disabled", "=", 0]];
+			this.page = { page_form: element(), page_head: element() };
 			this.$frappe_list = element();
 			this.$result = element();
 			this.$no_result = element();
@@ -213,7 +217,16 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 		format_number: String,
 		__: (key, args) => key.replace(/\{(\d+)\}/g, (_, index) => args[index]),
 		ResizeObserver: class {
-			observe() {}
+			constructor(callback) {
+				state.resized = callback;
+				state.observed = new Set();
+			}
+			observe(node) {
+				state.observed.add(node);
+			}
+			disconnect() {
+				state.observed.clear();
+			}
 		},
 	});
 	const view = new ListView();
@@ -221,6 +234,31 @@ function setup({ total = 235, size = 20, saved, disable_count = false, doctype =
 	view.setup_realtime_updates();
 	return { state, view, pager: view.aki_pager, response, ListView, history, frappe };
 }
+
+test("resize the active list when its filters, header, footer or viewport changes", () => {
+	const { state, view, pager } = setup();
+	const footer = pager.footer[0];
+	assert.deepEqual(
+		state.observed,
+		new Set([
+			view.page.page_form[0],
+			view.page.page_head[0],
+			footer,
+			view.$frappe_list.closest(".main-section")[0],
+		])
+	);
+	footer.offsetHeight = 44;
+	let layouts = 0;
+	view.set_result_height = () => layouts++;
+	state.resized();
+	assert.equal(layouts, 1);
+	state.route = "Form/Item/item-1";
+	state.resized();
+	assert.equal(layouts, 1);
+	footer.isConnected = false;
+	state.resized();
+	assert.equal(state.observed.size, 0);
+});
 
 test("235 records use offsets, per-user size, page replacement and current-page selection", async () => {
 	const { view, pager, state } = setup();
