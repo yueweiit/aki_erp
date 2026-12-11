@@ -43,6 +43,13 @@ customer_list_settings.onload = function(listview) {
 		customer_list_onload(listview);
 	}
 	setup_aki_party_list_code(listview, "custom_customer_code");
+	if (client_akivision.temporary_customer.can_create()) {
+		listview.page.add_inner_button(__("Add Temporary Customer"), () => {
+			const fields = listview.page.fields_dict;
+			const name = fields.customer_name?.$input?.val() || fields.name?.$input?.val() || "";
+			client_akivision.temporary_customer.create(name, (id) => frappe.set_route("Form", "Customer", id));
+		});
+	}
 
 	if (!listview._client_akivision_setup_columns) {
 		listview._client_akivision_setup_columns = listview.setup_columns.bind(listview);

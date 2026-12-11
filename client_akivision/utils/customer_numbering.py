@@ -87,6 +87,11 @@ def validate_settings(doc, method=None):
 	if baseline is not None:
 		# Publish the confirmed floor and the setting in the same transaction.
 		party_numbering.advance_locked_sequence(SERIES, current, baseline)
+	previous = doc.get_doc_before_save()
+	if not (cint(previous.get(ENABLED_FIELD)) if previous else enabled()):
+		from client_akivision.utils.temporary_customer import sync_number_series
+
+		sync_number_series()
 
 
 def prepare_customer_name(doc, method=None):
@@ -115,6 +120,9 @@ def has_managed_number(name, code):
 
 
 def validate_customer_number(doc, method=None):
+	from client_akivision.utils.temporary_customer import validate_identity
+
+	validate_identity(doc)
 	if doc.is_new():
 		if enabled():
 			# Explicit imports can bypass autoname. Observe their ID before inserting the row.
@@ -132,4 +140,10 @@ def validate_customer_number(doc, method=None):
 
 
 def boot_session(bootinfo):
+	from client_akivision.utils.temporary_customer import TEMP
+
 	bootinfo.aki_customer_auto_numbering = enabled()
+	bootinfo.aki_temporary_customers = bool(
+		bootinfo.aki_customer_auto_numbering and frappe.get_meta("Customer").has_field(TEMP)
+		and frappe.get_doc({"doctype": "Customer"}).has_permission("create")
+	)

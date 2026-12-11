@@ -6,12 +6,14 @@ import hashlib
 import re
 
 import frappe
+from frappe import _
 from frappe.utils.csvutils import read_csv_content
 from frappe.utils.xlsxutils import (
 	read_xls_file_from_attached_file,
 	read_xlsx_file_from_attached_file,
 )
 
+from client_akivision.utils import temporary_customer
 
 REFERENCE_FIELDS = {
 	"Customer": "custom_customer_code",
@@ -30,6 +32,9 @@ def resolve_name(doctype: str, value: str | None, *, fieldname: str | None = Non
 
 	if frappe.db.exists(doctype, value):
 		return value
+
+	if doctype == "Customer" and (customer := temporary_customer.original_number_match(value)):
+		return customer
 
 	fieldname = fieldname or REFERENCE_FIELDS.get(doctype)
 	if not fieldname:
@@ -86,14 +91,21 @@ def _find_customer(row):
 	code = _clean(row.get("客户编号"))
 	name = _clean(row.get("客户名称"))
 	if code:
-		customer = frappe.db.get_value("Customer", {"custom_customer_code": code}, "name")
-		if customer:
-			existing_name = frappe.db.get_value("Customer", customer, "customer_name")
-			return customer, existing_name == name or not name
+		if customer := temporary_customer.original_number_match(code):
+			doc = frappe.get_doc("Customer", customer)
+			return customer, not name or name == doc.customer_name or temporary_customer.historical_short_name(doc, code, name)
+		matched = frappe.db.get_value("Customer", {"custom_customer_code": code}, ["name", "customer_name"], as_dict=True)
+		if matched:
+			return matched.name, not name or name == matched.customer_name
+		if temporary_customer.is_managed_number(code):
+			return None, False
 	if name:
-		customer = frappe.db.get_value("Customer", {"customer_name": name}, "name")
-		if customer:
-			return customer, True
+		matches = temporary_customer.customers_named(name)
+		if len(matches) > 1:
+			frappe.throw(_("Multiple customers match {0}. Enter a customer number in the workbook.").format(name))
+		if matches:
+			frappe.get_doc("Customer", matches[0]).check_permission("read")
+			return matches[0], True
 	return None, False
 
 

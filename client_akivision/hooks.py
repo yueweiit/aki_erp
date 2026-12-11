@@ -37,6 +37,7 @@ required_apps = ["erpnext", "custom_filters"]
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
 app_include_js = [
 	"/assets/client_akivision/js/customer_quick_entry.js?v=2026120702",
+	"/assets/client_akivision/js/temporary_customer.js?v=2026121102",
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
 	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
@@ -599,6 +600,7 @@ scheduler_events = {
 	"daily": [
 		"client_akivision.utils.inventory_impairment.scheduled_assess_items",
 		"client_akivision.utils.supplier_rating.scheduled_update_supplier_ratings",
+		"client_akivision.utils.temporary_customer.clear_retired_search_entries",
 		"client_akivision.utils.project_progress.scheduled_recalculate_project_progress",
 		"client_akivision.utils.purchase_order_payment_flow.backfill_purchase_order_flow_status",
 	],
@@ -823,6 +825,8 @@ override_whitelisted_methods.update({
 after_migrate.append("client_akivision.utils.erp_rollout.ensure_schema")
 after_migrate.append("client_akivision.utils.customer_numbering.ensure_schema")
 after_install.append("client_akivision.utils.customer_numbering.ensure_schema")
+after_migrate.append("client_akivision.utils.temporary_customer.ensure_schema")
+after_install.append("client_akivision.utils.temporary_customer.ensure_schema")
 after_migrate.append("client_akivision.utils.sales_order_entry.ensure_schema")
 after_install.append("client_akivision.utils.sales_order_entry.ensure_schema")
 doctype_js["Project"].append("public/js/project_purchasing.js")

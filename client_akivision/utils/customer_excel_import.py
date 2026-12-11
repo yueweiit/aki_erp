@@ -3,6 +3,7 @@
 import frappe
 from frappe import _
 
+from client_akivision.utils import temporary_customer
 from client_akivision.utils.data_import_template import (
 	fixed_template_headers,
 	normalize_fixed_headers,
@@ -59,12 +60,16 @@ def plan(file_url, import_type):
 			code = row.get("客户编号")
 			if not code or not row.get("客户名称"):
 				frappe.throw("客户编号和客户名称必填。")
-			if code in seen:
+			original_match = temporary_customer.original_number_match(code)
+			key = original_match or code
+			if key in seen:
 				frappe.throw(f"文件中客户编号重复：{code}")
-			seen.add(code)
-			existing = frappe.db.exists("Customer", code)
+			seen.add(key)
+			existing = original_match or frappe.db.exists("Customer", code)
+			if not existing and temporary_customer.is_managed_number(code):
+				frappe.throw(_("Temporary customer numbers are assigned by the system."))
 			legacy = frappe.db.get_value("Customer", {"custom_customer_code": code}, "name")
-			if legacy and legacy != code:
+			if legacy and legacy != existing:
 				frappe.throw(f"编号已被旧客户 {legacy} 使用，请先核对，导入不会自动改名。")
 			if import_type == "Insert New Records" and existing:
 				frappe.throw(f"客户编号 {code} 已存在，请使用更新模式。")
@@ -74,7 +79,7 @@ def plan(file_url, import_type):
 				frappe.throw("有联系电话时必须填写联系人。")
 			row["sales_person"] = sales_person(row.get("负责业务"))
 		except frappe.ValidationError as exc:
-			warnings.append({"type": "error", "message": f"第 {number} 行：{exc}"})
+			warnings.append({"type": "error", "message": _("Row {0}: {1}").format(number, exc)})
 			frappe.clear_messages()
 		rows.append(row)
 	if not rows:
@@ -110,8 +115,18 @@ def _address(customer, text, shipping=False):
 
 def save_row(row, import_type):
 	code = row["客户编号"]
-	customer = frappe.get_doc("Customer", code) if import_type == "Update Existing Records" else frappe.new_doc("Customer")
-	customer.update({"customer_name": row["客户名称"], "custom_customer_code": code,
+	if import_type != "Insert New Records":
+		code = temporary_customer.original_number_match(code) or code
+	if import_type == "Update Existing Records" or (
+		import_type == "Insert or Update Records" and frappe.db.exists("Customer", code)
+	):
+		customer = frappe.get_doc("Customer", code)
+	else:
+		customer = frappe.new_doc("Customer")
+	title = row["客户名称"]
+	if temporary_customer.historical_short_name(customer, row["客户编号"], title):
+		title = customer.customer_name
+	customer.update({"customer_name": title, "custom_customer_code": code,
 		"customer_type": customer.get("customer_type") or "Company",
 		"customer_group": customer.get("customer_group") or frappe.db.get_value("Customer Group", {"is_group": 0}, "name"),
 		"territory": customer.get("territory") or frappe.db.get_value("Territory", {"is_group": 0}, "name")})

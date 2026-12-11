@@ -12,7 +12,7 @@ from frappe.permissions import get_role_permissions, get_user_permissions
 from client_akivision.client_akivision.api.data_import import _sales_excel_serial_date
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import sales_import_staging as staging
-from client_akivision.utils import access_policy, order_record_permissions
+from client_akivision.utils import access_policy, order_record_permissions, temporary_customer
 
 
 DOCUMENT_FIELDS = {
@@ -109,6 +109,8 @@ def _customers(rows):
 		fields = ["name", "customer_name"]
 		if frappe.get_meta("Customer").has_field("custom_customer_code"):
 			fields.append("custom_customer_code")
+		if frappe.get_meta("Customer").has_field(temporary_customer.NUMBER):
+			fields.extend((temporary_customer.NUMBER, temporary_customer.SHORT_NAME))
 		for row in frappe.get_all(
 			"Customer", fields=fields, or_filters=[[field, "in", list(inputs)] for field in fields], page_length=0,
 		):

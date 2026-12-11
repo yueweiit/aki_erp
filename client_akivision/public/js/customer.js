@@ -16,6 +16,16 @@ frappe.ui.form.on("Customer", {
 			frm.set_df_property("custom_credit_days", "label", __("Reference Credit Days"));
 		}
 		apply_customer_details_layout(frm);
+		if (frm.doc.custom_aki_is_temporary) {
+			frm.set_df_property("custom_customer_code", "read_only", 1);
+			frm.page.set_indicator(__("Temporary Customer"), "orange");
+			if (frm.doc.__onload?.aki_can_promote && !frm.is_dirty()) {
+				frm.add_custom_button(__("Convert to Formal Customer"), () => {
+					if (frm.is_dirty()) return frappe.msgprint(__("Save your changes before converting this customer."));
+					client_akivision.temporary_customer.promote(frm);
+				});
+			}
+		}
 		if (frappe.boot.aki_customer_auto_numbering && frm.is_new() && frm.fields_dict.custom_customer_code) {
 			frm.set_df_property("custom_customer_code", "read_only", 1);
 			frm.set_df_property("customer_name", "description", __("The AC customer number is assigned on save."));

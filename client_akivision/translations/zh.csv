@@ -1873,3 +1873,25 @@ Manually Entered Order,手工录入订单
 Invalid unread draft page.,未读草稿的分页参数无效。
 Unsupported unread draft type.,此单据类型不支持未读提醒。
 Customer Order No.,客户订单号
+Add Temporary Customer,新增临时客户
+Temporary Customer,临时客户
+Customer Short Name,客户简称
+Original Temporary Customer Number,原临时客户编号
+Original Customer Short Name,原客户简称
+Existing customers with this name,已有同名客户，可直接选择
+Convert to Formal Customer,转为正式客户
+Official Customer Name,客户正式全称
+Formal customer number {0} assigned.,已分配正式客户编号 {0}。
+Enable AC customer numbering in Selling Settings first.,请先在销售设置启用 AC 客户自动编号。
+Enter a customer name of 1 to 140 characters.,请输入 1 至 140 个字符的客户名称。
+Temporary customer not found.,找不到该临时客户。
+Use the temporary customer actions to change its registration details.,请通过临时客户的建档或转正操作修改登记信息。
+Temporary customer numbers are assigned by the system.,临时客户编号由系统分配。
+Row {0}: {1},第 {0} 行：{1}
+Use Convert to Formal Customer to change a temporary customer number.,请点击“转为正式客户”领取正式编号。
+The original temporary customer number must remain traceable.,必须保留原临时客户编号以便追溯。
+A temporary customer cannot be the target of a customer merge.,不能将其他客户合并到临时客户。
+Only the responsible sales person or a master data maintainer may convert this customer.,只有该客户的负责业务员、主数据维护员或业务管理员可以转正。
+A formal customer already has this name. Confirm these are different customers?,已有同名正式客户。已核实是两个不同的客户吗？
+A formal customer already has this name. Ask a master data maintainer to review it.,已有同名正式客户，请联系主数据维护员核对。
+Save your changes before converting this customer.,请先保存当前修改，再将客户转正。

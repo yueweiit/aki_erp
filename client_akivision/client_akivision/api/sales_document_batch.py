@@ -373,6 +373,8 @@ def _validate_cells(source):
 
 
 def _customer_match(field, value, *, lock=False):
+	from client_akivision.utils import temporary_customer
+
 	customer = frappe.qb.DocType("Customer")
 	if field == "custom_excel_customer_name":
 		fields = ("customer_name", "name", "custom_customer_code")
@@ -380,17 +382,19 @@ def _customer_match(field, value, *, lock=False):
 		fields = ("custom_customer_code", "name")
 	else:
 		fields = ("name", "custom_customer_code", "customer_name")
+	if frappe.get_meta("Customer").has_field(temporary_customer.NUMBER):
+		if temporary_customer.reserved(value):
+			fields = (temporary_customer.NUMBER, *fields)
 	for key in fields:
-		query = (
-			frappe.qb.from_(customer)
-			.select(customer.name)
-			.where(customer[key] == value)
-			.orderby(customer.name)
-			.limit(2)
-		)
-		names = (query.for_update() if lock else query).run(pluck=True)
+		if key == "customer_name":
+			names = temporary_customer.customers_named(value, lock=lock)
+		else:
+			query = frappe.qb.from_(customer).select(customer.name).where(customer[key] == value).orderby(customer.name).limit(2)
+			names = (query.for_update() if lock else query).run(pluck=True)
 		if names:
-			return names[0] if len(names) == 1 else None
+			if len(names) != 1 or not frappe.has_permission("Customer", "read", doc=names[0]):
+				return None
+			return names[0]
 	return None
 
 

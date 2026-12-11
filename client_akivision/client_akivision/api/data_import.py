@@ -40,6 +40,8 @@ from client_akivision.client_akivision.api import sales_import_history as sales_
 from client_akivision.client_akivision.api import sales_import_staging as staging
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
+from client_akivision.utils import temporary_customer
+from client_akivision.utils.customer_numbering import CODE_FIELD as CUSTOMER_CODE
 from client_akivision.utils.data_import_template import (
 	DOCUMENT_TEMPLATE_CATEGORY,
 	FLAT_LEDGER_DOCTYPES,
@@ -174,6 +176,7 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 		if self.doctype in SALES_IMPORT_DOCTYPES and not self.google_sheets_url:
 			_check_sales_import_sheet(self.raw_data)
 		super().parse_data_from_template()
+		self._resolve_original_customer_numbers()
 		if self.doctype not in SALES_IMPORT_DOCTYPES or self.google_sheets_url:
 			return
 		self.header.excel_epoch = self.excel_epoch
@@ -184,8 +187,100 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 			):
 				column.date_format = "%Y-%m-%d"
 
+	def _resolve_original_customer_numbers(self):
+		"""Validate actual Customer links under their current ID, retaining the original workbook."""
+		columns = [col for col in self.columns if col.df and not col.skip_import]
+		indexes = {column_fieldname(col.df): col.index for col in columns}
+		customer_update = self.doctype == "Customer" and self.import_type != _frappe_importer.INSERT
+		identity_indexes = {indexes[key] for key in ("name", CUSTOMER_CODE) if customer_update and key in indexes}
+		self.protected_customer_rows = set()
+		replacements = defaultdict(list)
+		for col in columns:
+			dynamic = col.df.fieldtype == "Dynamic Link"
+			customer_link = col.df.fieldtype == "Link" and col.df.options == "Customer"
+			if not (dynamic or customer_link or col.index in identity_indexes):
+				continue
+			rows = (
+				row for row in self.data
+				if len(row.data) == len(self.columns) and temporary_customer.reserved(row.get(col.index))
+			)
+			if dynamic:
+				rows = self._dynamic_customer_rows(col, indexes, rows)
+			for row in rows:
+				replacements[row.get(col.index).strip().upper()].append((row.index, col.index))
+		if not replacements or not frappe.get_meta("Customer").has_field(temporary_customer.NUMBER):
+			return
+		source = self.raw_data
+		data = list(source)
+		title = indexes.get("customer_name") if customer_update else None
+		fields = ["name", temporary_customer.NUMBER]
+		if title is not None:
+			fields.extend([temporary_customer.TEMP, temporary_customer.SHORT_NAME])
+		for batch in create_batch(list(replacements), 500):
+			customers = frappe.get_list(
+				"Customer", filters={temporary_customer.NUMBER: ["in", batch]}, fields=fields, limit_page_length=0
+			)
+			for doc in customers:
+				original = doc[temporary_customer.NUMBER]
+				if original == doc.name:
+					continue
+				for row_idx, col_idx in replacements[original.upper()]:
+					if data[row_idx] is source[row_idx]:
+						data[row_idx] = list(source[row_idx])
+					data[row_idx][col_idx] = doc.name
+					if (col_idx in identity_indexes and title is not None
+						and temporary_customer.historical_short_name(doc, original, source[row_idx][title])):
+						# Omit the old short name so the writer keeps the latest confirmed title.
+						data[row_idx][title] = None
+						self.protected_customer_rows.add(row_idx)
+		if any(a is not b for a, b in zip(data, source)):
+			self.raw_data = data
+			try:
+				super().parse_data_from_template()
+			finally:
+				self.raw_data = source
+
+	def _dynamic_customer_rows(self, col, indexes, rows):
+		"""Pair a Dynamic Link with its own parent or child table's discriminator."""
+		df = col.df
+		prefix = column_fieldname(df).removesuffix(df.fieldname)
+		type_index = indexes.get(prefix + df.options)
+		id_index = indexes.get(prefix + "name")
+		by_id = defaultdict(list)
+
+		@cache
+		def insert_party_type():
+			if self.doctype == "Payment Entry" and not prefix and df.fieldname == "party":
+				if defaults := PAYMENT_IMPORT_DEFAULTS.get(self.template_sheet):
+					return defaults[1]
+			return frappe.new_doc(df.parent, as_dict=True).get(df.options)
+
+		for row in rows:
+			party_type = row.get(type_index) if type_index is not None else None
+			if not party_type:
+				record_id = row.get(id_index) if id_index is not None else None
+				if self.import_type == _frappe_importer.UPDATE and record_id:
+					by_id[record_id].append(row)
+					continue
+				if self.import_type == _frappe_importer.INSERT:
+					party_type = insert_party_type()
+			if party_type == "Customer":
+				yield row
+
+		# Updates may omit an unchanged party type. Query through the readable parent,
+		# including the specific child table when its row ID appears in the workbook.
+		for batch in create_batch(list(by_id), 500):
+			records = frappe.get_list(self.doctype, fields=[prefix + "name as record_id"],
+				filters={prefix + "name": ["in", batch], prefix + df.options: "Customer"}, limit_page_length=0)
+			for record in records:
+				yield from by_id[record.record_id]
+
 	def get_payloads_for_import(self):
 		payloads = super().get_payloads_for_import()
+		if self.protected_customer_rows:
+			for payload in payloads:
+				if payload.doc and payload.rows[0].index in self.protected_customer_rows:
+					payload.doc = _HistoricalCustomerUpdate(payload.doc)
 		if not self.apply_payment_template or self.import_type != "Insert New Records":
 			return payloads
 
@@ -222,6 +317,30 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 
 _frappe_importer.ImportFile = _SalesExcelImportFile
 _original_row_get_date = _DataImportRow.get_date
+
+
+class _HistoricalCustomerUpdate(frappe._dict):
+	"""Import payload with an omitted historical short name, including on replay."""
+
+	__slots__ = ()
+
+
+def _with_customer_alias_updates(importer):
+	"""Use native updates, accepting a permission-checked replay of an old customer workbook."""
+	if not importer.import_file.protected_customer_rows:
+		return importer
+	native_update = importer.update_record
+
+	def update_record(values):
+		if isinstance(values, _HistoricalCustomerUpdate):
+			customer = frappe.get_doc("Customer", values.name)
+			if all(customer.get(key) == value for key, value in values.items()):
+				customer.check_permission("write")
+				return customer
+		return native_update(values)
+
+	importer.update_record = update_record
+	return importer
 
 
 class _DocumentTemplateImporter(_frappe_importer.Importer):
@@ -314,6 +433,9 @@ class AKIDataImportMixin:
 				and self.import_type == "Insert New Records"):
 				importer.import_data = partial(sales_batch.run_console, importer)
 				return  # The grouped reader sets the count before reporting progress.
+			if importer.import_file.file_path and self.reference_doctype == "Customer" and self.import_type == _frappe_importer.UPDATE:
+				# The Bench importer for a standalone file is constructed directly by Frappe.
+				_with_customer_alias_updates(importer)
 			return super().set_payload_count(importer)
 		if self.flags.inline_delivery_note_count is not None:
 			self.payload_count = self.flags.inline_delivery_note_count
@@ -384,6 +506,8 @@ class AKIDataImportMixin:
 			return staging.importer(self)
 		if sales_batch.applies(self) or _has_inline_sales_plan(self):
 			return _SalesDocumentImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
+		if self.reference_doctype == "Customer" and self.import_type == _frappe_importer.UPDATE:
+			return _with_customer_alias_updates(super().get_importer())
 		if self.reference_doctype in FLAT_LEDGER_DOCTYPES:
 			importer = _DocumentTemplateImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
 			importer.import_file.apply_payment_template = self.reference_doctype == "Payment Entry"
@@ -812,6 +936,8 @@ def _resolve_reference(doctype, value):
 	"""Resolve Excel business codes to Frappe names without changing source values."""
 	if not value or frappe.db.exists(doctype, value):
 		return value
+	if doctype == "Customer" and (name := temporary_customer.original_number_match(value)):
+		return name
 	code_fields = {"Customer": "custom_customer_code", "Supplier": "custom_supplier_code"}
 	fieldname = code_fields.get(doctype)
 	return frappe.db.get_value(doctype, {fieldname: value}, "name") if fieldname else value
@@ -1363,12 +1489,17 @@ def _normalize_sales_order_type(columns, rows):
 
 
 def _delivery_note_customers_by_name(value):
-	return frappe.get_all("Customer", filters={"customer_name": value}, pluck="name", limit_page_length=2)
+	matches = temporary_customer.customers_named(value)
+	if len(matches) == 1:
+		frappe.get_doc("Customer", matches[0]).check_permission("read")
+	return matches
 
 
 def _resolve_delivery_note_customer_value(field, value):
 	if field == "custom_excel_customer_name" and (matches := _delivery_note_customers_by_name(value)):
 		return matches[0] if len(matches) == 1 else None
+	if name := temporary_customer.original_number_match(value):
+		return name
 	if field == "custom_excel_customer_code":
 		return (
 			frappe.db.get_value("Customer", {"custom_customer_code": value}, "name")
@@ -1941,7 +2072,9 @@ def _ensure_excel_customer(value):
 	resolved = _resolve_reference("Customer", value)
 	if resolved:
 		return resolved
-	candidates = frappe.get_all("Customer", filters={"customer_name": value}, pluck="name", limit_page_length=2)
+	if temporary_customer.is_managed_number(value):
+		frappe.throw(_("Temporary customer not found."))
+	candidates = _delivery_note_customers_by_name(value)
 	if len(candidates) > 1:
 		frappe.throw(_("Multiple customers match {0}. Enter a customer number in the workbook.").format(value))
 	if candidates:
@@ -3042,8 +3175,10 @@ def _import_customer_row(importer, payload):
 	customer_id = _excel_text(row.get("name"))
 	code = _excel_text(row.get(CODE_FIELD))
 	name_by_code = frappe.db.get_value("Customer", {CODE_FIELD: code}, "name") if code else None
+	name_by_code = name_by_code or temporary_customer.original_number_match(code)
 	identifier = customer_id or code
 	name_by_id = frappe.db.exists("Customer", identifier) if identifier else None
+	name_by_id = name_by_id or temporary_customer.original_number_match(identifier)
 	if name_by_code and (customer_id or name_by_id) and name_by_id != name_by_code:
 		frappe.throw(_("The imported Customer ID and customer number refer to different records."))
 	if existing_name := name_by_code or name_by_id:
@@ -3055,6 +3190,12 @@ def _import_customer_row(importer, payload):
 		columns = source.header.get_columns(source.header.get_column_indexes("Customer"))
 		fields = {column.df.fieldname for column in columns if source.get(column.index) not in (None, "")}
 		fields.update(table.fieldname for _, table in source.header.doctypes if table and row.get(table.fieldname))
+		# A native update payload already contains the current ID. Use the source identifiers
+		# to recognize the old short name without overwriting the confirmed formal title.
+		raw = importer.import_file.raw_data[source.index]
+		if any(temporary_customer.historical_short_name(customer, raw[col.index], row.get("customer_name"))
+			for col in columns if col.df.fieldname in {"name", CODE_FIELD}):
+			fields.discard("customer_name")
 		customer.update({
 			field: row[field]
 			for field in fields.difference({"name", CODE_FIELD})
