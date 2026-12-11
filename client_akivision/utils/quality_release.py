@@ -1,4 +1,6 @@
 """Quarantine receipts and quantity-bounded native Material Transfer releases."""
+from collections import defaultdict
+
 import frappe
 from frappe import _
 from frappe.utils import flt
@@ -57,23 +59,133 @@ def validate_receipt(doc, method=None):
 	doc.custom_aki_quarantine_receipt = int(bool(count))
 
 
-def prepare_receipt(doc, method=None):
-	if not quarantine_receipt(doc):
-		return
-	default = frappe.get_cached_value("Company", doc.company, "custom_aki_quarantine_warehouse")
+def get_quarantine_warehouse(company):
+	default = frappe.get_cached_value("Company", company, "custom_aki_quarantine_warehouse")
 	if not default:
 		frappe.throw(_("Configure the company quarantine warehouse first."))
-	for row in doc.items or []:
+	return default
+
+
+def receipt_destination(warehouse, default, *, company=None):
+	if warehouse and company and frappe.get_cached_value("Warehouse", warehouse, "company") != company:
+		return warehouse  # Preserve an invalid choice for the warehouse validator.
+	return default if state(warehouse) == AVAILABLE_STOCK_STATE else warehouse
+
+
+def prepare_receipt(doc, method=None, *, rows=None):
+	if not quarantine_receipt(doc):
+		return
+	default = get_quarantine_warehouse(doc.company)
+	manufacture = doc.doctype == "Stock Entry" and doc.purpose == "Manufacture"
+	if manufacture and doc.to_warehouse:
+		doc.to_warehouse = receipt_destination(doc.to_warehouse, default, company=doc.company)
+	if rows is None:
+		rows = doc.items or []
+	for row in rows:
 		if not frappe.get_cached_value("Item", row.item_code, "is_stock_item"):
 			continue
 		if doc.doctype == "Purchase Receipt":
-			if not row.warehouse or state(row.warehouse) == "Available": row.warehouse = default
-		else:
-			target = row.t_warehouse
-			if doc.purpose == "Material Receipt" and not target:
-				target = doc.to_warehouse
-			if target and state(target) == "Available":
+			row.warehouse = receipt_destination(row.warehouse, default)
+		elif manufacture and row.t_warehouse:
+			fallback = doc.to_warehouse if doc.work_order and row.is_finished_item else None
+			row.t_warehouse = receipt_destination(row.t_warehouse, fallback or default, company=doc.company)
+		elif doc.purpose == "Material Receipt":
+			target = row.t_warehouse or doc.to_warehouse
+			if target and state(target) == AVAILABLE_STOCK_STATE:
 				row.t_warehouse = default
+
+
+def work_order_sources(doc):
+	"""Yield the warehouse and originating field used by native issue and backflush documents."""
+	materials = [row for row in doc.required_items if flt(row.required_qty) > 0]
+	uses_wip = not doc.skip_transfer or doc.from_wip_warehouse
+	wip = doc.wip_warehouse if uses_wip else None
+	if wip and not doc.track_semi_finished_goods:
+		yield wip, "wip", None
+
+	operations = doc.get("operations") or []
+	by_job_card = doc.track_semi_finished_goods or (
+		operations and not doc.skip_transfer and doc.transfer_material_against == "Job Card"
+	)
+	if not by_job_card:
+		if not (doc.skip_transfer and wip):
+			for row in materials:
+				if doc.skip_transfer or row.include_item_in_manufacturing:
+					yield row.source_warehouse or doc.source_warehouse, "material", row
+		return
+
+	# JobCard.get_required_items matches either operation name or operation row number.
+	by_operation, by_index = defaultdict(dict), defaultdict(dict)
+	for row in materials:
+		if row.operation:
+			by_operation[row.operation][row.idx] = row
+		if row.operation_row_id:
+			by_index[row.operation_row_id][row.idx] = row
+	for op in operations:
+		rows = by_operation[op.operation] | by_index[op.idx]
+		if not rows:
+			continue
+		header_source = (doc.source_warehouse, "header", None)
+		source = (op.source_warehouse, "op_source", op) if op.source_warehouse else header_source
+		if uses_wip:
+			job_wip = (wip, "wip", None) if wip else (op.wip_warehouse, "op_wip", op)
+		else:
+			job_wip = header_source if doc.source_warehouse else source
+		skip_issue = doc.track_semi_finished_goods and op.skip_material_transfer
+		if not skip_issue or op.backflush_from_wip_warehouse:
+			yield job_wip
+		if skip_issue and op.backflush_from_wip_warehouse:
+			continue
+		if source[0]:
+			yield source
+		else:
+			for row in rows.values():
+				if skip_issue and not row.source_warehouse:
+					yield job_wip
+				else:
+					yield row.source_warehouse, "material", row
+
+
+def held_source_message(warehouse, field, row):
+	warehouse = frappe.utils.escape_html(warehouse)
+	if field == "material":
+		return _("Row {0} ({1}): {2} is held stock. Select an available source warehouse.").format(
+			row.idx, frappe.utils.escape_html(row.item_code), warehouse
+		)
+	if field == "wip":
+		return _("WIP warehouse {0} holds restricted stock. Select an available warehouse.").format(warehouse)
+	if field == "header":
+		return _("Job cards use the work order source warehouse {0}. Select an available source warehouse.").format(warehouse)
+	if field == "op_wip":
+		return _("Operation {0} ({1}) uses WIP warehouse {2}. Select an available WIP warehouse.").format(
+			row.idx, frappe.utils.escape_html(row.operation), warehouse
+		)
+	return _("Operation {0} ({1}) uses source warehouse {2}. Select an available source warehouse.").format(
+		row.idx, frappe.utils.escape_html(row.operation), warehouse
+	)
+
+
+def validate_work_order_sources(doc, method=None):
+	if not frappe.get_meta("Warehouse").has_field("custom_aki_stock_state"):
+		return
+	sources = list(work_order_sources(doc))
+	warehouses = {warehouse for warehouse, _field, _row in sources if warehouse}
+	if not warehouses:
+		return
+	held = set(
+		frappe.get_all(
+			"Warehouse",
+			filters={
+				"company": doc.company,
+				"name": ["in", list(warehouses)],
+				"custom_aki_stock_state": ["in", ["Quarantine", "Rejected"]],
+			},
+			pluck="name",
+		)
+	)
+	problems = dict.fromkeys(held_source_message(wh, field, row) for wh, field, row in sources if wh in held)
+	if problems:
+		frappe.throw("<br>".join(problems))
 
 
 def source_details(qi, lock=False):

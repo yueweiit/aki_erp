@@ -67,7 +67,7 @@ app_include_css = [
 	"/assets/client_akivision/css/material_stocktake_summary.css?v=2026101501",
 	"/assets/client_akivision/css/project_form_layout.css?v=2026120302",
 	"/assets/client_akivision/css/purchase_order_form.css?v=2026101312",
-	"/assets/client_akivision/css/stock_entry_form.css?v=2026101601",
+	"/assets/client_akivision/css/stock_entry_form.css?v=2026121101",
 	"/assets/client_akivision/css/purchase_return_form.css?v=2026101301",
 	"/assets/client_akivision/css/data_import.css?v=2026120701",
 	"/assets/client_akivision/css/sidebar_width.css?v=2026091401",
@@ -79,7 +79,7 @@ app_include_css = [
 	"/assets/client_akivision/css/list_field_selector_search.css?v=2026092301",
 	"/assets/client_akivision/css/list_pagination.css?v=2026121006",
 	"/assets/client_akivision/css/white_form_controls.css?v=2026101301",
-	"/assets/client_akivision/css/work_order_form.css?v=2026101604",
+	"/assets/client_akivision/css/work_order_form.css?v=2026121101",
 	"/assets/client_akivision/css/quality_inspection_layout.css?v=2026112701",
 	"/assets/client_akivision/css/purchase_receipt_form_layout.css?v=2026110302",
 ]
@@ -110,7 +110,7 @@ doctype_js = {
 	"Asset": "public/js/asset_import_labels.js",
 	"Supplier Scorecard": "public/js/supplier_scorecard.js",
 	"Material Request": "public/js/material_request.js",
-	"Work Order": ["public/js/customer_order_reference.js", "public/js/work_order.js"],
+	"Work Order": ["public/js/customer_order_reference.js", "public/js/work_order.js", "public/js/work_order_warehouses.js"],
 	"Job Card": "public/js/job_card_layout.js",
 	"Purchase Invoice": "public/js/purchase_invoice.js",
 	"Purchase Order": ["public/js/customer_order_reference.js", "public/js/purchase_order.js", "public/js/purchase_quality_flow.js"],
@@ -843,6 +843,7 @@ for _dt in ("Stock Entry", "Delivery Note", "Sales Invoice", "Stock Reservation 
 	_aki_add_event(_dt, "before_submit", "client_akivision.utils.quality_release.validate_transfer")
 _aki_add_event("Quality Inspection", "validate", "client_akivision.utils.quality_release.validate_inspection")
 _aki_add_event("Quality Inspection", "before_cancel", "client_akivision.utils.quality_release.before_cancel")
+_aki_add_event("Work Order", "before_submit", "client_akivision.utils.quality_release.validate_work_order_sources")
 override_doctype_class["Stock Entry"] = "client_akivision.overrides.stock_entry.QuarantineStockEntry"
 
 _aki_add_event("Company", "validate", "client_akivision.utils.automatic_delivery.validate_company")

@@ -1,6 +1,9 @@
 frappe.ui.form.on("Stock Entry", {
 	setup(frm) {
 		setup_stock_movement_queries(frm);
+		$(frm.wrapper).on("grid-row-render.aki-manufacture", (_event, row) => {
+			if (row.grid.df.fieldname === "items") render_manufacture_row(frm, row);
+		});
 	},
 	onload(frm) {
 		set_stock_movement_defaults(frm);
@@ -9,10 +12,13 @@ frappe.ui.form.on("Stock Entry", {
 		setup_stock_movement_queries(frm);
 		set_stock_movement_defaults(frm);
 		apply_stock_movement_layout(frm);
-		prioritize_finished_goods(frm);
+		refresh_manufacture_items(frm);
 		set_stock_entry_number(frm);
 		prefill_work_order_labor(frm);
 	},
+	purpose: refresh_manufacture_items,
+	from_warehouse: refresh_manufacture_items,
+	to_warehouse: refresh_manufacture_items,
 	custom_stock_direction(frm) {
 		const reason = frm.doc.custom_stock_reason;
 		if (reason && STOCK_ENTRY_REASONS[reason]?.direction !== frm.doc.custom_stock_direction) {
@@ -215,38 +221,85 @@ function place_other_receipt_source(frm, grid, section) {
 	}
 }
 
-function prioritize_finished_goods(frm) {
-	if (frm.doc.purpose !== "Manufacture" || !frm.doc.items?.length) return;
-	if (!document.getElementById("akv-finished-goods-row-style")) {
-		$("<style>", {
-			id: "akv-finished-goods-row-style",
-			text: ".akv-finished-goods-row { background: var(--bg-green, #eaf5ee); font-weight: 600; }",
-		}).appendTo(document.head);
+function refresh_manufacture_items(frm) {
+	const grid = frm.fields_dict.items?.grid;
+	if (!grid?.wrapper) return;
+	const manufacture = frm.doc.purpose === "Manufacture";
+	if (manufacture && frm.is_new()) {
+		const items = frm.doc.items || [];
+		const sorted = items.filter(row => row.is_finished_item).concat(items.filter(row => !row.is_finished_item));
+		if (sorted.some((row, index) => row !== items[index])) {
+			frm.doc.items = sorted;
+			sorted.forEach((row, index) => { row.idx = index + 1; });
+			frm.refresh_field("items");
+		}
 	}
-
-	const finishedItems = frm.doc.items.filter((row) => row.is_finished_item);
-	const consumedItems = frm.doc.items.filter((row) => !row.is_finished_item);
-	if (!finishedItems.length) return;
-
-	const sortedItems = [...finishedItems, ...consumedItems];
-	const alreadySorted = sortedItems.every((row, index) => frm.doc.items[index]?.name === row.name);
-	if (!alreadySorted) {
-		frm.doc.items = sortedItems;
-		frm.doc.items.forEach((row, index) => {
-			row.idx = index + 1;
-		});
-		frm.refresh_field("items");
+	let caption = grid.wrapper.children(".aki-stock-caption");
+	if (manufacture) {
+		if (!caption.length) caption = $('<span class="aki-stock-caption"></span>').insertAfter(grid.wrapper.children(".control-label"));
+		const labels = [__("Expected stock movement"), __("Posted stock movement"), __("Cancelled movement (net stock change is zero)")];
+		caption.text(labels[frm.doc.docstatus || 0]);
+	} else {
+		caption.remove();
 	}
-
-	frm.set_df_property("items", "label", __("生产成品入库及原料耗用明细"));
-	frappe.after_ajax(() => {
-		const grid = frm.fields_dict.items?.grid;
-		if (!grid) return;
-		grid.grid_rows.forEach((gridRow) => {
-			gridRow.row?.toggleClass("akv-finished-goods-row", Boolean(gridRow.doc.is_finished_item));
-		});
-	});
+	grid.grid_rows?.forEach(row => render_manufacture_row(frm, row));
 }
+
+function manufacture_movement(row, doc) {
+	const output = row.is_finished_item || row.type || row.is_legacy_scrap_item;
+	// StockEntry.validate_warehouse inherits the headers only when both row warehouses are empty.
+	const useDefaults = !row.s_warehouse && !row.t_warehouse;
+	const source = useDefaults ? doc.from_warehouse : row.s_warehouse;
+	const target = useDefaults ? doc.to_warehouse : row.t_warehouse;
+	if (output && !target) return __("Select a target warehouse");
+	if (!output && !source) return __("Select a source warehouse");
+	const factor = flt(row.conversion_factor) || (row.uom === row.stock_uom ? 1 : 0);
+	if (!row.stock_uom || (!doc.docstatus && !factor)) return __("Waiting for stock unit");
+	const qty = doc.docstatus ? flt(row.transfer_qty) : flt(row.qty) * factor;
+	const digits = precision("transfer_qty", row);
+	const number = format_number(Math.abs(qty), null, Number.isInteger(qty) ? 0 : digits);
+	const unit = __(row.stock_uom);
+	const incoming = (qty < 0 ? "−" : "+") + number;
+	const outgoing = (qty < 0 ? "+" : "−") + number;
+	if (!output) return __("Material consumption {0} {1}", [outgoing, unit]);
+	if (row.is_finished_item) return __("Finished goods receipt {0} {1}", [incoming, unit]);
+	if (row.is_legacy_scrap_item || row.type === "Scrap") return __("Scrap receipt {0} {1}", [incoming, unit]);
+	if (row.type === "By-Product") return __("By-product receipt {0} {1}", [incoming, unit]);
+	if (row.type === "Co-Product") return __("Co-product receipt {0} {1}", [incoming, unit]);
+	if (row.type === "Additional Finished Good") return __("Additional finished goods receipt {0} {1}", [incoming, unit]);
+	return __("Stock receipt {0} {1}", [incoming, unit]);
+}
+
+function render_manufacture_row(frm, row) {
+	const cell = row.columns.item_code || row.columns.item_name || row.columns.qty || row.columns_list[0];
+	if (!cell) return;
+	let note = cell.children(".aki-stock-movement");
+	if (frm.doc.purpose !== "Manufacture" || !row.doc.item_code) {
+		note.remove();
+		return;
+	}
+	if (!note.length) note = $('<span class="aki-stock-movement"></span>').appendTo(cell);
+	note.text(manufacture_movement(row.doc, frm.doc));
+}
+
+function update_manufacture_row(frm, cdt, cdn) {
+	const row = frm.fields_dict.items?.grid?.grid_rows_by_docname?.[cdn];
+	if (row && frm.doc.purpose === "Manufacture") render_manufacture_row(frm, row);
+}
+
+frappe.ui.form.on("Stock Entry Detail", {
+	item_code: update_manufacture_row,
+	qty: update_manufacture_row,
+	uom: update_manufacture_row,
+	stock_uom: update_manufacture_row,
+	conversion_factor: update_manufacture_row,
+	transfer_qty: update_manufacture_row,
+	s_warehouse: update_manufacture_row,
+	t_warehouse: update_manufacture_row,
+	is_finished_item: update_manufacture_row,
+	is_legacy_scrap_item: update_manufacture_row,
+	type: update_manufacture_row,
+});
 
 function set_stock_entry_number(frm) {
 	const field = frm.get_field("custom_stock_entry_number");

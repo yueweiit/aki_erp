@@ -1367,6 +1367,30 @@ Warehouse Dispatch Status,仓库发运状态
 Warehouse Task,仓库待办
 Warehouse dispatch confirmation,仓库实物发运确认
 Available,可用
+Expected stock movement,预计库存变化
+Posted stock movement,已记账库存变化
+Cancelled movement (net stock change is zero),已取消的库存变化（净影响为零）
+Select a source warehouse,请选择源库位
+Select a target warehouse,请选择目标库位
+Waiting for stock unit,待确认库存单位
+Material consumption {0} {1},原料耗用 {0} {1}
+Finished goods receipt {0} {1},成品入库 {0} {1}
+Scrap receipt {0} {1},废料入库 {0} {1}
+By-product receipt {0} {1},副产品入库 {0} {1}
+Co-product receipt {0} {1},联产品入库 {0} {1}
+Additional finished goods receipt {0} {1},其他成品入库 {0} {1}
+Stock receipt {0} {1},物料入库 {0} {1}
+Available stock,可用库存
+Quarantine stock,待检库存
+Rejected stock,不合格库存
+WIP and finished goods use the same warehouse. Check that it is shared on site.,在制仓与成品仓相同，请核对现场是否实际共用。
+Row {0} ({1}): {2} is held stock. Select an available source warehouse.,第 {0} 行（{1}）的来源仓 {2} 是待检或不合格仓，请选择可用的领料仓。
+WIP warehouse {0} holds restricted stock. Select an available warehouse.,在制仓 {0} 是待检或不合格仓，请选择可用的在制仓。
+Job cards use the work order source warehouse {0}. Select an available source warehouse.,作业卡将从工单的领料仓 {0} 领料，该仓为待检或不合格仓，请修改工单领料仓。
+Operation {0} ({1}) uses source warehouse {2}. Select an available source warehouse.,第 {0} 道工序（{1}）的领料仓 {2} 是待检或不合格仓，请修改该工序的领料仓。
+Operation {0} ({1}) uses WIP warehouse {2}. Select an available WIP warehouse.,第 {0} 道工序（{1}）的在制仓 {2} 是待检或不合格仓，请修改该工序的在制仓。
+Used warehouse: {0} ({1}),实际用仓为 {0}（{1}）
+Warehouse status could not be loaded. It will be checked on submission.,暂时无法读取仓库状态，提交工单时会重新校验。
 Quarantine,待检
 Accepted,合格
 Awaiting Stock,等待补货

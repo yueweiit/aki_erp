@@ -19,7 +19,7 @@ def setup_company():
 	year = getdate(today()).year
 	if not frappe.db.exists("Fiscal Year", str(year)):
 		frappe.get_doc({"doctype": "Fiscal Year", "year": str(year), "year_start_date": f"{year}-01-01", "year_end_date": f"{year}-12-31"}).insert()
-	for purpose in ("Material Receipt", "Material Transfer", "Manufacture", "Material Issue"):
+	for purpose in ("Material Receipt", "Material Transfer", "Material Transfer for Manufacture", "Manufacture", "Material Issue"):
 		if not frappe.db.exists("Stock Entry Type", purpose):
 			frappe.get_doc({"doctype": "Stock Entry Type", "name": purpose, "purpose": purpose}).insert()
 	warehouses = {}
@@ -89,9 +89,9 @@ class TestNativeRollout(unittest.TestCase):
 		frappe.db.rollback(save_point="native_rollout_case")
 		frappe.clear_cache()
 
-	def receive(self, qty, *, posting_time=None):
+	def receive(self, qty, *, posting_time=None, item_code=None):
 		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
-		entry = make_stock_entry(item_code=self.item.name, qty=qty, to_warehouse=self.warehouses["Quarantine"],
+		entry = make_stock_entry(item_code=item_code or self.item.name, qty=qty, to_warehouse=self.warehouses["Quarantine"],
 			company=self.company.name, rate=20, do_not_save=True)
 		entry.stock_entry_type = "Material Receipt"
 		if posting_time:
@@ -712,6 +712,272 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertGreater(finished.basic_rate, 0)
 		self.assertEqual(finished.t_warehouse, self.warehouses["Quarantine"])
 		self.assertFalse(auto.process(order.name)["work_orders"])
+
+	def test_manufacture_preview_and_posting_for_three_components(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry as receipt_entry
+
+		source = self.warehouses["Available"]
+		qc = self.warehouses["Quarantine"]
+		wip = frappe.get_doc({
+			"doctype": "Warehouse", "warehouse_name": "Rollout shared WIP and FG", "company": self.company.name,
+			"custom_aki_stock_state": "Available",
+		}).insert().name
+		materials = []
+		for index in range(3):
+			code = f"ROLLOUT-MFG-{self.company.abbr}-{index}"
+			raw = frappe.get_doc({
+				"doctype": "Item", "item_code": code, "item_name": code, "item_group": self.item.item_group,
+				"stock_uom": "Nos", "is_stock_item": 1, "include_item_in_manufacturing": 1,
+				"custom_internal_model": code, "custom_external_model": code, "custom_product_name": code,
+			}).insert()
+			materials.append(raw.name)
+			receipt = receipt_entry(item_code=raw.name, qty=20, company=self.company.name,
+				to_warehouse=qc, rate=10, do_not_save=True)
+			receipt.stock_entry_type = "Material Receipt"
+			receipt.insert()
+			receipt.submit()
+			self.release(self.inspect(receipt, 20, 20), 20)
+
+		bom = frappe.get_doc({
+			"doctype": "BOM", "company": self.company.name, "item": self.item.name, "quantity": 1,
+			"currency": "CNY", "conversion_rate": 1, "rm_cost_as_per": "Valuation Rate",
+			"items": [{"item_code": code, "qty": 1, "uom": "Nos", "stock_uom": "Nos", "rate": 10}
+				for code in materials],
+		}).insert()
+		bom.submit()
+		work = frappe.get_doc({
+			"doctype": "Work Order", "company": self.company.name, "production_item": self.item.name,
+			"bom_no": bom.name, "qty": 20, "source_warehouse": source, "wip_warehouse": wip, "fg_warehouse": wip,
+			"planned_start_date": today(), "skip_transfer": 0,
+		})
+		work.set_required_items()
+		work.required_items[1].source_warehouse = qc
+		work.insert()
+		with self.assertRaisesRegex(frappe.ValidationError, materials[1]):
+			work.submit()
+		work.reload()
+		work.required_items[1].source_warehouse = source
+		work.save()
+		work.submit()
+
+		transfer_type = "Material Transfer for Manufacture"
+		transfer = frappe.get_doc(make_stock_entry(work.name, transfer_type, 20))
+		transfer.stock_entry_type = transfer_type
+		self.assertTrue(all(row.s_warehouse == source and row.t_warehouse == wip for row in transfer.items))
+		transfer.insert()
+		transfer.submit()
+		entry = frappe.get_doc(make_stock_entry(work.name, "Manufacture", 20))
+		entry.stock_entry_type = "Manufacture"
+		expected = [(self.item.name, qc, 20), *((code, wip, -20) for code in materials)]
+		def directions():
+			return [(r.item_code, r.t_warehouse or r.s_warehouse,
+				r.transfer_qty if r.t_warehouse else -r.transfer_qty) for r in entry.items]
+		self.assertEqual(entry.to_warehouse, qc)
+		self.assertCountEqual(directions(), expected)
+		entry.insert()
+		ledger_filter = {"voucher_type": "Stock Entry", "voucher_no": entry.name, "is_cancelled": 0}
+		self.assertFalse(frappe.db.exists("Stock Ledger Entry", ledger_filter))
+		entry.submit()
+		rows = frappe.get_all("Stock Ledger Entry", filters=ledger_filter, fields=["item_code", "warehouse", "actual_qty"])
+		self.assertCountEqual([(r.item_code, r.warehouse, r.actual_qty) for r in rows], expected)
+		self.assertEqual(frappe.db.get_value("Work Order", work.name, "fg_warehouse"), wip)
+
+	def test_work_order_checks_only_effective_warehouse_sources(self):
+		available = self.warehouses["Available"]
+		rejected = self.warehouses["Rejected"]
+		work = frappe._dict(company=self.company.name, skip_transfer=1, from_wip_warehouse=0,
+			source_warehouse=rejected, wip_warehouse=rejected, required_items=[
+				frappe._dict(idx=1, item_code=self.item.name, source_warehouse=available, required_qty=20,
+					include_item_in_manufacturing=1)])
+		quality.validate_work_order_sources(work)
+		work.required_items[0].source_warehouse = None
+		with self.assertRaisesRegex(frappe.ValidationError, self.item.name):
+			quality.validate_work_order_sources(work)
+		work.from_wip_warehouse = 1
+		work.wip_warehouse = available
+		quality.validate_work_order_sources(work)
+		work.wip_warehouse = rejected
+		with self.assertRaisesRegex(frappe.ValidationError, rejected):
+			quality.validate_work_order_sources(work)
+
+	def test_manufacture_targets_preserve_alternate_quarantine_and_source_only_rows(self):
+		from erpnext.stock.doctype.stock_entry.stock_entry import StockEntry
+
+		available = self.warehouses["Available"]
+		qc = self.warehouses["Quarantine"]
+		alternate = frappe.get_doc({
+			"doctype": "Warehouse", "warehouse_name": "Rollout alternate QC", "company": self.company.name,
+			"custom_aki_stock_state": "Quarantine",
+		}).insert().name
+		entry = frappe.get_doc({
+			"doctype": "Stock Entry", "purpose": "Manufacture", "company": self.company.name,
+			"work_order": "Preview", "to_warehouse": available,
+			"items": [
+				{"item_code": self.item.name, "s_warehouse": available},
+				{"item_code": self.item.name, "t_warehouse": alternate, "type": "By-Product"},
+				{"item_code": self.item.name, "t_warehouse": available, "is_finished_item": 1},
+			],
+		})
+		with patch.object(quality, "enabled", return_value=False):
+			quality.prepare_receipt(entry)
+			self.assertEqual(entry.to_warehouse, available)
+			self.assertEqual(entry.items[2].t_warehouse, available)
+		quality.prepare_receipt(entry)
+		self.assertEqual(entry.to_warehouse, qc)
+		self.assertFalse(entry.items[0].t_warehouse)
+		self.assertEqual(entry.items[0].s_warehouse, available)
+		self.assertEqual(entry.items[1].t_warehouse, alternate)
+		self.assertEqual(entry.items[2].t_warehouse, qc)
+		with patch.object(StockEntry, "set_batchwise_finished_goods") as allocate:
+			entry.set_batchwise_finished_goods({"to_warehouse": available}, None)
+			self.assertEqual(allocate.call_args.args[0]["to_warehouse"], qc)
+			entry.set_batchwise_finished_goods({}, None, existing_row=entry.items[1])
+			self.assertEqual(allocate.call_args.args[0]["to_warehouse"], alternate)
+
+		entry.to_warehouse = alternate
+		entry.items[2].t_warehouse = available
+		entry.items[1].t_warehouse = qc
+		quality.prepare_receipt(entry)
+		self.assertEqual(entry.items[2].t_warehouse, alternate)
+		self.assertEqual(entry.items[1].t_warehouse, qc)
+		entry.items[2].t_warehouse = self.warehouses["Rejected"]
+		quality.prepare_receipt(entry)
+		with self.assertRaises(frappe.ValidationError):
+			quality.validate_receipt(entry)
+		self.assertEqual(quality.receipt_destination(available, alternate, company="Another Company"), available)
+
+	def test_alternate_quarantine_survives_manufacture_quantity_change(self):
+		self.assert_alternate_manufacture_posting(batch=False)
+
+	def test_batch_bundle_and_ledger_use_alternate_quarantine_after_quantity_change(self):
+		self.assert_alternate_manufacture_posting(batch=True)
+
+	def assert_alternate_manufacture_posting(self, *, batch):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+		qc, source = self.warehouses["Quarantine"], self.warehouses["Available"]
+		alternate = frappe.get_doc({"doctype": "Warehouse", "company": self.company.name,
+			"warehouse_name": "Rollout alternate FG", "custom_aki_stock_state": "Quarantine"}).insert().name
+		if batch:
+			frappe.db.set_single_value("Stock Settings", "enable_serial_and_batch_no_for_item", 1)
+			frappe.db.set_single_value("Manufacturing Settings", "make_serial_no_batch_from_work_order", 1)
+			frappe.defaults.set_user_default("company", self.company.name)
+			frappe.local.new_doc_templates.pop("Serial and Batch Bundle", None)
+			item = frappe.get_doc("Item", self.item.name)
+			item.update({"has_batch_no": 1, "create_new_batch": 1, "batch_number_series": "AKI-QA-FG-.#####"})
+			item.save()
+
+		bom = self.production_bom()
+		raw = bom.items[0].item_code
+		receipt = self.receive(2, item_code=raw)
+		self.release(self.inspect(receipt, 2, 2), 2)
+		work = frappe.get_doc({"doctype": "Work Order", "company": self.company.name, "production_item": self.item.name,
+			"bom_no": bom.name, "qty": 2, "skip_transfer": 1, "planned_start_date": today(),
+			"has_batch_no": int(batch), "source_warehouse": source, "fg_warehouse": qc if batch else source})
+		work.set_required_items()
+		work.insert()
+		work.submit()
+		entry = frappe.get_doc(make_stock_entry(work.name, "Manufacture", 2))
+		entry.stock_entry_type = "Manufacture"
+		self.assertEqual(next(row.t_warehouse for row in entry.items if row.is_finished_item), qc)
+		entry.to_warehouse = alternate
+		for row in entry.items:  # Desk copies a changed header to every line.
+			row.t_warehouse = alternate
+		entry.fg_completed_qty = 1
+		entry.get_items()
+		fg = next(row for row in entry.items if row.is_finished_item)
+		self.assertEqual((entry.to_warehouse, fg.t_warehouse, fg.qty), (alternate, alternate, 1))
+		if batch:
+			self.assertTrue(fg.serial_and_batch_bundle)
+			self.assertEqual(frappe.db.get_value("Serial and Batch Bundle", fg.serial_and_batch_bundle, "warehouse"), alternate)
+		entry.insert()
+		entry.submit()
+		ledger = frappe.get_all("Stock Ledger Entry", filters={"voucher_type": "Stock Entry", "voucher_no": entry.name,
+			"is_cancelled": 0}, fields=["item_code", "warehouse", "actual_qty", "serial_and_batch_bundle"])
+		self.assertCountEqual([(r.item_code, r.warehouse, r.actual_qty) for r in ledger],
+			[(raw, source, -1), (self.item.name, alternate, 1)])
+		if batch:
+			bundle = frappe.get_doc("Serial and Batch Bundle", next(r.serial_and_batch_bundle for r in ledger if r.item_code == self.item.name))
+			self.assertEqual((bundle.docstatus, bundle.warehouse), (1, alternate))
+			self.assertEqual([(row.warehouse, row.qty) for row in bundle.entries], [(alternate, 1)])
+
+	def test_job_card_uses_operation_then_header_then_material_source(self):
+		from erpnext.manufacturing.doctype.job_card.job_card import make_stock_entry
+
+		source, held = self.warehouses["Available"], self.warehouses["Quarantine"]
+		bom = self.production_bom()
+		receipt = self.receive(2, item_code=bom.items[0].item_code)
+		self.release(self.inspect(receipt, 2, 2), 2)
+		wip = frappe.get_doc({"doctype": "Warehouse", "company": self.company.name,
+			"warehouse_name": "Rollout Job WIP", "custom_aki_stock_state": "Available"}).insert().name
+		operation = frappe.get_doc({"doctype": "Operation", "name": "Rollout Assembly"}).insert().name
+		station = frappe.get_doc({"doctype": "Workstation", "workstation_name": "Rollout Assembly Bench",
+			"production_capacity": 1}).insert().name
+		frappe.db.set_single_value("Manufacturing Settings", "disable_capacity_planning", 1)
+		work = frappe.get_doc({"doctype": "Work Order", "company": self.company.name, "production_item": self.item.name,
+			"bom_no": bom.name, "qty": 2, "planned_start_date": today(), "skip_transfer": 0,
+			"transfer_material_against": "Job Card", "wip_warehouse": wip, "fg_warehouse": source, "source_warehouse": held})
+		work.append("operations", {"operation": operation, "workstation": station, "time_in_mins": 10})
+		work.set_required_items()
+		row = work.required_items[0]
+		row.operation = operation
+		row.source_warehouse = source
+		work.insert()
+		with self.assertRaisesRegex(frappe.ValidationError, held):
+			work.submit()
+		work.reload()
+		work.source_warehouse = source
+		work.operations[0].source_warehouse = held
+		work.save()
+		with self.assertRaisesRegex(frappe.ValidationError, operation):
+			work.submit()
+		work.reload()
+		work.source_warehouse = held
+		work.required_items[0].source_warehouse = held
+		work.operations[0].source_warehouse = source
+		work.save()
+		work.submit()
+		card = frappe.get_doc("Job Card", {"work_order": work.name, "operation": operation})
+		self.assertEqual([row.source_warehouse for row in card.items], [source])
+		transfer = make_stock_entry(card.name)
+		transfer.stock_entry_type = "Material Transfer for Manufacture"
+		self.assertEqual([(r.s_warehouse, r.t_warehouse) for r in transfer.items], [(source, wip)])
+		transfer.insert()
+		transfer.submit()
+		ledger = frappe.get_all("Stock Ledger Entry", filters={"voucher_no": transfer.name, "voucher_type": "Stock Entry",
+			"is_cancelled": 0, "item_code": bom.items[0].item_code}, fields=["warehouse", "actual_qty"])
+		self.assertCountEqual([(r.warehouse, r.actual_qty) for r in ledger], [(source, -2), (wip, 2)])
+
+	def test_operation_source_fallback_and_semi_finished_backflush(self):
+		available, held = self.warehouses["Available"], self.warehouses["Rejected"]
+		row = frappe._dict(idx=1, item_code="RAW", required_qty=1, operation_row_id=2,
+			source_warehouse=held, include_item_in_manufacturing=0)
+		op = frappe._dict(idx=2, operation="Assembly", wip_warehouse=available)
+		work = frappe._dict(company=self.company.name, operations=[op], required_items=[row],
+			transfer_material_against="Job Card", skip_transfer=0)
+		with self.assertRaisesRegex(frappe.ValidationError, "RAW"):
+			quality.validate_work_order_sources(work)
+		row.operation_row_id = 3
+		quality.validate_work_order_sources(work)
+		row.operation = op.operation
+		work.track_semi_finished_goods = 1
+		work.skip_transfer = 1
+		work.from_wip_warehouse = 1
+		op.skip_material_transfer = 1
+		op.backflush_from_wip_warehouse = 1
+		quality.validate_work_order_sources(work)
+		op.wip_warehouse = held
+		with self.assertRaisesRegex(frappe.ValidationError, "Assembly"):
+			quality.validate_work_order_sources(work)
+		work.wip_warehouse = available
+		quality.validate_work_order_sources(work)
+		op.backflush_from_wip_warehouse = 0
+		with self.assertRaisesRegex(frappe.ValidationError, "RAW"):
+			quality.validate_work_order_sources(work)
+		op.source_warehouse = available
+		work.wip_warehouse = held
+		quality.validate_work_order_sources(work)
 
 	def test_production_posting_updates_native_project_cost_without_budget_access(self):
 		user = frappe.get_doc({"doctype": "User", "email": "rollout-production-" + frappe.generate_hash(length=8) + "@example.invalid",
