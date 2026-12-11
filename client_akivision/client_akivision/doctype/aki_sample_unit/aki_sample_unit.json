@@ -1,0 +1,87 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Sample Unit",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1
+  }
+ ],
+ "field_order": [
+  "company",
+  "item_code",
+  "sample_number",
+  "number_key",
+  "warehouse",
+  "batch_no",
+  "origin_row",
+  "stock_entry",
+  "posting_datetime"
+ ],
+ "fields": [
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "read_only": 1,
+   "options": "Company"
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item Code",
+   "read_only": 1,
+   "options": "Item",
+   "search_index": 1
+  },
+  {
+   "fieldname": "sample_number",
+   "fieldtype": "Data",
+   "label": "Serial No / Sample ID",
+   "read_only": 1
+  },
+  {
+   "fieldname": "number_key",
+   "fieldtype": "Data",
+   "label": "Sample Number Key",
+   "length": 64,
+   "hidden": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "read_only": 1,
+   "options": "Warehouse",
+   "search_index": 1
+  },
+  {
+   "fieldname": "batch_no",
+   "fieldtype": "Link",
+   "label": "Batch No",
+   "read_only": 1,
+   "options": "Batch"
+  },
+  {
+   "fieldname": "origin_row",
+   "fieldtype": "Data",
+   "label": "Original Borrowed Sample Row",
+   "read_only": 1
+  },
+  {
+   "fieldname": "stock_entry",
+   "fieldtype": "Data",
+   "label": "Stock Entry",
+   "read_only": 1
+  },
+  {
+   "fieldname": "posting_datetime",
+   "fieldtype": "Datetime",
+   "label": "Posting Date and Time",
+   "read_only": 1
+  }
+ ]
+}

@@ -14,6 +14,7 @@ def get_columns():
     return [
         {"label": _("客户"), "fieldname": "customer", "fieldtype": "Link", "options": "Customer", "width": 150},
         {"label": _("借回单号 / 供应商型号"), "fieldname": "name", "fieldtype": "Data", "width": 200},
+        {"label": _("Serial No / Sample ID"), "fieldname": "sample_number", "fieldtype": "Data", "width": 145},
         {"label": _("供应商"), "fieldname": "supplier", "fieldtype": "Link", "options": "Supplier", "width": 150},
         {"label": _("对应阿基型号"), "fieldname": "external_model", "fieldtype": "Data", "width": 150},
         {"label": _("数量"), "fieldname": "qty", "fieldtype": "Float", "width": 90},
@@ -65,7 +66,7 @@ def get_data(filters):
     for item in frappe.db.sql(
         f"""
         SELECT sli.name, sli.parent, sli.idx, sli.supplier_part_no, sli.supplier_model,
-            sli.item_code, sli.internal_model, sli.external_model, sli.qty, sli.serial_no,
+            sli.item_code, sli.internal_model, sli.external_model, sli.qty, sli.serial_no, sli.sample_number,
             sli.loan_warehouse, sli.returned_qty, sli.returned, sli.return_date, sli.disposition,
             sli.historical_loan_qty, sli.historical_returned_qty,
             i.item_name
@@ -128,6 +129,7 @@ def get_data(filters):
                     "supplier_model": item.supplier_model,
                     "external_model": item.external_model,
                     "qty": flt(item.qty),
+                    "sample_number": item.sample_number or item.serial_no,
                     "status": get_item_status(item),
                     "original_owner": loan.supplier or loan.customer,
                     "borrower": ", ".join(holders[item.name]),

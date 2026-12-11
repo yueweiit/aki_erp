@@ -7,15 +7,16 @@
  "engine": "InnoDB",
  "field_order": [
   "source_warehouse",
-  "loan_warehouse",
   "customer",
+  "item_code",
+  "sample_number",
+  "qty",
+  "loan_warehouse",
   "serial_no",
   "batch_no",
-  "item_code",
   "loan_in_item",
   "internal_model",
   "external_model",
-  "qty",
   "historical_loan_qty",
   "historical_returned_qty",
   "historical_return_date",
@@ -34,19 +35,9 @@
   {
    "fieldname": "source_warehouse",
    "fieldtype": "Link",
-   "label": "Lending Source Warehouse",
+   "label": "Lending Sample Warehouse",
    "options": "Warehouse",
    "reqd": 1,
-   "read_only": 1,
-   "in_list_view": 1
-  },
-  {
-   "fieldname": "loan_warehouse",
-   "fieldtype": "Link",
-   "label": "Samples on Loan Warehouse",
-   "options": "Warehouse",
-   "reqd": 1,
-   "read_only": 1,
    "in_list_view": 1
   },
   {
@@ -58,26 +49,50 @@
    "reqd": 1
   },
   {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item Code",
+   "options": "Item",
+   "read_only": 0,
+   "reqd": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "sample_number",
+   "fieldtype": "Autocomplete",
+   "label": "Serial No / Sample ID",
+   "in_list_view": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "借出数量",
+   "reqd": 1
+  },
+  {
+   "fieldname": "loan_warehouse",
+   "fieldtype": "Link",
+   "label": "Samples on Loan Warehouse",
+   "options": "Warehouse",
+   "read_only": 1,
+   "in_list_view": 0,
+   "hidden": 1
+  },
+  {
    "fieldname": "serial_no",
    "fieldtype": "Link",
-   "in_list_view": 1,
+   "in_list_view": 0,
    "label": "序列号",
-   "options": "Serial No"
+   "options": "Serial No",
+   "hidden": 1
   },
   {
    "fieldname": "batch_no",
    "fieldtype": "Link",
    "label": "Batch No",
    "options": "Batch"
-  },
-  {
-   "fieldname": "item_code",
-   "fieldtype": "Link",
-   "label": "物料编码",
-   "options": "Item",
-   "read_only": 0,
-   "reqd": 1,
-   "in_list_view": 1
   },
   {
    "fieldname": "loan_in_item",
@@ -104,14 +119,6 @@
    "in_list_view": 1,
    "label": "型号",
    "read_only": 1
-  },
-  {
-   "default": "1",
-   "fieldname": "qty",
-   "fieldtype": "Float",
-   "in_list_view": 1,
-   "label": "借出数量",
-   "reqd": 1
   },
   {
    "fieldname": "historical_loan_qty",

@@ -492,8 +492,8 @@ class TestDataImportWizard(IntegrationTestCase):
 		out_groups = {group["key"]: group for group in data_import.get_import_fields("sample_loan_out")}
 		in_groups = {group["key"]: group for group in data_import.get_import_fields("sample_loan_in")}
 		for groups, head, child in (
-			(out_groups, "Sample Loan Out", {"customer", "serial_no", "loan_warehouse"}),
-			(in_groups, "Sample Loan In", {"item_code", "qty", "loan_warehouse"}),
+			(out_groups, "Sample Loan Out", {"customer", "item_code", "sample_number", "qty", "source_warehouse"}),
+			(in_groups, "Sample Loan In", {"item_code", "sample_number", "qty", "loan_warehouse"}),
 		):
 			fields = {field["fieldname"]: field for field in groups[head]["fields"]}
 			self.assertTrue(fields["company"]["default_selected"])

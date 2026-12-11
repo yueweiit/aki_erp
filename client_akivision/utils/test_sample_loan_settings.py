@@ -23,7 +23,7 @@ class TestSampleLoanSettings(unittest.TestCase):
 		doc = Record(doctype="Sample Loan In", party_type="Customer", customer="C-1", supplier="OLD")
 		doc.company = "Sample Test"
 		doc.items = [Record(loan_warehouse=None, idx=1)]
-		with patch("client_akivision.utils.sample_loan_settings.warehouses", return_value=("Sample", "Away")), patch(
+		with patch("client_akivision.utils.sample_loan_settings.storage_warehouses", return_value=["Sample"]), patch(
 			"client_akivision.utils.sample_loan_settings.require_warehouse", side_effect=lambda company, wh: wh
 		):
 			prepare(doc)

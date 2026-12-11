@@ -6,6 +6,7 @@ from frappe.utils import cint
 
 SAMPLE = "custom_aki_sample_warehouse"
 AWAY = "custom_aki_sample_away_warehouse"
+MARK = "custom_aki_is_sample_warehouse"
 
 
 def ensure_schema():
@@ -19,12 +20,24 @@ def ensure_schema():
 				"label": "默认借回样品仓",
 				"fieldtype": "Link",
 				"options": "Warehouse",
+				"hidden": 1,
 			}
 		]
 	}
+	fields["Warehouse"] = [
+		dict(
+			fieldname=MARK,
+			label="Use as Sample Warehouse",
+			fieldtype="Check",
+			insert_after="warehouse_name",
+			default="0",
+			search_index=1,
+		)
+	]
 	fields["Company"] = [
 		{
 			"fieldname": SAMPLE,
+			"hidden": 1,
 			"label": "Sample Storage Warehouse",
 			"fieldtype": "Link",
 			"options": "Warehouse",
@@ -39,6 +52,25 @@ def ensure_schema():
 		},
 	]
 	fields["Stock Entry Detail"] = [
+		dict(
+			fieldname="custom_aki_sample_number_key",
+			label="Sample Number Key",
+			fieldtype="Data",
+			length=64,
+			read_only=1,
+			hidden=1,
+			no_copy=1,
+			search_index=1,
+		),
+		dict(
+			fieldname="custom_aki_sample_body_no",
+			label="Sample Body Number",
+			fieldtype="Data",
+			read_only=1,
+			hidden=1,
+			no_copy=1,
+			search_index=1,
+		),
 		{
 			"fieldname": "custom_aki_sample_row",
 			"label": "Sample Voucher Row",
@@ -116,13 +148,17 @@ def prepare(doc):
 		row.party_type = kind
 
 
-def warehouses(company, configured=None):
+def warehouses(company, configured=None, *, for_update=False):
 	"""Resolve the company roles, including same-company defaults on older installations."""
 	if not company:
 		return (None, None)
 	meta = frappe.get_meta("Company")
 	if configured is None and meta.has_field(SAMPLE):
-		configured = frappe.get_cached_value("Company", company, [SAMPLE, AWAY])
+		configured = (
+			frappe.db.get_value("Company", company, [SAMPLE, AWAY], for_update=True)
+			if for_update
+			else frappe.get_cached_value("Company", company, [SAMPLE, AWAY])
+		)
 	result = []
 	for value, old_field in zip(
 		configured or (None, None),
@@ -135,6 +171,105 @@ def warehouses(company, configured=None):
 				value = old
 		result.append(value)
 	return tuple(result)
+
+
+def storage_warehouses(company, *, visible=False):
+	"""Warehouse flags are authoritative. Physical stock exclusions never depend on the caller's scope."""
+	if not company:
+		return []
+	filters = {"company": company, MARK: 1, "disabled": 0, "is_group": 0}
+	if visible and not frappe.has_permission("Warehouse", "read"):
+		return []
+	fetch = frappe.get_list if visible else frappe.get_all
+	rows = fetch(
+		"Warehouse",
+		filters=filters,
+		fields=["name", "warehouse_type", "custom_aki_stock_state"],
+		order_by="name",
+		limit_page_length=0,
+	)
+	return [
+		w.name
+		for w in rows
+		if w.warehouse_type != "Transit" and (w.custom_aki_stock_state or "Available") == "Available"
+	]
+
+
+def reserved_warehouses(company):
+	away = warehouses(company)[1]
+	return set(storage_warehouses(company)) | ({away} if away else set())
+
+
+def mark_previous_storage(company, name):
+	if name and frappe.db.exists(
+		"Warehouse", {"name": name, "company": company, "disabled": 0, "is_group": 0}
+	):
+		from client_akivision.utils.quality_release import state
+
+		if (
+			state(name) == "Available"
+			and frappe.get_cached_value("Warehouse", name, "warehouse_type") != "Transit"
+			and name != warehouses(company)[1]
+		):
+			frappe.db.set_value("Warehouse", name, MARK, 1, update_modified=False)
+
+
+def sync_company_storage(doc, method=None):
+	# Also support integrations which still set the original Company field through the ORM.
+	if doc.get(SAMPLE) and doc.has_value_changed(SAMPLE):
+		warehouse = frappe.get_doc("Warehouse", doc.get(SAMPLE))
+		if not warehouse.get(MARK):
+			warehouse.set(MARK, 1)
+			warehouse.save()
+
+
+def validate_warehouse(doc, method=None):
+	old = doc.get_doc_before_save()
+	if not doc.get(MARK) and not (old and old.get(MARK)):
+		return
+	changed = not old or any(
+		doc.has_value_changed(f)
+		for f in (MARK, "company", "is_group", "disabled", "warehouse_type", "custom_aki_stock_state")
+	)
+	if not changed:
+		return
+	from client_akivision.utils.supply_stock import lock_company
+
+	frappe.only_for(["Stock Manager", "System Manager"])
+	lock_company(doc.company)
+	if doc.get(MARK):
+		if (
+			doc.disabled
+			or doc.is_group
+			or doc.warehouse_type == "Transit"
+			or (doc.get("custom_aki_stock_state") or "Available") != "Available"
+			or doc.name == warehouses(doc.company)[1]
+			or (old and old.company != doc.company)
+		):
+			frappe.throw(_("Select an enabled leaf warehouse with the required company and quality state."))
+		if frappe.db.sql(
+			"""SELECT name FROM `tabStock Reservation Entry` WHERE warehouse=%s AND docstatus=1
+			AND reserved_qty > COALESCE(delivered_qty,0) + COALESCE(transferred_qty,0) + COALESCE(consumed_qty,0) LIMIT 1 FOR UPDATE""",
+			doc.name,
+		):
+			frappe.throw(_("Resolve the active stock reservations before marking this sample warehouse."))
+	elif old and (
+		frappe.db.exists("Bin", {"warehouse": doc.name, "actual_qty": ["!=", 0]})
+		or frappe.db.exists(
+			"Sample Loan In Item", {"docstatus": 1, "loan_warehouse": doc.name, "returned": 0}
+		)
+		or frappe.db.sql(
+			"""SELECT name FROM `tabSample Loan Out Item`
+			WHERE docstatus=1 AND source_warehouse=%s AND returned=0
+			AND COALESCE(disposition,'') NOT IN ('Sold','Scrapped') LIMIT 1""",
+			doc.name,
+		)
+	):
+		frappe.throw(
+			_("Reconcile existing sample stock before changing warehouse {0}.").format(
+				frappe.utils.escape_html(doc.name)
+			)
+		)
 
 
 def require_warehouse(company, warehouse):
@@ -159,7 +294,7 @@ def validate_company(doc, method=None):
 		return
 	frappe.only_for("System Manager")
 	roles = warehouses(doc.name, (doc.get(SAMPLE), doc.get(AWAY)))
-	if roles[0] and roles[0] == roles[1]:
+	if roles[1] and (roles[0] == roles[1] or frappe.db.get_value("Warehouse", roles[1], MARK)):
 		frappe.throw(_("Select different warehouses for stored and lent samples."))
 	old = doc.get_doc_before_save()
 	previous_roles = warehouses(doc.name, (old.get(SAMPLE), old.get(AWAY))) if old else (None, None)
@@ -186,44 +321,47 @@ def validate_company(doc, method=None):
 
 @frappe.whitelist()
 def get_sample_warehouses(company, include_away=1):
-	frappe.get_doc("Company", company).check_permission("read")
-	storage, away = warehouses(company)
-	if not cint(include_away):
-		away = None
-	for warehouse in (storage, away):
-		if warehouse:
-			require_warehouse(company, warehouse)
-	return {"storage": storage, "away": away}
+	# Reading the Company form also checks its unrelated finance and default warehouse links.
+	# The picker exposes the same records as the permission-filtered Warehouse list.
+	frappe.has_permission("Warehouse", "read", throw=True)
+	stores = storage_warehouses(company, visible=True)
+	away = None
+	if cint(include_away):
+		frappe.get_doc("Company", company).check_permission("read")
+		away = warehouses(company)[1]
+	if away:
+		require_warehouse(company, away)
+	return {"storage": stores[0] if len(stores) == 1 else None, "storages": stores, "away": away}
 
 
 def routing(doc):
-	storage, away = warehouses(doc.company)
-	storage = require_warehouse(doc.company, storage)
-	if doc.doctype == "Sample Loan Out":
-		away = require_warehouse(doc.company, away)
-		if away == storage:
-			frappe.throw(_("Select different warehouses for stored and lent samples."))
+	submitting = doc.get("docstatus") == 1
+	if submitting:
+		from client_akivision.utils.supply_stock import lock_company
+
+		lock_company(doc.company)
+	stores = storage_warehouses(doc.company, visible=True)
+	if not stores:
+		frappe.throw(_("No accessible sample warehouse is marked for this company."))
+	outward = doc.doctype == "Sample Loan Out"
+	field = "source_warehouse" if outward else "loan_warehouse"
+	away = require_warehouse(doc.company, warehouses(doc.company, for_update=submitting)[1]) if outward else None
 	for row in doc.get("items"):
-		expected = (
-			{"loan_warehouse": storage}
-			if doc.doctype == "Sample Loan In"
-			else {
-				"source_warehouse": storage,
-				"loan_warehouse": away,
-			}
-		)
-		for key, value in expected.items():
-			if row.get(key) and row.get(key) != value:
-				frappe.throw(
-					_("Row {0}: use the configured sample warehouse {1}.").format(
-						row.idx, frappe.utils.escape_html(value)
-					)
-				)
-			row.set(key, value)
+		chosen = row.get(field) or (stores[0] if len(stores) == 1 else None)
+		if (
+			chosen not in stores
+			or chosen == away
+			or (submitting and not frappe.db.get_value("Warehouse", chosen, MARK, for_update=True))
+		):
+			frappe.throw(_("Row {0}: select a sample warehouse for this company.").format(row.idx))
+		require_warehouse(doc.company, chosen)
+		row.set(field, chosen)
+		if outward:
+			row.set("loan_warehouse", away)
 
 
 def check_sales_warehouse(company, warehouse):
-	if warehouse and warehouse in warehouses(company):
+	if warehouse and warehouse in reserved_warehouses(company):
 		frappe.throw(
 			_("Warehouse {0} is reserved for samples. Review any existing sales reservation.").format(
 				frappe.utils.escape_html(warehouse)

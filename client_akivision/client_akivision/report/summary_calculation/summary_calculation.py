@@ -1,7 +1,7 @@
 import frappe
 from frappe import _
 
-from client_akivision.utils.sample_loan_settings import warehouses as sample_warehouses
+from client_akivision.utils.sample_loan_settings import storage_warehouses, warehouses as sample_warehouses
 
 
 def execute(filters=None):
@@ -14,9 +14,8 @@ def execute(filters=None):
 	companies = [filters.company] if filters.company else frappe.get_all("Company", pluck="name")
 	storage, away = set(), set()
 	for company in companies:
-		sample, lent = sample_warehouses(company)
-		if sample:
-			storage.add(sample)
+		_, lent = sample_warehouses(company)
+		storage.update(storage_warehouses(company))
 		if lent:
 			away.add(lent)
 	retention = frappe.db.get_single_value("Stock Settings", "sample_retention_warehouse")

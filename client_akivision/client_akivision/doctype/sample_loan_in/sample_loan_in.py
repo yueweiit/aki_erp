@@ -14,11 +14,13 @@ class SampleLoanIn(Document):
         settings.routing(self)
         seen = set()
         for row in self.items:
+            custody.sample_number(row)
             if not row.returned and not (self.flags.aki_sample_history_import and self.docstatus == 0):
                 custody.validate_identity(row, self.company, incoming=True)
-            if row.serial_no and row.serial_no in seen:
+            identity = (row.item_code, (row.get("sample_number") or row.serial_no or "").casefold())
+            if identity[1] and identity in seen:
                 frappe.throw(_("Row {0}: Duplicate item/serial combination.").format(row.idx))
-            seen.add(row.serial_no)
+            seen.add(identity)
             item = frappe.get_cached_doc("Item", row.item_code)
             row.internal_model = item.custom_internal_model
             row.external_model = item.custom_external_model

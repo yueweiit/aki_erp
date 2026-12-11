@@ -227,6 +227,12 @@ def validate_inspection(doc, method=None):
 		frappe.throw(_("Inspection quantity exceeds the uninspected receipt balance."))
 	if doc.docstatus == 1 and abs(accepted + rejected - inspected) > EPSILON:
 		frappe.throw(_("Classify all inspected quantities before submitting the inspection."))
+	if doc.docstatus == 1 and source.get("custom_akivision_sample_loan_doctype") == "Sample Loan In" and (
+		row.get("custom_aki_sample_body_no") or frappe.get_cached_value("Item", row.item_code, "has_serial_no")
+	):
+		# Older receipts may group several native serials on one row. Each result still counts whole units.
+		if round(inspected) < 1 or any(abs(q - round(q)) > EPSILON for q in (inspected, accepted, rejected)):
+			frappe.throw(_("Classify a numbered sample as one whole unit, either accepted or rejected."))
 	if rejected and not doc.get("custom_rejection_reason"):
 		frappe.throw(_("A rejection reason is required."))
 	if accepted and any(r.status == "Rejected" for r in doc.get("readings", [])):
@@ -248,7 +254,7 @@ def validate_transfer(doc, method=None):
 		qi = None
 		for row in doc.items:
 			if not row.s_warehouse or state(row.s_warehouse) == "Available":
-				if row.get("custom_aki_release_kind") or (doc.get("custom_quality_inspection") and row.get("custom_aki_sample_origin")):
+				if row.get("custom_aki_release_kind") or (doc.get("custom_quality_inspection") and (row.get("custom_aki_sample_origin") or row.get("custom_aki_sample_body_no"))):
 					frappe.throw(_("A quality release must originate in quarantine."))
 				continue
 			if state(row.s_warehouse) == "Rejected" and doc.get("custom_akivision_sample_loan_doctype") == "Sample Loan In Return":
@@ -277,6 +283,9 @@ def validate_transfer(doc, method=None):
 				target = frappe.db.get_value("Sample Loan In Item", origin, "loan_warehouse")
 				if kind == "Accepted" and row.t_warehouse != target:
 					frappe.throw(_("Release accepted samples to their designated sample warehouse."))
+			row.custom_aki_sample_body_no = source_row.get("custom_aki_sample_body_no")
+			if row.custom_aki_sample_body_no and abs(flt(row.transfer_qty) - 1) > EPSILON:
+				frappe.throw(_("Enter each numbered sample once, with a quantity of one."))
 			warehouse_allowed(row.s_warehouse, doc.company, "Quarantine")
 			warehouse_allowed(row.t_warehouse, doc.company, "Available" if kind == "Accepted" else "Rejected")
 			if not frappe.flags.aki_building_quality_release:

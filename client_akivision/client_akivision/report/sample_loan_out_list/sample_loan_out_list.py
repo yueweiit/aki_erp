@@ -1,7 +1,7 @@
 import frappe
 from frappe import _
 from frappe.desk.reportview import get_match_cond
-from client_akivision.utils import sample_loan_ui
+from client_akivision.utils import sample_loan_ui, sample_units
 from frappe.utils import flt
 from frappe.utils.formatters import format_value
 
@@ -15,6 +15,7 @@ def get_columns():
     return [
         {"label": _("借出单号 / 物料编码"), "fieldname": "name", "fieldtype": "Data", "width": 190},
         {"label": _("客户"), "fieldname": "customer", "fieldtype": "Link", "options": "Customer", "width": 150},
+        {"label": _("Serial No / Sample ID"), "fieldname": "sample_number", "fieldtype": "Data", "width": 145},
         {"label": _("机种"), "fieldname": "internal_model", "fieldtype": "Data", "width": 130},
         {"label": _("型号"), "fieldname": "external_model", "fieldtype": "Data", "width": 150},
         {"label": _("借出数量"), "fieldname": "qty", "fieldtype": "Float", "width": 95},
@@ -68,7 +69,7 @@ def get_data(filters):
         SELECT name, parent, idx, customer, item_code, internal_model, external_model,
             qty, status, return_date, loaned_by, contact_person, phone, loan_form,
             returned, returned_qty, disposition, supplier, loan_in_item, source_warehouse, loan_warehouse,
-            serial_no,historical_loan_qty,historical_returned_qty,
+            serial_no,sample_number,historical_loan_qty,historical_returned_qty,
             EXISTS (SELECT 1 FROM `tabSample Loan Out` loan JOIN `tabStock Entry` se ON se.name=loan.stock_entry_reference
                 JOIN `tabStock Entry Detail` d ON d.parent=se.name
                 WHERE loan.name=`tabSample Loan Out Item`.parent AND se.docstatus=1
@@ -89,7 +90,14 @@ def get_data(filters):
     serials = {r.serial_no for group in items_by_loan.values() for r in group if r.serial_no and r.returned}
     serial_wh = dict(frappe.get_list("Serial No", filters={"name": ["in", list(serials)]},
         fields=["name", "warehouse"], as_list=True, limit_page_length=0)) if serials and frappe.has_permission("Serial No", "read") else {}
-    visible = sample_loan_ui.visible_warehouses(set(serial_wh.values()) - {None, ""})
+    body_keys = {r.name: (loan.company, r.item_code, sample_units.number_key(r.sample_number))
+        for loan in loans for r in items_by_loan.get(loan.name, [])
+        if r.sample_number and not r.serial_no and r.returned and not r.historical_returned_qty}
+    units = {(u.company, u.item_code, u.number_key): u for u in frappe.db.sql(
+        """SELECT company,item_code,number_key,warehouse,origin_row FROM `tabAKI Sample Unit`
+        WHERE (company,item_code,number_key) IN %s""", (tuple(set(body_keys.values())),), as_dict=True
+    )} if body_keys else {}
+    visible = sample_loan_ui.visible_warehouses(({u.warehouse for u in units.values()} | set(serial_wh.values())) - {None, ""})
     data = []
     for loan in loans:
         items = items_by_loan.get(loan.name, [])
@@ -124,10 +132,14 @@ def get_data(filters):
             if outstanding:
                 locations.append(f"{away} ({format_value(outstanding, {'fieldtype': 'Float'})})" if away else _("Original stock voucher needs review"))
             if returned:
+                unit = units.get(body_keys.get(item.name))
                 if original and original.returned:
                     locations.append(_("Returned to original lender ({0})").format(format_value(returned, {"fieldtype": "Float"})))
                 elif item.serial_no in serial_wh and not item.historical_returned_qty:
                     wh = serial_wh[item.serial_no]
+                    locations.append((wh if wh in visible else _("Restricted warehouse")) if wh else _("No longer in stock"))
+                elif unit and (unit.origin_row or "") == (item.loan_in_item or ""):
+                    wh = unit.warehouse
                     locations.append((wh if wh in visible else _("Restricted warehouse")) if wh else _("No longer in stock"))
                 elif item.name in moved and original:
                     balance = origin_locations[original.name]
@@ -151,6 +163,7 @@ def get_data(filters):
                     "internal_model": item.internal_model,
                     "external_model": item.external_model,
                     "qty": flt(item.qty),
+                    "sample_number": item.sample_number or item.serial_no,
                     "status": get_item_status(item),
                     "returned_qty": returned, "outstanding": outstanding,
                     "borrower": (item.supplier or item.customer) if outstanding else None,

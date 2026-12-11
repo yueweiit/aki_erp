@@ -41,6 +41,7 @@ from client_akivision.client_akivision.api import sales_import_history as sales_
 from client_akivision.client_akivision.api import sales_import_staging as staging
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
+from client_akivision.utils import sample_loan_excel
 from client_akivision.utils import temporary_customer
 from client_akivision.utils.customer_numbering import CODE_FIELD as CUSTOMER_CODE
 from client_akivision.utils.data_import_template import (
@@ -113,7 +114,7 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 	review_unnumbered = False
 
 	def read_file(self, file_path):
-		if self.console and self.doctype in SALES_IMPORT_DOCTYPES:
+		if self.console and self.doctype in (*SALES_IMPORT_DOCTYPES, *sample_loan_excel.DOCTYPES):
 			path = Path(file_path)
 			extension = path.suffix.lower().lstrip(".")
 			if extension in ("xls", "xlsx"):
@@ -121,6 +122,14 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 		return super().read_file(file_path)
 
 	def read_content(self, content, extension):
+		if self.doctype in sample_loan_excel.DOCTYPES:
+			extension = extension.lower()
+			if extension in ("xlsx", "xls"):
+				rows, self.sample_number_styles, props = sample_loan_excel.read_workbook(content, extension)
+				if (props and props.category == DOCUMENT_TEMPLATE_CATEGORY
+					and document_template_config(props.keywords, self.doctype)):
+					self.template_sheet = props.keywords
+				return rows
 		if extension == "xlsx" and (
 			self.doctype in SALES_IMPORT_DOCTYPES or self.doctype in FLAT_LEDGER_DOCTYPES
 		):
@@ -177,14 +186,17 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 	def parse_data_from_template(self):
 		if self.doctype in SALES_IMPORT_DOCTYPES and not self.google_sheets_url:
 			_check_sales_import_sheet(self.raw_data)
-		if self.doctype == "Sales Order":
+		if self.doctype == "Sales Order" or self.doctype in sample_loan_excel.DOCTYPES:
+			aliases = SALES_ORDER_SOURCE_HEADERS if self.doctype == "Sales Order" else sample_loan_excel.NUMBER_COLUMNS
 			headers = next((row for row in self.raw_data if any(v not in (None, "") for v in row)), ())
 			mapping = dict(self.column_to_field_map or {})
 			for index, title in enumerate(headers):
-				if field := SALES_ORDER_SOURCE_HEADERS.get(str(title or "").strip()):
+				if field := aliases.get(str(title or "").strip()):
 					mapping.setdefault(str(index), field)
 			self.column_to_field_map = mapping
 		super().parse_data_from_template()
+		if hasattr(self, "sample_number_styles"):
+			self._format_sample_numbers()
 		self._resolve_original_customer_numbers()
 		if self.doctype == "Sales Order":
 			self._track_order_source_amounts()
@@ -197,6 +209,33 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 				and not _is_calendar_date_format(column.date_format)
 			):
 				column.date_format = "%Y-%m-%d"
+
+	def _format_sample_numbers(self):
+		for col in self.columns:
+			field = column_fieldname(col.df) if col.df and not col.skip_import else None
+			historical = (
+				not self.template_sheet and col.header_title in sample_loan_excel.HEADERS and not field
+			)
+			if field not in ("items.sample_number", "items.serial_no") and not historical:
+				continue
+			for row in self.data:
+				if col.index >= len(row.data):
+					continue
+				style = self.sample_number_styles.get((row.index, col.index))
+				try:
+					row.data[col.index] = sample_loan_excel.display_number(
+						row.get(col.index), style, row.row_number, col.column_number
+					)
+				except ValueError as exc:
+					row.warnings.append(
+						{
+							"code": "sample_number_format",
+							"type": "warning",
+							"row": row.row_number,
+							"col": col.column_number,
+							"message": str(exc),
+						}
+					)
 
 	def _track_order_source_amounts(self):
 		for col in self.columns:
@@ -808,6 +847,8 @@ def legacy_column_aliases(doctype, filename=""):
 	elif doctype == "Supplier" and "供应商回顾" in filename:
 		alias_key = "SupplierReview"
 	aliases = IMPORT_HEADER_ALIASES.get(alias_key, {})
+	if doctype in sample_loan_excel.DOCTYPES:
+		return {**aliases, **sample_loan_excel.NUMBER_COLUMNS}
 	if doctype == "Sales Order":
 		return {
 			**aliases, "订单类型": "order_type", "物料编码": "items.item_code", "产品\n代码": "items.item_code",
@@ -951,6 +992,9 @@ def _filter_source_alias_warnings(doctype, preview):
 	translated = False
 	defaulted_group = False
 	for warning in preview.get("warnings", []):
+		if warning.get("code") == "sample_number_format":
+			kept.append(warning)
+			continue
 		message = str(warning.get("message") or "")
 		fieldname = status_columns.get(warning.get("col", -1))
 		if fieldname in IMPORT_VALUE_ALIASES[doctype] or (doctype == "Item" and "以下值无效" in message and any(value in message for value in IMPORT_VALUE_ALIASES[doctype]["custom_product_status"])):
@@ -1195,11 +1239,13 @@ def _normalize_import_payloads(doctype, payloads, filename="", import_type=None,
 	return payloads
 
 
-def _raw_excel_matrix(import_file):
+def _raw_excel_matrix(import_file, *, sample_ledger=False):
 	"""Read the source matrix without converting duplicate headers to a dict."""
 	file_doc = frappe.get_doc("File", {"file_url": import_file})
 	content = file_doc.get_content()
 	extension = (file_doc.get_extension()[1] or "").lower().lstrip(".")
+	if sample_ledger and extension in ("xls", "xlsx"):
+		return sample_loan_excel.ledger_rows(content, extension)
 	if extension == "xlsx":
 		return read_xlsx_file_from_attached_file(fcontent=content, read_only=True)
 	if extension == "xls":
@@ -3377,9 +3423,19 @@ def run_inline_import(data_import, sales_preview_revision=None):
 		return {"name": doc.name, "status": doc.status}
 	if doc.reference_doctype in ("Sample Loan In", "Sample Loan Out") and doc.import_file and doc.import_type == "Insert New Records":
 		matrix = _raw_excel_matrix(doc.import_file)
-		header = next((set(_excel_text(v) for v in row) for row in matrix if any(_excel_text(v) for v in row)), set())
-		if header.intersection({"客户","供应商"}) and header.intersection({"机种","型号","对应阿基型号"}):
-			return import_sample_loan_excel(doc.import_file, doctype=doc.reference_doctype)
+		populated = (i for i, row in enumerate(matrix) if any(_excel_text(v) for v in row))
+		first = next(populated, None)
+		header = {_excel_text(v) for v in matrix[first]} if first is not None else set()
+		if sample_loan_excel.is_legacy_ledger(header):
+			try:
+				result = import_sample_loan_excel(doc.import_file, doctype=doc.reference_doctype)
+			except frappe.ValidationError as exc:
+				doc.db_set({"status": "Error", "template_warnings": frappe.as_json([{"message": str(exc)}])})
+				return {"name": doc.name, "status": "Error"}
+			for index, (row, name) in enumerate(zip(populated, result["names"], strict=True)):
+				create_import_log(doc.name, index, {"success": True, "docname": name, "row_indexes": [row + 1]})
+			doc.db_set({"status": "Success", "payload_count": result["count"], "template_warnings": ""})
+			return {"name": doc.name, **result}
 	if doc.reference_doctype == "Purchase Order":
 		return _run_purchase_order_import(doc)
 	if doc.reference_doctype in ("Payment Terms Template", "Payment Entry", "Stock Entry", "Purchase Receipt"):
@@ -3413,6 +3469,10 @@ def run_inline_import(data_import, sales_preview_revision=None):
 	else:
 		doc.set_delimiters_flag()
 		importer = doc.get_importer()
+		if doc.reference_doctype in sample_loan_excel.DOCTYPES:
+			for warning in importer.import_file.get_warnings():
+				if warning.get("code") == "sample_number_format":
+					frappe.throw(warning["message"])
 		raw_payloads = importer.import_file.get_payloads_for_import()
 	if doc.reference_doctype == "Item":
 		raw_payloads = _apply_item_source_values(raw_payloads, doc.import_file or "")
@@ -3531,7 +3591,7 @@ def import_sample_loan_excel(import_file, company=None, doctype=None):
 	frappe.has_permission(doctype, "create", throw=True)
 	file_doc = frappe.get_doc("File", {"file_url": import_file})
 	file_doc.check_permission("read")
-	matrix = _raw_excel_matrix(import_file)
+	matrix = _raw_excel_matrix(import_file, sample_ledger=True)
 	first = next((i for i, r in enumerate(matrix) if any(_excel_text(v) for v in r)), None)
 	if first is None:
 		frappe.throw(_("The sample workbook contains no data."))
@@ -3543,16 +3603,23 @@ def import_sample_loan_excel(import_file, company=None, doctype=None):
 			if not any(_excel_text(v) for v in raw):
 				continue
 			row = dict(zip(headers, raw))
+			number = _excel_text(_row_value(row, *sample_loan_excel.HEADERS))
 			row_company = _excel_text(row.get("公司")) or company or frappe.defaults.get_user_default("Company")
 			if not row_company:
 				frappe.throw(_("Select a company for the sample import."))
-			frappe.get_doc("Company", row_company).check_permission("read")
+			if not sample_loan_settings.storage_warehouses(row_company, visible=True):
+				frappe.throw(_("No accessible sample warehouse is marked for this company."))
 			key = sha256(f"{file_doc.name}|{doctype}|{row_company}|{index}".encode()).hexdigest()
 			existing = frappe.db.get_value(doctype, {"custom_sample_import_key": key}, "name")
 			if existing:
 				previous = frappe.get_doc(doctype, existing, for_update=True)
 				previous.check_permission("read")
-				if previous.docstatus or all(r.historical_loan_qty for r in previous.items):
+				already_imported = previous.docstatus or all(r.historical_loan_qty for r in previous.items)
+				detail = previous.items[0] if len(previous.items) == 1 else None
+				saved_number = (detail.sample_number or detail.serial_no or "") if detail else ""
+				if number and (saved_number or already_imported) and number.casefold() != saved_number.casefold():
+					frappe.throw(_("The sample number on {0} differs from the workbook. Check the existing loan before retrying.").format(escape_html(existing)))
+				if already_imported:
 					names.append(existing)
 					continue
 				previous.check_permission("write")
@@ -3587,11 +3654,12 @@ def import_sample_loan_excel(import_file, company=None, doctype=None):
 				frappe.throw(_("The actual return date in the workbook precedes the loan date."))
 			expected = _excel_date(_row_value(row, "预计归还日期", "计划归还日期") or (row.get("归还日期") if not opening["historical_returned_qty"] else None))
 			if existing:
-				detail = previous.items[0] if len(previous.items) == 1 else None
 				party_row = previous if inward else detail
 				if not detail or detail.item_code != item_code or detail.qty != qty or party_row.get(party_type.lower()) != party:
 					frappe.throw(_("The saved draft differs from this workbook row. Reconcile it before importing."))
 				detail.update(opening)
+				if number and not saved_number:
+					detail.sample_number = number
 				previous.loan_date = loan_date or actual_date or previous.loan_date
 				previous.expected_return_date = expected
 				previous.flags.aki_sample_history_import = True
@@ -3618,7 +3686,7 @@ def import_sample_loan_excel(import_file, company=None, doctype=None):
 			elif form:
 				doc.remarks = (doc.remarks + "\n" if doc.remarks else "") + form
 			detail = doc.append("items", dict(item_code=item_code,qty=qty,**opening,
-				serial_no=_excel_text(_row_value(row,"序列号","SN")) or None,batch_no=_excel_text(row.get("批次")) or None))
+				sample_number=number or None,batch_no=_excel_text(row.get("批次")) or None))
 			party_row = doc if inward else detail
 			party_row.party_type = party_type
 			party_row.set(party_type.lower(),party)
@@ -3630,10 +3698,10 @@ def import_sample_loan_excel(import_file, company=None, doctype=None):
 					original = row_details("Sample Loan In Item", detail.loan_in_item, row_company)
 					if original["item_code"] != item_code:
 						frappe.throw(_("Row {0}: select a matching open borrowed sample row.").format(index))
-				detail.source_warehouse = _excel_text(row.get("借出来源仓")) or None
+				detail.source_warehouse = _excel_text(_row_value(row,"借出样品仓","借出来源仓","样品仓")) or None
 				detail.loan_warehouse = _excel_text(row.get("外借在外仓")) or None
 			else:
-				detail.loan_warehouse = _excel_text(row.get("存放样品仓")) or None
+				detail.loan_warehouse = _excel_text(_row_value(row,"存放样品仓","样品仓")) or None
 				detail.supplier_part_no = _excel_text(row.get("品名"))
 				detail.supplier_model = model
 			sample_loan_settings.routing(doc)

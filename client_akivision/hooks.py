@@ -872,6 +872,8 @@ for _dt in ("Stock Entry", "Stock Reconciliation", "Delivery Note", "Sales Invoi
 	for _event in ("on_submit", "on_cancel"):
 		_aki_add_event(_dt, _event, "client_akivision.utils.sample_custody.check_posted_stock")
 _aki_add_event("Company", "validate", "client_akivision.utils.sample_loan_settings.validate_company")
+_aki_add_event("Company", "on_update", "client_akivision.utils.sample_loan_settings.sync_company_storage")
+_aki_add_event("Warehouse", "validate", "client_akivision.utils.sample_loan_settings.validate_warehouse")
 _aki_add_event("Company", "validate", "client_akivision.utils.automatic_delivery.validate_company")
 _aki_add_event("Selling Settings", "validate", "client_akivision.utils.customer_numbering.validate_settings")
 _aki_add_event("Customer", "before_naming", "client_akivision.utils.customer_numbering.prepare_customer_name")
@@ -910,6 +912,7 @@ for _dt, _event in (("Work Order", "on_update"), ("Work Order", "on_update_after
 
 after_install.append("client_akivision.utils.supply_setup.ensure_schema")
 after_install.append("client_akivision.utils.sample_loan_settings.ensure_schema")
+after_install.append("client_akivision.patches.v0_0_1.stabilize_sample_unit_identity.ensure_unique_index")
 after_migrate.append("client_akivision.utils.supply_setup.ensure_schema")
 scheduler_events["daily"].append("client_akivision.utils.supply_events.refresh_due_supply")
 _aki_add_event("Company", "validate", "client_akivision.utils.supply_setup.validate_company")

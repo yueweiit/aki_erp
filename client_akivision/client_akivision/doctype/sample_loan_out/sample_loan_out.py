@@ -18,6 +18,7 @@ class SampleLoanOut(Document):
         custody.prepare_opening_balances(self)
         for row in self.items:
             self.set_item_customer_defaults(row)
+            custody.sample_number(row)
         settings.prepare(self)
         settings.routing(self)
         self.validate_contract_no()

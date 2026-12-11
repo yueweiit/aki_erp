@@ -116,3 +116,5 @@ client_akivision.patches.v0_0_1.setup_product_cost_quotation
 client_akivision.patches.v0_0_1.migrate_product_list_to_item
 client_akivision.patches.v0_0_1.restore_party_list_code_columns
 client_akivision.patches.enable_manual_order_reminders
+client_akivision.patches.v0_0_1.mark_configured_sample_warehouses
+client_akivision.patches.v0_0_1.stabilize_sample_unit_identity

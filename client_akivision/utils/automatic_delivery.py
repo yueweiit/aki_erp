@@ -10,7 +10,7 @@ from frappe.utils import cint, flt, now_datetime
 from client_akivision.utils import sales_order_auto_fulfilment as legacy
 from client_akivision.utils import supply_setup, supply_stock
 from client_akivision.utils.quality_release import state, warehouse_allowed
-from client_akivision.utils.sample_loan_settings import check_sales_warehouse, warehouses as sample_warehouses
+from client_akivision.utils.sample_loan_settings import check_sales_warehouse, reserved_warehouses as sample_warehouses
 
 EPSILON = 0.000001
 

@@ -2015,3 +2015,24 @@ No longer in stock,已离库
 Enter the customer purchase order number for each selected customer.,请为每个选中的客户填写客户订单号。
 Customer Purchase Order for {0},{0} 的客户订单号
 Settle converted samples using their lent serial numbers in the on-loan warehouse.,请使用外借在外仓中已借出的序列号办理转销售样品的结算出库。
+Serial No / Sample ID,序列号 / 机身号
+Use as Sample Warehouse,用作样品仓
+Sample Number Key,机身号匹配键
+The sample workbook could not be opened. Save an unencrypted XLSX file and upload it again.,无法打开样品工作簿，请另存为未加密的 XLSX 文件后重新上传。
+The sample number on {0} differs from the workbook. Check the existing loan before retrying.,单据 {0} 的机身号或序列号与工作簿不一致，请核对原单后再导入。
+A selected sample warehouse is no longer available. Select a marked warehouse for the affected rows.,明细中有样品仓已不可用，请为对应行重新选择已标记的样品仓。
+"Classify a numbered sample as one whole unit, either accepted or rejected.",有机身号或序列号的样品须按一整台判定合格或不合格。
+"The sample number in Excel row {0}, column {1} cannot be read reliably. Enter it as text.",Excel 第 {0} 行第 {1} 列的机身号或序列号无法准确读取，请以文本形式重新填写。
+"Reconcile duplicate sample records for company {0}, item {1}, number {2} before migrating.",公司 {0} 的物料 {1} 有重复的机身号记录 {2}，请先核对库存流水再升级。
+"Check the stock voucher {3} for company {0}, item {1}, sample {2} before migrating.",公司 {0} 的物料 {1} 和机身号 {2} 与登记的库存凭证 {3} 不符，请核对后再升级。
+Sample Body Number,样品机身号
+Lending Sample Warehouse,借出样品仓
+AKI Sample Unit,样品机身号登记
+No accessible sample warehouse is marked for this company.,本公司没有可操作的样品仓。请在仓库档案中勾选“用作样品仓”，并确认仓库权限。
+Row {0}: select a sample warehouse for this company.,第 {0} 行请选择本公司可操作的样品仓。
+Resolve the active stock reservations before marking this sample warehouse.,请先处理此仓库的有效库存预留，再将其设为样品仓。
+Enter a single sample number of at most 140 characters.,请输入一个机身号或序列号，最多 140 个字符。
+The sample number differs from the stock serial number.,录入的号码与库存序列号不一致。
+"This sample number is unavailable for the selected warehouse, owner or batch.",此机身号无法从所选仓库、归属方或批次借出，请核对实物。
+"Enter each numbered sample once, with a quantity of one.",每个机身号只能填写一行，每行数量必须为 1。
+This sample number has a later posted movement.,该机身号已有日期更晚的库存记录。

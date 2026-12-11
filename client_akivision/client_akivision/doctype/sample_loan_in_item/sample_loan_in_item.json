@@ -7,12 +7,13 @@
  "engine": "InnoDB",
  "field_order": [
   "loan_warehouse",
+  "item_code",
+  "sample_number",
+  "qty",
   "supplier_part_no",
   "supplier_model",
-  "item_code",
   "internal_model",
   "external_model",
-  "qty",
   "historical_loan_qty",
   "historical_returned_qty",
   "historical_return_date",
@@ -38,8 +39,30 @@
    "in_list_view": 1,
    "label": "Sample Storage Warehouse",
    "options": "Warehouse",
-   "reqd": 1,
-   "read_only": 1
+   "reqd": 1
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "search_index": 1,
+   "in_list_view": 1,
+   "label": "Item Code",
+   "options": "Item",
+   "reqd": 1
+  },
+  {
+   "fieldname": "sample_number",
+   "fieldtype": "Autocomplete",
+   "label": "Serial No / Sample ID",
+   "in_list_view": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Qty",
+   "reqd": 1
   },
   {
    "fieldname": "supplier_part_no",
@@ -52,15 +75,6 @@
    "fieldtype": "Data",
    "in_list_view": 1,
    "label": "Supplier Model"
-  },
-  {
-   "fieldname": "item_code",
-   "fieldtype": "Link",
-   "search_index": 1,
-   "in_list_view": 1,
-   "label": "Internal Item Code",
-   "options": "Item",
-   "reqd": 1
   },
   {
    "fetch_from": "item_code.custom_internal_model",
@@ -79,14 +93,6 @@
    "in_list_view": 1,
    "label": "External Model",
    "read_only": 1
-  },
-  {
-   "default": "1",
-   "fieldname": "qty",
-   "fieldtype": "Float",
-   "in_list_view": 1,
-   "label": "Qty",
-   "reqd": 1
   },
   {
    "fieldname": "historical_loan_qty",
@@ -116,7 +122,9 @@
    "fieldname": "serial_no",
    "fieldtype": "Link",
    "label": "Serial No",
-   "options": "Serial No"
+   "options": "Serial No",
+   "hidden": 1,
+   "in_list_view": 0
   },
   {
    "fieldname": "batch_no",

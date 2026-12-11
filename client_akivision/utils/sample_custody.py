@@ -8,6 +8,7 @@ from frappe import _
 from frappe.utils import flt, getdate
 
 from client_akivision.utils import sample_loan_settings as settings
+from client_akivision.utils import sample_units
 from client_akivision.utils.quality_release import state, warehouse_allowed
 from client_akivision.utils.supply_stock import EPSILON, available_stock, lock_company
 
@@ -296,7 +297,7 @@ def origins(company, item, *, serial=None, batch=None, source=None, lock=False):
 		args.append(batch)
 	rows = current_rows(
 		"""SELECT i.name,i.parent,i.idx,i.item_code,i.serial_no,i.batch_no,i.qty,i.loan_warehouse,
-			i.historical_loan_qty,i.historical_returned_qty
+			i.historical_loan_qty,i.historical_returned_qty,i.sample_number
 		FROM `tabSample Loan In Item` i JOIN `tabSample Loan In` p ON p.name=i.parent WHERE """
 		+ " AND ".join(conditions)
 		+ " ORDER BY i.name",
@@ -383,16 +384,38 @@ def posting_date(doc):
 	)
 
 
+def sample_number(row):
+	number = (row.get("sample_number") or row.serial_no or "").strip()
+	if len(number) > 140 or any(ord(char) < 32 for char in number):
+		frappe.throw(_("Enter a single sample number of at most 140 characters."))
+	if number and abs(flt(row.qty) - 1) > EPSILON:
+		frappe.throw(_("Enter each numbered sample once, with a quantity of one."))
+	if row.serial_no and number != row.serial_no:
+		frappe.throw(_("The sample number differs from the stock serial number."))
+	row.sample_number = number or None
+	return number
+
+
 def validate_identity(row, company, *, incoming=False):
 	if not row.item_code or flt(row.qty) <= 0:
 		frappe.throw(_("Row {0}: select an item and enter a positive quantity.").format(row.idx))
 	item = frappe.get_cached_doc("Item", row.item_code)
 	if not item.is_stock_item or item.disabled:
 		frappe.throw(_("Row {0}: select an enabled stock item.").format(row.idx))
-	if bool(row.serial_no) != bool(item.has_serial_no) or (item.has_serial_no and flt(row.qty) != 1):
+	number = sample_number(row)
+	if item.has_serial_no and not number:
 		frappe.throw(
 			_("Row {0}: serialized items require exactly one serial number per unit.").format(row.idx)
 		)
+	if item.has_serial_no:
+		# The native inward bundle creates a new scanned serial during posting.
+		row.serial_no = number if not incoming or frappe.db.exists("Serial No", number) else None
+	else:
+		row.serial_no = None
+		if number and incoming:
+			unit = sample_units.current(company, row.item_code, number, row.docstatus == 1)
+			if unit and unit.warehouse:
+				sample_units.wrong_location()
 	if bool(row.batch_no) != bool(item.has_batch_no):
 		frappe.throw(_("Row {0}: the batch must match the item's batch tracking setting.").format(row.idx))
 	if row.batch_no and frappe.db.get_value("Batch", row.batch_no, "item") != row.item_code:
@@ -418,14 +441,38 @@ def validate_lending(doc):
 	item_totals = defaultdict(float)
 	batch_totals = defaultdict(float)
 	groups = {}
+	unlabelled = defaultdict(float)
+	registered = {}
 	for row in doc.items:
 		qty = opening_qty(row)
 		if not qty and row.get("historical_loan_qty"):
 			continue
 		if row.serial_no and not row.item_code:
 			row.item_code = frappe.db.get_value("Serial No", row.serial_no, "item_code")
+		if row.loan_in_item and not row.get("sample_number"):
+			parent = frappe.db.get_value("Sample Loan In Item", row.loan_in_item, "parent")
+			if parent:
+				check_source(frappe.get_doc("Sample Loan In", parent))
+				row.sample_number = frappe.db.get_value(
+					"Sample Loan In Item", row.loan_in_item, "sample_number"
+				)
 		validate_identity(row, doc.company)
-		key = (row.item_code, row.batch_no or "", row.serial_no or "")
+		body = sample_units.body_number(row)
+		unit = sample_units.current(doc.company, row.item_code, body, lock) if body else None
+		if body:
+			unit_key = (row.item_code, sample_units.number_key(body))
+			if unit_key in seen:
+				frappe.throw(_("Enter each numbered sample once, with a quantity of one."))
+			seen.add(unit_key)
+		if unit:
+			if (
+				unit.warehouse != row.source_warehouse
+				or (unit.batch_no or "") != (row.batch_no or "")
+				or (row.loan_in_item and row.loan_in_item != unit.origin_row)
+			):
+				sample_units.wrong_location()
+			row.loan_in_item = unit.origin_row or None
+		key = (row.source_warehouse, row.item_code, row.batch_no or "", row.serial_no or "")
 		# An explicitly identified quantity loan depends only on that owner's stock.
 		# A serial or a claim of company ownership still requires checking all matching origins.
 		source_filter = None if row.serial_no else row.loan_in_item
@@ -457,10 +504,10 @@ def validate_lending(doc):
 				row.loan_in_item = next(iter(sources))
 			if len(sources) > 1:
 				reconcile(row)
-		item_totals[row.item_code] += qty
+		item_totals[row.source_warehouse, row.item_code] += qty
 		needed[key, row.loan_in_item or ""] += qty
 		stock = available_stock(row.item_code, row.source_warehouse)[0]
-		if item_totals[row.item_code] > stock + EPSILON:
+		if item_totals[row.source_warehouse, row.item_code] > stock + EPSILON:
 			frappe.throw(_("Row {0}: insufficient available sample stock.").format(row.idx))
 		if row.batch_no:
 			from erpnext.stock.doctype.batch.batch import get_batch_qty
@@ -473,14 +520,16 @@ def validate_lending(doc):
 					)
 				),
 			)
-			batch_totals[row.item_code, row.batch_no] += qty
-			if batch_totals[row.item_code, row.batch_no] > stock + EPSILON:
+			batch_totals[row.source_warehouse, row.item_code, row.batch_no] += qty
+			if batch_totals[row.source_warehouse, row.item_code, row.batch_no] > stock + EPSILON:
 				frappe.throw(_("Row {0}: insufficient available sample stock.").format(row.idx))
 		if row.loan_in_item:
 			source = sources.get(row.loan_in_item)
 			if not source:
 				frappe.throw(_("Row {0}: select a matching open borrowed sample row.").format(row.idx))
 			check_source(frappe.get_doc("Sample Loan In", source.parent))
+			if body and (source.get("sample_number") or "").casefold() != body.casefold():
+				sample_units.wrong_location()
 			limit = min(stock, balances[source.name].get(row.source_warehouse, 0))
 			if doc.loan_date:
 				at_date = return_balances([source], posting_date(doc), lock)[source.name]
@@ -488,6 +537,14 @@ def validate_lending(doc):
 		else:
 			foreign = sum(max(b.get(row.source_warehouse, 0), 0) for b in balances.values())
 			limit = stock - foreign
+			if not row.serial_no and not (unit and unit.warehouse):
+				location = (row.item_code, row.source_warehouse)
+				if location not in registered:
+					registered[location] = sample_units.own_units(doc.company, *location, lock=lock)
+				bound = sum(r.qty for r in registered[location] if (r.batch_no or "") == (row.batch_no or ""))
+				unlabelled[key] += qty
+				if bound and unlabelled[key] > limit - bound + EPSILON:
+					sample_units.wrong_location()
 		if needed[key, row.loan_in_item or ""] > limit + EPSILON:
 			frappe.throw(
 				_(
@@ -536,6 +593,8 @@ def stock_entry(doc, moves):
 		for warehouse in (source, target):
 			if warehouse:
 				warehouse_allowed(warehouse, doc.company)
+		body = sample_units.body_number(row)
+		serial = row.serial_no or (row.get("sample_number") if not body else None)
 		entry.append(
 			"items",
 			dict(
@@ -543,9 +602,10 @@ def stock_entry(doc, moves):
 				qty=opening_qty(row),
 				s_warehouse=source,
 				t_warehouse=target,
-				serial_no=row.serial_no,
+				serial_no=serial,
+				custom_aki_sample_body_no=body,
 				batch_no=row.batch_no,
-				use_serial_batch_fields=int(bool(row.serial_no or row.batch_no)),
+				use_serial_batch_fields=int(bool(serial or row.batch_no)),
 				custom_aki_sample_origin=origin,
 				custom_aki_sample_row=row.name,
 				allow_zero_valuation_rate=1,
@@ -554,6 +614,10 @@ def stock_entry(doc, moves):
 	with posting_sample(doc):
 		entry.insert(ignore_permissions=True)
 		entry.submit()
+	if doc.doctype == "Sample Loan In":
+		for row, *_ in moves:
+			if row.get("sample_number") and not row.serial_no and not sample_units.body_number(row):
+				row.db_set("serial_no", row.sample_number, update_modified=False)
 	doc.db_set("stock_entry_reference", entry.name)
 
 
@@ -575,10 +639,23 @@ def protect_stock_entry(entry, method=None):
 	elif any(
 		r.get("custom_aki_sample_row")
 		or (r.get("custom_aki_sample_origin") and not entry.get("custom_quality_inspection"))
+		or (
+			r.get(sample_units.BODY)
+			and not (
+				entry.get("custom_quality_inspection")
+				and r.get("custom_aki_source_row")
+				and r.get("custom_aki_sample_origin")
+				and r.get("custom_aki_release_kind")
+			)
+		)
 		for r in entry.items
 	):
 		frappe.throw(_("A sample origin requires its loan document or inspected receipt."))
 	if method != "before_cancel":
+		# Quality release resolves the original body number before this hook runs.
+		for row in entry.items:
+			number = row.get(sample_units.BODY)
+			row.set(sample_units.MOVEMENT_KEY, sample_units.number_key(number) if number else None)
 		return
 	claimed = defaultdict(float)
 	for row in entry.items:
@@ -597,8 +674,10 @@ def check_posted_stock(doc, method=None):
 	"""Verify the native voucher's final balances inside its posting transaction, including reversals."""
 	from erpnext.stock.doctype.batch.batch import get_batch_qty
 
-	if doc.doctype == "Stock Entry" and trusted_stock_entry(doc):
-		return
+	if doc.doctype == "Stock Entry":
+		sample_units.move_units(doc, cancel=doc.docstatus == 2)
+		if trusted_stock_entry(doc):
+			return
 	if doc.doctype in ("Sales Invoice", "Purchase Invoice") and not doc.update_stock:
 		return
 	affected = current_rows(
@@ -614,8 +693,6 @@ def check_posted_stock(doc, method=None):
 		by_item[move.item_code].add(move.warehouse)
 	for item, locations in by_item.items():
 		rows = origins(doc.company, item, lock=True)
-		if not rows:
-			continue
 		balances = positions(rows, lock=True, report=True)
 		required = defaultdict(float)
 		batches = defaultdict(float)
@@ -624,7 +701,7 @@ def check_posted_stock(doc, method=None):
 			if buckets is None:
 				# Unresolved legacy documents must not disable unrelated warehouses for the same item.
 				ref = frappe.db.get_value("Sample Loan In", row.parent, "stock_entry_reference")
-				possible = set(settings.warehouses(doc.company)) | {row.loan_warehouse}
+				possible = settings.reserved_warehouses(doc.company) | {row.loan_warehouse}
 				if ref:
 					possible.update(
 						frappe.get_all(
@@ -652,6 +729,11 @@ def check_posted_stock(doc, method=None):
 						frappe.get_doc("Sample Loan In", row.parent), row, True
 					)
 					batches[warehouse, batch] += qty
+		for warehouse in locations:
+			for bound in sample_units.own_units(doc.company, item, warehouse, lock=True):
+				required[warehouse] += bound.qty
+				if bound.batch_no:
+					batches[warehouse, bound.batch_no] += bound.qty
 		for warehouse, qty in required.items():
 			actual = frappe.db.get_value(
 				"Bin", {"item_code": item, "warehouse": warehouse}, "actual_qty", for_update=True
@@ -680,11 +762,12 @@ def foreign_stock_error(item, warehouse):
 
 
 def returnable_warehouses(parent, source, buckets, lock=False):
-	storage, away = settings.warehouses(parent.company)
+	_, away = settings.warehouses(parent.company)
+	storages = set(settings.storage_warehouses(parent.company)) | {source.loan_warehouse}
 	allowed = {
 		w: q
 		for w, q in buckets.items()
-		if q > EPSILON and w != away and (w in {storage, source.loan_warehouse} or state(w) == "Rejected")
+		if q > EPSILON and w != away and (w in storages or state(w) == "Rejected")
 	}
 	if not allowed and any(q > EPSILON for q in buckets.values()):
 		actual = voucher_line(parent, source, lock).t_warehouse
@@ -740,6 +823,7 @@ def prepare_return(doc):
 		for field, value in (
 			("item_code", source.item_code),
 			("serial_no", source.serial_no),
+			("sample_number", source.get("sample_number") or source.serial_no),
 			("batch_no", movement_batch(parent, source, lock)),
 		):
 			if row.get(field) and row.get(field) != value:
@@ -768,7 +852,7 @@ def prepare_return(doc):
 		else:
 			line = voucher_line(parent, source, lock)
 			from_wh = line.t_warehouse
-			to_wh = settings.warehouses(company)[0] or line.s_warehouse
+			to_wh = line.s_warehouse
 			settings.require_warehouse(company, to_wh)
 			for field, value in (("source_warehouse", to_wh), ("loan_warehouse", from_wh)):
 				if row.get(field) and row.get(field) != value:

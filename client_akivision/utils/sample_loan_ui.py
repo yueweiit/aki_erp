@@ -8,6 +8,7 @@ from frappe.utils.formatters import format_value
 
 from client_akivision.utils import sample_custody as custody
 from client_akivision.utils import sample_loan_settings as settings
+from client_akivision.utils.supply_stock import EPSILON
 
 PARENTS = {"Sample Loan In Item": "Sample Loan In", "Sample Loan Out Item": "Sample Loan Out"}
 
@@ -20,10 +21,74 @@ def visible_warehouses(names):
 	)
 
 
-def context(company):
-	frappe.get_doc("Company", company).check_permission("read")
-	storage, _away = settings.warehouses(company)
-	return settings.require_warehouse(company, storage)
+def context(company, warehouse):
+	frappe.has_permission("Warehouse", "read", throw=True)
+	stores = settings.storage_warehouses(company, visible=True)
+	selected = warehouse or (stores[0] if len(stores) == 1 else None)
+	return settings.require_warehouse(company, selected) if selected in stores else None
+
+
+@frappe.whitelist()
+def sample_numbers(company, item_code=None, warehouse=None, batch_no=None, outward=0, txt="", **kwargs):
+	if not company or not item_code:
+		return []
+	warehouse = context(company, warehouse)
+	if not warehouse:
+		return []
+	outward = cint(outward)
+	frappe.has_permission("Sample Loan Out" if outward else "Sample Loan In", "read", throw=True)
+	item = frappe.get_doc("Item", item_code)
+	item.check_permission("read")
+	filters = {"company": company, "item_code": item.name}
+	if batch_no:
+		filters["batch_no"] = batch_no
+	if item.has_serial_no:
+		if not frappe.has_permission("Serial No", "read"):
+			return []
+		filters.update(name=["like", f"%{txt or ''}%"], warehouse=warehouse if outward else ["is", "not set"])
+		if outward:
+			filters["status"] = "Active"
+		numbers = frappe.get_list(
+			"Serial No", filters=filters, pluck="name", order_by="name", limit_page_length=30
+		)
+	elif outward:
+		filters.update(warehouse=warehouse, sample_number=["like", f"%{txt or ''}%"])
+		units = frappe.get_all(
+			"AKI Sample Unit",
+			filters=filters,
+			fields=["sample_number", "origin_row"],
+			order_by="sample_number",
+			limit_page_length=30,
+		)
+		origins = {u.origin_row for u in units if u.origin_row}
+		parents = (
+			dict(
+				frappe.get_all(
+					"Sample Loan In Item",
+					filters={"name": ["in", list(origins)]},
+					fields=["name", "parent"],
+					as_list=True,
+				)
+			)
+			if origins
+			else {}
+		)
+		visible = (
+			set(
+				frappe.get_list(
+					"Sample Loan In",
+					filters={"name": ["in", list(set(parents.values()))]},
+					pluck="name",
+					limit_page_length=0,
+				)
+			)
+			if parents and frappe.has_permission("Sample Loan In", "read")
+			else set()
+		)
+		numbers = [u.sample_number for u in units if not u.origin_row or parents.get(u.origin_row) in visible]
+	else:
+		return []
+	return [{"value": n, "label": frappe.utils.escape_html(n)} for n in numbers]
 
 
 @frappe.whitelist()
@@ -32,7 +97,9 @@ def available_items(doctype, txt, searchfield, start, page_len, filters):
 	filters = frappe._dict(frappe.parse_json(filters) or {})
 	if doctype != "Item" or not filters.company:
 		return []
-	wh = context(filters.company)
+	wh = context(filters.company, filters.warehouse)
+	if not wh:
+		return []
 	frappe.has_permission("Item", "select", throw=True)
 	return frappe.db.sql(
 		f"""SELECT `tabItem`.name,`tabItem`.item_name FROM `tabItem`
@@ -50,8 +117,14 @@ def loan_rows(doctype, txt, searchfield, start, page_len, filters):
 	parent = PARENTS.get(doctype)
 	if not parent or not filters.company:
 		return []
-	frappe.get_doc("Company", filters.company).check_permission("read")
 	frappe.has_permission(parent, "read", throw=True)
+	onward = parent == "Sample Loan In" and not filters.parent
+	if onward:
+		if cint(filters.onward) and not filters.warehouse:
+			return []
+		warehouse = context(filters.company, filters.warehouse)
+		if not warehouse:
+			return []
 	table = f"`tab{parent}`"
 	clauses = [
 		f"{table}.company=%s",
@@ -68,15 +141,66 @@ def loan_rows(doctype, txt, searchfield, start, page_len, filters):
 		if value:
 			clauses.append(f"r.{key}=%s")
 			args.append(value)
+	if filters.sample_number and not onward:
+		clauses.append("COALESCE(NULLIF(r.sample_number,''),r.serial_no)=%s")
+		args.append(filters.sample_number)
 	party = table if parent == "Sample Loan In" else "r"
 	borrower = f"COALESCE(NULLIF({party}.supplier,''),{party}.customer,'')"
-	return frappe.db.sql(
-		f"""SELECT r.name,r.parent,r.item_code,{borrower},r.qty-r.returned_qty
-		FROM `tab{doctype}` r JOIN {table} ON {table}.name=r.parent
+	if onward and filters.loan_date:
+		clauses.append(f"{table}.loan_date<=%s")
+		args.append(filters.loan_date)
+	source = f"""FROM `tab{doctype}` r JOIN {table} ON {table}.name=r.parent
 		WHERE {" AND ".join(clauses)} AND (r.name LIKE %s OR r.parent LIKE %s OR r.item_code LIKE %s OR {borrower} LIKE %s)
-		{get_match_cond(parent)} ORDER BY {table}.loan_date DESC,r.parent,r.idx LIMIT %s OFFSET %s""",
-		(*args, *([f"%{txt}%"] * 4), min(cint(page_len), 100), cint(start)),
-	)
+		{get_match_cond(parent)} ORDER BY {table}.loan_date DESC,r.parent,r.idx,r.name LIMIT %s OFFSET %s"""
+	args.extend([f"%{txt}%"] * 4)
+	limit, skip = max(0, min(cint(page_len), 100)), max(cint(start), 0)
+	if not onward:
+		return frappe.db.sql(
+			f"SELECT r.name,r.parent,r.item_code,{borrower},r.qty-r.returned_qty {source}",
+			(*args, limit, skip),
+		)
+	# An original receipt can be split across quarantine, storage and external custody.
+	# Page the choices after checking their balance at the selected location.
+	number = (filters.sample_number or "").strip().casefold()
+	result = []
+	offset = 0
+	while len(result) < limit:
+		rows = frappe.db.sql(
+			f"""SELECT r.name,r.parent,r.idx,r.item_code,r.batch_no,r.serial_no,r.sample_number,r.qty,
+				r.loan_warehouse,r.historical_loan_qty,r.historical_returned_qty,{borrower} AS party {source}""",
+			(*args, 100, offset),
+			as_dict=True,
+		)
+		if not rows:
+			break
+		offset += len(rows)
+		candidates = [
+			r
+			for r in rows
+			if not number or (r.sample_number or r.serial_no or "").strip().casefold() == number
+		]
+		balances = custody.positions(
+			candidates, report=True, as_of=filters.loan_date, protect_later_movements=True
+		)
+		for row in candidates:
+			available = (balances[row.name] or {}).get(warehouse, 0)
+			if available <= EPSILON:
+				continue
+			if (
+				filters.batch_no
+				and (row.batch_no or custody.movement_batch(frappe.get_doc(parent, row.parent), row))
+				!= filters.batch_no
+			):
+				continue
+			if skip:
+				skip -= 1
+				continue
+			result.append((row.name, row.parent, row.item_code, row.party, available))
+			if len(result) >= limit:
+				break
+		if len(rows) < 100:
+			break
+	return result
 
 
 @frappe.whitelist()
@@ -94,13 +218,14 @@ def row_details(doctype, name, company, parent_name=None):
 	data = dict(
 		item_code=row.item_code,
 		serial_no=row.serial_no,
+		sample_number=row.get("sample_number") or row.serial_no,
 		batch_no=custody.movement_batch(loan, row),
 		qty=max(flt(row.qty) - flt(row.qty if row.returned else row.returned_qty), 0),
 	)
 	if doctype == "Sample Loan Out Item":
 		movement = custody.voucher_line(loan, row)
 		data.update(
-			source_warehouse=settings.warehouses(company)[0] or movement.s_warehouse,
+			source_warehouse=movement.s_warehouse,
 			loan_warehouse=movement.t_warehouse,
 		)
 	else:

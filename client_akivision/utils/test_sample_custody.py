@@ -78,7 +78,7 @@ class TestSampleCustody(unittest.TestCase):
 		company.update({"custom_aki_auto_delivery": 0, "custom_aki_quality_hold": 0})
 		company.save()
 
-	def movement(self, qty, source=None, target=None, date=None, **fields):
+	def movement(self, qty, source=None, target=None, date=None, posting_time=None, **fields):
 		entry = frappe.new_doc("Stock Entry")
 		purpose = (
 			"Material Transfer" if source and target else ("Material Issue" if source else "Material Receipt")
@@ -92,6 +92,8 @@ class TestSampleCustody(unittest.TestCase):
 				set_posting_time=1,
 			)
 		)
+		if posting_time:
+			entry.posting_time = posting_time
 		entry.append(
 			"items",
 			dict(
@@ -128,6 +130,396 @@ class TestSampleCustody(unittest.TestCase):
 			.name
 			for _ in range(count)
 		]
+
+	def second_storage(self):
+		return (
+			frappe.get_doc(
+				dict(
+					doctype="Warehouse",
+					company=self.company.name,
+					warehouse_name="Secondary Samples",
+					custom_aki_is_sample_warehouse=1,
+				)
+			)
+			.insert()
+			.name
+		)
+
+	def test_per_line_warehouse_and_owned_machine_first_lending(self):
+		from client_akivision.utils import sample_loan_ui, sample_units
+
+		self.direct_receipts()
+		second = self.second_storage()
+		roles = config.get_sample_warehouses(self.company.name)
+		self.assertEqual(set(roles["storages"]), {self.storage, second})
+		self.assertIsNone(roles["storage"])
+		for wh in (self.storage, second):
+			self.movement(1, target=wh)
+		with self.assertRaisesRegex(frappe.ValidationError, "select a sample warehouse"):
+			self.lend(1)
+		numbers = ["00037", "SN-0042"]
+		out = self.post(
+			"Sample Loan Out",
+			[
+				dict(source_warehouse=w, customer=self.customer, item_code=self.item, qty=1, sample_number=n)
+				for w, n in zip((self.storage, second), numbers, strict=True)
+			],
+			loan_date=today(),
+		)
+		self.assertEqual(self.qty(self.away), 2)
+		# A legacy loan may have no disposition and no stock left at its original warehouse.
+		frappe.db.set_value("Sample Loan Out Item", out.items[1].name, "disposition", None)
+		warehouse = frappe.get_doc("Warehouse", second)
+		warehouse.set(config.MARK, 0)
+		with self.assertRaisesRegex(frappe.ValidationError, "Reconcile existing sample stock"):
+			warehouse.save()
+		for row, number in zip(out.items, numbers, strict=True):
+			self.assertEqual(row.loan_warehouse, self.away)
+			self.assertEqual(sample_units.current(self.company.name, self.item, number).warehouse, self.away)
+			self.assertFalse(row.serial_no)
+		with self.assertRaises(frappe.ValidationError):
+			self.lend(1, source_warehouse=second, sample_number=numbers[0])
+		back = self.post(
+			"Sample Loan Out Return",
+			[dict(loan_out_item=r.name, qty=1) for r in out.items],
+			sample_loan_out=out.name,
+			return_date=today(),
+		)
+		self.assertEqual([r.source_warehouse for r in back.items], [self.storage, second])
+		self.assertEqual([r.sample_number for r in back.items], numbers)
+		self.assertEqual(
+			sample_loan_ui.sample_numbers(self.company.name, self.item, second, outward=1),
+			[{"value": numbers[1], "label": numbers[1]}],
+		)
+		self.assertFalse(
+			set(roles["storages"]) & set(supply_stock.available_bins(self.company.name, self.item))
+		)
+		with self.assertRaises(frappe.ValidationError):
+			self.lend(1, source_warehouse=second)
+		with self.assertRaises(frappe.ValidationError):
+			self.lend(1, source_warehouse=self.storage, sample_number=numbers[1])
+		again = self.lend(1, source_warehouse=second, sample_number=numbers[1])
+		frappe.db.savepoint("named_sample_in_use")
+		with self.assertRaises(frappe.ValidationError):
+			back.reload().cancel()
+		frappe.db.rollback(save_point="named_sample_in_use")
+		again.reload().cancel()
+		back.reload().cancel()
+		out.reload().cancel()
+		self.assertIsNone(sample_units.current(self.company.name, self.item, numbers[0]))
+		self.assertEqual((self.qty(self.storage), self.qty(second)), (1, 1))
+
+	def test_body_number_follows_inspection_onward_lending_and_original_lender(self):
+		from client_akivision.utils import sample_units
+
+		second = self.second_storage()
+		number = "SUP-0004"
+		incoming = self.borrow(1, loan_warehouse=second, sample_number=number)
+
+		def unit():
+			return sample_units.current(self.company.name, self.item, number)
+
+		self.assertEqual(unit().warehouse, self.fixture.warehouses["Quarantine"])
+		with self.assertRaises(frappe.ValidationError):
+			self.lend(1, source_warehouse=second, sample_number=number)
+		receipt = frappe.get_doc("Stock Entry", incoming.stock_entry_reference)
+		qi = self.fixture.inspect(receipt, 1, 1)
+		release = frappe.get_doc(quality_release.make_release(qi.name, 1)).insert().submit()
+		self.assertEqual((release.items[0].t_warehouse, unit().warehouse), (second, second))
+		out = self.lend(1, source_warehouse=second, sample_number=number)
+		self.assertEqual(out.items[0].loan_in_item, incoming.items[0].name)
+		self.post(
+			"Sample Loan Out Return",
+			[dict(loan_out_item=out.items[0].name, qty=1)],
+			sample_loan_out=out.name,
+			return_date=today(),
+		)
+		back = self.post(
+			"Sample Loan In Return",
+			[dict(loan_in_item=incoming.items[0].name, qty=1)],
+			sample_loan_in=incoming.name,
+			return_date=today(),
+		)
+		self.assertEqual(back.items[0].sample_number, number)
+		self.assertFalse(unit().warehouse)
+		self.movement(1, target=second)
+		with self.assertRaisesRegex(frappe.ValidationError, "unavailable for the selected warehouse"):
+			self.lend(1, source_warehouse=second, sample_number=number)
+		back.cancel()
+		self.assertEqual(unit().warehouse, second)
+
+	def test_scan_new_native_serial_at_receipt_and_reject_quantity_for_labelled_samples(self):
+		self.direct_receipts()
+		with self.assertRaisesRegex(frappe.ValidationError, "quantity of one"):
+			self.borrow(2, sample_number="00193")
+		self.serial_item(0)
+		number = "SCAN-" + frappe.generate_hash(length=9)
+		doc = self.borrow(1, sample_number=number)
+		self.assertEqual(doc.reload().items[0].serial_no, number)
+		self.assertEqual(frappe.db.get_value("Serial No", number, "warehouse"), self.storage)
+		self.assertEqual(self.lend(1, sample_number=number).items[0].serial_no, number)
+
+	def test_item_rename_preserves_unit_identity_and_previous_stock_entry(self):
+		from frappe.model.rename_doc import rename_doc
+		from client_akivision.utils import sample_units
+
+		self.direct_receipts()
+		self.movement(2, target=self.storage)
+		out = self.lend(1, sample_number="Self-001")
+		self.item = rename_doc("Item", self.item, self.item + "-R", show_alert=False, rebuild_search=False)
+		unit = sample_units.current(self.company.name, self.item, "SELF-001")
+		self.assertEqual(unit.stock_entry, out.stock_entry_reference)
+		with self.assertRaisesRegex(frappe.ValidationError, "unavailable"):
+			self.lend(1, sample_number="self-001")
+		back = self.post(
+			"Sample Loan Out Return",
+			[dict(loan_out_item=out.items[0].name, qty=1)],
+			sample_loan_out=out.name,
+			return_date=today(),
+		)
+		from client_akivision.client_akivision.report.sample_loan_out_list.sample_loan_out_list import execute
+
+		rows = execute({"company": self.company.name, "item_code": self.item})[1]
+		self.assertIn(self.storage, next(r["current_location"] for r in rows if r["indent"]))
+		back.cancel()
+		self.assertEqual(sample_units.current(self.company.name, self.item, "self-001").name, unit.name)
+		out.reload().cancel()
+		self.assertEqual(self.qty(self.storage), 2)
+		self.assertIsNone(sample_units.current(self.company.name, self.item, "Self-001"))
+
+	def test_cancel_matches_case_but_keeps_fullwidth_and_accented_labels_separate(self):
+		from client_akivision.utils import sample_units
+
+		self.direct_receipts()
+		ascii_loan = self.borrow(1, sample_number="QA-A01")
+		others = [self.borrow(1, sample_number=n) for n in ("QA-Ａ01", "QA-Á01")]
+		out = self.lend(1, sample_number="qa-a01")
+		out.cancel()
+		self.assertEqual(
+			sample_units.current(self.company.name, self.item, "qa-a01").stock_entry,
+			ascii_loan.stock_entry_reference,
+		)
+		ascii_loan.reload().cancel()
+		self.assertIsNone(sample_units.current(self.company.name, self.item, "QA-A01"))
+		for loan in others:
+			unit = sample_units.current(self.company.name, self.item, loan.items[0].sample_number)
+			self.assertEqual((unit.stock_entry, unit.warehouse), (loan.stock_entry_reference, self.storage))
+		self.assertEqual(self.qty(self.storage), 2)
+
+	def test_migration_fills_existing_ledger_keys_without_reidentifying_the_units(self):
+		from client_akivision.patches.v0_0_1.stabilize_sample_unit_identity import backfill_identities
+		from client_akivision.utils import sample_units
+
+		self.direct_receipts()
+		first, second = [self.borrow(1, sample_number=n) for n in ("QA-A3", "QA-Ａ3")]
+		unit = sample_units.current(self.company.name, self.item, "QA-A3")
+		detail = frappe.get_doc("Stock Entry", first.stock_entry_reference).items[0]
+		modified = frappe.db.get_value(sample_units.UNIT, unit.name, "modified")
+		frappe.db.set_value(sample_units.UNIT, unit.name, "number_key", None, update_modified=False)
+		frappe.db.set_value(
+			detail.doctype, detail.name, sample_units.MOVEMENT_KEY, None, update_modified=False
+		)
+		for _ in range(2):
+			backfill_identities()
+			self.assertEqual(sample_units.current(self.company.name, self.item, "qa-A3").name, unit.name)
+			self.assertEqual(
+				frappe.db.get_value(detail.doctype, detail.name, sample_units.MOVEMENT_KEY),
+				sample_units.number_key("QA-A3"),
+			)
+			self.assertEqual(frappe.db.get_value(sample_units.UNIT, unit.name, "modified"), modified)
+		frappe.db.set_value(sample_units.UNIT, unit.name, "stock_entry", second.stock_entry_reference)
+		with self.assertRaisesRegex(frappe.ValidationError, "Check the stock voucher"):
+			backfill_identities()
+
+	def test_saved_warehouses_require_a_new_physical_choice_and_use_current_away(self):
+		from client_akivision.utils import sample_units
+
+		self.direct_receipts()
+		second = self.second_storage()
+		draft = frappe.get_doc(
+			dict(
+				doctype="Sample Loan In",
+				company=self.company.name,
+				loan_date=today(),
+				supplier=self.supplier,
+				items=[dict(item_code=self.item, loan_warehouse=second, qty=1, sample_number="0007")],
+			)
+		).insert()
+		wh = frappe.get_doc("Warehouse", second)
+		wh.set(config.MARK, 0)
+		wh.save()
+		with self.assertRaisesRegex(frappe.ValidationError, "select a sample warehouse"):
+			draft.reload().submit()
+		self.assertEqual(draft.reload().items[0].sample_number, "0007")
+		draft.items[0].loan_warehouse = self.storage
+		draft.submit()
+		out = frappe.get_doc(
+			dict(
+				doctype="Sample Loan Out",
+				company=self.company.name,
+				loan_date=today(),
+				items=[dict(customer=self.customer, item_code=self.item, qty=1, sample_number="0007")],
+			)
+		).insert()
+		self.assertEqual(out.items[0].loan_warehouse, self.away)
+		company = frappe.get_doc("Company", self.company.name)
+		company.set(config.AWAY, second)
+		company.save()
+		out.reload().submit()
+		self.assertEqual(out.reload().items[0].loan_warehouse, second)
+		self.assertEqual((self.qty(self.away), self.qty(second)), (0, 1))
+		self.assertEqual(sample_units.current(self.company.name, self.item, "0007").warehouse, second)
+
+	def test_numbered_sample_requires_a_whole_inspection_result(self):
+		ordinary = self.borrow(1)
+		receipt = frappe.get_doc("Stock Entry", ordinary.stock_entry_reference)
+		split = self.fixture.inspect(receipt, 1, 0.5)
+		self.assertEqual((split.custom_accepted_qty, split.custom_rejected_qty), (0.5, 0.5))
+		for number, serialized in (("MACHINE-17", False), ("NATIVE-17", True)):
+			if serialized:
+				self.serial_item(0)
+			receipt = frappe.get_doc(
+				"Stock Entry", self.borrow(1, sample_number=number).stock_entry_reference
+			)
+			for inspected, accepted in ((1, 0.5), (0.5, 0.5)):
+				with self.assertRaisesRegex(frappe.ValidationError, "one whole unit"):
+					self.fixture.inspect(receipt, inspected, accepted)
+			accepted = int(serialized)
+			qi = self.fixture.inspect(receipt, 1, accepted)
+			release = (
+				frappe.get_doc(quality_release.make_release(qi.name, accepted, 1 - accepted))
+				.insert()
+				.submit()
+			)
+			target = self.storage if accepted else self.fixture.warehouses["Rejected"]
+			self.assertEqual(release.items[0].t_warehouse, target)
+
+	def test_onward_source_picker_returns_only_available_origin_balance(self):
+		from client_akivision.utils.sample_loan_ui import loan_rows
+
+		second = self.second_storage()
+		pending = self.borrow(1, loan_warehouse=self.storage)
+		self.direct_receipts()
+		fully_lent = self.borrow(1, loan_warehouse=self.storage)
+		self.lend(1, fully_lent.items[0].name, source_warehouse=self.storage)
+		other = self.borrow(2, loan_warehouse=second)
+		partial = self.borrow(3, loan_warehouse=self.storage)
+		self.lend(1, partial.items[0].name, source_warehouse=self.storage)
+		self.movement(1, target=self.storage)
+		filters = {"company": self.company.name, "item_code": self.item, "loan_date": today(), "onward": 1}
+
+		def sources(**values):
+			return loan_rows("Sample Loan In Item", "", "name", 0, 1, {**filters, **values})
+
+		self.assertEqual(sources(), [])
+		self.assertEqual(
+			[(r[0], r[-1]) for r in sources(warehouse=self.storage)], [(partial.items[0].name, 2)]
+		)
+		self.assertEqual([r[0] for r in sources(warehouse=second)], [other.items[0].name])
+		# Returning a quarantined sample uses the original loan, independent of onward availability.
+		self.assertEqual([r[0] for r in sources(parent=pending.name)], [pending.items[0].name])
+
+	def test_import_selects_line_storage_and_preserves_text_machine_number(self):
+		from unittest.mock import patch
+
+		from frappe.core.doctype.file.file import File
+
+		from client_akivision.client_akivision.api import data_import
+		from client_akivision.utils.test_customer_numbering import TestCustomerNumbering
+
+		self.direct_receipts()
+		second = self.second_storage()
+		url, content = TestCustomerNumbering().workbook(
+			["供应商", "物料编码", "数量", "存放样品仓", "序列号 / 机身号"],
+			[[self.supplier, self.item, 1, second, "00017"]],
+		)
+		read_file = File.get_content
+
+		def read(file, *args, **kwargs):
+			return content if file.file_url == url else read_file(file, *args, **kwargs)
+
+		with patch.object(File, "get_content", read):
+
+			def load():
+				return data_import.import_sample_loan_excel(url, self.company.name, "Sample Loan In")["names"]
+
+			names = load()
+			self.assertEqual(load(), names)
+		doc = frappe.get_doc("Sample Loan In", names[0])
+		self.assertEqual((doc.items[0].loan_warehouse, doc.items[0].sample_number), (second, "00017"))
+		doc.submit()
+		self.assertEqual(self.qty(second), 1)
+		with self.assertRaises(frappe.ValidationError):
+			self.borrow(1, loan_warehouse=self.storage, sample_number="00017")
+
+	def test_excel_displayed_machine_number_in_ledger_native_preview_and_import(self):
+		from io import BytesIO
+		from unittest.mock import patch
+		from frappe.core.doctype.file.file import File
+		from openpyxl import load_workbook
+		from client_akivision.client_akivision.api import data_import
+		from client_akivision.utils.test_customer_numbering import TestCustomerNumbering
+
+		self.direct_receipts()
+		self.movement(1, target=self.storage)
+		url, contents = TestCustomerNumbering().workbook(
+			["供应商", "物料编码", "数量", "存放样品仓", "机身号", "公司", "客户"],
+			[[self.supplier, self.item, 1, self.storage, 17, self.company.name, self.customer]],
+		)
+		book = load_workbook(BytesIO(contents))
+		cell = book.active["E2"]
+		cell.number_format = book.active["C2"].number_format = "00000"
+
+		def contents_for(file):
+			self.assertEqual(file.file_url, url)
+			stream = BytesIO()
+			book.save(stream)
+			return stream.getvalue()
+
+		def native(doctype):
+			mapping = {"1": "items.item_code", "2": "items.qty", "5": "company"}
+			if doctype == "Sample Loan In":
+				mapping.update({"0": "supplier", "3": "items.loan_warehouse"})
+			else:
+				mapping.update({"6": "items.customer", "3": "items.source_warehouse"})
+			task = frappe.get_doc(
+				dict(
+					doctype="Data Import",
+					reference_doctype=doctype,
+					import_type="Insert New Records",
+					import_file=url,
+					template_options=frappe.as_json({"column_to_field_map": mapping}),
+				)
+			)
+			return task.get_importer()
+
+		with patch.object(File, "get_content", contents_for):
+			for dt in ("Sample Loan In", "Sample Loan Out"):
+				importer = native(dt)
+				source = importer.import_file
+				self.assertEqual(source.get_data_for_import_preview().data[0][5], "00017")
+				created = importer.insert_record(source.get_payloads_for_import()[0].doc)
+				self.assertEqual((created.items[0].sample_number, created.items[0].qty), ("00017", 1))
+			task = data_import.create_inline_import("Sample Loan In")["name"]
+			self.addCleanup(frappe.db.delete, "Data Import Log", {"data_import": task})
+			preview = data_import.preview_inline_import(task, url)
+			self.assertEqual(preview.data[0][5], "00017")
+			result = data_import.run_inline_import(task)
+			status = data_import.get_inline_import_status(task)
+			self.assertEqual((status["status"], status["success"], status["total"]), ("Success", 1, 1))
+			self.assertEqual(data_import.run_inline_import(task)["status"], "Success")
+			loan = frappe.get_doc("Sample Loan In", result["names"][0])
+			self.assertEqual(loan.items[0].sample_number, "00017")
+			frappe.db.set_value("Sample Loan In Item", loan.items[0].name, "sample_number", "17")
+			with self.assertRaisesRegex(frappe.ValidationError, "differs from the workbook"):
+				data_import.import_sample_loan_excel(url, self.company.name, "Sample Loan In")
+			for value, style in [(17, "00-000"), (1234567890123456, "General"), ("=10+7", "00000")]:
+				cell.value, cell.number_format = value, style
+				warnings = native("Sample Loan Out").import_file.get_warnings()
+				warning = next(w for w in warnings if w.get("code") == "sample_number_format")
+				self.assertIn("row 2, column 5", warning["message"])
+				with self.assertRaisesRegex(frappe.ValidationError, "Enter it as text"):
+					data_import.import_sample_loan_excel(url, self.company.name, "Sample Loan In")
 
 	def test_manual_transfer_can_use_only_company_stock_and_reconciliation_keeps_lender_balance(self):
 		self.direct_receipts()
@@ -249,12 +641,17 @@ class TestSampleCustody(unittest.TestCase):
 
 		foreign, owned = new_batch(), new_batch()
 		self.borrow(2, batch_no=foreign)
-		self.movement(2, target=self.storage, batch_no=owned, use_serial_batch_fields=1)
+		# Native batch valuation looks up receipts preceding the issue's posting time.
+		self.movement(
+			2, target=self.storage, batch_no=owned, use_serial_batch_fields=1, posting_time="00:01:00"
+		)
 		frappe.db.savepoint("before_batch_issue")
 		with self.assertRaisesRegex(frappe.ValidationError, "borrowed samples"):
 			self.movement(1, source=self.storage, batch_no=foreign, use_serial_batch_fields=1)
 		frappe.db.rollback(save_point="before_batch_issue")
-		self.movement(2, source=self.storage, batch_no=owned, use_serial_batch_fields=1)
+		self.movement(
+			2, source=self.storage, batch_no=owned, use_serial_batch_fields=1, posting_time="00:02:00"
+		)
 		order = self.fixture.order(
 			1,
 			items=[dict(item_code=self.item, qty=1, rate=100, warehouse=self.storage, delivery_date=today())],
@@ -789,6 +1186,16 @@ class TestSampleCustody(unittest.TestCase):
 		entry.stock_entry_type = "Sample Loan Out"
 		with self.assertRaises(frappe.ValidationError):
 			custody.protect_stock_entry(entry, "before_submit")
+		# Setting the legacy Company link must respect the same reservation guard as the Warehouse form.
+		ordinary = frappe.get_doc(
+			dict(doctype="Warehouse", company=self.company.name, warehouse_name="Reserved for Sales")
+		).insert()
+		frappe.db.set_value("Stock Reservation Entry", reservation.name, "warehouse", ordinary.name)
+		company = frappe.get_doc("Company", self.company.name)
+		company.set(config.SAMPLE, ordinary.name)
+		with self.assertRaisesRegex(frappe.ValidationError, "active stock reservations"):
+			company.save()
+		self.assertFalse(frappe.db.get_value("Warehouse", ordinary.name, config.MARK))
 
 	def test_return_of_legacy_serial_uses_actual_movements_once(self):
 		frappe.db.set_single_value("Stock Settings", "enable_serial_and_batch_no_for_item", 1)
@@ -844,6 +1251,103 @@ class TestSampleCustody(unittest.TestCase):
 
 
 class TestSampleCustodyConcurrency(unittest.TestCase):
+	def test_two_lenders_cannot_register_one_body_number_twice_with_spare_stock(self):
+		from concurrent.futures import ThreadPoolExecutor
+		from threading import Barrier
+
+		from client_akivision.utils import sample_units
+
+		site, path = frappe.local.site, frappe.local.sites_path
+		company = frappe.db.get_value("Company", {}, "name")
+		item = "BODY-RACE-" + frappe.generate_hash(length=12)
+		store, away, number = item + "-IN", item + "-OUT", "00042"
+		gate = Barrier(2, timeout=15)
+
+		def connect():
+			frappe.init(site=site, sites_path=path, force=True)
+			frappe.connect()
+			frappe.set_user("Administrator")
+
+		def fixture(remove):
+			connect()
+			try:
+				if remove:
+					frappe.db.delete(sample_units.UNIT, {"item_code": item})
+					for dt in ("Bin", "Item"):
+						frappe.db.delete(dt, {"name": item})
+				else:
+					frappe.get_doc(
+						dict(doctype="Item", name=item, item_code=item, is_stock_item=1)
+					).db_insert()
+					frappe.get_doc(
+						dict(doctype="Bin", name=item, item_code=item, warehouse=store, actual_qty=2)
+					).db_insert()
+				frappe.db.commit()
+			finally:
+				frappe.destroy()
+
+		def lend(name):
+			connect()
+			try:
+				doc = frappe.get_doc(
+					dict(
+						doctype="Sample Loan Out",
+						company=company,
+						docstatus=1,
+						items=[
+							dict(
+								item_code=item,
+								qty=1,
+								sample_number=number,
+								source_warehouse=store,
+								loan_warehouse=away,
+							)
+						],
+					)
+				)
+				self.assertIsNone(sample_units.current(company, item, number))
+				gate.wait()
+				try:
+					try:
+						custody.validate_lending(doc)
+					except custody.SampleBalanceChangedError:
+						frappe.db.rollback()
+						custody.validate_lending(doc)
+				except frappe.ValidationError:
+					self.assertEqual(sample_units.current(company, item, number, lock=True).warehouse, away)
+					return False
+				entry = frappe.get_doc(
+					dict(
+						doctype="Stock Entry",
+						company=company,
+						name=name,
+						custom_akivision_sample_loan_doctype="Sample Loan Out",
+						posting_date=today(),
+						items=[
+							dict(
+								item_code=item,
+								transfer_qty=1,
+								s_warehouse=store,
+								t_warehouse=away,
+								custom_aki_sample_body_no=number,
+							)
+						],
+					)
+				)
+				sample_units.move_units(entry)
+				frappe.db.commit()
+				return True
+			finally:
+				frappe.db.rollback()
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			pool.submit(fixture, False).result()
+			try:
+				self.assertEqual(sorted(pool.map(lend, (item + "-1", item + "-2"))), [False, True])
+			finally:
+				pool.submit(fixture, True).result()
+
 	def test_competing_loans_cannot_spend_the_same_owner_balance(self):
 		from concurrent.futures import ThreadPoolExecutor
 		from threading import Barrier

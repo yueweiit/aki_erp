@@ -68,6 +68,8 @@ class TestAccessPolicy(unittest.TestCase):
 		record("Item", PREFIX+"ITEM", item_code=PREFIX+"ITEM", item_name="QA Item", item_group="Products", is_stock_item=1, stock_uom="Nos", valuation_rate=97)
 		if not frappe.db.exists("UOM", "Nos"):
 			record("UOM", "Nos", uom_name="Nos", enabled=1)
+		record("UOM Conversion Detail", PREFIX+"ITEM-UOM", parent=PREFIX+"ITEM", parenttype="Item",
+			parentfield="uoms", uom="Nos", conversion_factor=1)
 		record("Item Supplier", PREFIX+"ITEMSUPPLIER", parent=PREFIX+"ITEM", parenttype="Item", parentfield="supplier_items", supplier=PREFIX+"SUPPLIER1")
 		record("Bin", PREFIX+"BIN1", item_code=PREFIX+"ITEM", warehouse=PREFIX+"W1", actual_qty=19, stock_value=1843, valuation_rate=97)
 		record("Bin", PREFIX+"BIN2", item_code=PREFIX+"ITEM", warehouse=PREFIX+"W2", actual_qty=12, stock_value=1164, valuation_rate=97)
@@ -155,6 +157,22 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertEqual([r["name"] for r in report if not r["indent"]], [own])
 		with self.assertRaises(frappe.PermissionError):
 			row_details("Sample Loan Out Item", mixed+"-1", company, mixed)
+
+	def test_sample_storage_picker_returns_only_operable_warehouses(self):
+		from client_akivision.utils import sample_loan_settings as config, sample_loan_ui as ui
+
+		company, first, second = (PREFIX + s for s in ("COMPANY", "W1", "W2"))
+		for warehouse in (first, second):
+			frappe.db.set_value("Warehouse", warehouse, config.MARK, 1)
+		frappe.set_user(self.users["warehouse"])
+		result = config.get_sample_warehouses(company, include_away=0)
+		self.assertEqual(result, {"storage": first, "storages": [first], "away": None})
+		self.assertEqual(ui.context(company, first), first)
+		self.assertIsNone(ui.context(company, second))
+		self.assertEqual(ui.available_items("Item", "", "name", 0, 10, {"company": company, "warehouse": second}), [])
+		self.assertEqual(ui.sample_numbers(company, PREFIX+"ITEM", second, outward=1), [])
+		self.assertEqual(ui.loan_rows("Sample Loan In Item", "", "name", 0, 10,
+			{"company": company, "warehouse": second, "onward": 1}), [])
 
 	def test_customer_and_sales_order_share_responsibility_scope(self):
 		self.assertEqual([r.name for r in self.visible("Customer", "sales")], [PREFIX+"CUSTOMER1"])

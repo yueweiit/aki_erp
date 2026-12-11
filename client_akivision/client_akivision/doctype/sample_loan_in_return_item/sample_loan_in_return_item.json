@@ -8,10 +8,11 @@
  "field_order": [
   "loan_in_item",
   "item_code",
+  "sample_number",
+  "qty",
   "serial_no",
   "batch_no",
-  "loan_warehouse",
-  "qty"
+  "loan_warehouse"
  ],
  "fields": [
   {
@@ -33,13 +34,30 @@
    "read_only": 1
   },
   {
+   "fieldname": "sample_number",
+   "fieldtype": "Data",
+   "label": "Serial No / Sample ID",
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "default": "1",
+   "fieldname": "qty",
+   "fieldtype": "Float",
+   "in_list_view": 1,
+   "label": "Qty",
+   "reqd": 1
+  },
+  {
    "fetch_from": "loan_in_item.serial_no",
    "fetch_if_empty": 1,
    "fieldname": "serial_no",
    "fieldtype": "Link",
    "label": "Serial No",
    "options": "Serial No",
-   "read_only": 1
+   "read_only": 1,
+   "hidden": 1,
+   "in_list_view": 0
   },
   {
    "fieldname": "batch_no",
@@ -54,14 +72,6 @@
    "in_list_view": 1,
    "label": "Return From Warehouse",
    "options": "Warehouse",
-   "reqd": 1
-  },
-  {
-   "default": "1",
-   "fieldname": "qty",
-   "fieldtype": "Float",
-   "in_list_view": 1,
-   "label": "Qty",
    "reqd": 1
   }
  ],
