@@ -268,6 +268,7 @@ class SalesOrderEntry {
 			const name = desk.model.new_names[attempt.name];
 			const saved = name && desk.get_doc("Sales Order", name);
 			if (!saved || saved.docstatus !== 0 || saved.__islocal) return;
+			globalThis.client_akivision?.unreadDraftsChanged?.();
 			this.show_saved_order(name);
 			await this.new_draft(saved.company);
 		} catch (error) {

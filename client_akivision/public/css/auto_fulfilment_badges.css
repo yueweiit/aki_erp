@@ -1,13 +1,38 @@
-.body-sidebar .standard-sidebar-item .sidebar-item-label:has(+ .auto-fulfilment-badge) {
+.body-sidebar .standard-sidebar-item:has(> .auto-fulfilment-badge) > .item-anchor {
 	flex: 0 1 auto;
 	min-width: 0;
 }
 
-.body-sidebar .item-anchor > .auto-fulfilment-badge {
-	flex: 0 0 7px;
-	width: 7px;
-	height: 7px;
+.body-sidebar .standard-sidebar-item > .auto-fulfilment-badge {
+	align-self: center;
+	position: relative;
+	flex: none;
 	margin-inline: 4px auto;
-	background: #dc2626;
-	border-radius: 50%;
+	padding-inline: 5px;
+	min-width: 18px;
+	border-radius: 10px;
+	background: #b91c1c;
+	color: #fff;
+	font-size: 11px;
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+	line-height: 18px;
+	text-align: center;
+	text-decoration: none;
+	white-space: nowrap;
+}
+
+.body-sidebar .auto-fulfilment-badge::before {
+	content: "";
+	position: absolute;
+	inset: -4px -2px;
+}
+
+.body-sidebar .auto-fulfilment-badge:focus-visible {
+	outline: 2px solid currentColor;
+	outline-offset: 1px;
+}
+
+.aki-unread-drafts .table th {
+	white-space: nowrap;
 }

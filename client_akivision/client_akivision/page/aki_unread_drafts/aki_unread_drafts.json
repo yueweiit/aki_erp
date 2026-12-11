@@ -1,0 +1,14 @@
+{
+ "doctype": "Page",
+ "name": "aki-unread-drafts",
+ "page_name": "aki-unread-drafts",
+ "title": "My Unread Drafts",
+ "module": "Client Akivision",
+ "standard": "Yes",
+ "system_page": 0,
+ "roles": [
+  {
+   "role": "Desk User"
+  }
+ ]
+}

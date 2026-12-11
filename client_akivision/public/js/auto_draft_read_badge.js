@@ -1,35 +1,43 @@
 (() => {
-	for (const doctype of ["Work Order", "Delivery Note", "China Sales Settlement", "Purchase Follow Up"]) {
-	const settings = (frappe.listview_settings[doctype] ||= {});
-	if (settings._auto_draft_badge_bound) continue;
-	settings._auto_draft_badge_bound = true;
-	const original_onload = settings.onload;
-	settings.onload = function (listview) {
-		const currentDoctype = listview.doctype || frappe.get_route?.()[1] || doctype;
-		original_onload?.call(this, listview);
-		listview._auto_draft_unread = new Set();
-		const original_render = listview.render.bind(listview);
-		listview.render = function () {
-			const result = original_render();
-			this._refresh_auto_draft_badges();
-			return result;
-		};
-		listview._refresh_auto_draft_badges = () => {
-			const names = (listview.data || []).map((row) => row.name).filter(Boolean);
-			const request = (listview._auto_draft_request || 0) + 1;
-			listview._auto_draft_request = request;
-			listview.$result.find(".auto-draft-unread-dot").remove();
-			if (!names.length) return;
-			frappe.call({method: "client_akivision.utils.auto_draft_read.get_unread_auto_draft_names", args: {doctype: currentDoctype, names}}).then((response) => {
-				if (request !== listview._auto_draft_request) return;
-				listview._auto_draft_unread = new Set(response.message || []);
-				for (const name of listview._auto_draft_unread) {
-					const link = listview.$result.find(`a[href$="/${CSS.escape(name)}"]`).first();
-					if (link.length) link.append('<span class="auto-draft-unread-dot" title="自动生成草稿，未查看" aria-label="自动生成草稿，未查看"></span>');
-				}
+	for (const doctype of Object.values(window.client_akivision.unreadDraftTypes)) {
+		const settings = (frappe.listview_settings[doctype] ||= {});
+		if (settings._auto_draft_badge_bound) continue;
+		settings._auto_draft_badge_bound = true;
+		const originalOnload = settings.onload;
+		settings.onload = function (listview) {
+			originalOnload?.call(this, listview);
+			const originalRender = listview.render.bind(listview);
+			let request = 0;
+			const refresh = () => {
+				const job = ++request;
+				const names = (listview.data || []).map(row => row.name).filter(Boolean);
+				if (!names.length) return;
+				frappe.call({
+					method: "client_akivision.utils.auto_draft_read.get_unread_auto_draft_names",
+					args: {doctype: listview.doctype, names},
+				}).then(({message}) => {
+					if (job !== request) return;
+					const unread = new Set(message || []);
+					listview.$result.find(".list-row .list-subject a[data-name]").each((_, link) => {
+						const dot = link.querySelector(".auto-draft-unread-dot");
+						if (!unread.has(link.dataset.name)) {
+							dot?.remove();
+						} else if (!dot) {
+							const label = __("Unread draft");
+							$("<span>", {class: "auto-draft-unread-dot", role: "img", title: label, "aria-label": label}).appendTo(link);
+						}
+					});
+				}).catch(() => {});
+			};
+			listview.render = function (...args) {
+				const result = originalRender(...args);
+				refresh();
+				return result;
+			};
+			$(document).on("aki-unread-drafts-refresh", () => {
+				if (window.cur_list === listview && frappe.get_route()[0] === "List") refresh();
 			});
+			refresh();
 		};
-		listview._refresh_auto_draft_badges();
-	};
 	}
 })();

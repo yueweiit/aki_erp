@@ -220,14 +220,10 @@ def _set_auto_fulfilment_source(doc, sales_order):
 
 @frappe.whitelist()
 def get_auto_draft_badge_counts():
-	"""Return drafts created by this automation that the current user may read."""
-	result = {"delivery_note": 0, "work_order": 0}
-	for doctype, key in (("Delivery Note", "delivery_note"), ("Work Order", "work_order")):
-		if frappe.has_permission(doctype, "read") and frappe.get_meta(doctype).has_field("custom_auto_fulfilment"):
-			result[key] = frappe.db.count(
-				doctype, {"docstatus": 0, "custom_auto_fulfilment": 1}
-			)
-	return result
+	"""Keep the original two-key Desk response for older clients."""
+	from client_akivision.utils.auto_draft_read import unread_count
+
+	return {"delivery_note": unread_count("Delivery Note"), "work_order": unread_count("Work Order")}
 
 
 def _run_non_blocking(savepoint, error_title, callback, *args):

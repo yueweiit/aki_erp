@@ -1864,3 +1864,12 @@ Submitted By,提交人,Business Form Overview
 Status,状态,Business Form Overview
 Last Updated,最后更新时间,Business Form Overview
 Unread auto-generated drafts,有未读的自动生成草稿
+My Unread Drafts,我的未读草稿
+{0} · My Unread Drafts,{0} · 我的未读草稿
+{0}: {1} unread drafts,{0}有 {1} 张未读草稿
+Unread draft,未读草稿
+No unread drafts,没有未读草稿
+Manually Entered Order,手工录入订单
+Invalid unread draft page.,未读草稿的分页参数无效。
+Unsupported unread draft type.,此单据类型不支持未读提醒。
+Customer Order No.,客户订单号

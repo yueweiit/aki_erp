@@ -18,10 +18,10 @@ page.on("response", (response) => {
 });
 
 function isBesideLabel(dot) {
-	const label = dot.previousElementSibling;
-	const anchor = dot.parentElement;
-	if (!anchor.matches("a.item-anchor") || !label?.matches(".sidebar-item-label")) return false;
-	const link = anchor.getBoundingClientRect();
+	const anchor = dot.previousElementSibling;
+	const label = anchor?.querySelector(".sidebar-item-label");
+	if (!dot.matches("a[href]") || !anchor?.matches("a.item-anchor") || !label) return false;
+	const link = anchor.parentElement.getBoundingClientRect();
 	const range = document.createRange();
 	range.selectNodeContents(label);
 	const text = range.getBoundingClientRect();
@@ -51,7 +51,7 @@ async function checkFilteredShortcuts() {
 			return entries.map(({ wrapper }) => {
 				const link = wrapper[0].querySelector("a.item-anchor");
 				const options = Object.fromEntries(new URLSearchParams(link.search));
-				return [options, link.querySelectorAll(".auto-fulfilment-badge").length];
+				return [options, link.parentElement.querySelectorAll(":scope > .auto-fulfilment-badge").length];
 			});
 		} finally {
 			entries.forEach(entry => entry.wrapper.remove());
@@ -64,9 +64,34 @@ async function checkFilteredShortcuts() {
 	]);
 }
 
+async function checkMenuTypes() {
+	const types = ["Sales Order", "Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"];
+	const badges = await page.evaluate(async types => {
+		const sidebar = frappe.app.sidebar;
+		const entries = types.map(doctype => sidebar.make_sidebar_item({
+			container: sidebar.$items_container,
+			item: {type: "Link", link_type: "DocType", link_to: doctype, label: doctype},
+		}));
+		try {
+			await window.clientAkivisionRefreshAutoFulfilmentBadges();
+			return entries.map(({wrapper}) => {
+				const link = wrapper[0].querySelector(".item-anchor");
+				const badge = link.nextElementSibling;
+				return [link.pathname, badge.pathname, badge.textContent];
+			});
+		} finally {
+			entries.forEach(entry => entry.wrapper.remove());
+		}
+	}, types);
+	assert.deepEqual(badges, types.map(doctype => {
+		const slug = doctype.toLowerCase().replaceAll(" ", "-");
+		return ["/desk/" + slug, "/desk/aki-unread-drafts/" + slug, "99+"];
+	}));
+}
+
 async function checkConcurrentRefreshes(link) {
 	const counts = await link.evaluate(async (anchor) => {
-		const countBadges = () => anchor.querySelectorAll(".auto-fulfilment-badge").length;
+		const countBadges = () => anchor.parentElement.querySelectorAll(":scope > .auto-fulfilment-badge").length;
 		function refreshWith(reply) {
 			const call = frappe.call;
 			try {
@@ -98,8 +123,21 @@ async function checkConcurrentRefreshes(link) {
 async function checkSidebarBadges() {
 	const endpoint = "**/api/method/client_akivision.utils.auto_draft_read.get_unread_auto_draft_counts";
 	const settings = "**/api/method/frappe.model.utils.user_settings.save";
+	const pages = "**/api/method/client_akivision.utils.auto_draft_read.get_unread_draft_page";
 	let unread = 1;
-	await page.route(endpoint, (route) => route.fulfill({ json: { message: { delivery_note: unread } } }));
+	await page.route(endpoint, (route) => route.fulfill({ json: { message: {
+		delivery_note: unread, sales_order: unread, work_order: unread,
+		china_sales_settlement: unread, purchase_follow_up: unread,
+	} } }));
+	await page.route(pages, route => {
+		const args = new URLSearchParams(route.request().postData());
+		const size = Number(args.get("page_size")), start = (Number(args.get("page")) - 1) * size;
+		const rows = Array.from({length: Math.max(0, Math.min(unread - start, size))}, (_, i) => ({
+			name: "QA-UNREAD-" + (start + i + 1), creation: "2026-12-11 09:00:00",
+			po_no: "QA-PO", customer: "QA customer",
+		}));
+		return route.fulfill({json: {message: {rows, total: unread}}});
+	});
 	await page.route(settings, (route) => {
 		const args = new URLSearchParams(route.request().postData());
 		return route.fulfill({ json: { message: JSON.parse(args.get("user_settings")) } });
@@ -108,11 +146,36 @@ async function checkSidebarBadges() {
 		await page.goto(`${baseUrl}/desk/selling`);
 		const link = page.locator('.body-sidebar .sidebar-items a.item-anchor[href="/desk/delivery-note"]').first();
 		await link.waitFor();
-		const dot = link.locator(":scope > .auto-fulfilment-badge");
+		const dot = link.locator("xpath=following-sibling::a[contains(@class,'auto-fulfilment-badge')]");
 		const row = link.locator("xpath=ancestor::*[contains(@class,'sidebar-item-container')][1]");
 		await dot.waitFor();
 		assert(await dot.evaluate(isBesideLabel), "Selling badge must be beside its own label");
-		await dot.click();
+		for (const n of [1, 99, 100, 101]) {
+			unread = n;
+			await page.evaluate(() => window.clientAkivisionRefreshAutoFulfilmentBadges());
+			assert.equal(await dot.textContent(), n > 99 ? "99+" : String(n));
+			assert((await dot.getAttribute("aria-label")).includes(String(n)));
+			assert.equal(await dot.getAttribute("title"), await dot.getAttribute("aria-label"));
+		}
+		await dot.focus();
+		await page.keyboard.press("Enter");
+		await page.waitForURL("**/desk/aki-unread-drafts/delivery-note");
+		const results = page.locator(".aki-unread-drafts:visible");
+		await results.getByRole("link", {name: "QA-UNREAD-1", exact: true}).waitFor();
+		assert.equal(await results.locator("tbody a").count(), 20);
+		const sizes = results.locator("select");
+		assert.deepEqual(await sizes.locator("option").allTextContents(), ["20", "100", "500"]);
+		await sizes.selectOption("100");
+		await results.getByRole("link", {name: "QA-UNREAD-100", exact: true}).waitFor();
+		await results.locator("button[data-page='2']").click();
+		await results.getByRole("link", {name: "QA-UNREAD-101", exact: true}).waitFor();
+		unread = 100;
+		await page.evaluate(() => $(document).trigger("aki-unread-drafts-refresh"));
+		await results.getByRole("link", {name: "QA-UNREAD-1", exact: true}).waitFor();
+		await sizes.selectOption("500");
+		await page.waitForFunction(() => document.querySelector(".aki-unread-drafts select")?.value === "500");
+		await page.evaluate(() => frappe.app.sidebar.setup("Selling"));
+		await link.click();
 		await page.waitForFunction(() => frappe.get_route()[1] === "Delivery Note");
 
 		// Frappe can rebuild the sidebar without a route change. Stock uses a different label.
@@ -126,7 +189,7 @@ async function checkSidebarBadges() {
 
 		const rebuilt = await dot.evaluate(async previous => {
 			const sidebar = frappe.app.sidebar;
-			const href = previous.parentElement.getAttribute("href");
+			const href = previous.previousElementSibling.getAttribute("href");
 			if (frappe.boot.developer_mode) {
 				sidebar.editor.start();
 				sidebar.editor.discard_button[0].click();
@@ -135,10 +198,15 @@ async function checkSidebarBadges() {
 			}
 			await new Promise(requestAnimationFrame);
 			const link = sidebar.$items_container[0].querySelector(`a.item-anchor[href="${href}"]`);
-			return { replaced: !previous.isConnected, badges: link?.querySelectorAll(".auto-fulfilment-badge").length };
+			return { replaced: !previous.isConnected, badges: link?.parentElement.querySelectorAll(".auto-fulfilment-badge").length };
 		});
 		assert.deepEqual(rebuilt, { replaced: true, badges: 1 }, "Rebuilt menus must regain their cached badge");
 		await checkFilteredShortcuts();
+		await checkMenuTypes();
+		await page.setViewportSize({width: 390, height: 844});
+		await page.evaluate(() => frappe.app.sidebar.open());
+		assert(await dot.evaluate(isBesideLabel), "Mobile badge must stay within its menu row");
+		await page.setViewportSize({width: 1440, height: 1000});
 
 		const withDot = await row.boundingBox();
 		unread = 0;
@@ -150,6 +218,7 @@ async function checkSidebarBadges() {
 	} finally {
 		await page.unroute(endpoint);
 		await page.unroute(settings);
+		await page.unroute(pages);
 	}
 }
 
@@ -183,7 +252,7 @@ try {
 			listview_loaded: Boolean(frappe.views?.ListView && frappe.listview_settings?.[doctype]),
 			};
 		}, doctype);
-		const dots = page.locator(`.body-sidebar .sidebar-items a.item-anchor:is([href="/desk/${route}"], [href="/app/${route}"]) > .auto-fulfilment-badge`);
+		const dots = page.locator(`.body-sidebar .sidebar-items a.item-anchor:is([href="/desk/${route}"], [href="/app/${route}"]) + .auto-fulfilment-badge`);
 		listState.sidebar_dot_count = await dots.count();
 		listState.sidebar_dot_inline = !!listState.sidebar_dot_count && await dots.first().evaluate(isBesideLabel);
 		result.lists.push({ doctype, ...listState });

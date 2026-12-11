@@ -47,7 +47,7 @@ app_include_js = [
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
 	"/assets/client_akivision/js/desktop_icon_logo.js?v=2026110402",
 	"/assets/client_akivision/js/sidebar_icons.js?v=2026120701",
-	"/assets/client_akivision/js/auto_fulfilment_badges.js?v=2026121102",
+	"/assets/client_akivision/js/auto_fulfilment_badges.js?v=2026121103",
 	"/assets/client_akivision/js/project_progress_click_fix.js?v=2026091501",
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
@@ -72,7 +72,7 @@ app_include_css = [
 	"/assets/client_akivision/css/data_import.css?v=2026120701",
 	"/assets/client_akivision/css/sidebar_width.css?v=2026091401",
 	"/assets/client_akivision/css/sidebar_section_titles.css?v=2026101501",
-	"/assets/client_akivision/css/auto_fulfilment_badges.css?v=2026121101",
+	"/assets/client_akivision/css/auto_fulfilment_badges.css?v=2026121103",
 	"/assets/client_akivision/css/auto_draft_read_badge.css",
 	"/assets/client_akivision/css/project_files.css?v=2026112701",
 	"/assets/client_akivision/css/sales_order_products.css?v=2026102102",
@@ -182,12 +182,12 @@ doctype_css = {
 	"Sales Order": "public/css/sales_order_products.css",
 }
 
-for _auto_draft_doctype in ("Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"):
+for _auto_draft_doctype in ("Sales Order", "Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"):
 	_scripts = doctype_js.get(_auto_draft_doctype, [])
 	_scripts = [_scripts] if isinstance(_scripts, str) else list(_scripts)
 	doctype_js[_auto_draft_doctype] = _scripts + ["public/js/auto_draft_form_read.js"]
 	if _auto_draft_doctype not in ("Delivery Note", "Work Order"):
-		doctype_list_js[_auto_draft_doctype] = "public/js/auto_draft_read_badge.js"
+		doctype_list_js.setdefault(_auto_draft_doctype, []).append("public/js/auto_draft_read_badge.js")
 
 # Keep the Selling workspace configuration in the database, but limit what is
 # returned in the sidebar payload sent to desk users.
@@ -833,6 +833,12 @@ def _aki_add_event(doctype, event, handler):
 	mapping = doc_events.setdefault(doctype, {})
 	previous = mapping.get(event, [])
 	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
+
+after_install.append("client_akivision.patches.enable_manual_order_reminders.execute")
+_aki_add_event("Sales Order", "before_validate", "client_akivision.utils.auto_draft_read.stamp_sales_order")
+for _dt in ("Sales Order", "Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"):
+	for _event in ("on_update", "on_cancel", "on_discard", "on_trash"):
+		_aki_add_event(_dt, _event, "client_akivision.utils.auto_draft_read.draft_changed")
 
 for _dt in ("Purchase Receipt", "Stock Entry"):
 	_aki_add_event(_dt, "before_validate", "client_akivision.utils.quality_release.prepare_receipt")

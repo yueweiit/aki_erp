@@ -25,6 +25,7 @@ function setup() {
 		Promise,
 		Date,
 		setTimeout,
+		client_akivision: { unreadDraftsChanged: () => { gui.unreadUpdates = (gui.unreadUpdates || 0) + 1; } },
 		__: value => value,
 		frappe: {
 			pages: { "sales-order-entry": {} },
@@ -356,5 +357,6 @@ test("only a confirmed native save opens the next draft and retains the company"
 	response.release();
 	await saving;
 	assert.deepEqual(gui.saved, ["SO-001"]);
+	assert.equal(gui.unreadUpdates, 1);
 	assert.deepEqual(gui.resets, ["QA"]);
 });
