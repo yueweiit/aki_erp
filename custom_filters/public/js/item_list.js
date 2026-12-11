@@ -8,8 +8,7 @@
 		});
 	}
 
-	// Install before the list creates its native Actions menu. Item export uses
-	// the two-sheet XLSX endpoint rather than the CSV field-selection dialog.
+	// Use the site export workspace when installed. The dedicated material button keeps its workbook.
 	const prototype = frappe.views.ListView.prototype;
 	if (!prototype._item_information_export_installed) {
 		const original_actions = prototype.get_actions_menu_items;
@@ -18,7 +17,8 @@
 			if (this.doctype !== "Item") return actions;
 			const export_label = __("Export", null, "Button in list view actions menu");
 			return actions.map((item) => item.label === export_label
-				? { ...item, action: () => download_item_information(this) }
+				? { ...item, action: () => window.client_akivision?.open_list_export
+					? window.client_akivision.open_list_export(this) : download_item_information(this) }
 				: item);
 		};
 		prototype._item_information_export_installed = true;
