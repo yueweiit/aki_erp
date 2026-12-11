@@ -4,7 +4,9 @@ from unittest.mock import patch
 
 import frappe
 
-from china_finance.services.sales_settlement import ensure_initial_settlement_from_reconciliation
+from china_finance.services.sales_settlement import (
+	create_settlement_from_reconciliation, ensure_initial_settlement_from_reconciliation,
+)
 from china_finance.china_finance.services.customer_reconciliation_statement import get_customer_delivery_rows
 from china_finance.china_finance.doctype.purchase_follow_up.purchase_follow_up import ensure_purchase_follow_up_from_statement
 from china_finance.china_finance.doctype.china_reconciliation_statement.china_reconciliation_statement import ChinaReconciliationStatement
@@ -63,10 +65,33 @@ class TestAutoReconciliationDrafts(unittest.TestCase):
 
 	@patch("china_finance.services.sales_settlement.frappe.db.get_value", return_value="CSTL-1")
 	@patch("china_finance.services.sales_settlement.frappe.db.sql")
-	@patch("china_finance.services.sales_settlement.create_settlement_from_reconciliation")
-	def test_existing_auto_draft_is_reused(self, create, sql, get_value):
+	@patch("china_finance.services.sales_settlement.get_reconciliation_settleable_items")
+	def test_existing_auto_draft_is_reused(self, get_items, sql, get_value):
 		self.assertEqual(ensure_initial_settlement_from_reconciliation("CNR-1"), {"name": "CSTL-1"})
-		create.assert_not_called()
+		get_items.assert_not_called()
+
+	def test_only_automatic_settlement_has_the_source_at_insert(self):
+		data = {"company": "A", "customer": "C", "customer_name": "C", "currency": "CNY", "items": [{"qty": 1}]}
+		with (
+			patch("china_finance.services.sales_settlement.get_reconciliation_settleable_items", return_value=data) as get_items,
+			patch.object(frappe.db, "sql"),
+			patch.object(frappe.db, "get_value", return_value=None),
+			patch.object(frappe, "get_doc") as get_doc,
+		):
+			get_doc.return_value.name = "CSTL-1"
+			self.assertEqual(ensure_initial_settlement_from_reconciliation("CNR-1"), {"name": "CSTL-1"})
+			automatic = get_doc.call_args.args[0]
+			self.assertEqual(automatic["auto_reconciliation_statement"], "CNR-1")
+			get_doc.return_value.insert.assert_called_once()
+			get_items.assert_called_once_with("CNR-1")
+
+			get_doc.reset_mock()
+			self.assertEqual(create_settlement_from_reconciliation("CNR-1", "2026-10-01"), {"name": "CSTL-1"})
+			manual = get_doc.call_args.args[0]
+			self.assertEqual(manual["reconciliation_statement"], "CNR-1")
+			self.assertFalse(manual.get("auto_reconciliation_statement"))
+			self.assertEqual(manual["posting_date"], "2026-10-01")
+			get_doc.return_value.insert.assert_called_once()
 
 	@patch("china_finance.china_finance.doctype.purchase_follow_up.purchase_follow_up.frappe.db.get_value", return_value=None)
 	@patch("china_finance.china_finance.doctype.purchase_follow_up.purchase_follow_up.frappe.db.sql")

@@ -372,10 +372,15 @@ def create_settlement_from_reconciliation(reconciliation_statement, posting_date
 	data = get_reconciliation_settleable_items(reconciliation_statement)
 	if not data["items"]:
 		frappe.throw(_("该对账单没有剩余可结算明细"))
+	return _insert_settlement(reconciliation_statement, data, posting_date=posting_date)
+
+
+def _insert_settlement(reconciliation_statement, data, *, posting_date=None, automatic=False):
 	doc = frappe.get_doc({
 		"doctype": "China Sales Settlement", "company": data["company"], "customer": data["customer"],
 		"customer_name": data["customer_name"], "currency": data["currency"],
 		"reconciliation_statement": reconciliation_statement, "posting_date": posting_date or today(),
+		"auto_reconciliation_statement": reconciliation_statement if automatic else None,
 		"status": STATUS_DRAFT, "confirmation_method": CONFIRM_INTERNAL,
 		"internal_confirmation_reason": _("依据已确认客户对账单 {0}").format(reconciliation_statement),
 		"items": data["items"],
@@ -398,12 +403,7 @@ def ensure_initial_settlement_from_reconciliation(reconciliation_statement):
 	data = get_reconciliation_settleable_items(reconciliation_statement)
 	if not data["items"]:
 		return {"name": None}
-	result = create_settlement_from_reconciliation(reconciliation_statement)
-	frappe.db.set_value(
-		"China Sales Settlement", result["name"], "auto_reconciliation_statement", reconciliation_statement,
-		update_modified=False,
-	)
-	return result
+	return _insert_settlement(reconciliation_statement, data, automatic=True)
 
 
 def _validate_header(doc):
