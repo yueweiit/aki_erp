@@ -20,6 +20,7 @@ frappe.ui.form.on("Stock Entry", {
 	from_warehouse: refresh_manufacture_items,
 	to_warehouse: refresh_manufacture_items,
 	custom_stock_direction(frm) {
+		if (is_work_order_return(frm.doc)) return;
 		const reason = frm.doc.custom_stock_reason;
 		if (reason && STOCK_ENTRY_REASONS[reason]?.direction !== frm.doc.custom_stock_direction) {
 			frappe.model.set_value(frm.doctype, frm.docname, "custom_stock_reason", "");
@@ -27,6 +28,7 @@ frappe.ui.form.on("Stock Entry", {
 		set_stock_reason_options(frm);
 	},
 	async custom_stock_reason(frm) {
+		if (is_work_order_return(frm.doc)) return;
 		const reason = frm.doc.custom_stock_reason;
 		if (reason === PURCHASE_RECEIPT_REASON) {
 			open_purchase_receipt(frm);
@@ -92,6 +94,13 @@ function set_stock_reason_options(frm) {
 }
 
 function set_stock_movement_defaults(frm) {
+	if (is_work_order_return(frm.doc)) {
+		if (frm.is_new()) {
+			frm.doc.custom_aki_movement_direction = "Stock Inbound";
+			frm.doc.custom_aki_movement_reason = "Production Material Return";
+		}
+		return;
+	}
 	if (!frm.is_new() || frm.doc.custom_stock_direction || frm.doc.custom_stock_reason) return;
 	const reason = Object.entries(STOCK_ENTRY_REASONS).find(
 		([, details]) => details.stock_entry_type === frm.doc.stock_entry_type,
@@ -101,16 +110,28 @@ function set_stock_movement_defaults(frm) {
 	frappe.model.set_value(frm.doctype, frm.docname, "custom_stock_reason", reason[0]);
 }
 
+function is_work_order_return(doc) {
+	if (Number(doc.is_return) !== 1) return false;
+	const nativeTransfer = "Material Transfer for Manufacture";
+	const purpose = doc.purpose || Object.values(STOCK_ENTRY_REASONS).find(
+		(rule) => rule.stock_entry_type === doc.stock_entry_type,
+	)?.purpose || doc.stock_entry_type;
+	return purpose === nativeTransfer || Boolean(doc.work_order && doc.stock_entry_type === "组装退料");
+}
+
 function apply_stock_movement_layout(frm) {
 	const isQualityRelease = frm.doc.purpose === "Material Transfer" && frm.doc.custom_quality_inspection
 		&& frm.doc.items?.some((row) => row.custom_aki_release_kind);
-	const isNewManualEntry = frm.is_new() && !frm.doc.custom_excel_source_row && !isQualityRelease;
-	const requiresWorkOrder = ["生产领料", "生产补料", "生产退料", "生产入库"].includes(
+	const workOrderReturn = is_work_order_return(frm.doc);
+	const automatic = isQualityRelease || workOrderReturn;
+	const isNewManualEntry = frm.is_new() && !frm.doc.custom_excel_source_row && !automatic;
+	const requiresWorkOrder = workOrderReturn || ["生产领料", "生产补料", "生产退料", "生产入库"].includes(
 		frm.doc.custom_stock_reason,
 	);
 	frm.set_df_property("custom_stock_direction", "reqd", isNewManualEntry ? 1 : 0);
 	frm.set_df_property("custom_stock_reason", "reqd", isNewManualEntry ? 1 : 0);
-	frm.toggle_display(["custom_stock_direction", "custom_stock_reason"], !isQualityRelease);
+	const savedAutomatic = frm.doc.docstatus > 0 && !frm.doc.custom_stock_direction && !frm.doc.custom_stock_reason;
+	frm.toggle_display(["custom_stock_direction", "custom_stock_reason"], !automatic && !savedAutomatic);
 	frm.set_df_property("work_order", "reqd", requiresWorkOrder ? 1 : 0);
 	frm.toggle_display("work_order", requiresWorkOrder || Boolean(frm.doc.work_order));
 	const remarks = frm.fields_dict.remarks;
@@ -126,7 +147,7 @@ function apply_stock_movement_layout(frm) {
 	frm.toggle_display("custom_stock_history_section", !isNewManualEntry && STOCK_HISTORY_FIELDS.some((fieldname) => Boolean(frm.doc[fieldname])));
 	frm.toggle_display("stock_entry_type", !isNewManualEntry);
 	frm.toggle_display("naming_series", !isNewManualEntry);
-	frm.set_df_property("stock_entry_type", "read_only", isNewManualEntry || isQualityRelease ? 1 : 0);
+	frm.set_df_property("stock_entry_type", "read_only", isNewManualEntry || automatic ? 1 : 0);
 	arrange_stock_entry_header(frm);
 	arrange_stock_entry_sales_source(frm);
 }
@@ -165,7 +186,8 @@ function arrange_stock_entry_header(frm) {
 	const checks = layout.children(".akv-stock-entry-check-grid");
 	for (const fieldname of [
 		"company", "work_order", "stock_entry_type",
-		"custom_stock_direction", "custom_stock_reason", "custom_stock_entry_number",
+		"custom_stock_direction", "custom_stock_reason", "custom_aki_movement_direction",
+		"custom_aki_movement_reason", "custom_stock_entry_number",
 		"posting_date", "posting_time",
 	]) {
 		const wrapper = frm.fields_dict[fieldname]?.$wrapper;

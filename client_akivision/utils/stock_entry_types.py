@@ -1,9 +1,10 @@
 import frappe
 from frappe import _
-from frappe.utils import cstr
+from frappe.utils import cint, cstr
 
 
 OTHER_RECEIPT_REASON = "Other Receipt"
+WORK_ORDER_TRANSFER = "Material Transfer for Manufacture"
 
 
 STOCK_ENTRY_TYPE_PURPOSES = {
@@ -27,18 +28,27 @@ STOCK_ENTRY_TYPE_PURPOSES = {
 # workflows; sample-loan transactions continue to be created from their own
 # documents because they carry additional traceability data.
 STOCK_ENTRY_REASON_MAP = {
-	"生产领料": {"direction": "出库", "stock_entry_type": "组装领料"},
-	"生产补料": {"direction": "出库", "stock_entry_type": "生产补料"},
-	"外发领料": {"direction": "出库", "stock_entry_type": "外发领料"},
-	"产线借用": {"direction": "出库", "stock_entry_type": "产线借用"},
-	"其它领用": {"direction": "出库", "stock_entry_type": "其它领用"},
-	"生产退料": {"direction": "入库", "stock_entry_type": "组装退料"},
-	"生产入库": {"direction": "入库", "stock_entry_type": "生产制造"},
-	OTHER_RECEIPT_REASON: {"direction": "入库", "stock_entry_type": OTHER_RECEIPT_REASON},
+	"生产领料": {"direction": "出库", "stock_entry_type": "组装领料", "list_reason": "Material Transfer for Manufacture"},
+	"生产补料": {"direction": "出库", "stock_entry_type": "生产补料", "list_reason": "Production Material Supplement"},
+	"外发领料": {"direction": "出库", "stock_entry_type": "外发领料", "list_reason": "Subcontract Material Issue"},
+	"产线借用": {"direction": "出库", "stock_entry_type": "产线借用", "list_reason": "Production Line Loan"},
+	"其它领用": {"direction": "出库", "stock_entry_type": "其它领用", "list_reason": "Miscellaneous Material Issue"},
+	"生产退料": {"direction": "入库", "stock_entry_type": "组装退料", "list_reason": "Production Material Return"},
+	"生产入库": {"direction": "入库", "stock_entry_type": "生产制造", "list_reason": "Production Receipt"},
+	OTHER_RECEIPT_REASON: {"direction": "入库", "stock_entry_type": OTHER_RECEIPT_REASON, "list_reason": OTHER_RECEIPT_REASON},
 }
 
 PURCHASE_RECEIPT_REASON = "采购入库"
 WORK_ORDER_REASONS = {"生产领料", "生产补料", "生产退料", "生产入库"}
+
+
+def is_work_order_return(doc):
+	if not cint(doc.get("is_return")):
+		return False
+	# The previous manual selector could change a native return into a receipt before saving.
+	entry_type = doc.get("stock_entry_type")
+	purpose = doc.get("purpose") or STOCK_ENTRY_TYPE_PURPOSES.get(entry_type) or entry_type
+	return purpose == WORK_ORDER_TRANSFER or bool(doc.get("work_order") and entry_type == "组装退料")
 
 
 def apply_stock_entry_reason(doc, _method=None):
@@ -47,6 +57,14 @@ def apply_stock_entry_reason(doc, _method=None):
 	Legacy imports and integrations omit these fields, so they continue to use
 	their existing ``stock_entry_type`` values unchanged.
 	"""
+	if doc.get("work_order") and is_work_order_return(doc):
+		doc.purpose = WORK_ORDER_TRANSFER
+		entry_type = doc.get("stock_entry_type")
+		if (not entry_type or entry_type in STOCK_ENTRY_TYPE_PURPOSES
+			or frappe.get_cached_value("Stock Entry Type", entry_type, "purpose") != WORK_ORDER_TRANSFER):
+			doc.set_stock_entry_type()
+		return
+
 	direction = doc.get("custom_stock_direction")
 	reason = doc.get("custom_stock_reason")
 	if not direction and not reason and doc.get("stock_entry_type") == OTHER_RECEIPT_REASON:

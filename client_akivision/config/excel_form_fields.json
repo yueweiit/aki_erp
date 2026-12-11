@@ -771,8 +771,8 @@
         "fieldtype": "Select",
         "options": "\n出库\n入库",
         "insert_after": "custom_stock_movement_section",
-        "in_list_view": 1,
-        "in_standard_filter": 1
+        "in_list_view": 0,
+        "in_standard_filter": 0
       },
       {
         "fieldname": "custom_stock_reason",
@@ -780,6 +780,34 @@
         "fieldtype": "Select",
         "options": "\n生产领料\n生产补料\n外发领料\n产线借用\n其它领用\n生产退料\n生产入库\nOther Receipt\n采购入库",
         "insert_after": "custom_stock_direction",
+        "in_list_view": 0,
+        "in_standard_filter": 0
+      },
+      {
+        "fieldname": "custom_aki_movement_direction",
+        "label": "Stock Movement Direction",
+        "fieldtype": "Select",
+        "options": "\nStock Inbound\nStock Outbound\nWarehouse Transfer\nStock Conversion\nUnclassified",
+        "insert_after": "custom_stock_reason",
+        "depends_on": "eval:doc.custom_aki_movement_direction && ((!doc.custom_stock_direction && !doc.custom_stock_reason) || (doc.is_return && doc.custom_aki_movement_reason == 'Production Material Return'))",
+        "read_only": 1,
+        "no_copy": 1,
+        "allow_on_submit": 1,
+        "print_hide": 1,
+        "in_list_view": 1,
+        "in_standard_filter": 1
+      },
+      {
+        "fieldname": "custom_aki_movement_reason",
+        "label": "Stock Movement Reason",
+        "fieldtype": "Select",
+        "options": "\nMaterial Receipt\nMaterial Issue\nMaterial Transfer\nMaterial Transfer for Manufacture\nProduction Material Supplement\nProduction Material Return\nProduction Receipt\nSubcontract Material Issue\nProduction Line Loan\nMiscellaneous Material Issue\nOther Receipt\nAccepted Quality Release\nRejected Quality Transfer\nMixed Quality Disposition\nMaterial Consumption for Manufacture\nRepack\nDisassemble\nReceive from Customer\nReturn Raw Material to Customer\nSubcontracting Delivery\nSubcontracting Return\nSample Loan In\nSample Loan In Return\nSample Loan Out\nSample Loan Out Return\nUnclassified",
+        "insert_after": "custom_aki_movement_direction",
+        "depends_on": "eval:doc.custom_aki_movement_reason && ((!doc.custom_stock_direction && !doc.custom_stock_reason) || (doc.is_return && doc.custom_aki_movement_reason == 'Production Material Return'))",
+        "read_only": 1,
+        "no_copy": 1,
+        "allow_on_submit": 1,
+        "print_hide": 1,
         "in_list_view": 1,
         "in_standard_filter": 1
       },
@@ -787,7 +815,7 @@
         "fieldname": "custom_stock_entry_number",
         "label": "单号",
         "fieldtype": "HTML",
-        "insert_after": "custom_stock_reason"
+        "insert_after": "custom_aki_movement_reason"
       },
       {
         "fieldname": "custom_stock_history_section",
@@ -802,15 +830,15 @@
         "label": "入库类型",
         "fieldtype": "Data",
         "insert_after": "custom_stock_history_section",
-        "in_list_view": 1,
-        "in_standard_filter": 1
+        "in_list_view": 0,
+        "in_standard_filter": 0
       },
       {
         "fieldname": "custom_excel_delivery_note",
         "label": "送货单",
         "fieldtype": "Data",
         "insert_after": "custom_excel_receipt_type",
-        "in_list_view": 1
+        "in_list_view": 0
       },
       {
         "fieldname": "custom_excel_supplier_name",
@@ -848,15 +876,15 @@
         "label": "出库单号",
         "fieldtype": "Data",
         "insert_after": "custom_excel_source_row",
-        "in_list_view": 1,
-        "in_standard_filter": 1
+        "in_list_view": 0,
+        "in_standard_filter": 0
       },
       {
         "fieldname": "custom_excel_issue_category",
         "label": "出库类别",
         "fieldtype": "Data",
         "insert_after": "custom_excel_outbound_no",
-        "in_list_view": 1
+        "in_list_view": 0
       },
       {
         "fieldname": "custom_excel_model",

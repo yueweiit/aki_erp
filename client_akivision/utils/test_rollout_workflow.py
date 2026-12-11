@@ -21,7 +21,7 @@ def setup_company():
 		frappe.get_doc({"doctype": "Fiscal Year", "year": str(year), "year_start_date": f"{year}-01-01", "year_end_date": f"{year}-12-31"}).insert()
 	for purpose in ("Material Receipt", "Material Transfer", "Material Transfer for Manufacture", "Manufacture", "Material Issue"):
 		if not frappe.db.exists("Stock Entry Type", purpose):
-			frappe.get_doc({"doctype": "Stock Entry Type", "name": purpose, "purpose": purpose}).insert()
+			frappe.get_doc({"doctype": "Stock Entry Type", "name": purpose, "purpose": purpose, "is_standard": 1}).insert()
 	warehouses = {}
 	for stock_state in ("Available", "Quarantine", "Rejected"):
 		wh = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Rollout " + stock_state,
@@ -712,6 +712,52 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertGreater(finished.basic_rate, 0)
 		self.assertEqual(finished.t_warehouse, self.warehouses["Quarantine"])
 		self.assertFalse(auto.process(order.name)["work_orders"])
+
+	def test_return_components_keeps_the_work_order_and_reverses_the_transfer(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry, make_stock_return_entry
+
+		bom = self.production_bom()
+		receipt = self.receive(3, item_code=bom.items[0].item_code)
+		inspection = self.inspect(receipt, 3, 3)
+		source = self.warehouses["Available"]
+		release = frappe.get_doc(quality.make_release(inspection.name, 3, accepted_warehouse=source))
+		self.assertEqual(release.custom_aki_movement_reason, "Accepted Quality Release")
+		release.insert()
+		release.reload()
+		self.assertEqual((release.docstatus, release.custom_aki_movement_direction), (0, "Warehouse Transfer"))
+		release.submit()
+		wip = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Return test WIP", "company": self.company.name,
+			"custom_aki_stock_state": "Available"}).insert().name
+		work = frappe.get_doc({"doctype": "Work Order", "company": self.company.name, "production_item": self.item.name,
+			"bom_no": bom.name, "qty": 3, "source_warehouse": source, "wip_warehouse": wip,
+			"fg_warehouse": self.warehouses["Quarantine"], "planned_start_date": today(), "skip_transfer": 0})
+		work.set_required_items()
+		work.insert()
+		work.submit()
+		purpose = "Material Transfer for Manufacture"
+		issued = frappe.get_doc(make_stock_entry(work.name, purpose, 3))
+		issued.insert()
+		issued.submit()
+		returned = make_stock_return_entry(work.name)
+		self.assertTrue(returned.is_return)
+		self.assertEqual((returned.company, returned.custom_aki_movement_reason), (self.company.name, "Production Material Return"))
+		returned.insert()
+		returned.reload()
+		self.assertFalse(returned.custom_stock_reason or returned.custom_stock_direction)
+		self.assertEqual(returned.work_order, work.name)
+		# Simulate a return opened in a tab that still has the old manual selector script.
+		returned.update({"purpose": "Material Receipt", "stock_entry_type": "组装退料",
+			"custom_stock_direction": "入库", "custom_stock_reason": "生产退料"})
+		returned.save()
+		returned.reload()
+		self.assertEqual((returned.stock_entry_type, returned.purpose, returned.work_order), (purpose, purpose, work.name))
+		self.assertEqual((returned.items[0].s_warehouse, returned.items[0].t_warehouse), (wip, source))
+		self.assertEqual((returned.custom_aki_movement_direction, returned.custom_aki_movement_reason),
+			("Stock Inbound", "Production Material Return"))
+		returned.submit()
+		rows = frappe.get_all("Stock Ledger Entry", filters={"voucher_type": "Stock Entry", "voucher_no": returned.name},
+			fields=["warehouse", "actual_qty"])
+		self.assertCountEqual([(r.warehouse, r.actual_qty) for r in rows], [(wip, -3), (source, 3)])
 
 	def test_manufacture_preview_and_posting_for_three_components(self):
 		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry

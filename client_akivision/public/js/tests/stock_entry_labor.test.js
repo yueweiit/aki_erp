@@ -3,16 +3,16 @@ const fs = require("node:fs");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function renderStockEntry(doc) {
+function renderStockEntry(doc, triggerSelectors = false) {
 	let stockEntry;
 	vm.runInNewContext(fs.readFileSync(require.resolve("../stock_entry_labor.js"), "utf8"), {
 		$: () => ({ addClass() {} }),
 		frappe: { ui: { form: { on(doctype, handlers) { if (doctype === "Stock Entry") stockEntry = handlers; } } } },
 	});
 	const fields = {};
-	stockEntry.refresh({
+	const frm = {
 		doc,
-		is_new: () => true,
+		is_new: () => !doc.name && !doc.docstatus,
 		fields_dict: {},
 		layout: {},
 		refresh_field() {},
@@ -21,9 +21,27 @@ function renderStockEntry(doc) {
 		toggle_display(fieldnames, visible) {
 			for (const name of [].concat(fieldnames)) this.set_df_property(name, "hidden", !visible);
 		},
-	});
+	};
+	stockEntry.refresh(frm);
+	if (triggerSelectors) {
+		stockEntry.custom_stock_direction(frm);
+		return stockEntry.custom_stock_reason(frm).then(() => fields);
+	}
 	return fields;
 }
+
+test("a native work order return opens without the manual selectors and ignores their events", async () => {
+	const doc = { purpose: "Material Transfer for Manufacture", is_return: 1, work_order: "WO-1",
+		stock_entry_type: "Material Transfer for Manufacture", custom_stock_reason: "生产领料", custom_stock_direction: "出库" };
+	const fields = await renderStockEntry(doc, true);
+	assert.equal(doc.custom_aki_movement_reason, "Production Material Return");
+	assert.equal(doc.custom_aki_movement_direction, "Stock Inbound");
+	assert.equal(fields.custom_stock_reason.hidden, true);
+	assert.equal(fields.custom_stock_direction.reqd, 0);
+	assert.equal(fields.stock_entry_type.read_only, 1);
+	assert.equal(fields.work_order.hidden, false);
+	assert.equal(doc.purpose, "Material Transfer for Manufacture");
+});
 
 test("a generated quality release has a visible read-only transfer type and can pass mandatory checks", () => {
 	const fields = renderStockEntry({
@@ -47,6 +65,17 @@ test("manual entry and production receipt retain their movement selectors", () =
 			assert.equal(fields[name].reqd, 1);
 		}
 	}
+});
+
+test("a submitted automatic receipt hides empty manual selectors without hiding historical values", () => {
+	const fields = renderStockEntry({
+		docstatus: 1, purpose: "Material Receipt", stock_entry_type: "Material Receipt",
+		custom_excel_source_row: 12, custom_excel_receipt_type: "Original type",
+	});
+	assert.equal(fields.custom_stock_direction.hidden, true);
+	assert.equal(fields.custom_stock_reason.hidden, true);
+	assert.equal(fields.custom_excel_receipt_type.hidden, false);
+	assert.equal(fields.custom_stock_history_section.hidden, false);
 });
 
 test("production rows display signed stock quantities without changing the editable quantity", () => {

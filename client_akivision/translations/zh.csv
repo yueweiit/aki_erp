@@ -312,6 +312,26 @@ Send to Subcontractor,外发加工
 Material Consumption for Manufacture,生产消耗
 Stock Entry,物料出/入库
 Stock Movements,出入库单
+Stock Movement Direction,业务方向
+Stock Movement Reason,业务原因
+Stock Inbound,入库
+Stock Outbound,出库
+Warehouse Transfer,调拨
+Stock Conversion,库存转换
+Production Material Supplement,生产补料
+Production Material Return,生产退料
+Production Receipt,生产入库
+Subcontract Material Issue,外发领料
+Production Line Loan,产线借用
+Miscellaneous Material Issue,其它领用
+Accepted Quality Release,质检合格放行
+Rejected Quality Transfer,质检不合格转移
+Mixed Quality Disposition,质检合格与不合格分流
+Disassemble,拆解
+Receive from Customer,接收客户来料
+Return Raw Material to Customer,退还客户原料
+Subcontracting Delivery,委外送货
+Subcontracting Return,委外退回
 Source Sheet Model,原表型号
 Source Sheet Order Amount,原表订单金额
 Source Sheet Amount Status,原表订单金额状态

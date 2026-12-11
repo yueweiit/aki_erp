@@ -1,3 +1,4 @@
+import frappe
 from erpnext.stock.doctype.stock_entry.stock_entry import StockEntry
 from client_akivision.utils.quality_release import (
 	get_quarantine_warehouse,
@@ -6,9 +7,19 @@ from client_akivision.utils.quality_release import (
 	receipt_destination,
 	validate_receipt,
 )
+from client_akivision.utils.stock_entry_types import is_work_order_return
+from client_akivision.utils.stock_movement import set_classification
 
 
 class QuarantineStockEntry(StockEntry):
+	def add_transfered_raw_materials_in_items(self):
+		if self.is_new() and self.work_order and is_work_order_return(self):
+			# ERPNext's Return Components factory starts with the user's default company.
+			# Generate the rows, accounts and any serial/batch bundles in the work order's company.
+			self.company = frappe.get_cached_value("Work Order", self.work_order, "company")
+			set_classification(self)
+		return super().add_transfered_raw_materials_in_items()
+
 	def add_to_stock_entry_detail(self, item_dict, bom_no=None):
 		first_new_row = len(self.get("items") or [])
 		super().add_to_stock_entry_detail(item_dict, bom_no=bom_no)

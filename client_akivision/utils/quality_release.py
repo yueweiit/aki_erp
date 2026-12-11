@@ -5,6 +5,8 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from client_akivision.utils.stock_movement import set_classification
+
 EPSILON = 0.000001
 AVAILABLE_STOCK_STATE = "Available"
 
@@ -332,6 +334,7 @@ def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=
 		validate_transfer(entry)
 	finally:
 		frappe.flags.aki_building_quality_release = previous
+	set_classification(entry)
 	return entry.as_dict()
 
 

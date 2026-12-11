@@ -455,7 +455,7 @@ def sync_customer_excel_import_text_fields():
  	}
 
 
-def ensure_excel_form_fields():
+def ensure_excel_form_fields(doctypes=None):
 	"""Sync Excel-owned fields and form properties from JSON."""
 	import json
 
@@ -465,6 +465,10 @@ def ensure_excel_form_fields():
 	path = frappe.get_app_path("client_akivision", "config", "excel_form_fields.json")
 	with open(path, encoding="utf-8") as source:
 		schema = json.load(source)
+	if doctypes is not None:
+		schema["custom_fields"] = {dt: schema["custom_fields"][dt] for dt in doctypes}
+		for group in ("property_setters", "existing_links"):
+			schema[group] = [row for row in schema[group] if row["doctype"] in doctypes]
 
 	create_custom_fields(schema["custom_fields"], update=True)
 
@@ -539,7 +543,7 @@ def ensure_excel_form_fields():
 	# implementation detail should not leak into the user-facing form labels.
 	# This also normalizes fields created by older patches that are not present
 	# in excel_form_fields.json anymore.
-	normalize_excel_field_labels()
+	normalize_excel_field_labels(doctypes)
 
 
 def ensure_customer_salesperson_layout():
@@ -576,12 +580,13 @@ def ensure_customer_salesperson_layout():
 	frappe.clear_cache(doctype="Customer")
 
 
-def normalize_excel_field_labels():
+def normalize_excel_field_labels(doctypes=None):
 	"""Remove the import-source marker from visible custom field labels."""
 	import re
 
 	changed_doctypes = set()
-	for row in frappe.get_all("Custom Field", fields=["name", "dt", "label"]):
+	filters = {"dt": ("in", doctypes)} if doctypes is not None else {}
+	for row in frappe.get_all("Custom Field", filters=filters, fields=["name", "dt", "label"]):
 		label = row.label or ""
 		if "excel" not in label.lower():
 			continue

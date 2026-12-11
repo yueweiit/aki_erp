@@ -75,6 +75,8 @@
 
 ## 4. 待检、检验与放行
 
+出入库单列表可按“业务方向”和“业务原因”筛选。手工单采用录入的方向和原因。工单领料归入出库。从工单点击退料时，系统自动显示“入库 / 生产退料”，并按原领料方向从在制仓退回来源仓，保存和提交均保留工单关联。生产入库归入入库，仓间移动归入调拨。质检放行单从草稿起显示只读分类，按明细区分合格放行、不合格转移和混合分流。原台账的入库类型、送货单、出库单号和出库类别可在有值的单据详情中查看，也可通过高级筛选查询。[出入库分类](../client_akivision/utils/stock_movement.py)
+
 入口：`utils/quality_release.py`、`overrides/{stock_entry,purchase_receipt,quality_inspection}.py`、`public/js/erp_rollout.js`。沿用现有采购到货通知、QI 数量字段和原生库存估值。
 
 启用公司的来料 Purchase Receipt、Material Receipt 和 Manufacture 成品先进入 Quarantine。采购订单/到货通知提供“创建待检收货”；到货通知量与已收货量分别核算，按行限制重复收货。待检收货本身已记库存与估值，但不是可交付/可领料库存。更新库存的采购发票引导先走待检收货。

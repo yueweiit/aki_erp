@@ -176,13 +176,13 @@
     },
     "stock_entry": {
       "doctype": "Stock Entry",
-      "list_fields": ["name", "stock_entry_type", "posting_date", "from_warehouse", "to_warehouse"],
-      "detail_sections": [{"label": "库存事务", "fields": ["stock_entry_type", "posting_date", "posting_time", "from_warehouse", "to_warehouse", "remarks"]}],
+      "list_fields": ["name", "stock_entry_type", "custom_aki_movement_direction", "custom_aki_movement_reason", "posting_date", "from_warehouse", "to_warehouse"],
+      "detail_sections": [{"label": "库存事务", "fields": ["stock_entry_type", "posting_date", "posting_time", "from_warehouse", "to_warehouse", "remarks"]}, {"label": "历史导入信息", "fields": ["custom_excel_receipt_type", "custom_excel_delivery_note", "custom_excel_outbound_no", "custom_excel_issue_category"]}],
       "child_tables": [{"table_field": "items", "label": "库存明细", "fields": ["item_code", "qty", "uom", "s_warehouse", "t_warehouse", "basic_rate"]}],
       "related_records": ["采购/销售单据", "工单", "盘点", "报废", "批次/SN"],
       "computed_fields": ["实时库存", "累计入出库", "库存金额"],
       "search_fields": ["name", "stock_entry_type"],
-      "filter_fields": ["stock_entry_type", "posting_date", "from_warehouse", "to_warehouse"],
+      "filter_fields": ["stock_entry_type", "custom_aki_movement_direction", "custom_aki_movement_reason", "posting_date", "from_warehouse", "to_warehouse"],
       "field_placements": {"stock_entry_type": "list", "posting_date": "list", "posting_time": "detail", "from_warehouse": "list", "to_warehouse": "list", "remarks": "detail", "items.item_code": "child", "items.qty": "child", "items.uom": "child", "items.s_warehouse": "child", "items.t_warehouse": "child", "items.basic_rate": "child"}
     },
     "finished_goods_status": {

@@ -825,6 +825,8 @@ override_whitelisted_methods.update({
 
 # Phased ERP rollout: additive schema and server-side association validation.
 after_migrate.append("client_akivision.utils.erp_rollout.ensure_schema")
+after_migrate.append("client_akivision.utils.stock_movement.backfill")
+after_install.append("client_akivision.utils.stock_movement.install")
 after_migrate.append("client_akivision.utils.customer_numbering.ensure_schema")
 after_install.append("client_akivision.utils.customer_numbering.ensure_schema")
 after_migrate.append("client_akivision.utils.temporary_customer.ensure_schema")
@@ -841,6 +843,8 @@ def _aki_add_event(doctype, event, handler):
 	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
 
 after_install.append("client_akivision.patches.enable_manual_order_reminders.execute")
+for _event in ("validate", "before_update_after_submit", "before_cancel"):
+	_aki_add_event("Stock Entry", _event, "client_akivision.utils.stock_movement.set_classification")
 _aki_add_event("Sales Order", "before_validate", "client_akivision.utils.auto_draft_read.stamp_sales_order")
 for _dt in ("Sales Order", "Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"):
 	for _event in ("on_update", "on_cancel", "on_discard", "on_trash"):
