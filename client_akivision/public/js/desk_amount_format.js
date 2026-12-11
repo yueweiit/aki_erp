@@ -6,6 +6,34 @@
 	]);
 	const trend_source = "Order Amount by Fiscal Period";
 	const sales_details_method = "client_akivision.utils.order_dashboard_metrics.get_sales_dashboard_details";
+	// Frappe's standard time-series response uses the English abbreviations in get_period().
+	const period_months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
+
+	function format_period_labels(labels, interval) {
+		if (interval === "Quarterly") {
+			return labels.map(label => {
+				const match = /^Quarter ([1-4]) (\d{4})$/.exec(label);
+				return match ? __("Quarter {0} {1}", [match[1], match[2]], "Dashboard period") : label;
+			});
+		}
+		if (interval !== "Monthly") return labels;
+
+		const locale = (frappe.boot.lang || "en").replace(/_/g, "-");
+		let formatter;
+		try {
+			formatter = new Intl.DateTimeFormat(locale, {
+				calendar: "gregory", year: "numeric", month: "short", timeZone: "UTC",
+			});
+		} catch (error) {
+			if (error instanceof RangeError) return labels;
+			throw error;
+		}
+		return labels.map(label => {
+			const match = /^([A-Z][a-z]{2}) (\d{4})$/.exec(label);
+			const month = match ? period_months.indexOf(match[1]) : -1;
+			return month < 0 ? label : formatter.format(Date.UTC(Number(match[2]), month, 1));
+		});
+	}
 
 	function order_scope(filters = {}, card_name) {
 		const scope = {
@@ -310,6 +338,39 @@
 	};
 
 	widgets.chart = class extends widgets.chart {
+		set_chart_title(source = this.title || this.label || this.name) {
+			const title = __(source) || "";
+			const limit = this.widget.width() < 600 ? 40 : 60;
+			this.title_field.empty().attr("title", title);
+			$("<span>", {class: "ellipsis", title, text: frappe.ellipsis(title, limit)}).appendTo(this.title_field);
+			if (this.subtitle) this.subtitle_field.html(this.subtitle);
+		}
+
+		async fetch(filters, refresh, args) {
+			const doc = this.chart_doc;
+			const interval = args?.time_interval || doc.time_interval;
+			const data = await super.fetch(filters, refresh, args);
+			if (!Array.isArray(data?.labels) || !["Count", "Sum", "Average", "Group By"].includes(doc.chart_type)) {
+				return data;
+			}
+			const display = {...data};
+			if (doc.timeseries && doc.chart_type !== "Group By") {
+				display.labels = format_period_labels(data.labels, interval);
+			} else if (doc.chart_type === "Group By" && doc.document_type && doc.group_by_based_on) {
+				await frappe.model.with_doctype(doc.document_type);
+				const field = frappe.meta.get_docfield(doc.document_type, doc.group_by_based_on);
+				if (field?.fieldtype === "Select" && typeof field.options === "string") {
+					const options = new Set(field.options.split(/\r?\n/).filter(Boolean));
+					display.labels = data.labels.map(label => options.has(label) ? __(label, null, doc.document_type) : label);
+				}
+			}
+			const title = __(doc.name);
+			if (title !== doc.name && Array.isArray(data.datasets)) {
+				display.datasets = data.datasets.map(series => series.name === doc.name ? {...series, name: title} : series);
+			}
+			return display;
+		}
+
 		is_sales_trend() {
 			return this.chart_doc.source === trend_source && this.chart_doc.name === "Sales Order Trends";
 		}
@@ -399,8 +460,7 @@
 				];
 				if (this.is_sales_trend()) {
 					subtitle.push(data.currency, ...sales_notes(data));
-					if (data.sales_document === "Delivery Note") this.title_field.text(__("Delivery Note Trends"));
-					else this.set_chart_title();
+					this.set_chart_title(data.sales_document === "Delivery Note" ? "Delivery Note Trends" : undefined);
 				}
 				this.subtitle_field.text(subtitle.filter(Boolean).join(" · "));
 			}

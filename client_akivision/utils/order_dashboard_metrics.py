@@ -10,7 +10,7 @@ from dateutil.relativedelta import relativedelta
 from frappe import _
 from frappe.desk.doctype.number_card.number_card import get_result
 from frappe.model import get_permitted_fields
-from frappe.utils import cint, getdate, today
+from frappe.utils import cint, format_date, getdate, today
 
 from erpnext.accounts.utils import get_fiscal_year
 
@@ -151,6 +151,15 @@ def get_period_ranges(start_date, end_date, period):
 		offset += months
 
 
+def _period_label(start, end, period, year):
+	if period == "Yearly":
+		return year
+	month = format_date(start, "MMM")
+	if period == "Monthly":
+		return month
+	return f"{month}–{format_date(end, 'MMM')}"
+
+
 @frappe.whitelist(methods=["GET", "POST"])
 def get_order_card(name: str, company: str | None = None, fiscal_year=None, all_years=0, include_closed_orders=0):
 	card = _order_card(name)
@@ -229,13 +238,7 @@ def get_order_trend(chart_name: str, filters=None):
 
 	labels, values = [], []
 	for start, end in get_period_ranges(start_date, end_date, period):
-		if period == "Yearly":
-			label = year
-		elif period == "Monthly":
-			label = _(start.strftime("%b"))
-		else:
-			label = f"{_(start.strftime('%b'))}–{_(end.strftime('%b'))}"
-		labels.append(label)
+		labels.append(_period_label(start, end, period, year))
 		values.append(sum(row.amount for row in rows if start <= row.transaction_date <= end))
 
 	return {
@@ -395,13 +398,7 @@ def _sales_trend(filters):
 			else ((date(year, 1, 1), date(year, 12, 31)) for year in range(start.year, end.year + 1))
 		)
 		for first, last in ranges:
-			if period == "Yearly":
-				label = scope.fiscal_year or str(first.year)
-			elif period == "Monthly":
-				label = _(first.strftime("%b"))
-			else:
-				label = f"{_(first.strftime('%b'))}–{_(last.strftime('%b'))}"
-			labels.append(label)
+			labels.append(_period_label(first, last, period, scope.fiscal_year or str(first.year)))
 			values.append(sum(amount for day, amount in daily.items() if first <= day <= last))
 
 	return {

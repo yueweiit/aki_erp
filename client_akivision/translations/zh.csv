@@ -2041,3 +2041,84 @@ The sample number differs from the stock serial number.,录入的号码与库存
 "This sample number is unavailable for the selected warehouse, owner or batch.",此机身号无法从所选仓库、归属方或批次借出，请核对实物。
 "Enter each numbered sample once, with a quantity of one.",每个机身号只能填写一行，每行数量必须为 1。
 This sample number has a later posted movement.,该机身号已有日期更晚的库存记录。
+Monthly Total Work Order,本月工单数
+Monthly Completed Work Order,本月已完成工单数
+Ongoing Job Card,进行中工序数
+Monthly Quality Inspection,本月质检单数
+Quarter {0} {1},{1}年第{0}季度,Dashboard period
+Qty Wise Chart,工单数,Work Order Summary
+New Lead (Last 1 Month),上月新增线索数
+New Opportunity (Last 1 Month),上月新增商机数
+Won Opportunity (Last 1 Month),上月新建且已转化商机数
+Open Opportunity,未结商机数
+Incoming Leads,新增销售线索
+Opportunity Trends,商机趋势
+Won Opportunities,已赢单商机
+Territory Wise Opportunity Count,各销售区域商机数
+Opportunities via Campaigns,营销活动带来的商机
+Territory Wise Sales,各区域已转化商机金额
+Location-wise Asset Value,各地点资产价值
+WIP Work Orders,在制工单数
+Manufactured Items Value,本月生产入库金额
+Non Completed Tasks,未完成任务数
+Completed Projects,已完成项目
+Stock Value by Item Group,按物料组统计的库存金额
+Quality Inspections,质量检验
+Incoming Bills,采购发票金额
+Outgoing Bills,销售发票金额
+Incoming Payment,收款金额
+Outgoing Payment,付款金额
+Website Users,网站用户数
+System Users,系统用户数
+Failed Login Attempts,登录失败次数
+Login Activity,登录活动
+Website Visits,网站访问量
+Published Web Forms,已发布的网页表单数
+Published Web Pages,已发布的网页数
+Website Themes Available,可用网站主题数
+Active Subcontracted Items,启用的委外物料数
+Subcontracting Inward Order Count,受托加工订单数
+Subcontracting Outward Order Count,委外加工订单数
+Subcontracting Outward Order,委外加工订单
+Subcontracting Inward and Outward,受托加工与委外加工
+Audits,审计
+Feedback Template,反馈模板
+Item Wise Consumption,按物料统计的耗用量
+Misc Purchase Invoice Request,零星采购发票申请
+Health Report,系统健康报告
+Account Category,会计科目类别
+Background Job,后台任务
+COA Importer,会计科目表导入工具
+Deduction Certificate,扣缴凭证
+Deeplinkerp Settings,DeeplinkERP 设置
+FX Revaluation,外币重估
+Google Calender,谷歌日历
+Leaderboard,排行榜
+My Workspaces,我的工作区
+OAuth Provider,OAuth 认证提供方
+Opening Invoice Tool,期初发票工具
+Push Notification,推送通知
+Sales Taxes,销售税费
+Additional Costs (as per BOM),附加成本（按物料清单）
+Advance Paid (Company Currency),已付预付款（公司本位币）
+Customer POS ID,客户 POS 编号
+Edit Tax Withholding Entries,编辑代扣税款明细
+Finished Good Quantity,成品数量
+Grand Total (Company Currency,总计（公司本位币）
+Ignore Tax Withholding Threshold,忽略代扣税款起征限额
+Internal Customer Accounting,内部客户核算
+Internal Supplier Accounting,内部供应商核算
+Navigation Buttons,表单导航按钮
+RFQ and Purchase Order Settings,询价单与采购订单设置
+Secondary Items (as per BOM),次要产出物料（按物料清单）
+Serial / Batch,序列号 / 批次
+Source Stock Entry (Manufacture),来源库存单（生产制造）
+Status and Reference,状态与关联单据
+Tax Withholding Entries,代扣税款明细
+Tax Withholding Entry,代扣税款记录
+Tax Withholding Group,代扣税款组
+Totals (Company Currency),合计（公司本位币）
+UTM Analytics,营销来源分析（UTM）
+WD,工作距离（WD）,Project
+"This module is scheduled for deprecation and will be completely removed in version 17, please use <a href=""https://frappe.io/crm"">Frappe CRM</a> instead.","此模块将在第 17 版移除，请使用 <a href=""https://frappe.io/crm"">Frappe CRM</a>。"
+"This module is scheduled for deprecation and will be completely removed in version 17, please use <a href=""https://frappe.io/helpdesk"">Frappe Helpdesk</a> instead.","此模块将在第 17 版移除，请使用 <a href=""https://frappe.io/helpdesk"">Frappe Helpdesk</a>。"

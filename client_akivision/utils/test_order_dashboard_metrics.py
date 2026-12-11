@@ -10,6 +10,21 @@ from client_akivision.utils import sales_dashboard_history
 
 
 class TestOrderDashboardMetrics(TestCase):
+	def test_period_labels_follow_the_language_and_actual_fiscal_boundaries(self):
+		start = date(2026, 4, 1)
+		end = date(2027, 3, 31)
+		for lang, month, quarter, half in (
+			("zh", "4月", "4月–6月", "10月–3月"),
+			("en", "Apr", "Apr–Jun", "Oct–Mar"),
+		):
+			with self.subTest(lang=lang), patch.object(frappe.local, "lang", lang):
+				for period, idx, expected in (
+					("Monthly", 0, month), ("Quarterly", 0, quarter), ("Half-Yearly", 1, half),
+					("Yearly", 0, "FY 26/27"),
+				):
+					first, last = list(metrics.get_period_ranges(start, end, period))[idx]
+					self.assertEqual(metrics._period_label(first, last, period, "FY 26/27"), expected)
+
 	def test_month_end_fiscal_year_has_contiguous_periods_through_its_final_day(self):
 		start_date = date(2028, 1, 31)
 		end_date = date(2029, 1, 30)
