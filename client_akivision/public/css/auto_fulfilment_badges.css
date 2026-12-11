@@ -1,1 +1,13 @@
-.auto-fulfilment-badge { display: inline-block; width: 7px; height: 7px; margin-left: 6px; vertical-align: middle; background: #dc2626; border-radius: 50%; }
+.body-sidebar .standard-sidebar-item .sidebar-item-label:has(+ .auto-fulfilment-badge) {
+	flex: 0 1 auto;
+	min-width: 0;
+}
+
+.body-sidebar .item-anchor > .auto-fulfilment-badge {
+	flex: 0 0 7px;
+	width: 7px;
+	height: 7px;
+	margin-inline: 4px auto;
+	background: #dc2626;
+	border-radius: 50%;
+}
