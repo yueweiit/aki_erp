@@ -2,7 +2,7 @@ import unittest
 from unittest.mock import patch
 
 import frappe
-from client_akivision.utils.sample_loan_settings import prepare
+from client_akivision.utils.sample_loan_settings import prepare, routing
 
 
 class Record(frappe._dict):
@@ -21,9 +21,15 @@ class TestSampleLoanSettings(unittest.TestCase):
 
 	def test_customer_loan_in_default_warehouse(self):
 		doc = Record(doctype="Sample Loan In", party_type="Customer", customer="C-1", supplier="OLD")
-		doc.items = [frappe._dict(loan_warehouse=None), frappe._dict(loan_warehouse="Chosen")]
-		with patch.object(frappe.db, "get_single_value", return_value="Default"):
+		doc.company = "Sample Test"
+		doc.items = [Record(loan_warehouse=None, idx=1)]
+		with patch("client_akivision.utils.sample_loan_settings.warehouses", return_value=("Sample", "Away")), patch(
+			"client_akivision.utils.sample_loan_settings.require_warehouse", side_effect=lambda company, wh: wh
+		):
 			prepare(doc)
-		self.assertEqual(doc["items"][0].loan_warehouse, "Default")
-		self.assertEqual(doc["items"][1].loan_warehouse, "Chosen")
+			routing(doc)
+			self.assertEqual(doc["items"][0].loan_warehouse, "Sample")
+			doc["items"][0].loan_warehouse = "Ordinary"
+			with self.assertRaises(frappe.ValidationError):
+				routing(doc)
 		self.assertIsNone(doc.supplier)

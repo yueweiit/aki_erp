@@ -248,9 +248,13 @@ def validate_transfer(doc, method=None):
 		qi = None
 		for row in doc.items:
 			if not row.s_warehouse or state(row.s_warehouse) == "Available":
-				if row.get("custom_aki_release_kind"):
+				if row.get("custom_aki_release_kind") or (doc.get("custom_quality_inspection") and row.get("custom_aki_sample_origin")):
 					frappe.throw(_("A quality release must originate in quarantine."))
 				continue
+			if state(row.s_warehouse) == "Rejected" and doc.get("custom_akivision_sample_loan_doctype") == "Sample Loan In Return":
+				from client_akivision.utils.sample_custody import trusted_stock_entry
+				if row.get("custom_aki_sample_origin") and trusted_stock_entry(doc):
+					continue
 			if state(row.s_warehouse) != "Quarantine" or doc.purpose != "Material Transfer" or not doc.get("custom_quality_inspection"):
 				frappe.throw(_("Held stock can only leave quarantine through an inspected quality release."))
 			if qi is None:
@@ -263,6 +267,16 @@ def validate_transfer(doc, method=None):
 			kind = row.get("custom_aki_release_kind")
 			if kind not in used or row.item_code != qi.item_code or row.s_warehouse != warehouse or row.get("custom_aki_source_row") != source_row.name:
 				frappe.throw(_("Release source, item and inspection must match."))
+			origin = sample_release_origin(source, source_row)
+			if row.get("custom_aki_sample_origin") and row.custom_aki_sample_origin != origin:
+				frappe.throw(_("The sample origin must match the inspected receipt row."))
+			if origin:
+				from client_akivision.utils.supply_stock import lock_company
+				lock_company(doc.company)
+				row.custom_aki_sample_origin = origin
+				target = frappe.db.get_value("Sample Loan In Item", origin, "loan_warehouse")
+				if kind == "Accepted" and row.t_warehouse != target:
+					frappe.throw(_("Release accepted samples to their designated sample warehouse."))
 			warehouse_allowed(row.s_warehouse, doc.company, "Quarantine")
 			warehouse_allowed(row.t_warehouse, doc.company, "Available" if kind == "Accepted" else "Rejected")
 			if not frappe.flags.aki_building_quality_release:
@@ -273,10 +287,16 @@ def validate_transfer(doc, method=None):
 				frappe.throw(_("Release quantity exceeds the remaining inspection allowance."))
 	elif requires_available_sales_stock(doc.doctype, doc.get("is_return")):
 		for row in doc.get("items", []) + doc.get("packed_items", []):
+			if doc.docstatus == 1 and doc.get("custom_auto_fulfilment") and row.get("warehouse"):
+				from client_akivision.utils.sample_loan_settings import check_sales_warehouse
+				check_sales_warehouse(doc.company, row.warehouse)
 			if row.get("warehouse") and state(row.warehouse) != AVAILABLE_STOCK_STATE:
 				frappe.throw(_("Quarantine and rejected stock cannot be sold."))
 	elif doc.doctype == "Stock Reservation Entry":
 		warehouse_allowed(doc.warehouse, doc.company, "Available")
+		if doc.get("voucher_type") == "Sales Order":
+			from client_akivision.utils.sample_loan_settings import check_sales_warehouse
+			check_sales_warehouse(doc.company, doc.warehouse)
 	elif doc.doctype == "Purchase Invoice" and enabled(doc.company) and doc.get("update_stock"):
 		frappe.throw(_("Use a quarantine Purchase Receipt before invoicing in this company."))
 
@@ -313,11 +333,50 @@ def make_inspection(source_type, source_name, source_row):
 	return qi.as_dict()
 
 
+def sample_release_origin(source, row):
+	if source.get("custom_akivision_sample_loan_doctype") != "Sample Loan In":
+		return None
+	if row.get("custom_aki_sample_origin"):
+		return row.custom_aki_sample_origin
+	# A historic receipt could combine multiple original loan rows.
+	from client_akivision.utils.sample_custody import voucher_line
+	loan = frappe.get_doc("Sample Loan In", source.custom_akivision_sample_loan_doc)
+	candidates = [r for r in loan.items if r.item_code == row.item_code and voucher_line(loan, r).name == row.name]
+	if len(candidates) != 1:
+		frappe.throw(_("Reconcile the original stock voucher for the inspected sample row {0}.").format(row.idx))
+	return candidates[0].name
+
+
+@frappe.whitelist()
+def sample_release_defaults(inspection):
+	qi = frappe.get_doc("Quality Inspection", inspection)
+	qi.check_permission("read")
+	frappe.has_permission("Stock Entry", "create", throw=True)
+	source, row, warehouse, _qty = source_details(qi)
+	warehouse_allowed(warehouse, qi.company, "Quarantine")
+	origin = sample_release_origin(source, row)
+	if not origin:
+		return {}
+	target = frappe.db.get_value("Sample Loan In Item", origin, "loan_warehouse")
+	rejected = frappe.get_cached_value("Company", qi.company, "custom_aki_rejected_warehouse")
+	# Only present destinations this operator can read. Submission checks the chosen movements again.
+	visible = frappe.get_list("Warehouse", filters={"name": ["in", [w for w in (target, rejected) if w]]}, pluck="name")
+	return {"accepted_warehouse": target if target in visible else None,
+		"rejected_warehouse": rejected if rejected in visible else None, "is_sample": True}
+
+
 @frappe.whitelist()
 def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=None, rejected_warehouse=None):
 	qi = frappe.get_doc("Quality Inspection", inspection); qi.check_permission("read")
 	frappe.has_permission("Stock Entry", "create", throw=True)
 	source, row, warehouse, source_qty = source_details(qi)
+	origin = sample_release_origin(source, row)
+	if origin:
+		target = frappe.db.get_value("Sample Loan In Item", origin, "loan_warehouse")
+		if accepted_warehouse and accepted_warehouse != target:
+			frappe.throw(_("Release accepted samples to their designated sample warehouse."))
+		accepted_warehouse = target
+		rejected_warehouse = rejected_warehouse or frappe.get_cached_value("Company", qi.company, "custom_aki_rejected_warehouse")
 	entry = frappe.new_doc("Stock Entry")
 	entry.update({"stock_entry_type": "Material Transfer", "purpose": "Material Transfer", "company": qi.company, "custom_quality_inspection": qi.name})
 	for kind, qty, target in (("Accepted", accepted_qty, accepted_warehouse), ("Rejected", rejected_qty, rejected_warehouse)):
@@ -327,6 +386,10 @@ def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=
 		entry.append("items", {"item_code": qi.item_code, "s_warehouse": warehouse, "t_warehouse": target,
 			"qty": qty, "transfer_qty": qty, "uom": row.stock_uom, "stock_uom": row.stock_uom, "conversion_factor": 1,
 			"custom_aki_source_row": row.name, "custom_aki_release_kind": kind})
+		if origin:
+			sample = frappe.db.get_value("Sample Loan In Item", origin, ["serial_no", "batch_no"], as_dict=True)
+			entry.items[-1].update(dict(custom_aki_sample_origin=origin, serial_no=sample.serial_no, batch_no=sample.batch_no,
+				use_serial_batch_fields=int(bool(sample.serial_no or sample.batch_no))))
 	if not entry.items: frappe.throw(_("Enter a positive release quantity."))
 	previous = frappe.flags.aki_building_quality_release
 	try:

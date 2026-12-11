@@ -1,5 +1,7 @@
 import frappe
 from frappe import _
+from frappe.desk.reportview import get_match_cond
+from client_akivision.utils import sample_custody, sample_loan_ui, sample_loan_settings
 from frappe.utils import flt
 
 
@@ -15,6 +17,13 @@ def get_columns():
         {"label": _("供应商"), "fieldname": "supplier", "fieldtype": "Link", "options": "Supplier", "width": 150},
         {"label": _("对应阿基型号"), "fieldname": "external_model", "fieldtype": "Data", "width": 150},
         {"label": _("数量"), "fieldname": "qty", "fieldtype": "Float", "width": 90},
+        {"label": _("Original Lender"), "fieldname": "original_owner", "fieldtype": "Data", "width": 155},
+        {"label": _("Current Borrower"), "fieldname": "borrower", "fieldtype": "Data", "width": 155},
+        {"label": _("In Sample Storage"), "fieldname": "in_storage", "fieldtype": "Float", "width": 155},
+        {"label": _("On Loan Qty"), "fieldname": "on_loan", "fieldtype": "Float", "width": 155},
+        {"label": _("Quarantine Qty"), "fieldname": "in_quarantine", "fieldtype": "Float", "width": 155},
+        {"label": _("Rejected Qty"), "fieldname": "in_rejection", "fieldtype": "Float", "width": 155},
+        {"label": _("Qty Owed to Lender"), "fieldname": "owed", "fieldtype": "Float", "width": 155},
         {"label": _("状态"), "fieldname": "status", "fieldtype": "Data", "width": 105},
         {"label": _("是否借出"), "fieldname": "is_loaned_out", "fieldtype": "Data", "width": 95},
         {"label": _("借用日期"), "fieldname": "loan_date", "fieldtype": "Date", "width": 100},
@@ -24,13 +33,14 @@ def get_columns():
         {"label": _("供应商电话"), "fieldname": "phone", "fieldtype": "Data", "width": 120},
         {"label": _("借样形式"), "fieldname": "loan_form", "fieldtype": "Data", "width": 105},
         {"label": _("合同号/单号"), "fieldname": "contract_no", "fieldtype": "Data", "width": 150},
-        {"label": _("最新去向"), "fieldname": "latest_destination", "fieldtype": "Link", "options": "Warehouse", "width": 140},
+        {"label": _("最新去向"), "fieldname": "latest_destination", "fieldtype": "Data", "width": 140},
         {"label": _("备注"), "fieldname": "remarks", "fieldtype": "Data", "width": 180},
     ]
 
 
 def get_data(filters):
-    conditions = get_conditions(filters)
+    frappe.has_permission("Sample Loan In", "read", throw=True)
+    conditions = get_conditions(filters) + get_match_cond("Sample Loan In")
     loans = frappe.db.sql(
         f"""
         SELECT name, supplier, customer, company, loan_date, contract_no, loaned_by,
@@ -57,6 +67,7 @@ def get_data(filters):
         SELECT sli.name, sli.parent, sli.idx, sli.supplier_part_no, sli.supplier_model,
             sli.item_code, sli.internal_model, sli.external_model, sli.qty, sli.serial_no,
             sli.loan_warehouse, sli.returned_qty, sli.returned, sli.return_date, sli.disposition,
+            sli.historical_loan_qty, sli.historical_returned_qty,
             i.item_name
         FROM `tabSample Loan In Item` sli
         LEFT JOIN `tabItem` i ON i.name = sli.item_code
@@ -68,26 +79,11 @@ def get_data(filters):
     ):
         items_by_loan.setdefault(item.parent, []).append(item)
 
-    serial_numbers = {
-        item.serial_no for items in items_by_loan.values() for item in items if item.serial_no
-    }
-    loaned_out_serials = set()
-    if serial_numbers:
-        loaned_out_serials = set(
-            frappe.db.sql_list(
-                """
-                SELECT sloi.serial_no
-                FROM `tabSample Loan Out Item` sloi
-                INNER JOIN `tabSample Loan Out` slo ON slo.name = sloi.parent
-                WHERE slo.docstatus = 1
-                  AND sloi.serial_no IN %(serial_numbers)s
-                  AND sloi.returned = 0
-                  AND IFNULL(sloi.disposition, '') = ''
-                """,
-                {"serial_numbers": list(serial_numbers)},
-            )
-        )
-
+    rows = [row for group in items_by_loan.values() for row in group]
+    balances = sample_custody.positions(rows, report=True)
+    holders, outside = sample_loan_ui.open_borrowers(rows)
+    warehouses = {w for buckets in balances.values() if buckets for w, qty in buckets.items() if qty}
+    visible = sample_loan_ui.visible_warehouses(warehouses)
     data = []
     for loan in loans:
         items = items_by_loan.get(loan.name, [])
@@ -114,6 +110,7 @@ def get_data(filters):
                 "remarks": loan.remarks,
             }
         )
+        away = sample_loan_settings.warehouses(loan.company)[1]
         for item in items:
             data.append(
                 {
@@ -132,7 +129,10 @@ def get_data(filters):
                     "external_model": item.external_model,
                     "qty": flt(item.qty),
                     "status": get_item_status(item),
-                    "is_loaned_out": _("是") if item.serial_no in loaned_out_serials else _("否"),
+                    "original_owner": loan.supplier or loan.customer,
+                    "borrower": ", ".join(holders[item.name]),
+                    "owed": max(flt(item.qty) - flt(item.returned_qty), 0),
+                    **sample_loan_ui.position_columns(balances[item.name], outside[item.name] | {away}, visible),
                     "loan_date": loan.loan_date,
                     "return_date": item.return_date,
                     "loaned_by": loan.loaned_by,
@@ -140,7 +140,6 @@ def get_data(filters):
                     "phone": loan.phone,
                     "loan_form": loan.loan_form,
                     "contract_no": loan.contract_no,
-                    "latest_destination": item.loan_warehouse,
                     "remarks": loan.remarks,
                 }
             )

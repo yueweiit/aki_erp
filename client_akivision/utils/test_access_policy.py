@@ -136,6 +136,26 @@ class TestAccessPolicy(unittest.TestCase):
 			fields=fields or ["name"], limit_page_length=0)
 
 
+	def test_sample_picker_report_and_return_respect_all_row_parties(self):
+		from client_akivision.client_akivision.report.sample_loan_out_list.sample_loan_out_list import execute
+		from client_akivision.utils.sample_loan_ui import loan_rows, row_details
+
+		company, item = PREFIX + "COMPANY", PREFIX + "ITEM"
+		own, mixed = PREFIX + "SAMPLE-OWN", PREFIX + "SAMPLE-MIXED"
+		for name, customers in ((own, [1]), (mixed, [1, 2])):
+			record("Sample Loan Out", name, company=company, docstatus=1, status="Loaned")
+			for idx, customer in enumerate(customers, 1):
+				record("Sample Loan Out Item", f"{name}-{idx}", parent=name, parenttype="Sample Loan Out",
+					parentfield="items", docstatus=1, idx=idx, customer=PREFIX+f"CUSTOMER{customer}",
+					qty=1, item_code=item, returned=0)
+		frappe.set_user(self.users["sales"])
+		rows = loan_rows("Sample Loan Out Item", "", "name", 0, 20, {"company":company, "item_code":item})
+		self.assertEqual([r[1] for r in rows], [own])
+		report = execute({"company": company, "item_code": item})[1]
+		self.assertEqual([r["name"] for r in report if not r["indent"]], [own])
+		with self.assertRaises(frappe.PermissionError):
+			row_details("Sample Loan Out Item", mixed+"-1", company, mixed)
+
 	def test_customer_and_sales_order_share_responsibility_scope(self):
 		self.assertEqual([r.name for r in self.visible("Customer", "sales")], [PREFIX+"CUSTOMER1"])
 		self.assertEqual([r.name for r in self.visible("Sales Order", "sales")], [PREFIX+"SO1"])

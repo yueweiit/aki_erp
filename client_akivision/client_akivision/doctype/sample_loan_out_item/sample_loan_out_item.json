@@ -6,9 +6,13 @@
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
+  "source_warehouse",
+  "loan_warehouse",
   "customer",
   "serial_no",
+  "batch_no",
   "item_code",
+  "loan_in_item",
   "internal_model",
   "external_model",
   "qty",
@@ -21,13 +25,30 @@
   "contact_person",
   "phone",
   "loan_form",
-  "source_warehouse",
-  "loan_warehouse",
   "returned",
+  "returned_qty",
   "return_reference",
   "disposition"
  ],
  "fields": [
+  {
+   "fieldname": "source_warehouse",
+   "fieldtype": "Link",
+   "label": "Lending Source Warehouse",
+   "options": "Warehouse",
+   "reqd": 1,
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "loan_warehouse",
+   "fieldtype": "Link",
+   "label": "Samples on Loan Warehouse",
+   "options": "Warehouse",
+   "reqd": 1,
+   "read_only": 1,
+   "in_list_view": 1
+  },
   {
    "fieldname": "customer",
    "fieldtype": "Link",
@@ -41,17 +62,30 @@
    "fieldtype": "Link",
    "in_list_view": 1,
    "label": "序列号",
-   "options": "Serial No",
-   "reqd": 1
+   "options": "Serial No"
   },
   {
-   "fetch_from": "serial_no.item_code",
-   "fetch_if_empty": 1,
+   "fieldname": "batch_no",
+   "fieldtype": "Link",
+   "label": "Batch No",
+   "options": "Batch"
+  },
+  {
    "fieldname": "item_code",
    "fieldtype": "Link",
    "label": "物料编码",
    "options": "Item",
-   "read_only": 1
+   "read_only": 0,
+   "reqd": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "loan_in_item",
+   "fieldtype": "Link",
+   "label": "Original Borrowed Sample Row",
+   "options": "Sample Loan In Item",
+   "in_list_view": 1,
+   "search_index": 1
   },
   {
    "fetch_from": "item_code.custom_internal_model",
@@ -77,7 +111,7 @@
    "fieldtype": "Float",
    "in_list_view": 1,
    "label": "借出数量",
-   "read_only": 1
+   "reqd": 1
   },
   {
    "fieldname": "historical_loan_qty",
@@ -109,7 +143,7 @@
    "fieldtype": "Select",
    "in_list_view": 1,
    "label": "状态",
-   "options": "借出中\n已归还\n已转销售\n已报废",
+   "options": "借出中\n已归还\n已转销售\n已报废\nPartially Returned",
    "read_only": 1
   },
   {
@@ -145,27 +179,18 @@
    "options": "\n书面合同\n口头协议\n免费试用\n付费借用"
   },
   {
-   "fetch_from": "serial_no.warehouse",
-   "fetch_if_empty": 1,
-   "fieldname": "source_warehouse",
-   "fieldtype": "Link",
-   "label": "来源仓库",
-   "options": "Warehouse",
-   "reqd": 1
-  },
-  {
-   "fieldname": "loan_warehouse",
-   "fieldtype": "Link",
-   "label": "借出仓库",
-   "options": "Warehouse",
-   "reqd": 1
-  },
-  {
    "default": "0",
    "fieldname": "returned",
    "fieldtype": "Check",
    "label": "已归还",
    "read_only": 1
+  },
+  {
+   "fieldname": "returned_qty",
+   "fieldtype": "Float",
+   "label": "Returned Qty",
+   "read_only": 1,
+   "default": "0"
   },
   {
    "fieldname": "return_reference",
@@ -185,7 +210,7 @@
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-07-13 17:00:00.000000",
+ "modified": "2026-12-11 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Client Akivision",
  "name": "Sample Loan Out Item",

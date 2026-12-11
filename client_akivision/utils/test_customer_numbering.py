@@ -164,8 +164,19 @@ class TestCustomerNumbering(unittest.TestCase):
 		item = frappe.db.get_value("Item", {"is_stock_item": 1, "disabled": 0}, "name")
 		rows = [[party, item, 1, f"{self.label}-{index}"] for index, party in enumerate((self.label, existing.name, new_label, new_label))]
 		url, content = self.workbook(["客户", "型号", "数量", "合同号"], rows)
-		with patch.object(data_import, "open", return_value=BytesIO(content), create=True), patch.object(frappe.db, "commit"):
-			result = data_import.import_sample_loan_excel(url)
+		from client_akivision.utils import sample_loan_settings as sample
+		company = frappe.defaults.get_user_default("Company") or frappe.db.get_value("Company", {}, "name")
+		warehouses = frappe.get_all("Warehouse", filters={"company": company, "is_group": 0, "disabled": 0,
+			"custom_aki_stock_state": "Available"}, pluck="name", limit=2)
+		if len(warehouses) < 2:
+			warehouses = [frappe.get_doc(dict(doctype="Warehouse", warehouse_name=self.label + suffix,
+				company=company, custom_aki_stock_state="Available")).insert().name for suffix in ("-S", "-L")]
+		frappe.db.set_value("Company", company, {sample.SAMPLE: warehouses[0], sample.AWAY: warehouses[1]})
+		frappe.clear_document_cache("Company", company)
+		with patch.object(File, "get_content", return_value=content):
+			result = data_import.import_sample_loan_excel(url, company=company)
+			repeated = data_import.import_sample_loan_excel(url, company=company)
+		self.assertEqual(result["names"], repeated["names"])
 
 		self.assertEqual(result["count"], 4)
 		created = frappe.db.get_all("Customer", filters={"customer_name": new_label}, pluck="name")
@@ -174,6 +185,8 @@ class TestCustomerNumbering(unittest.TestCase):
 		expected_customers = [existing.name, existing.name, created[0], created[0]]
 		for loan, customer in zip(result["names"], expected_customers, strict=True):
 			doc = frappe.get_doc("Sample Loan Out", loan)
+			self.assertEqual(doc.docstatus, 0)
+			self.assertFalse(doc.stock_entry_reference)
 			self.assertEqual(doc.customer, customer)
 			self.assertEqual(doc.items[0].customer, customer)
 

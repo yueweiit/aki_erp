@@ -2095,7 +2095,7 @@ def _excel_date(value):
 	return None
 
 
-def _ensure_excel_supplier(value):
+def _ensure_excel_supplier(value, *, ignore_permissions=True):
 	"""Resolve a supplier by code/name, creating a minimal master when needed."""
 	value = _excel_text(value)
 	if not value:
@@ -2116,11 +2116,11 @@ def _ensure_excel_supplier(value):
 		"supplier_type": "Company",
 		"custom_supplier_code": value,
 	})
-	supplier.insert(ignore_permissions=True)
+	supplier.insert(ignore_permissions=ignore_permissions)
 	return supplier.name
 
 
-def _ensure_excel_customer(value):
+def _ensure_excel_customer(value, *, ignore_permissions=True):
 	if not value:
 		return None
 	resolved = _resolve_reference("Customer", value)
@@ -2143,7 +2143,7 @@ def _ensure_excel_customer(value):
 		"customer_type": "Company",
 		"customer_group": group,
 		"territory": territory,
-	}).insert(ignore_permissions=True).name
+	}).insert(ignore_permissions=ignore_permissions).name
 
 
 def _ensure_excel_item(row):
@@ -3375,8 +3375,11 @@ def run_inline_import(data_import, sales_preview_revision=None):
 	if importer := _document_importer(doc):
 		importer.import_data()
 		return {"name": doc.name, "status": doc.status}
-	if doc.reference_doctype == "Sample Loan Out" and doc.import_file:
-		return import_sample_loan_excel(doc.import_file)
+	if doc.reference_doctype in ("Sample Loan In", "Sample Loan Out") and doc.import_file and doc.import_type == "Insert New Records":
+		matrix = _raw_excel_matrix(doc.import_file)
+		header = next((set(_excel_text(v) for v in row) for row in matrix if any(_excel_text(v) for v in row)), set())
+		if header.intersection({"客户","供应商"}) and header.intersection({"机种","型号","对应阿基型号"}):
+			return import_sample_loan_excel(doc.import_file, doctype=doc.reference_doctype)
 	if doc.reference_doctype == "Purchase Order":
 		return _run_purchase_order_import(doc)
 	if doc.reference_doctype in ("Payment Terms Template", "Payment Entry", "Stock Entry", "Purchase Receipt"):
@@ -3494,104 +3497,166 @@ def _import_item_row(importer, values):
 		frappe.throw(_("Use the three-column item template for inserting or updating records together."))
 	return importer.process_doc(values)
 
+def _sample_opening_balance(row):
+	from math import isfinite
+
+	status = _excel_text(row.get("状态"))
+	raw_returned = _row_value(row, "归还数量", "已还数量", "已归还数量")
+	closed = status in ("已归还", "已还", "Returned")
+	try:
+		qty = float(_row_value(row, "借出数量", "借回数量", "数量"))
+		returned = float(raw_returned) if raw_returned is not None else (qty if closed else 0)
+	except (TypeError, ValueError):
+		frappe.throw(_("Enter valid loan and return quantities in the workbook."))
+	if not isfinite(qty) or not isfinite(returned) or qty <= 0 or not 0 <= returned <= qty:
+		frappe.throw(_("Enter valid loan and return quantities in the workbook."))
+	if (closed and returned != qty) or (status in ("部分归还", "部分已还", "Partially Returned") and not 0 < returned < qty):
+		frappe.throw(_("The workbook return quantity does not match the historical status."))
+	actual = _row_value(row, "实际归还日期", "归还日期") if returned else None
+	date = _excel_date(actual)
+	if actual and not date:
+		frappe.throw(_("Enter a valid actual return date in the workbook."))
+	return dict(historical_loan_qty=qty, historical_returned_qty=returned, historical_return_date=date)
+
+
 @frappe.whitelist()
-def import_sample_loan_excel(import_file):
-	if "借回" in (import_file or "") or "Sample Loan In" in (import_file or ""):
-		return import_sample_loan_in_excel(import_file)
-	if not frappe.db.exists("File", {"file_url": import_file}):
-		filename = import_file.rsplit("/", 1)[-1]
-		f = frappe.new_doc("File"); f.file_name = filename; f.file_url = import_file; f.is_private = 1; f.insert(ignore_permissions=True)
-		frappe.db.commit()
-	path = frappe.get_site_path("private", "files", import_file.rsplit("/", 1)[-1])
-	with open(path, "rb") as handle:
-		rows = read_xlsx_file_from_attached_file(fcontent=handle.read(), read_only=True)
-	if not rows: frappe.throw(_("文件没有数据"))
-	headers = [str(v or "").strip() for v in rows[0]]
-	created = []
-	for row_index, raw in enumerate(rows[1:], start=2):
-		if not any(raw): continue
-		row = dict(zip(headers, raw))
-		customer = _ensure_excel_customer(_excel_text(row.get("客户")))
-		company = _first_existing("Company")
-		doc = frappe.new_doc("Sample Loan Out")
-		doc.customer = customer
-		doc.company = company
-		doc.loan_date = _excel_date(row.get("借出日期")); doc.expected_return_date = _excel_date(row.get("归还日期"))
-		raw_loan_form = _excel_text(row.get("借样形式")); doc.loan_form = raw_loan_form if raw_loan_form in ("", "书面合同", "口头协议", "免费试用", "付费借用") else ""; doc.contract_no = _excel_text(row.get("合同号"))
-		doc.contact_person = _excel_text(row.get("客户联系人")); doc.phone = _excel_text(row.get("客户电话")); doc.remarks = _excel_text(row.get("备注"))
-		if raw_loan_form and not doc.loan_form: doc.remarks = ((doc.remarks + "；") if doc.remarks else "") + "Excel借样形式：" + raw_loan_form
-		user_name = _excel_text(row.get("借出人"))
-		if user_name: doc.loaned_by = user_name
-		status = _excel_text(row.get("状态")); doc.status = {"已归还":"Returned", "借出中":"Loaned", "转销售":"Converted to Sales"}.get(status, "Draft")
-		model = _excel_text(row.get("型号")) or _excel_text(row.get("机种")); item_code = frappe.db.get_value("Item", {"custom_external_model": model}, "name") or model
-		if not frappe.db.exists("Item", item_code):
-			group = _first_existing("Item Group", {"is_group": 0}) or _first_existing("Item Group"); uom = frappe.db.get_value("UOM", "Nos", "name") or _first_existing("UOM")
-			frappe.get_doc({"doctype":"Item","item_code":item_code,"item_name":model,"item_group":group,"stock_uom":uom,"is_stock_item":1,"custom_internal_model":_excel_text(row.get("机种")),"custom_external_model":model}).insert(ignore_permissions=True)
-		serial = f"SLO-{doc.contract_no or row_index}"; item = doc.append("items", {}); item.customer = customer; item.item_code = item_code; item.serial_no = serial; item.qty = float(row.get("借出数量") or 0); item.returned_qty = float(row.get("归还数量") or 0); item.return_date = _excel_date(row.get("归还日期")); item.returned = int(item.returned_qty >= item.qty and item.qty > 0); item.status = {"已归还":"已归还", "借出中":"借出中", "转销售":"已转销售"}.get(status, "借出中"); item.loaned_by = doc.loaned_by; item.contact_person = doc.contact_person; item.phone = doc.phone; item.loan_form = doc.loan_form
-		if not frappe.db.exists("Serial No", item.serial_no):
-			frappe.get_doc({"doctype":"Serial No", "serial_no":item.serial_no, "item_code":item.item_code, "company":company}).insert(ignore_permissions=True)
-		item.loan_warehouse = _first_existing("Warehouse", {"company": company, "is_group": 0}) or _first_existing("Warehouse"); item.source_warehouse = item.loan_warehouse
-		item.source_warehouse = item.loan_warehouse
-		if frappe.get_meta("Sample Loan Out Item").has_field("custom_excel_machine_model"): item.custom_excel_machine_model = _excel_text(row.get("机种"))
-		if frappe.get_meta("Sample Loan Out Item").has_field("custom_excel_source_status"): item.custom_excel_source_status = status
-		doc.total_qty = item.qty; doc.returned_qty = item.returned_qty
-		doc.flags.ignore_validate = True; doc.flags.ignore_mandatory = True; doc.insert(ignore_permissions=True); created.append(doc.name)
-	frappe.db.commit()
-	return {"status":"Success", "count":len(created), "names":created}
+def import_sample_loan_excel(import_file, company=None, doctype=None):
+	"""Load a historical ledger as drafts. A later submission always checks live stock and ownership."""
+	from hashlib import sha256
+	from client_akivision.utils import sample_loan_settings
+	if not doctype:
+		doctype = "Sample Loan In" if "借回" in import_file or "Sample Loan In" in import_file else "Sample Loan Out"
+	if doctype not in ("Sample Loan Out", "Sample Loan In"):
+		frappe.throw(_("Select a sample loan type."))
+	frappe.has_permission(doctype, "create", throw=True)
+	file_doc = frappe.get_doc("File", {"file_url": import_file})
+	file_doc.check_permission("read")
+	matrix = _raw_excel_matrix(import_file)
+	first = next((i for i, r in enumerate(matrix) if any(_excel_text(v) for v in r)), None)
+	if first is None:
+		frappe.throw(_("The sample workbook contains no data."))
+	headers = [_excel_text(v) for v in matrix[first]]
+	names = []
+	frappe.db.savepoint("aki_sample_import")
+	try:
+		for index, raw in enumerate(matrix[first + 1:], start=first + 2):
+			if not any(_excel_text(v) for v in raw):
+				continue
+			row = dict(zip(headers, raw))
+			row_company = _excel_text(row.get("公司")) or company or frappe.defaults.get_user_default("Company")
+			if not row_company:
+				frappe.throw(_("Select a company for the sample import."))
+			frappe.get_doc("Company", row_company).check_permission("read")
+			key = sha256(f"{file_doc.name}|{doctype}|{row_company}|{index}".encode()).hexdigest()
+			existing = frappe.db.get_value(doctype, {"custom_sample_import_key": key}, "name")
+			if existing:
+				previous = frappe.get_doc(doctype, existing, for_update=True)
+				previous.check_permission("read")
+				if previous.docstatus or all(r.historical_loan_qty for r in previous.items):
+					names.append(existing)
+					continue
+				previous.check_permission("write")
+			inward = doctype == "Sample Loan In"
+			party_type = "Supplier" if _excel_text(row.get("供应商")) else "Customer"
+			party = (_ensure_excel_supplier(row.get("供应商"), ignore_permissions=False) if party_type == "Supplier" else
+				_ensure_excel_customer(_excel_text(row.get("客户")), ignore_permissions=False))
+			if not party:
+				frappe.throw(_("Select the customer or supplier for this sample loan."))
+			frappe.get_doc(party_type, party).check_permission("read")
+			model = _excel_text(_row_value(row, "型号", "机种", "对应阿基型号", "物料编码"))
+			item_code = _excel_text(row.get("物料编码"))
+			if not item_code and model:
+				matches = frappe.get_list("Item", filters={"custom_external_model": model},
+					pluck="name", limit_page_length=2)
+				if len(matches) > 1:
+					frappe.throw(_("Several items match this model. Enter the item code."))
+				item_code = matches[0] if matches else model
+			if not item_code:
+				frappe.throw(_("Item Code is required."))
+			if not frappe.db.exists("Item", item_code):
+				item = frappe.get_doc(dict(doctype="Item",item_code=item_code,item_name=model,is_stock_item=1,
+					item_group=_first_existing("Item Group", {"is_group": 0}),stock_uom=_first_existing("UOM", {"name":"Nos"}) or _first_existing("UOM"),
+					custom_internal_model=_excel_text(_row_value(row, "机种", "对应阿基型号")),custom_external_model=model))
+				item.insert()
+			frappe.get_doc("Item", item_code).check_permission("read")
+			opening = _sample_opening_balance(row)
+			qty = opening["historical_loan_qty"]
+			loan_date = _excel_date(_row_value(row, "借用日期", "借出日期"))
+			actual_date = opening["historical_return_date"]
+			if loan_date and actual_date and actual_date < loan_date:
+				frappe.throw(_("The actual return date in the workbook precedes the loan date."))
+			expected = _excel_date(_row_value(row, "预计归还日期", "计划归还日期") or (row.get("归还日期") if not opening["historical_returned_qty"] else None))
+			if existing:
+				detail = previous.items[0] if len(previous.items) == 1 else None
+				party_row = previous if inward else detail
+				if not detail or detail.item_code != item_code or detail.qty != qty or party_row.get(party_type.lower()) != party:
+					frappe.throw(_("The saved draft differs from this workbook row. Reconcile it before importing."))
+				detail.update(opening)
+				previous.loan_date = loan_date or actual_date or previous.loan_date
+				previous.expected_return_date = expected
+				previous.flags.aki_sample_history_import = True
+				previous.save()
+				names.append(existing)
+				continue
+			doc = frappe.new_doc(doctype)
+			doc.company = row_company
+			doc.custom_sample_import_key = key
+			doc.loan_date = loan_date or actual_date or frappe.utils.today()
+			doc.expected_return_date = expected
+			doc.remarks = _excel_text(row.get("备注"))
+			doc.contract_no = _excel_text(_row_value(row, "合同号/单号", "合同号"))
+			if not inward and doc.contract_no:
+				# New outgoing loans are named by their own generated contract number.
+				doc.remarks = "\n".join(filter(None, [doc.remarks, _("Original contract number: {0}").format(doc.contract_no)]))
+			doc.contact_person = _excel_text(_row_value(row, "联系人", "客户联系人"))
+			doc.phone = _excel_text(_row_value(row, "供应商电话", "客户电话"))
+			person = _excel_text(_row_value(row, "借用人", "借出人"))
+			doc.loaned_by = person if not inward or (person and frappe.db.exists("User",person)) else frappe.session.user
+			form = _excel_text(row.get("借样形式"))
+			if form in ("书面合同", "口头协议", "免费试用", "付费借用"):
+				doc.loan_form = form
+			elif form:
+				doc.remarks = (doc.remarks + "\n" if doc.remarks else "") + form
+			detail = doc.append("items", dict(item_code=item_code,qty=qty,**opening,
+				serial_no=_excel_text(_row_value(row,"序列号","SN")) or None,batch_no=_excel_text(row.get("批次")) or None))
+			party_row = doc if inward else detail
+			party_row.party_type = party_type
+			party_row.set(party_type.lower(),party)
+			if not inward:
+				doc.customer = detail.customer
+				detail.loan_in_item = _excel_text(row.get("原借回明细")) or None
+				if detail.loan_in_item:
+					from client_akivision.utils.sample_loan_ui import row_details
+					original = row_details("Sample Loan In Item", detail.loan_in_item, row_company)
+					if original["item_code"] != item_code:
+						frappe.throw(_("Row {0}: select a matching open borrowed sample row.").format(index))
+				detail.source_warehouse = _excel_text(row.get("借出来源仓")) or None
+				detail.loan_warehouse = _excel_text(row.get("外借在外仓")) or None
+			else:
+				detail.loan_warehouse = _excel_text(row.get("存放样品仓")) or None
+				detail.supplier_part_no = _excel_text(row.get("品名"))
+				detail.supplier_model = model
+			sample_loan_settings.routing(doc)
+			for target in (doc,detail):
+				for field,value in (("custom_excel_source_row",index),("custom_excel_source_status",_excel_text(row.get("状态"))),
+					("custom_excel_is_loaned",_excel_text(row.get("是否借出"))),("custom_excel_latest_disposition",_excel_text(row.get("最新去向"))),
+					("custom_excel_source_item_name",_excel_text(row.get("品名"))),("custom_excel_source_model",model),
+					("custom_excel_machine_model",_excel_text(row.get("机种"))),("custom_excel_source_internal_model",_excel_text(row.get("对应阿基型号")))):
+					_set_if_field(target,field,value)
+			doc.flags.aki_sample_history_import = True
+			doc.insert()
+			names.append(doc.name)
+	except Exception as exc:
+		frappe.db.rollback(save_point="aki_sample_import")
+		if isinstance(exc, frappe.ValidationError):
+			frappe.throw(_("Sample import row {0}: {1}").format(index, str(exc)))
+		raise
+	return {"status": "Success", "count": len(names), "names": names}
 
 
 def import_sample_loan_in_excel(import_file):
-	"""Import the flat historical supplier-loan ledger, one Excel row per document."""
-	from frappe.core.doctype.data_import.importer import create_import_log
-	file_doc = frappe.get_doc("File", {"file_url": import_file})
-	rows = _raw_excel_matrix(import_file)
-	if not rows:
-		frappe.throw(_("文件没有数据"))
-	header_index = next((i for i, r in enumerate(rows) if any(str(v or '').strip() for v in r)), None)
-	headers = [str(v or '').strip() for v in rows[header_index]]
-	company = _first_existing("Company")
-	warehouse = _default_warehouse(company)
-	created = []
-	for source_row, raw in enumerate(rows[header_index + 1:], start=header_index + 2):
-		if not any(raw):
-			continue
-		row = {headers[i]: raw[i] if i < len(raw) else None for i in range(len(headers))}
-		try:
-			supplier = _ensure_excel_supplier(row.get("供应商"))
-			if not supplier:
-				frappe.throw(_("第 {0} 行无法建立供应商").format(source_row))
-			model = _excel_text(row.get("型号")) or f"EXCEL-SLI-{source_row}"
-			internal = _excel_text(row.get("对应阿基型号"))
-			item_code = frappe.db.get_value("Item", {"item_name": model}, "name") or frappe.db.get_value("Item", {"custom_external_model": model}, "name") or model
-			if not frappe.db.exists("Item", item_code):
-				group = _first_existing("Item Group", {"is_group": 0}) or _first_existing("Item Group")
-				item_doc = frappe.get_doc({"doctype":"Item", "item_code":item_code, "item_name":model, "item_group":group, "stock_uom":"Nos", "is_stock_item":1})
-				if internal and item_doc.meta.has_field("custom_internal_model"): item_doc.custom_internal_model = internal
-				if item_doc.meta.has_field("custom_external_model"): item_doc.custom_external_model = model
-				item_doc.insert(ignore_permissions=True)
-			status_source = _excel_text(row.get("状态")) or ""
-			status = "Returned" if status_source in ("已还", "已归还") else ("Loaned" if status_source in ("借样中", "购买品") or row.get("是否借出") == "外借" else "Draft")
-			user = _excel_text(row.get("借用人"))
-			doc = frappe.new_doc("Sample Loan In")
-			doc.company = company; doc.supplier = supplier; doc.loan_date = _excel_date(row.get("借用日期")) or frappe.utils.today()
-			doc.expected_return_date = _excel_date(row.get("归还日期")); doc.loaned_by = user if user and frappe.db.exists("User", user) else "Administrator"
-			doc.contact_person = _excel_text(row.get("联系人")); doc.phone = _excel_text(row.get("供应商电话")); doc.contract_no = _excel_text(row.get("合同号/单号"))
-			loan_form = _excel_text(row.get("借样形式")); doc.loan_form = loan_form if loan_form in ("书面合同", "口头协议", "免费试用", "付费借用") else None
-			doc.status = status; doc.remarks = _excel_text(row.get("备注"))
-			for field, value in (("custom_excel_source_row",source_row),("custom_excel_source_status",status_source),("custom_excel_is_loaned",_excel_text(row.get("是否借出"))),("custom_excel_latest_disposition",_excel_text(row.get("最新去向"))),("custom_excel_source_item_name",_excel_text(row.get("品名")))): _set_if_field(doc, field, value)
-			line = doc.append("items", {}); line.item_code=item_code; line.qty=float(row.get("数量") or 0); line.loan_warehouse=warehouse
-			line.returned_qty = line.qty if status == "Returned" else 0; line.returned = 1 if status == "Returned" else 0; line.return_date = _excel_date(row.get("归还日期"))
-			for field, value in (("custom_excel_source_row",source_row),("custom_excel_source_status",status_source),("custom_excel_is_loaned",_excel_text(row.get("是否借出"))),("custom_excel_latest_disposition",_excel_text(row.get("最新去向"))),("custom_excel_source_item_name",_excel_text(row.get("品名"))),("custom_excel_source_model",model),("custom_excel_source_internal_model",internal)): _set_if_field(line, field, value)
-			existing = frappe.db.get_value("Sample Loan In", {"custom_excel_source_row": source_row}, "name")
-			if existing:
-				doc.name = existing; doc.flags.ignore_validate = True; doc.flags.ignore_mandatory = True; doc.save(ignore_permissions=True)
-			else:
-				doc.flags.ignore_validate = True; doc.flags.ignore_mandatory = True; doc.insert(ignore_permissions=True)
-			created.append(doc.name); create_import_log(file_doc.name if file_doc.doctype == "Data Import" else "", source_row - 2, {"success": True, "docname": doc.name, "row_indexes": [source_row]}) if False else None
-		except Exception:
-			frappe.log_error(frappe.get_traceback(), "Sample Loan In Excel row {0}".format(source_row))
-	frappe.db.commit()
-	return {"status":"Success", "count":len(created), "names":created}
+	return import_sample_loan_excel(import_file, doctype="Sample Loan In")
+
 
 def _sales_order_excel_item(doc, row, index):
 	code = _excel_text(_row_value(row, "产品代码", "产品 代码", "物料编码", "items.item_code"))

@@ -30,7 +30,7 @@ COST_DOCUMENTS = {"GL Entry", "Payment Ledger Entry", "Journal Entry", "Payment 
 	"Product Cost Quotation", "Sales Order Cost Quote Snapshot", "Inventory Impairment",
 	"Project Cost Detail", "Project Development Budget Detail", "Purchase Comparison"}
 INTERNAL_LEDGERS = {"GL Entry", "Payment Ledger Entry"}
-SCOPED = SALES | PURCHASE | set(STOCK) | {"Customer", "Supplier", "Project", "Task", "Item Price", "Pricing Rule",
+SCOPED = SALES | PURCHASE | set(STOCK) | {"Sample Loan Out Return", "Sample Loan In Return", "Customer", "Supplier", "Project", "Task", "Item Price", "Pricing Rule",
 	"Bin", "Stock Ledger Entry", "Stock Reservation Entry", "Warehouse", "Work Order", "Job Card", "Quality Inspection", "Item", "Project Progress Reference"}
 
 
@@ -141,6 +141,24 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		return warehouse_condition(a, user, "warehouse")
 	if doctype == "Delivery Note" and ptype in READ and WAREHOUSE_SCOPE in roles(user) and roles(user) & {"Stock User", "Stock Manager"}:
 		return f"NOT EXISTS (SELECT 1 FROM `tabDelivery Note Item` wi WHERE wi.parent={a}.name AND NOT ({warehouse_condition('wi', user, 'warehouse')}))"
+	if doctype in {"Sample Loan In Return", "Sample Loan Out Return"}:
+		parent = doctype.removesuffix(" Return")
+		link = "sample_loan_in" if parent == "Sample Loan In" else "sample_loan_out"
+		return f"EXISTS (SELECT 1 FROM `tab{parent}` sl WHERE sl.name={a}.{link} AND ({condition(parent, user, 'sl', ptype)}))"
+	if doctype in {"Sample Loan In", "Sample Loan Out"}:
+		def sample_party(row):
+			customer = f"EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={row}.customer AND ({customer_condition('c', user)}))"
+			supplier = (f"{a}.owner={u}" if settings().get("procurement_scope") == "Creator" else
+				f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={row}.supplier AND ({supplier_condition('s', user)}))")
+			return f"(({row}.customer IS NOT NULL AND {customer}) OR (IFNULL({row}.supplier,'')!='' AND {supplier}))"
+		if doctype == "Sample Loan In":
+			return f"({sample_party(a)}) AND ({warehouse_rows_condition('Sample Loan In Item', a, user, ('loan_warehouse',))})" if WAREHOUSE_SCOPE in roles(user) else sample_party(a)
+		valid = sample_party("si")
+		legacy = f"(IFNULL(si.customer,'')='' AND IFNULL(si.supplier,'')='' AND EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={a}.customer AND ({customer_condition('c',user)})))"
+		parties = f"EXISTS (SELECT 1 FROM `tabSample Loan Out Item` si WHERE si.parent={a}.name) AND NOT EXISTS (SELECT 1 FROM `tabSample Loan Out Item` si WHERE si.parent={a}.name AND NOT ({valid} OR {legacy}))"
+		if WAREHOUSE_SCOPE in roles(user):
+			parties += f" AND ({warehouse_rows_condition('Sample Loan Out Item', a, user, ('source_warehouse','loan_warehouse'))})"
+		return parties
 	if doctype in SALES:
 		if doctype == "Sales Order" and ptype in READ and SALES_READER in roles(user):
 			return ""
@@ -250,11 +268,18 @@ def validate(doc, method=None):
 		frappe.throw(_("This document is outside your responsibility scope."), frappe.PermissionError)
 	# Validate the new target too: changing customer/supplier/project must not move a document out of scope.
 	links = []
-	if doc.doctype in SALES:
+	if doc.doctype in ("Sample Loan In", "Sample Loan Out"):
+		for row in ([doc] if doc.doctype == "Sample Loan In" else doc.get("items", [])):
+			is_supplier = row.get("party_type") == "Supplier" or (not row.get("party_type") and row.get("supplier"))
+			if is_supplier:
+				links.append(("Supplier", row.get("supplier")))
+			else:
+				links.append(("Customer", row.get("customer") or doc.get("customer")))
+	elif doc.doctype in SALES:
 		links.append(("Customer", doc.get("party_name") if doc.doctype == "Quotation" else doc.get("customer")))
 	if doc.doctype == "Purchase Receipt" and is_warehouse_operator(user):
 		validate_warehouse_purchase_receipt(doc, user)
-	elif doc.doctype in PURCHASE | {"Item Price", "Pricing Rule"}:
+	elif doc.doctype in (PURCHASE - {"Sample Loan In"}) | {"Item Price", "Pricing Rule"}:
 		links.append(("Supplier", doc.get("supplier")))
 	if doc.doctype in {"Task", "Project Progress Reference"}:
 		links.append(("Project", doc.get("project")))

@@ -165,14 +165,14 @@ Sub Status,子状态
 Serial No,序列号
 Supplier,供应商
 Customer,客户
-Sample Loan Out,客户样品借出
-Sample Loan Out Item,客户样品借出单子表
-Sample Loan Out Return,客户样品归还
-Sample Loan Out Return Item,客户样品归还单子表
-Sample Loan In,供应商样品借回
-Sample Loan In Item,供应商样品借回单子表
-Sample Loan In Return,供应商样品归还
-Sample Loan In Return Item,供应商样品归还单子表
+Sample Loan Out,借出样品单
+Sample Loan Out Item,借出样品明细
+Sample Loan Out Return,借出样品收回单
+Sample Loan Out Return Item,借出样品收回明细
+Sample Loan In,借回样品单
+Sample Loan In Item,借回样品明细
+Sample Loan In Return,借回样品归还单
+Sample Loan In Return Item,借回样品归还明细
 Finished Goods Status,成品状态
 Internal Model,内部机种
 Applicable Model,适用机种
@@ -1924,6 +1924,94 @@ Only the responsible sales person or a master data maintainer may convert this c
 A formal customer already has this name. Confirm these are different customers?,已有同名正式客户。已核实是两个不同的客户吗？
 A formal customer already has this name. Ask a master data maintainer to review it.,已有同名正式客户，请联系主数据维护员核对。
 Save your changes before converting this customer.,请先保存当前修改，再将客户转正。
+A sample borrowed from another party cannot be converted to sales.,外部借回的样品不能转销售。
+A sample origin requires its loan document or inspected receipt.,样品归属必须关联借样单或已检验的收货明细。
+Batch No,批次号
+Configure the sample warehouses for company {0}.,请在公司 {0} 的设置中配置样品仓和外借在外仓。
+Current Borrower,当前借用方
+Current Location,当前去向
+In Sample Storage,样品在仓数量
+Lending Source Warehouse,借出来源仓
+On Loan Qty,在外数量
+Original Borrowed Sample Row,原借回明细
+Original Lender,原出借方
+Original Lent Sample Row,原借出明细
+Original stock voucher needs review,请核对原库存凭证
+Outstanding Qty,未归还数量
+Post or cancel this warehouse movement through its sample loan document.,请通过原借样单提交或取消这笔库存移动。
+Qty Owed to Lender,应还原主数量
+Quarantine Qty,待检数量
+Receive Lent Samples,收回样品
+Reconcile existing sample stock before changing warehouse {0}.,仓库 {0} 有样品余额，请核对并处理后再更换仓库。
+"Reconcile the original stock voucher for sample row {0} ({1}, row {2}).",请核对样品单 {1} 第 {2} 行的原库存凭证（明细 {0}）。
+Reconcile the original stock voucher for the inspected sample row {0}.,请核对第 {0} 行待检样品的原库存凭证。
+Release accepted samples to their designated sample warehouse.,合格样品请放行到原借回明细指定的样品仓。
+Restricted warehouse,仓库信息受权限限制
+Return From Warehouse,实际归还出库仓
+Return to Original Lender,归还原出借方
+Return to Sample Warehouse,收回入样品仓
+Reverse the later sample movement before cancelling this voucher.,请先撤销已占用这批样品的后续单据，再取消本单。
+Row {0}: insufficient available sample stock.,第 {0} 行：样品仓可用库存不足。
+Row {0}: insufficient stock for the selected owner. Select the original borrowed sample row for onward lending.,第 {0} 行：该归属的样品余额不足。如为转借，请选择对应的原借回明细。
+"Row {0}: item, serial and batch must match the original row.",第 {0} 行：物料、序列号和批次必须与原明细一致。
+Row {0}: select a matching open borrowed sample row.,第 {0} 行：请选择匹配且尚未还清的原借回明细。
+Row {0}: select a unique serial number currently in the sample warehouse.,第 {0} 行：请选择当前在样品仓内的序列号，同一序列号只能选择一次。
+Row {0}: select an enabled stock item.,第 {0} 行：请选择已启用的库存物料。
+Row {0}: select an item and enter a positive quantity.,第 {0} 行：请选择物料并填写大于零的数量。
+Row {0}: select an open row from the original sample loan.,第 {0} 行：请选择原借样单中尚未结清的明细。
+Row {0}: serial number does not match the item and batch.,第 {0} 行：序列号与物料或批次不一致。
+Row {0}: serial number is already in stock.,第 {0} 行：序列号已在库。
+Row {0}: serial number is not in the return warehouse.,第 {0} 行：序列号不在归还出库仓。
+Row {0}: serialized items require exactly one serial number per unit.,第 {0} 行：按序列号管理的物料每行填写一个序列号，数量为 1；其他物料请留空序列号。
+Row {0}: the batch belongs to another item.,第 {0} 行：所选批次属于其他物料。
+Row {0}: the batch must match the item's batch tracking setting.,第 {0} 行：请按物料的批次管理设置填写批次。
+Row {0}: this quantity is still on loan or has not been released.,第 {0} 行：所选仓库可归还数量不足，请核对仍在外借或尚未放行的数量。
+Row {0}: use the configured sample warehouse {1}.,第 {0} 行：请使用公司配置的仓库 {1}。
+Row {0}: use the warehouse from the original stock movement.,第 {0} 行：请使用原库存流水对应的仓库。
+Sample Storage Warehouse,存放样品仓
+Samples on Loan Warehouse,外借在外仓
+Select a submitted sample loan.,请选择已提交的借样单。
+Select different warehouses for stored and lent samples.,存放样品仓与外借在外仓必须分别设置。
+Select open serial numbers from this sample loan.,请选择本借出单尚未结清的序列号。
+Select the customer or supplier for this sample loan.,请选择本次借样的客户或供应商。
+Select the original sample loan.,请选择原借样单。
+The return and original sample loan must belong to the same company.,归还单和原借样单必须属于同一公司。
+The sample origin must match the inspected receipt row.,样品来源必须与受检收货明细一致。
+Warehouse {0} is reserved for samples. Review any existing sales reservation.,仓库 {0} 为样品专用，请核对已有销售预留。
+Sample Import Row Key,样品导入行标识
+Sample Voucher Row,样品库存来源明细
+Select a sample loan type.,请选择借样单类型。
+The sample workbook contains no data.,样品工作簿没有数据。
+Select a company for the sample import.,请选择样品导入所属的公司。
+Enter a positive sample quantity.,样品数量必须大于零。
+Sample import row {0}: {1},样品导入第 {0} 行：{1}
+Yes,是
+No,否
+"Several items match this model. Enter the item code.","此型号匹配多个物料，请填写物料编码。"
+"Original contract number: {0}","原合同号：{0}"
+"Sample stock changed during this operation. Reload the document and submit again.","样品库存刚发生变动，请重新加载单据后再提交。"
+"Row {0}: the serial number belongs to another company.","第 {0} 行的序列号属于其他公司。"
 Original Workbook Loan Qty,原表借用数量
 Already Returned in Workbook,原表已归还数量
 Actual Return Date in Workbook,原表实际归还日期
+Use the original workbook to establish the historical sample balance.,请通过原始工作表录入样品期初余额。
+Re-import the original workbook to confirm the opening sample balance before submission.,请重新导入原始工作表并核对样品期初余额后再提交。
+The historical loan and return quantities must match the original workbook.,历史借用数量和已归还数量须与原表一致。
+The return date cannot precede the original loan or its stock posting date.,归还日期不能早于原借单日期或其库存过账日期。
+This movement would consume borrowed samples of {0} in {1}. Use the sample loan or return document.,此次库存移动将动用 {1} 内借来的 {0}。请通过样品借出或归还单处理。
+Enter valid loan and return quantities in the workbook.,请填写有效的借用数量及归还数量。归还数量须介于零和借用数量之间。
+The workbook return quantity does not match the historical status.,原表的归还数量与归还状态不一致，请核对后重新导入。
+Enter a valid actual return date in the workbook.,请在原表中填写有效的实际归还日期。
+The saved draft differs from this workbook row. Reconcile it before importing.,已保存的草稿与原表行不一致，请核对后再导入。
+Receipt Warehouse History,收回仓及数量（历史）
+Original loan balance: {0},原借回明细结存：{0}
+Received with subsequent stock movements ({0}),已收回，后续有库存移动（{0}）
+A sold or scrapped sample prevents cancellation of its loan.,借出单中有已转销售或已报废的样品，无法取消。
+The actual return date in the workbook precedes the loan date.,原表实际归还日期早于借样日期。
+Receive samples lent to a supplier before converting them to a customer sale.,请先收回借给供应商的样品，再转为客户销售订单。
+Returned to original lender ({0}),已归还原出借方（{0}）
+Returned before opening ({0}),期初前已归还（{0}）
+No longer in stock,已离库
+Enter the customer purchase order number for each selected customer.,请为每个选中的客户填写客户订单号。
+Customer Purchase Order for {0},{0} 的客户订单号
+Settle converted samples using their lent serial numbers in the on-loan warehouse.,请使用外借在外仓中已借出的序列号办理转销售样品的结算出库。

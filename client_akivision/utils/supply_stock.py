@@ -68,12 +68,14 @@ def component_stock(demand, required=None):
 
 
 def available_bins(company, item):
+	from client_akivision.utils.sample_loan_settings import warehouses
+	excluded = tuple(w for w in warehouses(company) if w) or ("",)
 	return frappe.db.sql(
 		"""SELECT b.warehouse FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
 		WHERE b.item_code=%s AND w.company=%s AND w.is_group=0 AND w.disabled=0
-		AND COALESCE(NULLIF(w.custom_aki_stock_state,''),'Available')='Available' AND b.actual_qty>0
+		AND COALESCE(NULLIF(w.custom_aki_stock_state,''),'Available')='Available' AND b.actual_qty>0 AND b.warehouse NOT IN %s
 		ORDER BY b.warehouse FOR UPDATE""",
-		(item, company),
+		(item, company, excluded),
 		pluck=True,
 	)
 
@@ -94,7 +96,8 @@ def current_demand_stock(demand, required, order):
 	from client_akivision.utils.automatic_delivery import drafts
 
 	open_drafts = drafts(order)
-	warehouses = [demand.warehouse]
+	from client_akivision.utils.sample_loan_settings import warehouses as sample_warehouses
+	warehouses = [] if demand.warehouse in sample_warehouses(demand.company) else [demand.warehouse]
 	if len(open_drafts) <= 1 and all(d.custom_auto_fulfilment for d in open_drafts):
 		warehouses = available_bins(demand.company, demand.item_code)
 	available = 0

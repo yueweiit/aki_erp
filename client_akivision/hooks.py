@@ -129,6 +129,9 @@ doctype_js = {
 	"Timesheet": "public/js/timesheet_hide_company_customer.js?v=2026102101",
 }
 
+for _sample_form in ("Sample Loan In", "Sample Loan Out", "Sample Loan In Return", "Sample Loan Out Return"):
+	doctype_js[_sample_form] = "public/js/sample_custody.js"
+
 # Apply the current Desk labels to conventionally named imports as well as old site metadata.
 data_import_field_labels = {
 	"Item": {"item_code": "Item Code", "stock_uom": "Unit"},
@@ -862,6 +865,13 @@ _aki_add_event("Quality Inspection", "before_cancel", "client_akivision.utils.qu
 _aki_add_event("Work Order", "before_submit", "client_akivision.utils.quality_release.validate_work_order_sources")
 override_doctype_class["Stock Entry"] = "client_akivision.overrides.stock_entry.QuarantineStockEntry"
 
+for _event in ("before_submit", "before_cancel"):
+	_aki_add_event("Stock Entry", _event, "client_akivision.utils.sample_custody.protect_stock_entry")
+for _dt in ("Stock Entry", "Stock Reconciliation", "Delivery Note", "Sales Invoice", "Purchase Receipt",
+	"Purchase Invoice", "Subcontracting Receipt", "Asset Capitalization"):
+	for _event in ("on_submit", "on_cancel"):
+		_aki_add_event(_dt, _event, "client_akivision.utils.sample_custody.check_posted_stock")
+_aki_add_event("Company", "validate", "client_akivision.utils.sample_loan_settings.validate_company")
 _aki_add_event("Company", "validate", "client_akivision.utils.automatic_delivery.validate_company")
 _aki_add_event("Selling Settings", "validate", "client_akivision.utils.customer_numbering.validate_settings")
 _aki_add_event("Customer", "before_naming", "client_akivision.utils.customer_numbering.prepare_customer_name")
@@ -899,6 +909,7 @@ for _dt, _event in (("Work Order", "on_update"), ("Work Order", "on_update_after
 	_aki_add_event(_dt, _event, "client_akivision.utils.automatic_delivery.sync_production_task")
 
 after_install.append("client_akivision.utils.supply_setup.ensure_schema")
+after_install.append("client_akivision.utils.sample_loan_settings.ensure_schema")
 after_migrate.append("client_akivision.utils.supply_setup.ensure_schema")
 scheduler_events["daily"].append("client_akivision.utils.supply_events.refresh_due_supply")
 _aki_add_event("Company", "validate", "client_akivision.utils.supply_setup.validate_company")

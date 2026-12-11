@@ -701,7 +701,7 @@ def get_operations_kpis(filters, po_rows=None):
 			AND COALESCE(po.status, '') NOT IN ('Closed', 'Cancelled'){po_owner_condition}""",
 		filters,
 	)[0][0]
-	excluded_warehouses = get_inventory_excluded_warehouses()
+	excluded_warehouses = get_inventory_excluded_warehouses(filters.company)
 	warehouse_clause = ""
 	if excluded_warehouses:
 		filters.inventory_excluded_warehouses = tuple(excluded_warehouses)
@@ -738,27 +738,16 @@ def get_operations_kpis(filters, po_rows=None):
 	}
 
 
-def get_inventory_excluded_warehouses():
-	"""Return configured business warehouses excluded from sellable inventory KPIs.
+def get_inventory_excluded_warehouses(company=None):
+	"""On-loan stock is excluded from this KPI. Sample stock held on site is included."""
+	from client_akivision.utils.sample_loan_settings import warehouses
 
-	The fields are app extensions and may not exist during an intermediate
-	migration, so missing fields/sites must degrade to an empty exclusion list.
-	"""
-	if not frappe.db.exists("DocType", "Stock Settings"):
-		return []
-	result = []
-	# 样品仓仍属于企业持有库存，应计入库存金额；客户借出仓则不属于
-	# 当前可用经营库存，因此继续排除。
-	for fieldname in ("custom_customer_loan_warehouse",):
-		try:
-			value = frappe.db.get_single_value("Stock Settings", fieldname)
-		except Exception:
-			# A partially migrated site may have the DocType metadata but not its
-			# table yet. KPI rendering must remain available in that state.
-			continue
-		if value and value not in result:
-			result.append(value)
-	return result
+	if company:
+		away = warehouses(company)[1]
+	else:
+		meta = frappe.get_meta("Stock Settings")
+		away = frappe.db.get_single_value("Stock Settings", "custom_customer_loan_warehouse") if meta.has_field("custom_customer_loan_warehouse") else None
+	return [away] if away else []
 
 
 def get_production_trend(filters):

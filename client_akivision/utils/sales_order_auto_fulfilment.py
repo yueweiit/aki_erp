@@ -49,7 +49,7 @@ def create_draft_fulfilment_documents(sales_order, notify_user=None):
 		return process(sales_order, notify_user)
 	frappe.db.sql("select name from `tabSales Order` where name = %s for update", sales_order)
 	doc = frappe.get_doc("Sales Order", sales_order)
-	if getattr(doc, "custom_aki_plan_supply", False):
+	if getattr(doc, "custom_aki_plan_supply", False) or doc.get("custom_aki_fulfilment_paused"):
 		return {"skipped": True}
 	if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled"):
 		return {"pick_list": None, "work_orders": [], "issues": []}

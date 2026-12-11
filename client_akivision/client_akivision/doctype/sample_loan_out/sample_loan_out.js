@@ -1,33 +1,22 @@
+registerSampleWarehouses("Sample Loan Out");
+
 frappe.ui.form.on("Sample Loan Out", {
     refresh(frm) {
-        set_filters(frm);
         if (frm.doc.docstatus === 1 && ["Loaned", "Partially Returned"].includes(frm.doc.status)) {
-            frm.add_custom_button("收回样品", () => frappe.new_doc("Sample Loan Out Return", {sample_loan_out: frm.doc.name, company: frm.doc.company}));
+            frm.add_custom_button(__("Receive Lent Samples"), () => frappe.new_doc("Sample Loan Out Return", {sample_loan_out: frm.doc.name, company: frm.doc.company}));
         }
 
-        if (frm.doc.docstatus === 1 && ["Loaned", "Partially Returned"].includes(frm.doc.status)) {
+        if (frm.doc.docstatus === 1 && ["Loaned", "Partially Returned"].includes(frm.doc.status) &&
+            (frm.doc.items || []).some(row => row.serial_no && !row.loan_in_item && !row.returned && !row.disposition && !row.supplier)) {
             frm.add_custom_button(__("Convert to Sales"), () => {
                 convert_to_sales(frm);
             }, __("Actions"));
         }
     },
 
-    items_add(frm, cdt, cdn) {
-        frappe.model.set_value(cdt, cdn, "loaned_by", frappe.session.user);
-        frappe.db.get_single_value("Stock Settings", "custom_customer_loan_warehouse").then((warehouse) => {
-            if (warehouse && !locals[cdt][cdn].loan_warehouse) {
-                frappe.model.set_value(cdt, cdn, "loan_warehouse", warehouse);
-            }
-        });
-    },
 });
 
 frappe.ui.form.on("Sample Loan Out Item", {
-    items_add(frm, cdt, cdn) {
-        frappe.db.get_single_value("Stock Settings", "custom_customer_loan_warehouse").then(value => {
-            if (value && !locals[cdt][cdn].loan_warehouse) frappe.model.set_value(cdt, cdn, "loan_warehouse", value);
-        });
-    },
     party_type(frm, cdt, cdn) {
         const row = locals[cdt][cdn];
         frappe.model.set_value(cdt, cdn, row.party_type === "Supplier" ? "customer" : "supplier", "");
@@ -72,56 +61,37 @@ frappe.ui.form.on("Sample Loan Out Item", {
         });
     },
 
-    serial_no(frm, cdt, cdn) {
-        const row = locals[cdt][cdn];
-        if (row.serial_no) {
-            frappe.db.get_value("Serial No", row.serial_no, ["item_code", "warehouse"]).then((r) => {
-                if (r.message) {
-                    frappe.model.set_value(cdt, cdn, "item_code", r.message.item_code);
-                    if (!row.source_warehouse) {
-                        frappe.model.set_value(cdt, cdn, "source_warehouse", r.message.warehouse);
-                    }
-                }
-            });
-        }
+    loan_in_item(frm, cdt, cdn) {
+        return fillSampleRow(frm, cdt, cdn, "Sample Loan In Item", "loan_in_item");
     },
-
-    source_warehouse(frm, cdt, cdn) {
+    async serial_no(frm, cdt, cdn) {
         const row = locals[cdt][cdn];
-        frm.fields_dict.items.grid.get_field("serial_no").get_query = () => {
-            const filters = {
-                status: "Active",
-                custom_akivision_status: ["in", ["", "In Stock", null]],
-            };
-            if (row.source_warehouse) {
-                filters.warehouse = row.source_warehouse;
-            }
-            return { filters };
-        };
+        const serial = row.serial_no;
+        if (!serial) return;
+        const {message: details} = await frappe.db.get_value("Serial No", serial, ["item_code", "batch_no"]);
+        if (row.serial_no === serial && details) {
+            await frappe.model.set_value(cdt, cdn, {item_code: details.item_code, batch_no: details.batch_no, qty: 1});
+        }
     },
 });
 
-function set_filters(frm) {
-    frm.set_query("serial_no", "items", (doc, cdt, cdn) => {
-        const row = locals[cdt][cdn];
-        const filters = {
-            status: "Active",
-            custom_akivision_status: ["in", ["", "In Stock", null]],
-        };
-        if (row.source_warehouse) {
-            filters.warehouse = row.source_warehouse;
-        }
-        return { filters };
-    });
-}
-
-function convert_to_sales(frm) {
-    const unreturned = frm.doc.items.filter((row) => !row.returned && row.disposition !== "Sold");
+async function convert_to_sales(frm) {
+    const unreturned = frm.doc.items.filter((row) => row.serial_no && !row.loan_in_item && !row.returned && !row.disposition && !row.supplier);
     if (!unreturned.length) {
         frappe.msgprint(__("All serial numbers are already returned or sold."));
         return;
     }
 
+    const customers = [...new Set(unreturned.map(row => row.customer))];
+    const automatic = await frappe.db.get_value("Company", frm.doc.company, "custom_aki_auto_delivery");
+    const requiresOrder = Number(automatic.message?.custom_aki_auto_delivery) === 1;
+    const orderFields = customers.map((customer, index) => ({
+        fieldname: "po_no_" + index,
+        label: __("Customer Purchase Order for {0}", [frappe.utils.escape_html(customer)]),
+        fieldtype: "Data",
+        depends_on: values => unreturned.some(row => row.customer === customer && values.serial_nos?.includes(row.serial_no)),
+        mandatory_depends_on: values => requiresOrder && unreturned.some(row => row.customer === customer && values.serial_nos?.includes(row.serial_no)),
+    }));
     const dialog = new frappe.ui.Dialog({
         title: __("Convert to Sales"),
         fields: [
@@ -130,13 +100,16 @@ function convert_to_sales(frm) {
                 label: __("Serial Numbers"),
                 fieldtype: "MultiSelectList",
                 reqd: 1,
+                onchange: () => dialog.refresh_dependency(),
                 get_data: () => {
                     return unreturned.map((row) => ({
                         value: row.serial_no,
-                        description: `${row.item_code} | ${row.internal_model || ""} | ${row.external_model || ""}`,
+                        label: frappe.utils.escape_html(row.serial_no),
+                        description: [row.item_code, row.internal_model, row.external_model].filter(Boolean).map(frappe.utils.escape_html).join(" | "),
                     }));
                 },
             },
+            ...orderFields,
         ],
         primary_action_label: __("Create Sales Order"),
         primary_action(values) {
@@ -150,6 +123,7 @@ function convert_to_sales(frm) {
                 doc: frm.doc,
                 args: {
                     serial_nos: values.serial_nos,
+                    customer_orders: Object.fromEntries(customers.map((customer, index) => [customer, (values["po_no_" + index] || "").trim()])),
                 },
                 freeze: true,
                 callback(r) {

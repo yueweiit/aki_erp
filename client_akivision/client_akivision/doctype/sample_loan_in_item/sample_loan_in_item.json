@@ -6,6 +6,7 @@
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
+  "loan_warehouse",
   "supplier_part_no",
   "supplier_model",
   "item_code",
@@ -16,7 +17,7 @@
   "historical_returned_qty",
   "historical_return_date",
   "serial_no",
-  "loan_warehouse",
+  "batch_no",
   "returned_qty",
   "returned",
   "return_date",
@@ -32,6 +33,15 @@
  ],
  "fields": [
   {
+   "fieldname": "loan_warehouse",
+   "fieldtype": "Link",
+   "in_list_view": 1,
+   "label": "Sample Storage Warehouse",
+   "options": "Warehouse",
+   "reqd": 1,
+   "read_only": 1
+  },
+  {
    "fieldname": "supplier_part_no",
    "fieldtype": "Data",
    "in_list_view": 1,
@@ -46,6 +56,7 @@
   {
    "fieldname": "item_code",
    "fieldtype": "Link",
+   "search_index": 1,
    "in_list_view": 1,
    "label": "Internal Item Code",
    "options": "Item",
@@ -60,13 +71,6 @@
    "label": "Internal Model",
    "read_only": 1
   },
-  {"fieldname":"custom_excel_source_row","fieldtype":"Int","label":"Excel来源行"},
-  {"fieldname":"custom_excel_source_status","fieldtype":"Data","label":"Excel原始状态"},
-  {"fieldname":"custom_excel_is_loaned","fieldtype":"Data","label":"Excel是否借出"},
-  {"fieldname":"custom_excel_latest_disposition","fieldtype":"Data","label":"最新去向"},
-  {"fieldname":"custom_excel_source_item_name","fieldtype":"Data","label":"Excel品名"},
-  {"fieldname":"custom_excel_source_model","fieldtype":"Data","label":"Excel型号"},
-  {"fieldname":"custom_excel_source_internal_model","fieldtype":"Data","label":"Excel对应阿基型号"},
   {
    "fetch_from": "item_code.custom_external_model",
    "fetch_if_empty": 1,
@@ -115,12 +119,10 @@
    "options": "Serial No"
   },
   {
-   "fieldname": "loan_warehouse",
+   "fieldname": "batch_no",
    "fieldtype": "Link",
-   "in_list_view": 1,
-   "label": "Loan Warehouse",
-   "options": "Warehouse",
-   "reqd": 1
+   "label": "Batch No",
+   "options": "Batch"
   },
   {
    "default": "0",
@@ -157,18 +159,46 @@
    "options": "\nReturned\nConverted\nScrapped",
    "read_only": 1
   },
-  {"fieldname":"custom_excel_source_row","fieldtype":"Int","label":"Excel来源行"},
-  {"fieldname":"custom_excel_source_status","fieldtype":"Data","label":"Excel原始状态"},
-  {"fieldname":"custom_excel_is_loaned","fieldtype":"Data","label":"Excel是否借出"},
-  {"fieldname":"custom_excel_latest_disposition","fieldtype":"Data","label":"最新去向"},
-  {"fieldname":"custom_excel_source_item_name","fieldtype":"Data","label":"Excel品名"},
-  {"fieldname":"custom_excel_source_model","fieldtype":"Data","label":"Excel型号"},
-  {"fieldname":"custom_excel_source_internal_model","fieldtype":"Data","label":"Excel对应阿基型号"}
+  {
+   "fieldname": "custom_excel_source_row",
+   "fieldtype": "Int",
+   "label": "Excel来源行"
+  },
+  {
+   "fieldname": "custom_excel_source_status",
+   "fieldtype": "Data",
+   "label": "Excel原始状态"
+  },
+  {
+   "fieldname": "custom_excel_is_loaned",
+   "fieldtype": "Data",
+   "label": "Excel是否借出"
+  },
+  {
+   "fieldname": "custom_excel_latest_disposition",
+   "fieldtype": "Data",
+   "label": "最新去向"
+  },
+  {
+   "fieldname": "custom_excel_source_item_name",
+   "fieldtype": "Data",
+   "label": "Excel品名"
+  },
+  {
+   "fieldname": "custom_excel_source_model",
+   "fieldtype": "Data",
+   "label": "Excel型号"
+  },
+  {
+   "fieldname": "custom_excel_source_internal_model",
+   "fieldtype": "Data",
+   "label": "Excel对应阿基型号"
+  }
  ],
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-07-10 15:00:00.000000",
+ "modified": "2026-12-11 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Client Akivision",
  "name": "Sample Loan In Item",

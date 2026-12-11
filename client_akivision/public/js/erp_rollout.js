@@ -33,15 +33,23 @@
 	});
 	frappe.ui.form.on("Quality Inspection", {refresh(frm) {
 		if (frm.doc.docstatus !== 1 || !frm.doc.custom_aki_source_row || !frappe.model.can_create("Stock Entry")) return;
-		frm.add_custom_button(__("Release Inspected Stock"), () => frappe.prompt([
+		frm.add_custom_button(__("Release Inspected Stock"), async () => {
+			const defaults = frm.doc.reference_type === "Stock Entry"
+				? await frappe.xcall(quality + "sample_release_defaults", {inspection: frm.doc.name}) : {};
+			frappe.prompt([
 			{fieldname: "accepted_qty", fieldtype: "Float", label: __("Accepted Qty"), default: 0},
-			{fieldname: "accepted_warehouse", fieldtype: "Link", options: "Warehouse", label: __("Accepted Warehouse"), get_query: () => ({filters: {company: frm.doc.company, is_group: 0, disabled: 0, custom_aki_stock_state: "Available"}})},
+			{fieldname: "accepted_warehouse", fieldtype: "Link", options: "Warehouse", label: __("Accepted Warehouse"),
+				default: defaults.accepted_warehouse, read_only: Boolean(defaults.is_sample),
+				get_query: () => ({filters: {company: frm.doc.company, is_group: 0, disabled: 0, custom_aki_stock_state: "Available"}})},
 			{fieldname: "rejected_qty", fieldtype: "Float", label: __("Rejected Qty"), default: 0},
-			{fieldname: "rejected_warehouse", fieldtype: "Link", options: "Warehouse", label: __("Rejected Warehouse"), get_query: () => ({filters: {company: frm.doc.company, is_group: 0, disabled: 0, custom_aki_stock_state: "Rejected"}})}
+			{fieldname: "rejected_warehouse", fieldtype: "Link", options: "Warehouse", label: __("Rejected Warehouse"),
+				default: defaults.rejected_warehouse,
+				get_query: () => ({filters: {company: frm.doc.company, is_group: 0, disabled: 0, custom_aki_stock_state: "Rejected"}})}
 		], async values => {
 			const {message} = await frappe.call({method: quality + "make_release", args: {inspection: frm.doc.name, ...values}});
 			await openDocument(message);
-		}));
+			});
+		});
 	}});
 	frappe.ui.form.on("Delivery Note", {refresh(frm) {
 		if (!frm.fields_dict.custom_aki_dispatch_status) return;

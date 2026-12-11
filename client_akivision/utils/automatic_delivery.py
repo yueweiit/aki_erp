@@ -10,6 +10,7 @@ from frappe.utils import cint, flt, now_datetime
 from client_akivision.utils import sales_order_auto_fulfilment as legacy
 from client_akivision.utils import supply_setup, supply_stock
 from client_akivision.utils.quality_release import state, warehouse_allowed
+from client_akivision.utils.sample_loan_settings import check_sales_warehouse, warehouses as sample_warehouses
 
 EPSILON = 0.000001
 
@@ -84,6 +85,7 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=()):
 	planned = {} if planned is None else planned
 	allocations = defaultdict(float)
 	for sre in reserved(doc, row):
+		check_sales_warehouse(doc.company, sre.warehouse)
 		warehouse_allowed(sre.warehouse, doc.company, "Available")
 		allocations[sre.warehouse] += flt(sre.qty)
 	if sum(allocations.values()) > needed + EPSILON:
@@ -422,11 +424,12 @@ def stock_changed(doc, method=None):
 		return
 	is_reconciliation = doc.doctype == "Stock Reconciliation"
 	items = set()
+	excluded = sample_warehouses(doc.company)
 	for row in doc.items:
 		if is_reconciliation and flt(row.quantity_difference) <= 0:
 			continue
 		warehouse = row.get("t_warehouse") or row.get("warehouse")
-		if warehouse and state(warehouse) == "Available":
+		if warehouse and state(warehouse) == "Available" and warehouse not in excluded:
 			items.add(row.item_code)
 	if items:
 		frappe.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=doc.company, items=sorted(items),
@@ -462,6 +465,8 @@ def resume(sales_order):
 	doc = frappe.get_doc("Sales Order", sales_order); doc.check_permission("write")
 	if not enabled(doc.company) or doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled"):
 		frappe.throw(_("Only an active submitted order can resume fulfilment."))
+	if frappe.db.exists("Serial No", {"custom_akivision_sales_order": doc.name, "custom_akivision_loan_out": ["is", "set"]}):
+		frappe.throw(_("Settle converted samples using their lent serial numbers in the on-loan warehouse."))
 	doc.db_set("custom_aki_fulfilment_paused", 0)
 	doc.add_comment("Comment", _("Automatic fulfilment was explicitly resumed."))
 	legacy.enqueue_on_submit(doc)
