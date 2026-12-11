@@ -47,6 +47,10 @@ KPI Target、Aging Period Rule、Purchase Delay Risk Rule 提供目标和规则
 
 Desk 金额卡片沿用币种、小数位数与千分位设置，图表坐标轴显示完整数字。共用格式见 [desk_amount_format.js](../client_akivision/public/js/desk_amount_format.js)。
 
+生产面板的「本月已完成工单数」按已提交且已完成工单的实际完工日期 `actual_end_date` 统计。「进行中工序数」统计状态为 `Work In Progress` 的作业卡，包含已开工的草稿。月度作业卡按过账日期统计，含月初和月末。工单与作业卡汇总图按当前用户可见的报表明细计算。卡片配置见 [manufacturing_dashboard_metrics.py](../client_akivision/utils/manufacturing_dashboard_metrics.py)。
+
+CRM 的「上月新建且已转化商机数」按商机创建月份及当前 `Converted` 状态统计。「未结商机数」包含 `Open`、`Quotation`、`Replied`。两张卡片均沿用默认公司筛选，点击可查看相同条件的商机。「各区域已转化商机金额」按销售区域汇总已转化商机的 `opportunity_amount`。
+
 ### 应收账龄分档
 
 新建客户时，可在快速新增弹窗或完整表单的基本信息中选择「默认收款模式」。完整表单沿用原财务页签的读取权限和分区的显示条件。有条件显示规则时，付款条款由原分区控制。所选模式保存在客户的原生付款条款字段，用于销售订单和发票的默认付款条款。「参考账期天数」用于客户档案记录。应收明细、经营看板和 Excel 导出使用发票可见范围内的有效收付台账，以过账日计算截止日余额。期初仍有余额的发票会纳入区间，期间结清时显示「已结清」。期内收款金额按所选收款过账日期统计。

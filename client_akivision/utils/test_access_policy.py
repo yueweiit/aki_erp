@@ -587,6 +587,44 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertEqual(result["visible_subtotal"], 100)
 		self.assertEqual([row.purchase_order for row in result["rows"]], [PREFIX + "PO1"])
 
+	def test_manufacturing_report_charts_match_responsible_users_list(self):
+		from frappe.utils import get_first_day, get_last_day, today
+
+		user = frappe.get_doc({
+			"doctype": "User", "email": "aki-access-qa-manufacturing@example.invalid",
+			"first_name": "Manufacturing QA", "send_welcome_email": 0, "user_type": "System User",
+			"roles": [{"role": role} for role in ("Manufacturing User", policy.COST)],
+		}).insert().name
+		date = get_first_day(today())
+		filters = dict(company=PREFIX + "COMPANY", from_date=str(date), to_date=str(get_last_day(date)),
+			based_on="Planned Date", charts_based_on="Status")
+		for doctype, report, fields in (
+			("Work Order", "Work Order Summary", {"planned_start_date": date, "planned_end_date": date}),
+			("Job Card", "Job Card Summary", {"posting_date": date}),
+		):
+			with self.subTest(doctype=doctype):
+				frappe.set_user("Administrator")
+				expected = set()
+				for idx in range(23):
+					name = PREFIX + doctype + str(idx)
+					record(doctype, name, company=filters["company"], status="Completed", docstatus=1,
+						owner=user if idx < 21 else self.users["other"], **fields)
+					if idx < 22:
+						expected.add(name)
+					if idx == 21:
+						record("ToDo", PREFIX + doctype + "-ASSIGN", reference_type=doctype,
+							reference_name=name, allocated_to=user, status="Open")
+				frappe.set_user(user)
+				self.assertFalse(policy.is_admin())
+				self.assertTrue(policy.can_view_costs())
+				visible = frappe.get_list(doctype, filters={"company": filters["company"]}, pluck="name", limit=0)
+				self.assertEqual(set(visible), expected)
+				response = self.rpc("frappe.desk.query_report.run", report_name=report, filters=filters.copy(),
+					ignore_prepared_report=True).get_json()["message"]
+				details = response["result"][:-1] if response["add_total_row"] else response["result"]
+				self.assertEqual({row["name"] for row in details}, expected)
+				self.assertEqual(sum(sum(s["values"]) for s in response["chart"]["data"]["datasets"]), len(expected))
+
 	def test_warehouse_confirmation_checks_entire_delivery_scope(self):
 		from client_akivision.utils.automatic_delivery import confirm_dispatch
 		for number in (1, 2):

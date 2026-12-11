@@ -12,11 +12,11 @@ CARDS = {
 	},
 	"Monthly Completed Work Order": {
 		"label": "本月已完成工单数",
-		"filters": [["Work Order", "status", "=", "Completed"], ["Work Order", "docstatus", "=", 1], ["Work Order", "creation", "Timespan", "this month"]],
+		"filters": [["Work Order", "status", "=", "Completed"], ["Work Order", "docstatus", "=", 1], ["Work Order", "actual_end_date", "Timespan", "this month"]],
 	},
 	"Ongoing Job Card": {
 		"label": "进行中工序数",
-		"filters": [["Job Card", "status", "not in", ["Completed", "Cancelled"]], ["Job Card", "docstatus", "=", 1]],
+		"filters": [["Job Card", "status", "=", "Work In Progress"], ["Job Card", "docstatus", "<", 2]],
 	},
 	"Monthly Quality Inspection": {
 		"label": "本月质检单数",

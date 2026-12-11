@@ -774,6 +774,7 @@ override_whitelisted_methods.update({
 after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")
 after_migrate.append("client_akivision.utils.user_form.ensure_schema")
 after_install = [
+	"client_akivision.utils.manufacturing_dashboard_metrics.ensure_manufacturing_dashboard_cards",
 	"client_akivision.utils.customer_order_reference.ensure_schema",
 	"client_akivision.utils.user_form.ensure_schema",
 	"client_akivision.utils.local_procurement.ensure_schema",
