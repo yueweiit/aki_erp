@@ -552,6 +552,139 @@ class TestAccessPolicy(unittest.TestCase):
 					self.assertEqual("12345" in csv, may_read_cost)
 
 
+	def test_desk_retry_reuses_only_the_upload_task(self):
+		from uuid import uuid4
+		from client_akivision.client_akivision.api.data_import import create_inline_import, discard_inline_import
+
+		token = uuid4().hex
+		first = create_inline_import("Sales Order", request_key=token)
+		self.assertEqual(create_inline_import("Sales Order", request_key=token), first)
+		self.assertNotEqual(create_inline_import("Sales Order", request_key=uuid4().hex)["name"], first["name"])
+		with self.assertRaises(frappe.ValidationError):
+			create_inline_import("Sales Order", request_key="invalid")
+		with self.assertRaises(frappe.ValidationError):
+			discard_inline_import(doctype="Sales Order")
+		for key in (token, uuid4().hex):
+			self.assertTrue(discard_inline_import(doctype="Sales Order", request_key=key)["discarded"])
+			with self.assertRaises(frappe.ValidationError):
+				create_inline_import("Sales Order", request_key=key)
+		self.assertFalse(frappe.db.exists("Data Import", first["name"]))
+
+	def test_desk_credit_limit_visibility_in_fields_and_filters(self):
+		from client_akivision.utils import desk_data_export as export
+
+		parent = PREFIX + "CUSTOMER1"
+		record("Customer Credit Limit", PREFIX + "LIMIT", parent=parent, parenttype="Customer",
+			parentfield="credit_limits", company=PREFIX + "COMPANY", credit_limit=997)
+		columns = {"Customer": ["name"], "credit_limits": ["credit_limit"]}
+		filters = [["Customer Credit Limit", "credit_limit", "=", 997]]
+		for user, allowed in (("Administrator", True), (self.users["lead"], False)):
+			frappe.set_user(user)
+			with patch.object(frappe.permissions, "can_export", return_value=True):
+				fields = {g["key"]: {f["fieldname"] for f in g["fields"]} for g in export.get_export_options("Customer")["groups"]}
+				self.assertEqual("credit_limit" in fields.get("credit_limits", set()), allowed)
+				if allowed:
+					export.download_desk_export("Customer", columns, scope="filtered", filters=filters, file_type="CSV")
+					self.assertIn("997", frappe.response.result)
+				else:
+					with self.assertRaises(frappe.PermissionError):
+						export.download_desk_export("Customer", columns)
+					with self.assertRaises(frappe.PermissionError):
+						export.download_desk_export("Customer", {"Customer": ["name"]}, scope="filtered", filters=filters)
+
+
+	def test_desk_export_applies_field_and_row_permissions(self):
+		from client_akivision.utils import desk_data_export as export
+
+		frappe.set_user(self.users["lead"])
+		options = export.get_export_options("Sales Order")
+		fields = {g["key"]: {f["fieldname"] for f in g["fields"]} for g in options["groups"]}
+		self.assertIn("rate", fields["items"])
+		self.assertNotIn("gross_profit", fields["items"])
+		self.assertFalse(options["can_update"])
+		export.download_desk_export("Sales Order", {"Sales Order": ["name", "grand_total"]},
+			scope="selected", names=[PREFIX + "SO1"], file_type="CSV")
+		self.assertIn(PREFIX + "SO1", frappe.response.result)
+		for columns, mode in (({"Sales Order": ["name"], "items": ["gross_profit"]}, "view"),
+			({"Sales Order": ["name"]}, "update")):
+			with self.assertRaises(frappe.PermissionError):
+				export.download_desk_export("Sales Order", columns, mode)
+		frappe.set_user(self.users["sales"])
+		visible = frappe.get_list("Sales Order", filters={"name": ["like", PREFIX + "%"]}, pluck="name")
+		self.assertEqual(visible, [PREFIX + "SO1"])
+		# Grant the test user the export right only, keeping their normal responsibility scope.
+		with patch.object(frappe.permissions, "can_export", return_value=True):
+			export.download_desk_export("Sales Order", {"Sales Order": ["name"]}, scope="selected",
+				names=[PREFIX + "SO1", PREFIX + "SO2"], file_type="CSV")
+		self.assertIn(PREFIX + "SO1", frappe.response.result)
+		self.assertNotIn(PREFIX + "SO2", frappe.response.result)
+
+
+	def test_desk_update_workbook_preserves_parent_and_child_ids(self):
+		from contextlib import closing
+		from io import BytesIO
+		from tempfile import NamedTemporaryFile
+		from openpyxl import load_workbook
+		from frappe.core.doctype.data_import.importer import ImportFile
+		from client_akivision.utils import desk_data_export as export
+
+		order = PREFIX + "SO1"
+		for idx in (1, 2):
+			record("Sales Order Item", PREFIX + f"LINE{idx}", idx=idx, parent=order, parenttype="Sales Order",
+				parentfield="items", item_code=PREFIX + "ITEM", qty=idx)
+		fields = {"Sales Order": ["name"], "items": ["qty"]}
+		export.download_desk_export("Sales Order", fields, purpose="update", scope="selected", names=[order])
+		with closing(load_workbook(BytesIO(frappe.response.filecontent), read_only=True)) as workbook:
+			rows = list(workbook.active.values)
+		self.assertEqual(rows[1], (order, PREFIX + "LINE1", 1))
+		self.assertEqual(rows[2], (None, PREFIX + "LINE2", 2))
+		with NamedTemporaryFile(suffix=".xlsx") as tmp:
+			tmp.write(frappe.response.filecontent)
+			tmp.flush()
+			importer = ImportFile("Sales Order", tmp.name, import_type="Update Existing Records", console=True)
+		self.assertEqual([c.df.fieldname for c in importer.header.columns], ["name", "name", "qty"])
+		payload = importer.get_payloads_for_import()[0].doc
+		self.assertEqual(payload.name, order)
+		self.assertEqual([(row.name, row.qty) for row in payload["items"]],
+			[(PREFIX + "LINE1", 1), (PREFIX + "LINE2", 2)])
+
+	def test_populated_update_round_trips_literal_order_number_and_terms(self):
+		from tempfile import NamedTemporaryFile
+		from frappe.core.doctype.data_import.importer import ImportFile
+		from client_akivision.utils import desk_data_export as export
+
+		order = PREFIX + "SO1"
+		values = {"po_no": "AKI<REV>001", "terms": "<p><strong>30 days</strong></p>"}
+		frappe.db.set_value("Sales Order", order, values.copy())
+		for fmt, suffix in (("Excel", ".xlsx"), ("CSV", ".csv")):
+			with self.subTest(fmt=fmt), NamedTemporaryFile(suffix=suffix) as tmp:
+				export.download_desk_export("Sales Order", {"Sales Order": list(values)}, purpose="update",
+					scope="selected", names=[order], file_type=fmt)
+				data = frappe.response.filecontent if fmt == "Excel" else frappe.response.result.encode()
+				tmp.write(data)
+				tmp.flush()
+				source = ImportFile("Sales Order", tmp.name, import_type="Update Existing Records", console=True)
+				doc = source.get_payloads_for_import()[0].doc
+				self.assertEqual({field: doc.get(field) for field in values}, values)
+
+
+	def test_desk_product_scopes_and_empty_selection(self):
+		from client_akivision.utils import desk_data_export as export
+		from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
+
+		item = PREFIX + "PRODUCT"
+		record("Item", item, item_code=item, item_group=FINISHED_GOODS_ITEM_GROUP, is_sales_item=1, disabled=0)
+		for scope, kwargs in (("selected", {"names": [item, PREFIX + "ITEM"]}),
+			("filtered", {"filters": [["Item", "name", "like", PREFIX + "%"]]}), ("all", {})):
+			export.download_desk_export("Item", {"Item": ["name"]}, scope=scope,
+				file_type="CSV", product_table=1, **kwargs)
+			self.assertIn(item, frappe.response.result)
+			self.assertNotIn(PREFIX + "ITEM", frappe.response.result)
+		for scope in ("selected", "filtered"):
+			with self.assertRaises(frappe.ValidationError):
+				export.download_desk_export("Item", {"Item": ["name"]}, scope=scope)
+
+
 	def test_legacy_import_template_cannot_export_populated_costs(self):
 		frappe.set_user(self.users["lead"])
 		for cmd in ("frappe.core.doctype.data_import.data_import.download_template",

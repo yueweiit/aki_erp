@@ -21,10 +21,10 @@ def template_headers(columns=None):
 	return fixed_template_headers(select_fixed_template_columns(columns, HEADERS, REQUIRED_HEADERS), HEADER_LABELS)
 
 
-def matches(file_url):
+def matches(file_url, *, use_sniffer=False):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix
 
-	rows = _raw_excel_matrix(file_url)
+	rows = _raw_excel_matrix(file_url, use_sniffer=use_sniffer)
 	headers = set(normalize_fixed_headers(rows[0] if rows else (), HEADER_LABELS)) - {""}
 	return set(REQUIRED_HEADERS).issubset(headers) and (
 		headers.issubset(HEADERS) or "收货地址" in headers
@@ -42,10 +42,10 @@ def sales_person(value):
 	return candidates[0]
 
 
-def plan(file_url, import_type):
+def plan(file_url, import_type, *, use_sniffer=False):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix, _excel_text
 
-	matrix = _raw_excel_matrix(file_url)
+	matrix = _raw_excel_matrix(file_url, use_sniffer=use_sniffer)
 	headers = normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS)
 	warnings, rows, seen = [], [], set()
 	used_headers = [header for header in headers if header]
@@ -87,8 +87,8 @@ def plan(file_url, import_type):
 	return rows, warnings
 
 
-def preview(file_url, import_type):
-	rows, warnings = plan(file_url, import_type)
+def preview(file_url, import_type, *, use_sniffer=False):
+	rows, warnings = plan(file_url, import_type, use_sniffer=use_sniffer)
 	headers = [header for header in HEADERS if rows and header in rows[0]] or list(REQUIRED_HEADERS)
 	return {"custom_mode": "customer_seven_columns", "columns": [{"header_title": h} for h in fixed_template_headers(headers, HEADER_LABELS)],
 		"data": [[row.get(h) if row.get(h) is not None else "" for h in headers] for row in rows[:100]],
@@ -168,10 +168,11 @@ def save_row(row, import_type):
 	return customer.name
 
 
-def run(task):
+def run(task, import_type=None):
 	from frappe.core.doctype.data_import.importer import create_import_log
 
-	rows, warnings = plan(task.import_file, task.import_type)
+	import_type = import_type or task.import_type
+	rows, warnings = plan(task.import_file, import_type, use_sniffer=task.use_csv_sniffer)
 	if warnings:
 		task.db_set("status", "Error")
 		create_import_log(task.name, 0, {"success": False, "messages": warnings, "row_indexes": []})
@@ -180,7 +181,7 @@ def run(task):
 	success = []
 	for index, row in enumerate(rows):
 		try:
-			name = save_row(row, task.import_type)
+			name = save_row(row, import_type)
 			create_import_log(task.name, index, {"success": True, "docname": name, "row_indexes": [row["excel_row"]]})
 			success.append(True)
 			frappe.db.commit()

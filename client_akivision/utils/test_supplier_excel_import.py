@@ -12,6 +12,9 @@ from client_akivision.utils import supplier_excel_import as supplier_import
 
 class TestSupplierExcelImport(IntegrationTestCase):
 	def setUp(self):
+		country = frappe.defaults.get_global_default("country") or "China"
+		if not (frappe.db.exists("Address Template", country) or frappe.db.exists("Address Template", {"is_default": 1})):
+			frappe.get_doc({"doctype": "Address Template", "country": country, "is_default": 1}).insert()
 		self.code = "000-SUP-" + uuid4().hex[:10]
 		self.bank = "测试开户银行" + uuid4().hex[:8]
 		self.values = [self.code, "测试供应商", "王先生", "0013800000000", "测试供应商地址",

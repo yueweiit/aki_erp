@@ -32,20 +32,20 @@ def ensure_schema():
 		"fieldtype": "Data", "insert_after": "supplier_name"}]}, update=True)
 
 
-def matches(file_url):
+def matches(file_url, *, use_sniffer=False):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix
 
-	matrix = _raw_excel_matrix(file_url)
+	matrix = _raw_excel_matrix(file_url, use_sniffer=use_sniffer)
 	headers = set(normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS)) - {""}
 	return set(REQUIRED_HEADERS).issubset(headers) and (
 		headers.issubset(HEADERS) or "联系电话" in headers
 	)
 
 
-def plan(file_url, import_type):
+def plan(file_url, import_type, *, use_sniffer=False):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix, _excel_text
 
-	matrix = _raw_excel_matrix(file_url)
+	matrix = _raw_excel_matrix(file_url, use_sniffer=use_sniffer)
 	headers = normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS)
 	warnings, rows, seen = [], [], set()
 	used_headers = [header for header in headers if header]
@@ -97,8 +97,8 @@ def plan(file_url, import_type):
 	return rows, warnings
 
 
-def preview(file_url, import_type):
-	rows, warnings = plan(file_url, import_type)
+def preview(file_url, import_type, *, use_sniffer=False):
+	rows, warnings = plan(file_url, import_type, use_sniffer=use_sniffer)
 	headers = [header for header in HEADERS if rows and header in rows[0]] or list(REQUIRED_HEADERS)
 	return {"custom_mode": "supplier_flat_columns", "columns": [{"header_title": h} for h in fixed_template_headers(headers, HEADER_LABELS)],
 		"data": [[row.get(h) if row.get(h) is not None else "" for h in headers] for row in rows[:100]],
@@ -164,7 +164,10 @@ def _bank(supplier, row):
 
 def save_row(row, import_type):
 	code = row["供应商编号"]
-	supplier = frappe.get_doc("Supplier", code) if import_type == "Update Existing Records" else frappe.new_doc("Supplier")
+	if import_type == "Update Existing Records" or (import_type == "Insert or Update Records" and frappe.db.exists("Supplier", code)):
+		supplier = frappe.get_doc("Supplier", code, for_update=True)
+	else:
+		supplier = frappe.new_doc("Supplier")
 	supplier.update({"supplier_name": row["供应商名称"], "custom_supplier_code": code,
 		"supplier_type": supplier.get("supplier_type") or "Company",
 		"supplier_group": supplier.get("supplier_group") or frappe.db.get_value("Supplier Group", {"is_group": 0}, "name")})
@@ -189,10 +192,11 @@ def save_row(row, import_type):
 	return supplier.name
 
 
-def run(task):
+def run(task, import_type=None):
 	from frappe.core.doctype.data_import.importer import create_import_log
 
-	rows, warnings = plan(task.import_file, task.import_type)
+	import_type = import_type or task.import_type
+	rows, warnings = plan(task.import_file, import_type, use_sniffer=task.use_csv_sniffer)
 	if warnings:
 		task.db_set("status", "Error")
 		create_import_log(task.name, 0, {"success": False, "messages": warnings, "row_indexes": []})
@@ -201,7 +205,7 @@ def run(task):
 	success = []
 	for index, row in enumerate(rows):
 		try:
-			name = save_row(row, task.import_type)
+			name = save_row(row, import_type)
 			create_import_log(task.name, index, {"success": True, "docname": name, "row_indexes": [row["excel_row"]]})
 			success.append(True)
 			frappe.db.commit()

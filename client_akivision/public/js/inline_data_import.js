@@ -77,7 +77,7 @@
 
 	const set_options_locked = (dialog, locked, doctype) => {
 		// 物料三列表支持在预览后切换新增、更新或新增并更新；其他参数仍锁定。
-		const fields = ["import_mode", "flat_company", "flat_quantity", "flat_is_default", "mute_emails", "submit_after_import"];
+		const fields = ["use_csv_sniffer", "custom_delimiters", "delimiter_options", "import_mode", "flat_company", "flat_quantity", "flat_is_default", "mute_emails", "submit_after_import"];
 		if (doctype !== "Item") fields.push("import_type");
 		fields.forEach((fieldname) => {
 			const field = dialog.fields_dict[fieldname];
@@ -87,198 +87,17 @@
 		});
 	};
 
-	const selected_template_fields = (dialog) => {
-		const selected = {};
-		dialog.fields_dict.template_fields_html?.$wrapper
-			.find("input[data-fieldname]:checked")
-			.each((_, input) => {
-				selected[input.dataset.group] = selected[input.dataset.group] || [];
-				selected[input.dataset.group].push(input.dataset.fieldname);
-			});
-		return selected;
-	};
-
-	const bind_template_field_hints = (dialog) => {
-		const $modal = dialog.$wrapper;
-		const modal = $modal[0];
-		const option_selector = ".client-inline-template-option";
-		const description_selector = "[data-template-field-description]";
-		const described_option_selector = `${option_selector}:has(${description_selector})`;
-		let active_option = null;
-		let active_tooltip = null;
-		let hovered_option = null;
-		let focused_option = null;
-		let show_frame = 0;
-		let hover_timer = 0;
-
-		const close_tooltip = () => {
-			window.clearTimeout(hover_timer);
-			if (!active_option) return;
-			if (show_frame) {
-				window.cancelAnimationFrame(show_frame);
-				show_frame = 0;
-			} else {
-				$(active_option).tooltip("hide").tooltip("dispose");
-			}
-			active_option = null;
-			active_tooltip = null;
-		};
-
-		const hide = () => {
-			hovered_option = null;
-			focused_option = null;
-			close_tooltip();
-		};
-
-		const show = (option) => {
-			if (active_option === option) {
-				window.clearTimeout(hover_timer);
-				return;
-			}
-			close_tooltip();
-			const hint = option?.querySelector(description_selector)?.textContent;
-			if (!hint) return;
-
-			active_option = option;
-			// Let the browser scroll a newly focused field into view before positioning the tooltip.
-			show_frame = window.requestAnimationFrame(() => {
-				show_frame = 0;
-				$(option).tooltip({
-					title: hint,
-					placement: "top",
-					boundary: "viewport",
-					container: document.body,
-					trigger: "manual",
-					animation: false,
-					customClass: "client-inline-template-tooltip",
-				}).tooltip("show");
-				active_tooltip = document.getElementById(option.getAttribute("aria-describedby"));
-				$(active_tooltip).on("pointerleave", schedule_hover_update);
-			});
-		};
-
-		const schedule_hover_update = () => {
-			window.clearTimeout(hover_timer);
-			// Allow the pointer to cross from the option to the tooltip mounted outside the field list.
-			hover_timer = window.setTimeout(() => {
-				if (!active_tooltip?.matches(":hover")) show(hovered_option || focused_option);
-			}, 150);
-		};
-
-		$modal
-			// A layout change can uncover an option under a stationary pointer after Escape.
-			.on("pointermove.inlineTemplateHint", described_option_selector, function (event) {
-				if (hovered_option === this || event.originalEvent?.pointerType === "touch") return;
-				hovered_option = this;
-				if (active_option && active_option !== this) schedule_hover_update();
-				else show(this);
-			})
-			.on("pointerleave.inlineTemplateHint", described_option_selector, function () {
-				if (hovered_option !== this) return;
-				hovered_option = null;
-				schedule_hover_update();
-			})
-			.on("focusin.inlineTemplateHint", described_option_selector, function (event) {
-				if (!event.target.matches(":focus-visible")) return;
-				focused_option = this;
-				show(this);
-			})
-			.on("focusout.inlineTemplateHint", described_option_selector, function (event) {
-				if (focused_option !== this || this.contains(event.relatedTarget)) return;
-				focused_option = null;
-				schedule_hover_update();
-			})
-			.on("click.inlineTemplateHint", (event) => {
-				const button = event.target.closest(".client-inline-template-field-help");
-				if (button) {
-					show(button.closest(option_selector));
-				} else if (active_option && !active_option.contains(event.target)) {
-					hide();
-				}
-			});
-
-		const dismiss_on_escape = (event) => {
-			if (event.key !== "Escape" || !active_option) return;
-			event.preventDefault();
-			event.stopPropagation();
-			hide();
-		};
-
-		const dismiss_on_scroll = () => {
-			if (!show_frame) hide();
-		};
-		modal.addEventListener("scroll", dismiss_on_scroll, true);
-		modal.addEventListener("toggle", hide, true);
-		document.addEventListener("keydown", dismiss_on_escape, true);
-
-		return {
-			hide,
-			dispose() {
-				hide();
-				$modal.off(".inlineTemplateHint");
-				modal.removeEventListener("scroll", dismiss_on_scroll, true);
-				modal.removeEventListener("toggle", hide, true);
-				document.removeEventListener("keydown", dismiss_on_escape, true);
-			},
-		};
+	const set_step = (dialog, index) => {
+		dialog.fields_dict.steps_html.$wrapper.find("li").each((i, el) => {
+			$(el).toggleClass("active", i === index).attr("aria-current", i === index ? "step" : null);
+		});
 	};
 
 	const render_template_fields = (dialog, state, groups) => {
-		state.template_groups = groups || [];
-		const wrapper = dialog.fields_dict.template_fields_html.$wrapper;
-		if (!groups?.length) {
-			wrapper.html(`<div class="text-muted small">${__("当前表单没有注册业务模板，将使用标准模板。")}</div>`);
-			return;
-		}
-		const escape = (value) => frappe.utils.escape_html(String(value || ""));
-		const help_label = escape(__("Help"));
-		const info_icon = frappe.utils.icon("info", "sm");
-		const fields = groups
-			.map(
-				(group) => `<details class="data-import-field-group" open>
-					<summary><strong>${escape(__(group.label))}</strong> <span class="text-muted">(${escape(__(group.doctype))})</span></summary>
-					<div class="data-import-field-picker">${(group.fields || [])
-						.map((field) => {
-							const label = escape(__(field.label || field.fieldname));
-							const hint = field.import_hint ? escape(__(field.import_hint)) : "";
-							const hint_id = hint ? frappe.dom.get_unique_id() : "";
-							const description = hint_id ? `aria-describedby="${hint_id}"` : "";
-							const disabled = !field.writable || field.locked;
-							const selection_attrs = field.writable
-								? `data-group="${escape(group.key)}" data-fieldname="${escape(field.fieldname)}" ${field.default_selected ? "checked" : ""}`
-								: "";
-							const help = hint
-								? `<button type="button" class="client-inline-template-field-help"
-									tabindex="${disabled ? 0 : -1}" aria-label="${label} · ${help_label}" ${description}>${info_icon}</button>
-									<span id="${hint_id}" data-template-field-description hidden>${hint}</span>`
-								: "";
-							return `<div class="client-inline-template-option">
-								<label>
-									<input type="checkbox" ${selection_attrs} ${disabled ? "disabled" : ""} ${description}>
-									<span class="client-inline-template-field-label">${label}${field.writable && field.input_required ? " *" : ""}</span>
-								</label>
-								${help}
-							</div>`;
-						})
-						.join("")}</div>
-				</details>`
-			)
-			.join("");
-		wrapper.html(`<div class="client-inline-template-help">${__("模板字段仅影响模板下载；上传文件仍会按标准 Data Import 规则校验。")}</div><div class="client-import-fields-toolbar"><span data-role="template-selected-count" class="text-muted"></span><button type="button" class="btn btn-xs btn-default" data-role="template-select-all">${__("全选")}</button><button type="button" class="btn btn-xs btn-default" data-role="template-clear-all">${__("清空")}</button></div>${fields}`);
-		const update_count = () => {
-			const count = wrapper.find("input[data-fieldname]:checked").length;
-			wrapper.find('[data-role="template-selected-count"]').text(__("已选择 {0} 个字段", [count]));
-		};
-		wrapper.off("change.inlineTemplate").on("change.inlineTemplate", "input[data-fieldname]", update_count);
-		wrapper.find('[data-role="template-select-all"]').on("click", () => {
-			wrapper.find("input[data-fieldname]:not(:disabled)").prop("checked", true);
-			update_count();
-		});
-		wrapper.find('[data-role="template-clear-all"]').on("click", () => {
-			wrapper.find("input[data-fieldname]:not(:disabled)").prop("checked", false);
-			update_count();
-		});
-		update_count();
+		state.picker?.dispose();
+		state.template_groups = groups;
+		state.picker = client_akivision.transfer_field_picker(dialog.fields_dict.template_fields_html.$wrapper,
+			groups, {show_readonly: true});
 	};
 
 	const make_import_preview = (options) => {
@@ -372,24 +191,28 @@
 			text: __("Download failed documents")}).on("click", () => download_failed_sales(task)).prependTo(wrapper);
 	};
 
+	const render_fixed_preview = (wrapper, preview_data) => {
+		const escape = (value) => frappe.utils.escape_html(String(value ?? ""));
+		const warnings = preview_data.warnings || [];
+		const is_supplier = preview_data.custom_mode === "supplier_flat_columns";
+		const is_item = preview_data.custom_mode === "item_three_columns";
+		const message = warnings.length
+			? warnings.map((w) => `<div>${escape(w.message)}</div>`).join("")
+			: (is_item ? __("已识别 {0} 个物料。新建物料默认不可销售、可采购、管理库存；更新时保留原业务设置。", [preview_data.payload_count]) : is_supplier
+				? __("已识别 {0} 个供应商。供应商编号作为系统编号；联系人、地址及银行账户自动关联。", [preview_data.payload_count])
+				: __("已识别 {0} 个客户。客户编号作为系统编号；负责业务关联业务人员。", [preview_data.payload_count]));
+		const hint = is_item ? __("分类必须是系统已有的末级物料分类；物料编码请使用 Excel 文本格式，保留前导零。库存单位使用库存设置中的默认单位，未设置时为 Nos。") : __("地址未提供独立城市列，城市暂记为“待补充”。更新时空白单元格保留原值。编号、电话及银行账号请使用 Excel 文本格式。");
+		wrapper.html(`<div class="alert alert-${warnings.length ? "warning" : "success"}">${message}</div><div class="text-muted small">${hint}</div><div class="table-responsive"><table class="table table-bordered table-sm"><thead><tr>${preview_data.columns.map((c) => `<th>${escape(c.header_title)}</th>`).join("")}</tr></thead><tbody>${preview_data.data.map((row) => `<tr>${row.map((v) => `<td>${escape(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
+	};
+
 	const render_preview = async (dialog, state, preview_data, request_id) => {
 		preview_data = preview_data || {};
 		preview_data.warnings = preview_data.warnings || [];
 		preview_data.import_log = preview_data.import_log || [];
 		state.preview_data = preview_data;
 		if (["customer_seven_columns", "supplier_flat_columns", "item_three_columns"].includes(preview_data.custom_mode)) {
-			const escape = (value) => frappe.utils.escape_html(String(value ?? ""));
-			const warnings = preview_data.warnings || [];
-			const is_supplier = preview_data.custom_mode === "supplier_flat_columns";
-			const is_item = preview_data.custom_mode === "item_three_columns";
-			const message = warnings.length
-				? warnings.map((w) => `<div>${escape(w.message)}</div>`).join("")
-				: (is_item ? __("已识别 {0} 个物料。新建物料默认不可销售、可采购、管理库存；更新时保留原业务设置。", [preview_data.payload_count]) : is_supplier
-					? __("已识别 {0} 个供应商。供应商编号作为系统编号；联系人、地址及银行账户自动关联。", [preview_data.payload_count])
-					: __("已识别 {0} 个客户。客户编号作为系统编号；负责业务关联业务人员。", [preview_data.payload_count]));
-			const hint = is_item ? __("分类必须是系统已有的末级物料分类；物料编码请使用 Excel 文本格式，保留前导零。库存单位使用库存设置中的默认单位，未设置时为 Nos。") : __("地址未提供独立城市列，城市暂记为“待补充”。更新时空白单元格保留原值。编号、电话及银行账号请使用 Excel 文本格式。");
-			dialog.fields_dict.preview_html.$wrapper.html(`<div class="alert alert-${warnings.length ? "warning" : "success"}">${message}</div><div class="text-muted small">${hint}</div><div class="table-responsive"><table class="table table-bordered table-sm"><thead><tr>${preview_data.columns.map((c) => `<th>${escape(c.header_title)}</th>`).join("")}</tr></thead><tbody>${preview_data.data.map((row) => `<tr>${row.map((v) => `<td>${escape(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`);
-			state.has_blocking_warnings = warnings.length > 0;
+			render_fixed_preview(dialog.fields_dict.preview_html.$wrapper, preview_data);
+			state.has_blocking_warnings = preview_data.warnings.length > 0;
 			return;
 		}
 		if (preview_data.custom_mode === "bom_flattened") {
@@ -549,6 +372,7 @@
 				const counts = __("成功 {0} / {1}，失败 {2}", [status.success || 0, total, status.failed || 0]);
 				if (!status.running && ["Success", "Partial Success", "Error", "Timed Out"].includes(status.status)) {
 					set_running(dialog, state, false);
+					set_step(dialog, 2);
 					const indicator = status.status === "Success" ? "success" : "warning";
 					const warnings = status.warnings || [];
 					const failures = status.failures || [];
@@ -586,7 +410,8 @@
 					state.finished = true;
 					dialog.set_df_property("import_file", "read_only", 1);
 					dialog.set_primary_action(__("关闭"), () => {
-						dialog.hide();
+						if (state.close_embedded) state.close_embedded();
+						else dialog.hide();
 						list_view?.refresh?.();
 					});
 					set_primary_enabled(dialog, true);
@@ -604,8 +429,8 @@
 		state.poll_timer = window.setTimeout(read_status, 1500);
 	};
 
-	const open_inline_import = async ({doctype, list_view}) => {
-		if (active_dialog) {
+	const open_inline_import = async ({doctype, list_view, container, tables, sheet, on_lock, on_close}) => {
+		if (!container && active_dialog) {
 			active_dialog.show();
 			return;
 		}
@@ -614,6 +439,7 @@
 		const state = {
 			doctype,
 			task_name: null,
+			create_key: null,
 			file_url: null,
 			preview_data: null,
 			running: false,
@@ -628,47 +454,104 @@
 			recommended_template: null,
 		};
 		let dialog;
-		let template_field_hints;
+		let disposed = false;
+		let pending_discard;
+		let sheets_request;
+		const new_key = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+			n => n.toString(16).padStart(2, "0")).join("");
+		const is_upsert = () => dialog?.get_value("import_type") === "Insert or Update Records";
+		const csv_options = () => ({
+			use_csv_sniffer: Number(Boolean(dialog.get_value("use_csv_sniffer"))),
+			custom_delimiters: Number(Boolean(dialog.get_value("custom_delimiters"))),
+			delimiter_options: dialog.get_value("delimiter_options"),
+		});
+		const discard_upload = async () => {
+			if (!pending_discard) return;
+			const args = pending_discard;
+			await call("discard_inline_import", args);
+			if (pending_discard === args) pending_discard = null;
+		};
 		let template_fields_request = 0;
+		let field_selection_key;
 		let template_fields_ready = Promise.resolve();
 		let template_tables_ready = Promise.resolve();
 		const fixed_templates = {
 			customer_list: "download_customer_import_template",
 			supplier_list: "download_supplier_import_template",
 		};
+		const selected_sheet = () => is_upsert() && ["Customer", "Supplier"].includes(doctype)
+			? (doctype === "Customer" ? "customer_list" : "supplier_list") : state.template_sheet;
+
+		const render_placement = (table) => {
+			const wrapper = dialog.fields_dict.placement_html.$wrapper.empty();
+			if (!table?.has_presentation) return;
+			const details = $("<details>", {class: "aki-field-placement"}).appendTo(wrapper);
+			$("<summary>", {text: __("Where to find imported data")}).appendTo(details);
+			details.one("toggle", async () => {
+				const {message: data} = await call("get_import_presentation", {sheet_id: table.sheet_id});
+				if (disposed || selected_sheet() !== table.sheet_id || !details[0].isConnected) return;
+				const list = $("<dl>").appendTo(details);
+				const field_labels = (dt, fields) => (fields || []).map(name =>
+					name === "name" ? __("ID") : __(frappe.meta.get_docfield(dt, name)?.label || "")).filter(Boolean);
+				const row = (label, values) => {
+					if (!values.length) return;
+					$("<dt>", {text: label}).appendTo(list);
+					$("<dd>", {text: values.join(__(", "))}).appendTo(list);
+				};
+				row(__("List View"), field_labels(doctype, data.list_fields));
+				for (const section of data.detail_sections || []) row(__(section.label), field_labels(doctype, section.fields));
+				for (const child of data.child_tables || []) {
+					const df = frappe.meta.get_docfield(doctype, child.table_field);
+					if (df) row(__(child.label || df.label), field_labels(df.options, child.fields));
+				}
+				row(__("Related records"), (data.related_records || []).map(v => __(v)));
+				row(__("Calculated fields"), (data.computed_fields || []).map(v => __(v)));
+			});
+		};
+
+		const fetch_fields = (sheet_id, mode) => {
+			const import_type = mode === "Insert or Update Records" ? "Insert New Records" : mode;
+			return sheet_id === "__standard__" ? call("get_standard_import_fields", {doctype, import_type})
+				: call("get_import_fields", {sheet_id, import_type, fixed_template: Number(Boolean(fixed_templates[sheet_id]))});
+		};
 
 		const load_template_fields = () => {
-			template_field_hints?.hide();
+			if (!dialog || disposed || (is_upsert() && doctype === "Item")) return;
+			const sheet_id = selected_sheet();
+			const mode = dialog.get_value("import_type") || "Insert New Records";
+			const key = JSON.stringify([sheet_id, mode]);
+			if (field_selection_key === key) return template_fields_ready;
+			field_selection_key = key;
 			const request = ++template_fields_request;
-			const sheet_id = dialog.get_value("template_sheet");
-			state.template_sheet = sheet_id || "__standard__";
-			if (state.template_sheet === "__standard__") {
-				render_template_fields(dialog, state, []);
-				template_fields_ready = Promise.resolve();
-				return template_fields_ready;
-			}
+			state.picker?.dispose();
+			state.picker = null;
+			state.template_groups = [];
 			dialog.fields_dict.template_fields_html.$wrapper.empty();
-			const import_type = dialog.get_value("import_type") || "Insert New Records";
-			template_fields_ready = call("get_import_fields", {
-				sheet_id,
-				import_type,
-				fixed_template: Number(Boolean(fixed_templates[sheet_id])),
-			}).then((response) => {
-				if (request === template_fields_request) {
-					render_template_fields(dialog, state, response.message || []);
+			const table = state.template_tables.find(t => t.sheet_id === sheet_id);
+			render_placement(table);
+			template_fields_ready = fetch_fields(sheet_id, mode).then((response) => {
+				if (!disposed && request === template_fields_request) render_template_fields(dialog, state, response.message || []);
+			}).catch(() => {
+				if (!disposed && request === template_fields_request) {
+					field_selection_key = null;
+					$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Retry")})
+						.one("click", load_template_fields).appendTo(dialog.fields_dict.template_fields_html.$wrapper);
 				}
 			});
 			return template_fields_ready;
 		};
 
 		const load_template_tables = async () => {
-			const response = await call("get_import_tables", {});
-			state.template_tables = (response.message || []).filter(
-				(table) => table.importable && table.doctype === doctype
+			const catalog = tables || (await call("get_import_tables", {doctype})).message || [];
+			if (disposed) return;
+			state.template_tables = catalog.filter(
+				(table) => table.importable && !table.standard && table.doctype === doctype
 			);
-			state.recommended_template = (doctype === "Supplier"
+			state.recommended_template = state.template_tables.find(t => t.sheet_id === sheet) || (doctype === "Supplier"
 				? state.template_tables.find((table) => table.sheet_id === "supplier_list")
 				: null) || state.template_tables[0];
+			const initial = state.recommended_template?.sheet_id || "__standard__";
+			dialog.fields_dict.template_sheet.df.default = initial;
 			dialog.set_df_property("template_sheet", "options", [
 				{ value: "__standard__", label: __("标准模板（全部可导入字段）") },
 				...state.template_tables.map((table) => ({
@@ -676,31 +559,40 @@
 					label: table.table_label,
 				})),
 			]);
-			await dialog.set_value("template_sheet", state.recommended_template?.sheet_id || "__standard__");
+			state.template_sheet = initial;
+			dialog.fields_dict.template_sheet.set_input(initial);
 			await load_template_fields();
+			if (disposed) return;
 			render_quick_actions();
 		};
 
 		const download_selected_template = async (recommended = false) => {
 			await template_tables_ready;
-			const sheet_id = dialog.get_value("template_sheet");
-			const import_type = dialog.get_value("import_type") || "Insert New Records";
-			if (!sheet_id || sheet_id === "__standard__") {
-				await require_import_bundle();
-				new frappe.data_import.DataExporter(doctype, import_type);
+			if (disposed) return;
+			if (is_upsert() && doctype === "Item") {
+				open_url_post(`/api/method/${api}download_item_import_template`, {});
 				return;
 			}
-			if (state.template_sheet !== sheet_id) {
-				load_template_fields();
-			}
+			const chosen = selected_sheet();
+			const sheet_id = recommended && !is_upsert() ? state.recommended_template?.sheet_id || "__standard__" : chosen;
+			const import_type = dialog.get_value("import_type") || "Insert New Records";
+			const changed = () => disposed || selected_sheet() !== chosen ||
+				(dialog.get_value("import_type") || "Insert New Records") !== import_type;
+			if (changed()) return;
+			if (!recommended) load_template_fields();
 			await template_fields_ready;
-			if (dialog.get_value("template_sheet") !== sheet_id ||
-				(dialog.get_value("import_type") || "Insert New Records") !== import_type) return;
-			const selected = recommended
-				? Object.fromEntries(state.template_groups.map((group) => [
-					group.key, group.fields.filter((field) => field.default_selected).map((field) => field.fieldname),
-				]))
-				: selected_template_fields(dialog);
+			if (changed()) return;
+			let selected;
+			if (recommended) {
+				const groups = chosen === sheet_id && state.template_groups.length
+					? state.template_groups : (await fetch_fields(sheet_id, import_type)).message || [];
+				if (changed()) return;
+				selected = Object.fromEntries(groups.map(group => [
+					group.key, group.fields.filter(field => field.default_selected).map(field => field.fieldname),
+				]));
+			} else {
+				selected = state.picker?.selected() || {};
+			}
 			if (!Object.values(selected).some((fields) => fields.length)) {
 				frappe.msgprint(__("请先选择至少一个模板字段。"));
 				return;
@@ -711,65 +603,77 @@
 				});
 				return;
 			}
-			const response = await call("validate_import_context", {
-				sheet_id,
-				import_type,
-				fields: JSON.stringify(selected),
-			});
-			const context = response.message;
-			if (!context) return;
+			const mode = import_type === "Insert or Update Records" ? "Insert New Records" : import_type;
+			const context = sheet_id === "__standard__" ? {doctype, fields: selected} : (await call("validate_import_context", {
+				sheet_id, import_type: mode, fields: JSON.stringify(selected),
+			})).message;
+			if (!context || changed()) return;
 			open_url_post("/api/method/frappe.core.doctype.data_import.data_import.download_template", {
 				doctype: context.doctype,
 				export_fields: context.fields,
-				template_sheet: context.sheet_id,
+				...(context.sheet_id ? {template_sheet: context.sheet_id} : {}),
 				export_records: "blank_template",
 				file_type: "Excel",
 			});
 		};
 
 		const set_advanced_visible = (visible) => {
-			if (!visible) template_field_hints?.hide();
+			if (!visible) state.picker?.hide_hint();
+			dialog.get_secondary_btn().toggleClass("hide", !visible);
 			state.advanced_visible = visible;
-			["template_sheet", "template_fields_html", "import_mode", "flat_company", "flat_quantity", "flat_is_default", "import_type", "mute_emails", "submit_after_import"].forEach((fieldname) => {
+			["template_sheet", "template_fields_html", "use_csv_sniffer", "custom_delimiters", "delimiter_options", "import_mode", "flat_company", "flat_quantity", "flat_is_default", "mute_emails", "submit_after_import"].forEach((fieldname) => {
 				const field = dialog.fields_dict[fieldname];
 				if (!field) return;
-				const selected = field.df.fieldtype === "Select" ? field.get_value() ?? field.df.default : null;
+				const selected = fieldname === "template_sheet" ? state.template_sheet :
+					field.df.fieldtype === "Select" ? field.get_value() ?? field.df.default : null;
 				// Frappe's hidden flag can override a wrapper-only toggle.
-				field.df.hidden = visible ? 0 : 1;
+				const show = visible && (fieldname !== "import_mode" || doctype === "BOM")
+					&& (!is_upsert() || (fieldname !== "template_sheet" && (fieldname !== "template_fields_html" || doctype !== "Item")))
+					&& (fieldname !== "custom_delimiters" || dialog.get_value("use_csv_sniffer"))
+					&& (fieldname !== "delimiter_options" || (dialog.get_value("use_csv_sniffer") && dialog.get_value("custom_delimiters")))
+					&& (!fieldname.startsWith("flat_") || state.import_mode === "bom_flattened");
+				field.df.hidden = show ? 0 : 1;
 				field.refresh?.();
 				if (selected != null) field.set_input(selected);
 				field.$wrapper
-					.toggle(visible)
-					.toggleClass("hide", !visible)
+					.toggle(show)
+					.toggleClass("hide", !show)
 					.attr("data-advanced-field", fieldname);
 			});
 			dialog.fields_dict.quick_actions_html?.$wrapper
 				.find('[data-role="advanced-toggle"]')
-				.text(visible ? __("收起高级设置") : __("高级设置"));
+				.text(visible ? __("Hide import options") : __("Fields and import options"));
 		};
 
 		const render_quick_actions = () => {
 			const wrapper = dialog.fields_dict.quick_actions_html.$wrapper;
 			const recommended = state.recommended_template;
-			const recommended_label = recommended
-				? __("推荐模板：{0}", [recommended.table_label])
-				: __("使用标准模板");
+			const recommended_label = is_upsert() ? __("Use the recommended template for this import method.") : recommended
+				? __("Recommended template: {0}", [recommended.table_label])
+				: __("Standard template");
+			const sheet_action = container && !is_upsert() && state.import_mode !== "bom_flattened" && !state.file_url
+				? `<button type="button" class="btn btn-link btn-sm" data-role="google-sheets">${__("Import from Google Sheets")}</button>` : "";
 			const flat_action = doctype === "BOM" ? `<button type="button" class="btn btn-link btn-sm" data-role="flat-bom-mode">${__("使用展开表直接导入")}</button>` : "";
 			wrapper.html(`<div class="client-inline-import-quick-actions">
 				<div class="client-inline-import-recommendation">${frappe.utils.escape_html(recommended_label)}</div>
 				<div class="client-inline-import-action-row">
-					<button type="button" class="btn btn-default btn-sm" data-role="recommended-template">${__("下载推荐模板")}</button>
+					<button type="button" class="btn btn-default btn-sm" data-role="recommended-template">${__("Download recommended template")}</button>
 					${flat_action}
-					<button type="button" class="btn btn-link btn-sm" data-role="advanced-toggle">${__("高级设置")}</button>
+					${sheet_action}
+					<button type="button" class="btn btn-link btn-sm" data-role="advanced-toggle">${state.advanced_visible ? __("Hide import options") : __("Fields and import options")}</button>
 				</div>
 			</div>`);
-			wrapper.find('[data-role="recommended-template"]').on("click", async () => {
-				const sheet = recommended?.sheet_id || "__standard__";
-				if (dialog.get_value("template_sheet") !== sheet) {
-					await dialog.set_value("template_sheet", sheet);
-					await load_template_fields();
-				}
-				await download_selected_template(true);
+			wrapper.find('[data-role="recommended-template"]').on("click", () => download_selected_template(true));
+			wrapper.find('[data-role="google-sheets"]').on("click", () => {
+				frappe.prompt({fieldname: "url", fieldtype: "Data", label: __("Google Sheets URL"), reqd: 1},
+					async ({url}) => {
+						if (disposed || state.file_url || is_upsert()) return;
+						const args = {...get_values(dialog), doctype, google_sheets_url: url.trim()};
+						const identity = JSON.stringify(args);
+						if (sheets_request?.identity !== identity) sheets_request = {identity, key: new_key()};
+						const result = await call("create_inline_import", {...args, request_key: sheets_request.key});
+						if (!disposed) frappe.set_route("Form", "Data Import", result.message.name);
+					}, __("Import from Google Sheets"), __("Preview"));
 			});
 			wrapper.find('[data-role="flat-bom-mode"]').on("click", async () => {
 				await dialog.set_value("import_mode", "bom_flattened");
@@ -781,27 +685,35 @@
 
 		const prepare_preview = (file_url) => {
 			if (state.running || state.finished) return;
-			dialog.set_primary_action(__("开始导入"), start_import);
+			dialog.set_primary_action(__("Start Import"), start_import);
 			state.file_url = file_url;
+			render_quick_actions();
+			on_lock?.(true);
+			set_step(dialog, 1);
 			state.preview_data = null;
 			dialog.fields_dict.preview_html.$wrapper.empty();
 			return request_preview(dialog, state, async (request_id) => {
+				await discard_upload();
+				if (request_id !== state.request_id) return;
 				if (!state.task_name) {
+					state.create_key ||= new_key();
+					const key = state.create_key;
 					const created = await call("create_inline_import", {
-						doctype,
+						doctype, request_key: key,
 						...get_values(dialog),
 					});
-					if (request_id !== state.request_id) {
-						call("discard_inline_import", {data_import: created.message.name}).catch(() => {});
-						return;
-					}
+					if (disposed || key !== state.create_key || !state.file_url) return;
 					state.task_name = created.message.name;
+					const task_link = dialog.fields_dict.task_html.$wrapper.empty();
+					$("<a>", {href: frappe.utils.get_form_link("Data Import", state.task_name),
+						text: __("View import task")}).appendTo(task_link);
 					set_options_locked(dialog, true, doctype);
 				}
+				if (request_id !== state.request_id) return;
 				return call("preview_inline_import", {
 					data_import: state.task_name,
 					import_file: file_url,
-					...get_values(dialog),
+					...get_values(dialog), ...csv_options(),
 				});
 			});
 		};
@@ -823,6 +735,7 @@
 				});
 				if (request_id !== state.request_id) return;
 				set_status(dialog, __("任务已提交，正在等待处理…"), "info");
+				set_step(dialog, 2);
 				poll_status(dialog, state, list_view, start_import);
 			} catch (error) {
 				if (request_id !== state.request_id) return;
@@ -836,12 +749,13 @@
 		dialog = new frappe.ui.Dialog({
 			title: `${__("导入")} ${__(doctype)}`,
 			fields: [
+				{fieldname: "steps_html", fieldtype: "HTML"},
 				{fieldname: "quick_actions_html", fieldtype: "HTML"},
 				{
 					fieldname: "import_file",
-					label: __("导入文件"),
+					label: __("Import File"),
 					fieldtype: "Attach",
-					description: __("支持 CSV、XLS、XLSX；直接上传文件即可开始智能预览。"),
+					description: __("Upload a CSV, XLS or XLSX file to preview its contents."),
 					options: {restrictions: {allowed_file_types: [".csv", ".xls", ".xlsx"]}},
 					onchange() {
 						if (state.running || state.finished) return;
@@ -849,32 +763,45 @@
 						if (value && value !== state.file_url) {
 							prepare_preview(value);
 						} else if (!value && state.file_url) {
-							const discarded_task = state.task_name;
+							if (state.create_key) {
+								pending_discard = {doctype, request_key: state.create_key, data_import: state.task_name};
+							}
 							state.task_name = null;
+							state.create_key = null;
 							state.file_url = null;
 							state.preview_data = null;
 							state.request_id++;
 							set_primary_enabled(dialog, false);
 							set_options_locked(dialog, false, doctype);
-							if (discarded_task) {
-								state.preview_request.then(() => call("discard_inline_import", {data_import: discarded_task})).catch(() => {});
-							}
-							set_status(dialog, __("请上传文件开始预览。"), "info");
+							on_lock?.(false);
+							set_step(dialog, 0);
+							dialog.fields_dict.task_html.$wrapper.empty();
+							render_quick_actions();
+							state.preview_request = state.preview_request.then(discard_upload).catch(() => {
+								if (disposed || state.file_url) return;
+								set_status(dialog, __("Could not clear the upload. Select the file again to retry."), "warning");
+							});
+							set_status(dialog, __("Upload a file to preview."), "info");
 							dialog.fields_dict.preview_html.$wrapper.empty();
 						}
 					},
 				},
 				{fieldname: "status_html", fieldtype: "HTML"},
+				{fieldname: "placement_html", fieldtype: "HTML"},
 				{fieldname: "preview_html", fieldtype: "HTML"},
+				{fieldname: "task_html", fieldtype: "HTML"},
 				{
 					fieldname: "import_type",
 					label: __("导入方式"),
 					fieldtype: "Select",
-					options: `Insert New Records\nUpdate Existing Records\nInsert or Update Records`,
+					options: ["Insert New Records", "Update Existing Records", ...(["Item", "Customer", "Supplier"].includes(doctype) ? ["Insert or Update Records"] : [])].join("\n"),
 					default: "Insert New Records",
 					onchange() {
+						if (!dialog || disposed) return;
+						render_quick_actions();
+						set_advanced_visible(state.advanced_visible);
 						if (state.file_url && doctype === "Item") prepare_preview(state.file_url);
-						load_template_fields();
+						return load_template_fields();
 					},
 				},
 				{
@@ -885,7 +812,10 @@
 					default: "standard",
 					onchange() {
 						state.import_mode = this.get_value();
-						if (state.import_mode === "bom_flattened") set_advanced_visible(true);
+						if (dialog) {
+							render_quick_actions();
+							set_advanced_visible(state.advanced_visible || state.import_mode === "bom_flattened");
+						}
 					},
 				},
 				...(doctype === "BOM"
@@ -903,10 +833,18 @@
 					default: "__standard__",
 					description: __("选择业务模板后，可在下方勾选需要导出的字段。"),
 					onchange() {
-						load_template_fields();
+						if (!state.advanced_visible || !dialog) return;
+						state.template_sheet = this.get_value() || "__standard__";
+						return load_template_fields();
 					},
 				},
 				{fieldname: "template_fields_html", fieldtype: "HTML", hidden: 1},
+				{fieldname: "use_csv_sniffer", fieldtype: "Check", label: __("Detect CSV type"), hidden: 1,
+					onchange: () => dialog && set_advanced_visible(state.advanced_visible)},
+				{fieldname: "custom_delimiters", fieldtype: "Check", label: __("Custom Delimiters"), hidden: 1,
+					onchange: () => dialog && set_advanced_visible(state.advanced_visible)},
+				{fieldname: "delimiter_options", fieldtype: "Data", label: __("Delimiter Options"), hidden: 1,
+					default: ",;\\t|"},
 				{
 					fieldname: "mute_emails",
 					label: __("不发送通知邮件"),
@@ -918,7 +856,7 @@
 					? [{fieldname: "submit_after_import", label: __("导入后自动提交"), fieldtype: "Check", default: 0, hidden: 1}]
 					: []),
 			],
-			primary_action_label: __("开始导入"),
+			primary_action_label: __("Start Import"),
 			primary_action: start_import,
 			secondary_action_label: __("下载模板"),
 			secondary_action: () => download_selected_template(),
@@ -927,28 +865,57 @@
 		// Reload the saved attachment even when Frappe reuses the same URL.
 		dialog.fields_dict.import_file.reload_attachment = () => state.file_url && prepare_preview(state.file_url);
 		dialog.$wrapper.addClass("client-inline-import-dialog");
-		template_field_hints = bind_template_field_hints(dialog);
-		dialog.onhide = () => {
-			template_field_hints.dispose();
+		dialog.fields_dict.import_file.$input.text(__("Upload File"));
+		const steps = $("<ol>", {class: "aki-transfer-steps"}).appendTo(dialog.fields_dict.steps_html.$wrapper);
+		for (const label of [__("Prepare file"), __("Review preview"), __("Import result")]) $("<li>", {text: label}).appendTo(steps);
+		set_step(dialog, 0);
+		dialog.dispose_import = () => {
+			disposed = true;
+			if (!state.task_name && state.create_key) pending_discard = {doctype, request_key: state.create_key};
+			if (pending_discard) {
+				state.preview_request.then(discard_upload).catch(() =>
+					frappe.show_alert({message: __("Could not clear the upload. Check the import task list."), indicator: "orange"}));
+			}
+			state.picker?.dispose();
 			state.request_id++;
 			clearTimeout(state.poll_timer);
-			active_dialog = null;
-			window.client_akivision.inline_import_dialog = null;
+			if (active_dialog === dialog) {
+				active_dialog = null;
+				window.client_akivision.inline_import_dialog = null;
+			}
 		};
-		active_dialog = dialog;
-		window.client_akivision.inline_import_dialog = dialog;
+		dialog.onhide = dialog.dispose_import;
+		if (container) {
+			container.data("import-dialog", dialog);
+			state.close_embedded = on_close;
+			dialog.$wrapper.removeClass("modal fade").addClass("aki-embedded-import")
+				.removeAttr("role tabindex aria-hidden").appendTo(container).show();
+		} else {
+			active_dialog = dialog;
+			window.client_akivision.inline_import_dialog = dialog;
+			dialog.show();
+		}
 		set_advanced_visible(false);
-		dialog.show();
 		set_primary_enabled(dialog, false);
-		set_status(dialog, __("请上传文件开始预览。"), "info");
-		template_tables_ready = load_template_tables();
-		await template_tables_ready;
+		set_status(dialog, __("Upload a file to preview."), "info");
+		const prepare_templates = () => {
+			template_tables_ready = load_template_tables().catch(() => {
+				if (disposed) return;
+				const wrapper = dialog.fields_dict.quick_actions_html.$wrapper.empty();
+				$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Retry")})
+					.one("click", prepare_templates).appendTo(wrapper);
+			});
+			return template_tables_ready;
+		};
+		await prepare_templates();
+		return dialog;
 	};
 
 	window.client_akivision = window.client_akivision || {};
 	window.client_akivision.open_inline_import = open_inline_import;
 	window.client_akivision.make_import_preview = make_import_preview;
 	window.client_akivision.sales_summary_text = sales_summary_text;
+	window.client_akivision.render_fixed_preview = render_fixed_preview;
 	window.client_akivision.render_sales_checks = render_sales_checks;
 
 	const patch_list_import = () => {

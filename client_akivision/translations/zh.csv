@@ -2122,3 +2122,66 @@ UTM Analytics,营销来源分析（UTM）
 WD,工作距离（WD）,Project
 "This module is scheduled for deprecation and will be completely removed in version 17, please use <a href=""https://frappe.io/crm"">Frappe CRM</a> instead.","此模块将在第 17 版移除，请使用 <a href=""https://frappe.io/crm"">Frappe CRM</a>。"
 "This module is scheduled for deprecation and will be completely removed in version 17, please use <a href=""https://frappe.io/helpdesk"">Frappe Helpdesk</a> instead.","此模块将在第 17 版移除，请使用 <a href=""https://frappe.io/helpdesk"">Frappe Helpdesk</a>。"
+Search fields,搜索字段
+Selected only,只看已选
+Show read-only fields,显示只读字段
+Clear selection,清空选择
+No matching fields,没有匹配的字段
+{0} fields selected,已选 {0} 个字段
+Hide field options,收起字段选项
+Choose fields,自选字段
+Prepare file,准备文件
+Review preview,预览核对
+Import result,导入结果
+View import task,查看导入任务
+All modules,全部模块
+Business table,业务表
+No importable tables,没有可导入的业务表
+Where to find imported data,导入后在哪里查看
+Related records,关联记录
+Calculated fields,系统计算字段
+Export purpose,导出用途
+Business data,查看业务数据
+Update template,回传更新模板
+Selected records ({0}),已勾选的 {0} 条记录
+Current filters (all pages),当前筛选结果（全部分页）
+All permitted products,全部有权导出的产品
+All permitted records,全部有权导出的记录
+Records to export,导出范围
+Keep the document ID and the IDs of included detail rows when updating.,回传更新时，请保留单据编号和所选明细的行编号。
+Select at least one main document field.,请至少选择一个主表字段。
+Export {0},导出{0}
+Select a business document to export.,请选择可导出的业务单据。
+Invalid export purpose.,导出用途无效。
+You do not have access to populated update templates.,当前权限不支持导出带数据的更新模板。
+Invalid export scope.,导出范围无效。
+Invalid export filters.,导出筛选条件无效。
+Download recommended template,下载推荐模板
+Recommended template: {0},推荐模板：{0}
+Standard template,使用标准模板
+Import File,导入文件
+"Upload a CSV, XLS or XLSX file to preview its contents.",支持 CSV、XLS、XLSX；直接上传文件即可开始智能预览。
+Upload a file to preview.,请上传文件开始预览。
+Start Import,开始导入
+Search by table name,输入表名搜索
+Invalid import request.,导入请求无效。
+Select visible fields,全选当前字段
+Clear visible fields,清空当前字段
+Upload File,上传文件
+Begin typing for results.,输入文字即可搜索。
+"The business code is already in use. To update a record, use its matching ID.",该业务编码已被使用。更新时请填写与该编码对应的记录 ID。
+Create a new import task to change this import method.,如需更改导入方式，请新建导入任务。
+Use the recommended template for this import method.,此导入方式请使用推荐模板。
+This upload has been cleared.,本次上传已清除。
+Select a standard import method for Google Sheets.,使用 Google 表格时，请选择新增或更新已有记录。
+Google Sheets URL,Google 表格链接
+Import from Google Sheets,从 Google 表格导入
+Could not clear the upload. Select the file again to retry.,未能清除本次上传，请重新选择文件以重试。
+Could not clear the upload. Check the import task list.,未能清除本次上传，请在导入任务列表中查看。
+Could not load the import options.,未能加载导入选项。
+Insert or Update Records,新增或更新记录
+Detect CSV type,自动识别 CSV 分隔符
+Custom Delimiters,自定义分隔符
+Delimiter Options,候选分隔符
+Fields and import options,字段和导入选项
+Hide import options,收起导入选项

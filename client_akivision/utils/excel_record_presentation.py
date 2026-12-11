@@ -10,7 +10,6 @@ import json
 import frappe
 from frappe import _
 
-
 CONFIG_FILE = "excel_record_presentation.json"
 VALID_PLACEMENTS = {"list", "detail", "child", "related", "computed"}
 
@@ -25,11 +24,67 @@ def get_registry():
 	return _load_json()
 
 
-def get_presentation(sheet_id):
-	"""Return a presentation entry merged with its sheet metadata."""
+def _complete_placements(entry, config, meta):
+	"""Locate newly configured template columns using the actual form layout."""
+	if not meta:
+		return
+	placements = entry.setdefault("field_placements", {})
+	sections = {s["label"]: s for s in entry.setdefault("detail_sections", [])}
+	details = {name for section in sections.values() for name in section["fields"]}
+	children = {c["table_field"]: c for c in entry.setdefault("child_tables", [])}
+	section_for = {}
+	tab = section = "Details"
+	for df in meta.fields:
+		if df.fieldtype == "Tab Break":
+			tab = section = df.label or "Details"
+		elif df.fieldtype == "Section Break":
+			section = df.label or tab
+		else:
+			section_for[df.fieldname] = section
+
+	for group, names in (config.get("default_fields") or {}).items():
+		table = meta.get_field(group) if group != meta.name else None
+		if group != meta.name and (not table or table.fieldtype not in ("Table", "Table MultiSelect") or table.hidden):
+			continue
+		fields_meta = frappe.get_meta(table.options) if table else meta
+		for name in names:
+			key = f"{group}.{name}" if table else name
+			if key in placements:
+				continue
+			df = fields_meta.get_field(name)
+			if not df or df.hidden:
+				continue
+			if table:
+				if group not in children:
+					children[group] = {"table_field": group, "label": table.label, "fields": []}
+					entry["child_tables"].append(children[group])
+				if name not in children[group]["fields"]:
+					children[group]["fields"].append(name)
+				placements[key] = "child"
+			elif name in entry.get("list_fields", []):
+				placements[key] = "list"
+			else:
+				if name not in details:
+					label = section_for[name]
+					if label not in sections:
+						sections[label] = {"label": label, "fields": []}
+						entry["detail_sections"].append(sections[label])
+					sections[label]["fields"].append(name)
+					details.add(name)
+				placements[key] = "detail"
+
+
+def get_presentation(sheet_id, config=None):
+	"""Return curated destinations together with visible fields from the configured import table."""
+	from client_akivision.client_akivision.api.data_import import _table_config
+
 	entry = get_registry().get("records", {}).get(sheet_id)
 	if not entry:
 		frappe.throw(_("没有找到工作表 {0} 的展示配置").format(sheet_id), frappe.DoesNotExistError)
+	config = config if config is not None else _table_config().get(sheet_id, {})
+	doctype = entry.get("doctype") or config.get("doctype")
+	if doctype and frappe.db.exists("DocType", doctype):
+		_complete_placements(entry, config, frappe.get_meta(doctype))
 	return {"sheet_id": sheet_id, **entry}
 
 
@@ -75,6 +130,7 @@ def audit_presentation_config():
 		for table_field in (meta.get_table_fields() if meta else []):
 			child_meta[table_field.fieldname] = frappe.get_meta(table_field.options)
 
+		_complete_placements(entry, tables[sheet_id], meta)
 		placements = entry.get("field_placements", {})
 		for placement in placements.values():
 			if placement not in VALID_PLACEMENTS:

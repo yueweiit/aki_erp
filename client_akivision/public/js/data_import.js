@@ -14,6 +14,9 @@ frappe.ui.form.on("Data Import", {
 		}
 		const show_preview = frm.events.show_import_preview;
 		frm.events.show_import_preview = (form, preview) => {
+			if (preview?.custom_mode && JSON.parse(form.doc.template_options || "{}").aki_upsert) {
+				return client_akivision.render_fixed_preview(form.get_field("import_preview").$wrapper, preview);
+			}
 			if ((preview?.sales_summary || preview?.sales_staging) &&
 				(preview.sales_task !== form.doc.name || preview.sales_file !== form.doc.import_file)) return;
 			if (preview?.sales_staging) {
@@ -75,6 +78,11 @@ frappe.ui.form.on("Data Import", {
 		};
 	},
 	update_primary_action(frm) {
+		if (frm.is_new()) {
+			frm.disable_save();
+			frm.page.clear_indicator?.();
+			return frm.page.clear_primary_action();
+		}
 		const history = frm.doc.__onload?.sales_history;
 		if (history && !frm.is_dirty()) {
 			const label = history === "available" ? __("Archive original workbook") : __("View historical records");
@@ -103,6 +111,12 @@ frappe.ui.form.on("Data Import", {
 		frm.page.btn_primary.prop("disabled", !eligible || !preview.preview_revision || !!frm.import_in_progress);
 	},
 	refresh(frm) {
+		const upsert = Boolean(JSON.parse(frm.doc.template_options || "{}").aki_upsert);
+		if (upsert || frm.aki_was_upsert) {
+			frm.toggle_display("import_type", !upsert);
+			frm.set_intro(upsert ? __("Insert or Update Records") : "");
+		}
+		frm.aki_was_upsert = upsert;
 		const history = frm.doc.__onload?.sales_history;
 		const staging = frm.doc.__onload?.sales_staging;
 		if (history === "archived") {
@@ -146,128 +160,6 @@ frappe.ui.form.on("Data Import", {
 });
 
 window.client_akivision = window.client_akivision || {};
-window.client_akivision.import_field_label = function (field) {
-	const label = frappe.utils.escape_html(__(field.label));
-	const hint = field.import_hint
-		? `<span class="client-import-field-hint" title="${frappe.utils.escape_html(__(field.import_hint))}">${frappe.utils.escape_html(__(field.import_hint))}</span>`
-		: "";
-	return `${label}${field.input_required ? " *" : ""}${hint}`;
-};
-window.client_akivision.render_import_presentation = function (presentation) {
-	if (!presentation) return "";
-	const escape = (value) => frappe.utils.escape_html(String(value || ""));
-	const list = (presentation.list_fields || []).map(escape).join("、") || __("无");
-	const detail = (presentation.detail_sections || []).map((section) => `${escape(__(section.label))}：${(section.fields || []).map(escape).join("、")}`).join("；") || __("无");
-	const child = (presentation.child_tables || []).map((table) => `${escape(__(table.label || table.table_field))}：${(table.fields || []).map(escape).join("、")}`).join("；") || __("无");
-	const related = (presentation.related_records || []).map(escape).join("、") || __("无");
-	const computed = (presentation.computed_fields || []).map(escape).join("、") || __("无");
-	return `<div class="client-import-presentation alert alert-info small mb-3"><strong>${__("导入后查看位置")}</strong><div>${__("列表")}: ${list}</div><div>${__("详情")}: ${detail}</div><div>${__("子表")}: ${child}</div><div>${__("关联记录")}: ${related}</div><div>${__("系统计算（只读）")}: ${computed}</div></div>`;
-};
-window.client_akivision.render_import_selector = async function (frm) {
-	const reference_field = frm.get_field("reference_doctype");
-	if (!reference_field || !frm.is_new()) return;
-	const marker = "data-client-import-selector";
-	frm.$wrapper.find(`[${marker}]`).remove();
-	reference_field.$wrapper.hide();
-
-	const modules_response = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_modules");
-	const modules = (modules_response.message || []).filter((module) => module.importable_count);
-	const selector = $(
-		`<div ${marker} class="client-import-selector">
-			<div class="form-section-heading">${__("Excel 导入数据")}</div>
-			<div class="client-import-selector-grid">
-				<div class="form-group"><label>${__("导入模块")}</label><select class="form-control" data-role="module"></select></div>
-				<div class="form-group"><label>${__("模块下的业务表")}</label><select class="form-control" data-role="sheet"></select></div>
-				<div class="form-group"><label>${__("导入方式")}</label><select class="form-control" data-role="import-type"><option value="Insert New Records">${__("插入新记录")}</option><option value="Update Existing Records">${__("更新已有记录")}</option></select></div>
-			</div>
-			<div data-role="fields"></div>
-			<div class="client-import-selector-footer"><span data-role="selected-count" class="text-muted"></span><button type="button" class="btn btn-primary" data-role="download">${__("下载模板")}</button></div>
-		</div>`
-	);
-	reference_field.$wrapper.before(selector);
-	const module_select = selector.find('[data-role="module"]');
-	const sheet_select = selector.find('[data-role="sheet"]');
-	const type_select = selector.find('[data-role="import-type"]');
-	const fields_wrapper = selector.find('[data-role="fields"]');
-	const selected_count = selector.find('[data-role="selected-count"]');
-	let tables = [];
-	let groups = [];
-
-	module_select.html(modules.map((module) => `<option value="${frappe.utils.escape_html(module.module_key)}">${frappe.utils.escape_html(module.module_label)} (${module.importable_count})</option>`).join(""));
-	const load_fields = async () => {
-		const table = tables.find((row) => row.sheet_id === sheet_select.val());
-		fields_wrapper.empty();
-		if (!table || !table.importable) return;
-		const response = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_fields", {
-			sheet_id: table.sheet_id,
-			import_type: type_select.val(),
-		});
-		groups = response.message || [];
-		const presentation_response = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_presentation", {sheet_id: table.sheet_id});
-		fields_wrapper.html(`${client_akivision.render_import_presentation(presentation_response.message)}<div class="client-import-fields-toolbar"><strong>${__("字段选择")}</strong><span data-role="group-count" class="text-muted"></span><input class="form-control" data-role="field-search" placeholder="${__("搜索字段")}"/><label class="client-import-toggle"><input type="checkbox" data-role="selected-only"> ${__("仅显示已选")}</label><label class="client-import-toggle"><input type="checkbox" data-role="show-readonly"> ${__("显示只读字段")}</label><button type="button" class="btn btn-xs btn-default" data-role="select-all">${__("全选")}</button><button type="button" class="btn btn-xs btn-default" data-role="clear-all">${__("清空")}</button></div>${groups.map((group, index) => `
-			<details class="data-import-field-group" ${index === 0 ? "open" : ""} data-group-section="${frappe.utils.escape_html(group.key)}"><summary><strong>${frappe.utils.escape_html(__(group.label))}</strong> <span class="text-muted">(${frappe.utils.escape_html(__(group.doctype))})</span><span class="data-import-group-count" data-role="group-count-${frappe.utils.escape_html(group.key)}"></span></summary>
-			<div class="data-import-field-picker">${group.fields.map((field) => field.writable
-				? `<label data-label="${frappe.utils.escape_html((field.label || field.fieldname).toLowerCase())}"><input type="checkbox" data-group="${frappe.utils.escape_html(group.key)}" data-fieldname="${frappe.utils.escape_html(field.fieldname)}" ${field.default_selected ? "checked" : ""} ${field.locked ? "disabled" : ""}> ${client_akivision.import_field_label(field)}</label>`
-				: `<label class="text-muted readonly-field" data-label="${frappe.utils.escape_html((field.label || field.fieldname).toLowerCase())}"><input type="checkbox" disabled> ${client_akivision.import_field_label(field)}</label>`).join("")}</div></details>`).join("")}`);
-		const update_picker = () => {
-			const query = (fields_wrapper.find('[data-role="field-search"]').val() || "").toLowerCase();
-			const selected_only = fields_wrapper.find('[data-role="selected-only"]').prop("checked");
-			const show_readonly = fields_wrapper.find('[data-role="show-readonly"]').prop("checked");
-			fields_wrapper.find(".data-import-field-group").each((_, section) => {
-				let visible = 0;
-				$(section).find("label").each((__, label) => {
-					const input = $(label).find("input");
-					const match = !query || (label.dataset.label || "").includes(query);
-					const selected = input.prop("checked");
-					const readonly = label.classList.contains("readonly-field");
-					const display = match && (!selected_only || selected) && (show_readonly || !readonly);
-					$(label).toggle(display);
-					visible += display ? 1 : 0;
-				});
-				$(section).toggle(visible > 0);
-			});
-			const selected = fields_wrapper.find("input[data-fieldname]:checked").length;
-			selected_count.text(__("已选择 {0} 个字段", [selected]));
-			fields_wrapper.find("[data-role^='group-count-']").each((_, node) => {
-				const key = node.dataset.role.replace("group-count-", "");
-				$(node).text(` · ${fields_wrapper.find(`input[data-group="${key}"]:checked`).length}`);
-			});
-		};
-		fields_wrapper.on("input change", "input, [data-role='field-search']", update_picker);
-		fields_wrapper.find('[data-role="select-all"]').on("click", () => { fields_wrapper.find("input[data-fieldname]:visible:not(:disabled)").prop("checked", true); update_picker(); });
-		fields_wrapper.find('[data-role="clear-all"]').on("click", () => { fields_wrapper.find("input[data-fieldname]:visible:not(:disabled)").prop("checked", false); update_picker(); });
-		update_picker();
-	};
-	const load_tables = async () => {
-		const response = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_tables", {module: module_select.val()});
-		tables = response.message || [];
-		sheet_select.html(tables.map((row) => `<option value="${frappe.utils.escape_html(row.sheet_id)}" ${row.importable ? "" : "disabled"}>${frappe.utils.escape_html(row.table_label)} (${frappe.utils.escape_html(row.doctype || __("只读报表"))})</option>`).join(""));
-		const first = tables.find((row) => row.importable);
-		if (first) sheet_select.val(first.sheet_id);
-		await load_fields();
-	};
-	module_select.on("change", load_tables);
-	sheet_select.on("change", load_fields);
-	type_select.on("change", load_fields);
-	selector.find('[data-role="download"]').on("click", async () => {
-		const table = tables.find((row) => row.sheet_id === sheet_select.val());
-		const selected = {};
-		selector.find("input[data-fieldname]:checked").each((_, input) => {
-			selected[input.dataset.group] = selected[input.dataset.group] || [];
-			selected[input.dataset.group].push(input.dataset.fieldname);
-		});
-		if (!table || !Object.values(selected).some((fields) => fields.length)) return frappe.msgprint(__("请选择业务表和至少一个字段。"));
-		const validation = await frappe.call("client_akivision.client_akivision.api.data_import.validate_import_context", {sheet_id: table.sheet_id, import_type: type_select.val(), fields: JSON.stringify(selected)});
-		const context = validation.message;
-		if (!context) return;
-		await frm.set_value("reference_doctype", context.doctype);
-		await frm.set_value("import_type", type_select.val());
-		await frm.save();
-		open_url_post("/api/method/frappe.core.doctype.data_import.data_import.download_template", {doctype: context.doctype, export_fields: context.fields, template_sheet: context.sheet_id, export_records: "blank_template", file_type: "Excel"});
-	});
-	if (modules.length) await load_tables();
-};
-
 window.client_akivision.render_reference_preflight = function (frm) {
 	if (frm.is_new() || frm.doc.reference_doctype !== "Customer" || !frm.doc.import_file) return;
 	if (frm.__reference_preflight_button) return;
@@ -327,124 +219,111 @@ window.client_akivision.render_reference_preflight = function (frm) {
 	});
 };
 
-window.client_akivision.open_import_wizard = async function (frm) {
-	const modules_response = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_modules");
-	const modules = modules_response.message || [];
-	if (!modules.some((module) => module.importable_count)) {
-		frappe.msgprint(__("当前用户没有可导入的 Excel 业务表。"));
+
+window.client_akivision.render_import_selector = async function (frm) {
+	const active = frm.aki_import_workspace;
+	if (active?.name === frm.doc.name && frm.is_new()) return active.retry?.();
+	active?.dispose();
+	if (!frm.is_new()) return;
+
+	const layout = frm.layout.wrapper;
+	const panel = $("<section>", {class: "aki-transfer-workspace", "data-client-import-selector": ""}).insertBefore(layout);
+	layout.addClass("aki-transfer-replaced");
+	frm.page.clear_primary_action();
+	const controls = $("<div>", {class: "aki-transfer-controls"}).appendTo(panel);
+	const target = $("<div>").appendTo(controls);
+	const module_label = $("<label>", {text: __("Module")}).appendTo(controls);
+	const module = $("<select>", {class: "form-control", "data-role": "module"}).appendTo(module_label);
+	const host = $("<div>").appendTo(panel);
+	let version = 0;
+	let selected_sheet;
+	const clear = () => {
+		++version;
+		host.data("import-dialog")?.dispose_import();
+		host.removeData("import-dialog").empty();
+	};
+	const workspace = frm.aki_import_workspace = {
+		name: frm.doc.name,
+		dispose() {
+			clear();
+			panel.remove();
+			layout.removeClass("aki-transfer-replaced");
+			delete frm.aki_import_workspace;
+			$(frm.page.wrapper).off("hide.akiImportWorkspace");
+		},
+	};
+	$(frm.page.wrapper).one("hide.akiImportWorkspace", () => workspace.dispose());
+	const show_retry = (action) => {
+		host.empty();
+		$("<span>", {class: "text-muted mr-2", text: __("Could not load the import options.")}).appendTo(host);
+		workspace.retry = () => {
+			delete workspace.retry;
+			host.empty();
+			return action();
+		};
+		$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Retry")})
+			.one("click", workspace.retry).appendTo(host);
+	};
+	let catalog;
+	try {
+		({message: catalog} = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_tables", {include_standard: 1}));
+	} catch {
+		if (frm.aki_import_workspace === workspace) show_retry(() => {
+			workspace.dispose();
+			return client_akivision.render_import_selector(frm);
+		});
 		return;
 	}
-	let available = [];
-
-	const dialog = new frappe.ui.Dialog({
-		title: __("Excel 导入向导"),
-		fields: [
-			{fieldname: "module", label: __("导入模块"), fieldtype: "Select", options: modules.filter((module) => module.importable_count).map((module) => module.module_key).join("\n")},
-			{fieldname: "sheet_id", label: __("模块下的业务表"), fieldtype: "Select", options: ""},
-			{fieldname: "import_type", label: __("导入方式"), fieldtype: "Select", options: "Insert New Records\nUpdate Existing Records", default: "Insert New Records"},
-			{fieldname: "fields_html", fieldtype: "HTML"},
-		],
-		primary_action_label: __("下载模板"),
-		primary_action: async (values) => {
-			const import_type = values.import_type;
-			if (!["Insert New Records", "Update Existing Records"].includes(import_type)) {
-				frappe.msgprint(__("请选择有效的导入方式。"));
-				return;
-			}
-			const selected = {};
-			dialog.$wrapper.find("input[data-fieldname]:checked").each((_, input) => {
-				selected[input.dataset.group] = selected[input.dataset.group] || [];
-				selected[input.dataset.group].push(input.dataset.fieldname);
-			});
-			const table = available.find((row) => row.sheet_id === values.sheet_id);
-			if (!table || !table.importable || !Object.values(selected).some((fields) => fields.length)) {
-				frappe.msgprint(__("请选择导入表和至少一个字段。"));
-				return;
-			}
-			const validation = await frappe.call("client_akivision.client_akivision.api.data_import.validate_import_context", {
-				sheet_id: table.sheet_id,
-				import_type,
-				fields: JSON.stringify(selected),
-			});
-			const context = validation.message;
-			if (!context) return;
-			await frm.set_value("reference_doctype", context.doctype);
-			await frm.set_value("import_type", import_type);
-			// The standard importer reads these values from the saved Data Import document.
-			await frm.save();
-			dialog.hide();
-			open_url_post("/api/method/frappe.core.doctype.data_import.data_import.download_template", {
-				doctype: context.doctype,
-				export_fields: context.fields,
-				template_sheet: context.sheet_id,
-				export_records: "blank_template",
-				file_type: "Excel",
-			});
-		},
+	if (frm.aki_import_workspace !== workspace) return;
+	const tables = catalog.filter(t => t.importable);
+	module.append(new Option(__("All modules"), ""));
+	for (const [key, label] of new Map(tables.map(t => [t.module_key, __(t.module_label)]))) module.append(new Option(label, key));
+	const target_control = frappe.ui.form.make_control({
+		parent: target, doctype: "Data Import", render_input: true,
+		df: {fieldtype: "Autocomplete", fieldname: "aki_import_table", label: __("Business table"), description: __("Search by table name"), onchange: select_table},
 	});
-
-	let field_refresh_version = 0;
-	const refresh_tables = async () => {
-		const module = dialog.get_value("module");
-		const response = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_tables", {module});
-		available = response.message || [];
-		const filtered = available;
-		const module_input = dialog.fields_dict.module.$input;
-		module_input.find("option").each((_, option) => {
-			const row = modules.find((item) => item.module_key === option.value);
-			if (row) option.text = `${row.module_label} (${row.importable_count})`;
-		});
-		dialog.set_df_property("sheet_id", "options", filtered.map((row) => row.sheet_id).join("\n"));
-		await dialog.set_value("sheet_id", filtered.find((row) => row.importable)?.sheet_id || filtered[0]?.sheet_id || "");
-		const input = dialog.fields_dict.sheet_id.$input;
-		input.find("option").each((_, option) => {
-			const row = filtered.find(item => item.sheet_id === option.value);
-			if (row) {
-				option.text = row.importable ? `${row.table_label} (${row.doctype})` : `${row.table_label} (${row.disabled_reason || __("不可导入")})`;
-				option.disabled = !row.importable;
-			}
-		});
-		const table = filtered.find((row) => row.sheet_id === dialog.get_value("sheet_id"));
-		const import_types = table?.allowed_import_types || ["Insert New Records"];
-		dialog.set_df_property("import_type", "options", import_types.join("\n"));
-		if (!import_types.includes(dialog.get_value("import_type"))) {
-			await dialog.set_value("import_type", import_types[0]);
+	let options = [];
+	function refresh_options() {
+		options = module.val() ? tables.filter(t => t.module_key === module.val()) : tables;
+		target_control.set_data(options.map(t => ({
+			label: __(t.table_label), value: t.sheet_id,
+		})));
+	}
+	async function select_table() {
+		const table = options.find(t => t.sheet_id === target_control.get_value());
+		if (selected_sheet === table?.sheet_id) return;
+		selected_sheet = table?.sheet_id;
+		delete workspace.retry;
+		clear();
+		const current = version;
+		if (!table) return;
+		try {
+			await frappe.model.with_doctype(table.doctype);
+			if (current !== version) return;
+			await client_akivision.open_inline_import({
+				doctype: table.doctype, container: host, tables, sheet: table.sheet_id,
+				on_lock(locked) {
+					target_control.$input.prop("disabled", locked);
+					module.prop("disabled", locked);
+				},
+				on_close() { frappe.set_route("List", "Data Import"); },
+			});
+		} catch {
+			if (current !== version) return;
+			clear();
+			selected_sheet = null;
+			show_retry(select_table);
 		}
-	};
-	const refresh_fields = async () => {
-		const request_version = ++field_refresh_version;
-		const sheet_id = dialog.get_value("sheet_id");
-		const table = available.find(row => row.sheet_id === sheet_id);
-		const fields_wrapper = dialog.fields_dict.fields_html.$wrapper;
-		fields_wrapper.empty();
-		if (!table || !table.importable) {
-			return;
-		}
-		const fields = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_fields", {
-			sheet_id,
-			import_type: dialog.get_value("import_type"),
-		});
-		if (request_version !== field_refresh_version || dialog.get_value("sheet_id") !== sheet_id) {
-			return;
-		}
-		const groups = fields.message || [];
-		const presentation_response = await frappe.call("client_akivision.client_akivision.api.data_import.get_import_presentation", {sheet_id});
-		if (request_version !== field_refresh_version || dialog.get_value("sheet_id") !== sheet_id) {
-			return;
-		}
-		fields_wrapper.html(`${client_akivision.render_import_presentation(presentation_response.message)}<div class="text-muted small mb-2">${__("Choose the columns to download. Asterisked fields require a value. Linked records must already exist.")}</div>${groups.map(group => `
-			<section class="data-import-field-group">
-				<h6>${frappe.utils.escape_html(__(group.label))} <span class="text-muted">(${frappe.utils.escape_html(__(group.doctype))})</span></h6>
-				<div class="data-import-field-picker">${group.fields.map(field => field.writable ? `<label><input type="checkbox" data-group="${frappe.utils.escape_html(group.key)}" data-fieldname="${frappe.utils.escape_html(field.fieldname)}" ${field.default_selected ? "checked" : ""} ${field.locked ? "disabled" : ""}> ${client_akivision.import_field_label(field)}</label>` : `<label class="text-muted"><input type="checkbox" disabled> ${client_akivision.import_field_label(field)}</label>`).join("")}</div>
-			</section>`).join("")}`);
-	};
-	dialog.fields_dict.module.$input.on("change", async () => {
-		await refresh_tables();
-		await refresh_fields();
+	}
+	module.on("change", async () => {
+		refresh_options();
+		await target_control.set_value("");
+		target_control.$input.trigger("focus");
 	});
-	dialog.fields_dict.sheet_id.$input.on("change", refresh_fields);
-	dialog.fields_dict.import_type.$input.on("change", refresh_fields);
-	dialog.show();
-	await refresh_tables();
-	await refresh_fields();
+	refresh_options();
+	const initial = tables.find(t => t.doctype === frm.doc.reference_doctype) || options[0];
+	if (initial) await target_control.set_value(initial.sheet_id);
+	else $("<p>", {class: "text-muted", text: __("No importable tables")}).appendTo(host);
 };
+
+window.client_akivision.open_import_wizard = frm => client_akivision.render_import_selector(frm);

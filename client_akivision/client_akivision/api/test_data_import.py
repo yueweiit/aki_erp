@@ -216,6 +216,21 @@ class TestImportExecutionSafety(TestCase):
 		self.assertEqual(values.item_name, "New name")
 		self.assertFalse(set(values).intersection({"description", "stock_uom", "item_group", "is_sales_item"}))
 
+	def test_standard_master_must_match_explicit_id_and_import_method(self):
+		values = frappe._dict(name="SUP-1", custom_supplier_code="EXT-1")
+		importer = frappe._dict(doctype="Supplier", import_type="Update Existing Records")
+		with patch.object(frappe, "get_all", return_value=["SUP-1"]) as lookup:
+			data_import._validate_master_identity(importer, frappe._dict(name="SUP-1", custom_supplier_code=" "))
+			lookup.assert_not_called()
+			data_import._validate_master_identity(importer, values)
+			for matches, mode in ((["SUP-1"], "Insert New Records"), (["SUP-2"], "Update Existing Records"),
+				(["SUP-1", "SUP-2"], "Update Existing Records")):
+				lookup.return_value = matches
+				importer.import_type = mode
+				with self.subTest(matches=matches, mode=mode), self.assertRaises(frappe.ValidationError):
+					data_import._validate_master_identity(importer, values)
+			frappe.clear_messages()
+
 	def test_non_sales_import_start_has_one_deterministic_job(self):
 		task = frappe._dict(name="QA-TASK", reference_doctype="Purchase Order", import_file="/tmp", status="Pending")
 		with (
@@ -539,6 +554,15 @@ class TestDataImportWizard(IntegrationTestCase):
 		self.assertEqual(set(registry), set(data_import._table_config()))
 		self.assertEqual(excel_record_presentation.audit_presentation_config(), [])
 
+	def test_presentation_includes_recommended_fields_from_the_form(self):
+		contact = data_import.get_import_presentation("contact_list")
+		phones = next(table for table in contact["child_tables"] if table["table_field"] == "phone_nos")
+		self.assertIn("phone", phones["fields"])
+		self.assertEqual(contact["field_placements"]["phone_nos.phone"], "child")
+		order = data_import.get_import_presentation("sales_order")
+		self.assertIn("currency", [field for section in order["detail_sections"] for field in section["fields"]])
+
+
 	def test_presentation_keeps_computed_values_out_of_import_fields(self):
 		presentation = data_import.get_import_presentation("sales_order")
 		configured = {
@@ -610,10 +634,10 @@ class TestSalesDocumentImport(TestCase):
 		book.save(buffer)
 		return buffer.getvalue()
 
-	def attachment(self, content, suffix):
+	def attachment(self, content, suffix, extension="xlsx"):
 		from frappe.core.doctype.file.file import File
 
-		filename = f"{self.prefix}-{suffix}.xlsx"
+		filename = f"{self.prefix}-{suffix}.{extension}"
 		file = frappe.get_doc({
 			"doctype": "File", "name": f"{self.prefix}-{suffix}", "file_name": filename,
 			"file_url": f"/files/{filename}",
@@ -683,6 +707,88 @@ class TestSalesDocumentImport(TestCase):
 			patch.object(frappe.db, "rollback", side_effect=lambda: rollback(save_point=savepoint)),
 		):
 			return data_import.run_inline_import(task, revision)
+
+	def test_master_upsert_survives_preview_reopen_and_execution(self):
+		group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
+		for dt, headers, name_field in (
+			("Item", ["分类", "物料编码", "物料名称"], "item_name"),
+			("Customer", ["客户编号", "客户名称"], "customer_name"),
+			("Supplier", ["供应商编号", "供应商名称"], "supplier_name"),
+		):
+			with self.subTest(dt=dt):
+				first, second = (f"{self.prefix}-{dt}-{n}" for n in (1, 2))
+				def row(code, title):
+					return [group, code, title] if dt == "Item" else [code, title]
+				for attempt, rows in enumerate(([row(first, first)], [row(first, first + "-edited"), row(second, second)])):
+					task = data_import.create_inline_import(dt, data_import.UPSERT)["name"]
+					# A delimited file exercises identical decoding in preview and in the worker.
+					content = "\n".join(";".join(r) for r in [headers, *rows]).encode()
+					url = self.attachment(content, f"{dt}-{attempt}", "csv")
+					preview = data_import.preview_inline_import(task, url, use_csv_sniffer=1, custom_delimiters=1, delimiter_options=";")
+					self.assertFalse(preview["warnings"])
+					saved = frappe.get_doc("Data Import", task)
+					self.assertEqual(data_import._effective_import_type(saved), data_import.UPSERT)
+					self.assertEqual(saved.get_preview_from_template()["data"], preview["data"])
+					with patch.object(data_import, "_enqueue_inline_job", return_value={"queued": True}) as enqueue:
+						self.assertTrue(saved.start_import())
+						enqueue.assert_called_once()
+					self.assertEqual(self.write_drafts(task, None)["status"], "Success")
+				self.assertEqual(frappe.db.get_value(dt, first, name_field), first + "-edited")
+				self.assertEqual(frappe.db.get_value(dt, second, name_field), second)
+
+	def test_supplier_blank_code_and_project_sparse_update(self):
+		from client_akivision.utils.desk_data_export import download_desk_export
+
+		group = frappe.db.get_value("Supplier Group", {"is_group": 0}, "name")
+		for index in range(2):
+			name = f"{self.prefix}-{index}"
+			frappe.get_doc({"doctype": "Supplier", "name": name, "supplier_name": name,
+				"supplier_type": "Individual", "supplier_group": group}).db_insert()
+		name = self.prefix + "-1"
+		task = data_import.create_inline_import("Supplier", "Update Existing Records")["name"]
+		url = self.attachment(self.workbook([["name", "supplier_name"], [name, name + "-edited"]]), "supplier")
+		data_import.preview_inline_import(task, url)
+		self.assertEqual(self.write_drafts(task, None)["status"], "Success")
+		self.assertEqual(frappe.db.get_value("Supplier", name, ["supplier_name", "supplier_type"]), (name + "-edited", "Individual"))
+		self.assertEqual(frappe.db.get_value("Supplier", self.prefix + "-0", "supplier_name"), self.prefix + "-0")
+
+		project = frappe.get_doc({"doctype": "Project", "project_name": self.prefix, "company": self.company,
+			"custom_project_leader": "Guest"}).insert()
+		download_desk_export("Project", {"Project": ["project_name"]}, purpose="update", scope="selected", names=[project.name])
+		with closing(load_workbook(BytesIO(frappe.response.filecontent))) as book:
+			book.active["B2"] = self.prefix + "-edited"
+			raw = BytesIO()
+			book.save(raw)
+		task = data_import.create_inline_import("Project", "Update Existing Records")["name"]
+		data_import.preview_inline_import(task, self.attachment(raw.getvalue(), "project"))
+		self.assertEqual(self.write_drafts(task, None)["status"], "Success")
+		project.reload()
+		self.assertEqual((project.project_name, project.custom_project_leader), (self.prefix + "-edited", "Guest"))
+
+	def test_google_sheet_uses_native_preview_and_start(self):
+		from frappe.core.doctype.data_import.data_import import DataImport
+		from frappe.utils import csvutils
+
+		url = "https://docs.google.com/spreadsheets/d/fixture/edit#gid=0"
+		task = data_import.create_inline_import("Delivery Note", google_sheets_url=url)["name"]
+		saved = frappe.get_doc("Data Import", task)
+		self.assertFalse(data_import._is_inline_delivery_note(saved))
+		with patch.object(csvutils.requests, "get", return_value=Mock(ok=True, text="name\nQA\n", content=b"name\nQA\n")) as fetch:
+			self.assertEqual(saved.get_preview_from_template().data[0][-1], "QA")
+			self.assertEqual(fetch.call_args.args[0], "https://docs.google.com/spreadsheets/d/fixture/export?format=csv&gid=0")
+		with patch.object(DataImport, "start_import", return_value=True) as start:
+			self.assertTrue(saved.start_import())
+			start.assert_called_once()
+		unit = self.prefix + "-unit"
+		task = data_import.create_inline_import("UOM", google_sheets_url=url)["name"]
+		self.addCleanup(frappe.db.delete, "Data Import Log", {"data_import": task})
+		content = f"uom_name,enabled\n{unit},1\n"
+		with patch.object(csvutils.requests, "get", return_value=Mock(ok=True, text=content, content=content.encode())), patch.object(frappe.db, "commit"):
+			native_data_import.start_import(task)
+		self.assertEqual(frappe.db.get_value("Data Import", task, "status"), "Success")
+		self.assertTrue(frappe.db.exists("UOM", unit))
+		with self.assertRaises(frappe.ValidationError):
+			data_import.create_inline_import("Delivery Note", google_sheets_url="https://example.invalid/sheet")
 
 	def make_staging_task(self, dt, content, suffix, mapping=None):
 		from client_akivision.client_akivision.api import sales_import_staging as stage

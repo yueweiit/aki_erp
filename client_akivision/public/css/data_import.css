@@ -365,17 +365,17 @@
 	gap: 4px 12px;
 }
 
-.client-inline-import-dialog .client-inline-template-option {
+.aki-transfer-fields .client-inline-template-option {
 	display: flex;
 	min-width: 0;
 	border-radius: 4px;
 }
 
-.client-inline-import-dialog .client-inline-template-option:is(:hover, :focus-within) {
+.aki-transfer-fields .client-inline-template-option:is(:hover, :focus-within) {
 	background: var(--bg-light-gray);
 }
 
-.client-inline-import-dialog .client-inline-template-option label {
+.aki-transfer-fields .client-inline-template-option label {
 	flex: 1;
 	min-height: 34px;
 	margin: 0;
@@ -383,11 +383,11 @@
 	cursor: pointer;
 }
 
-.client-inline-import-dialog .client-inline-template-option label:has(input:disabled) {
+.aki-transfer-fields .client-inline-template-option label:has(input:disabled) {
 	cursor: default;
 }
 
-.client-inline-import-dialog .client-inline-template-option input[type="checkbox"] {
+.aki-transfer-fields .client-inline-template-option input[type="checkbox"] {
 	flex: none;
 	margin: 0;
 }
@@ -466,4 +466,34 @@
 		grid-template-columns: 1fr;
 		gap: 6px;
 	}
+}
+
+/* Place the new-task workspace across the form and let the page handle scrolling. */
+.aki-transfer-replaced, .aki-transfer-fields [hidden] { display: none !important; }
+.aki-transfer-workspace { width: 100%; min-width: 0; padding: var(--padding-md); }
+.aki-transfer-controls, .aki-transfer-steps, .client-inline-import-action-row { display: flex; flex-wrap: wrap; gap: 12px; }
+.aki-transfer-controls { align-items: start; margin-bottom: 12px; }
+.aki-transfer-controls > * { flex: 1 1 180px; min-width: 0; }
+.aki-transfer-controls label, .aki-transfer-fields .client-import-fields-toolbar label { font-weight: normal; }
+.aki-transfer-controls label > select { margin-top: 4px; }
+.aki-transfer-controls .form-group { margin-bottom: 0; }
+.aki-export-filters { margin: 8px 0; }
+.aki-field-placement { margin: 12px 0; }
+.aki-field-placement summary { cursor: pointer; color: var(--text-muted); }
+.aki-field-placement dl { padding: 10px 0; }
+.aki-transfer-steps { list-style: decimal inside; padding: 0; margin: 0 0 12px; color: var(--text-muted); }
+.aki-transfer-steps li.active { color: var(--text-color); font-weight: 600; }
+.aki-embedded-import .modal-dialog { width: 100%; max-width: none; margin: 0; pointer-events: auto; transform: none; }
+.aki-embedded-import .modal-content { padding: 0; box-shadow: none; border: 0; }
+.aki-embedded-import .modal-header { display: none; }
+.aki-embedded-import .modal-body { padding: 0; max-height: none; overflow: visible; }
+.aki-embedded-import .modal-footer { justify-content: flex-end; padding-inline: 0; }
+.aki-transfer-fields .data-import-field-picker { grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); }
+.aki-transfer-fields .client-import-fields-toolbar label { margin: 0; }
+.aki-transfer-fields .data-import-field-group summary { touch-action: manipulation; }
+@media (max-width: 600px) {
+	.aki-transfer-workspace { padding: 8px; }
+	.aki-transfer-controls { gap: 6px; }
+	.aki-transfer-fields .data-import-field-picker { grid-template-columns: minmax(0, 1fr); }
+	.aki-transfer-steps { gap: 8px; font-size: var(--text-sm); }
 }

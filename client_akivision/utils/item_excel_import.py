@@ -21,9 +21,9 @@ def template_headers():
 	return fixed_template_headers(HEADERS, HEADER_LABELS, context="Item")
 
 
-def matches(file_url):
+def matches(file_url, *, use_sniffer=False):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix
-	rows = _raw_excel_matrix(file_url)
+	rows = _raw_excel_matrix(file_url, use_sniffer=use_sniffer)
 	if not rows:
 		return False
 	headers = [str(c or "").strip() for c in rows[0]]
@@ -40,9 +40,9 @@ def stock_uom():
 	return uom
 
 
-def plan(file_url, import_type):
+def plan(file_url, import_type, *, use_sniffer=False):
 	from client_akivision.client_akivision.api.data_import import _raw_excel_matrix, _excel_text
-	matrix = _raw_excel_matrix(file_url)
+	matrix = _raw_excel_matrix(file_url, use_sniffer=use_sniffer)
 	headers = normalize_fixed_headers(matrix[0] if matrix else (), HEADER_LABELS, context="Item")
 	rows, warnings, seen = [], [], set()
 	if set(headers) != set(HEADERS) or len(headers) != 3:
@@ -80,8 +80,8 @@ def plan(file_url, import_type):
 	return rows, warnings
 
 
-def preview(file_url, import_type):
-	rows, warnings = plan(file_url, import_type)
+def preview(file_url, import_type, *, use_sniffer=False):
+	rows, warnings = plan(file_url, import_type, use_sniffer=use_sniffer)
 	return {"custom_mode": "item_three_columns", "columns": [{"header_title": h} for h in template_headers()],
 		"data": [[r.get(h) or "" for h in HEADERS] for r in rows[:100]],
 		"payload_count": len(rows), "warnings": warnings, "import_log": []}
@@ -102,9 +102,10 @@ def save_row(row, import_type):
 	return item.name
 
 
-def run(task):
+def run(task, import_type=None):
 	from frappe.core.doctype.data_import.importer import create_import_log
-	rows, warnings = plan(task.import_file, task.import_type)
+	import_type = import_type or task.import_type
+	rows, warnings = plan(task.import_file, import_type, use_sniffer=task.use_csv_sniffer)
 	if warnings:
 		task.db_set("status", "Error")
 		create_import_log(task.name, 0, {"success": False, "messages": warnings, "row_indexes": []})
@@ -113,7 +114,7 @@ def run(task):
 	success = []
 	for index, row in enumerate(rows):
 		try:
-			name = save_row(row, task.import_type)
+			name = save_row(row, import_type)
 			create_import_log(task.name, index, {"success": True, "docname": name, "row_indexes": [row["excel_row"]]})
 			success.append(True)
 			frappe.db.commit()

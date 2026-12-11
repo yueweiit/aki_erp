@@ -25,55 +25,6 @@ frappe.pages["sales-products"].on_page_load = function (wrapper) {
 			}
 		}
 
-		get_actions_menu_items() {
-			const actions = super.get_actions_menu_items();
-			if (this._item_information_export_installed) return actions;
-			const export_label = __("Export", null, "Button in list view actions menu");
-			const export_action = actions.find(item => item.standard && item.label === export_label);
-			if (export_action) {
-				export_action.action = () => export_products(this.get_checked_items(true));
-			}
-			return actions;
-		}
-	}
-
-	function export_products(names) {
-		frappe.require("data_import_tools.bundle.js", () => {
-			class ProductTableExporter extends frappe.data_import.DataExporter {
-				async update_record_count_message() {
-					const mode = this.dialog?.get_value("export_records");
-					if (!mode) return;
-					const request = (this.count_request || 0) + 1;
-					this.count_request = request;
-					const filters = mode === "by_filter" ? this.get_filters() : [];
-					const limit = mode === "5_records" ? 5 : undefined;
-					const count = mode === "blank_template" ? 0 : await frappe.db.count("Item", {
-						filters: [...product_filters, ...filters],
-						limit,
-					});
-					if (request !== this.count_request || count == null) return;
-					let message = __("No records will be exported");
-					if (count === 1) message = __("1 record will be exported");
-					if (count > 1) message = __("{0} records will be exported", [count]);
-					this.dialog.set_df_property("export_records", "description", message);
-					this.update_primary_action(count);
-				}
-
-				export_records(values) {
-					const fields = this.dialog.fields.filter(df => df.fieldtype === "MultiCheck");
-					open_url_post("/api/method/client_akivision.utils.access_policy_output.download_product_table_template", {
-						file_type: values.file_type,
-						export_records: values.export_records,
-						export_fields: Object.fromEntries(fields.map(df => [df.fieldname, values[df.fieldname]])),
-						export_filters: values.export_records === "by_filter" ? this.get_filters() : [],
-					});
-				}
-			}
-
-			const exporter = new ProductTableExporter("Item", "Insert New Records");
-			exporter.dialog.set_value("export_records", "by_filter");
-			exporter.filter_group.add_filters_to_filter_group([["Item", "name", "in", names, false]]);
-		});
 	}
 
 	frappe.ui.make_app_page({ parent: wrapper, single_column: true, disable_sidebar_toggle: true });

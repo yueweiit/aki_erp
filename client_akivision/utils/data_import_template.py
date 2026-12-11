@@ -4,6 +4,7 @@ from contextlib import closing
 from io import BytesIO
 
 import frappe
+import xlsxwriter
 from frappe import _
 from frappe.core.doctype.data_import.exporter import Exporter
 from frappe.core.doctype.data_import.importer import (
@@ -15,7 +16,6 @@ from frappe.core.doctype.data_import.importer import (
 )
 from frappe.utils import create_batch
 from openpyxl import load_workbook
-
 
 FLAT_LEDGER_DOCTYPES = frozenset({
 	"Purchase Order", "Purchase Receipt", "Payment Entry", "Payment Terms Template", "Stock Entry", "Sample Loan Out",
@@ -100,10 +100,56 @@ def is_document_template(doctype, headers):
 	return has_structure
 
 
-class AKIDataImportExporter(Exporter):
+class DeskWorkbookExporter(Exporter):
+	"""Write document values as literal cells, including codes starting with '='."""
+
+	template_sheet_name = None
+
+	def get_data_as_docs(self):
+		parent_rows = super().get_data_as_docs()
+
+		def unique_parents():
+			seen = set()
+			for doc in parent_rows:
+				if doc["name"] not in seen:
+					seen.add(doc["name"])
+					yield doc
+
+		records = unique_parents()
+		# The native owner-only export check reads the records before writing them.
+		return records if frappe.permissions.can_export(self.doctype) else list(records)
+
+	def build_response(self):
+		from frappe.desk.utils import provide_binary_file
+		from frappe.utils.xlsxutils import get_default_xlsx_styles, make_xlsx
+
+		if self.file_type != "Excel" or not self.data:
+			return super().build_response()
+		rows = self.get_csv_array_for_export()
+		styles = get_default_xlsx_styles(columns=self.fields, data=rows[1:], currency_formatting=False)
+		output = BytesIO()
+		with xlsxwriter.Workbook(output, {"constant_memory": True, "strings_to_formulas": False,
+			"strings_to_urls": False}) as workbook:
+			make_xlsx(rows, self.template_sheet_name or _(self.doctype), wb=workbook, styles=styles)
+		provide_binary_file(self.doctype, "xlsx", output.getvalue())
+
+
+class AKIDataImportExporter(DeskWorkbookExporter):
+	# Frappe preserves literal cell text on this sheet when writing a populated template.
+	template_sheet_name = "Data Import Template"
+
 	def __init__(self, doctype, *, template_sheet=None, **kwargs):
 		self.template_sheet = template_sheet
 		super().__init__(doctype, **kwargs)
+
+	def serialize_exportable_fields(self):
+		fields = super().serialize_exportable_fields()
+		for field in fields:
+			# The base exporter converts Text Editor values to Markdown. An update
+			# workbook must carry the stored HTML for both parent and child rows.
+			if field.fieldtype == "Text Editor":
+				field.fieldtype = "Long Text"
+		return fields
 
 	def add_header(self):
 		from client_akivision.client_akivision.api.data_import import legacy_column_aliases

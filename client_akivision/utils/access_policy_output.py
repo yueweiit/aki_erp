@@ -27,16 +27,20 @@ def before_print(doc, method=None, print_settings=None):
 				row.set(field, None)
 
 
-def after_request(response, request=None):
-	if not policy.enabled() or policy.can_view_costs() or not response.is_json:
-		return
-	fields = {dt: base_protected_fields(dt) for dt in operation_doctypes()}
+def common_cost_fields(doctypes):
 	# Untyped item-details/controller responses use these stable cost keys. Transaction
 	# rate/amount are intentionally absent: their party-scoped prices remain available.
 	common = {"valuation_rate", "last_purchase_rate", "stock_value", "gross_profit", "gross_margin",
 		"total_costing_amount", "total_purchase_cost", "costs", "cost_per_unit", "base_cost_per_unit",
 		"customer_outstanding_amount", "total_unpaid", "credit_limit", "supplier_outstanding_amount"}
-	common |= {field for values in fields.values() for field in values if field.startswith("custom_")}
+	return common | {field for dt in doctypes for field in base_protected_fields(dt) if field.startswith("custom_")}
+
+
+def after_request(response, request=None):
+	if not policy.enabled() or policy.can_view_costs() or not response.is_json:
+		return
+	fields = operation_doctypes()
+	common = common_cost_fields(fields)
 	form = frappe.form_dict
 	cmd = form.get("cmd") or (request.path.split("/method/")[-1] if request else "")
 	if cmd == "erpnext.stock.utils.get_incoming_rate":
@@ -84,12 +88,14 @@ def export_fields(mapping, doctype):
 		frappe.throw(_("Invalid export field selection."))
 	meta = frappe.get_meta(doctype)
 	allowed = {doctype} | {df.options for df in meta.get_table_fields()}
+	operations = operation_doctypes()
+	common = common_cost_fields(operations)
 	result = {}
 	for dt in allowed:
 		selected = (mapping or {}).get(dt)
 		if selected is None:
 			selected = ["name", *[df.fieldname for df in frappe.get_meta(dt).fields]]
-		blocked = protected_fields(dt, doctype if dt != doctype else None) if dt in operation_doctypes() else set()
+		blocked = common | (protected_fields(dt, doctype if dt != doctype else None) if dt in operations else set())
 		result[dt] = [field for field in selected if field not in blocked]
 	return result
 
