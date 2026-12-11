@@ -56,6 +56,7 @@ app_include_js = [
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026101602",
 	"/assets/client_akivision/js/desk_amount_format.js?v=2026120904",
 	"/assets/client_akivision/js/list_horizontal_scroll.js?v=2026112701",
+	"/assets/client_akivision/js/list_identifier_columns.js?v=2026121102",
 	"/assets/client_akivision/js/list_pagination.js?v=2026121007",
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
 ]

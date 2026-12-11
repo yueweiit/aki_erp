@@ -18,9 +18,6 @@
 
 	settings.formatters = {
 		...(settings.formatters || {}),
-		custom_order_number(value, df, doc) {
-			return frappe.utils.escape_html(doc?.name || value || "");
-		},
 		sales_products(value, df, doc) {
 			const summary = doc?._client_akivision_sales_product_summary || {};
 			const names = Array.isArray(summary.sales_products)
@@ -101,9 +98,7 @@
 		const has_saved_fields = Boolean(listview.list_view_settings?.fields);
 		if (has_saved_fields) return;
 		ensure_virtual_column(listview, "sales_products", __("销售产品"), 220);
-		ensure_virtual_column(listview, "custom_order_number", __("编号"), 180);
 		move_column_after(columns, "sales_products", "customer_name");
-		move_column_to_end(columns, "custom_order_number");
 	}
 
 	function ensure_virtual_column(listview, fieldname, label, width) {
@@ -125,12 +120,6 @@
 		const status_index = columns.findIndex((item) => item.type === "Status");
 		const insert_index = anchor_index !== -1 ? anchor_index + 1 : status_index !== -1 ? status_index : columns.length;
 		columns.splice(insert_index, 0, column);
-	}
-
-	function move_column_to_end(columns, fieldname) {
-		const column = remove_column(columns, fieldname);
-		if (!column) return;
-		columns.push(column);
 	}
 
 	function load_product_summaries(listview) {
