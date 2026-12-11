@@ -2,6 +2,9 @@
 # For license information, please see license.txt
 import datetime
 
+from babel.core import UnknownLocaleError
+from babel.dates import format_skeleton
+
 import frappe
 from frappe import _, scrub
 from frappe.utils import get_datetime, get_first_day_of_week, get_quarter_start, getdate
@@ -30,9 +33,10 @@ def get_period_columns(filters):
 
 	for _dummy, end_date in ranges:
 		period = get_period(end_date, filters)
+		label = get_month_year_label(end_date) if filters.range == "Monthly" else _(period)
 
 		period_columns.append(
-			{"label": _(period), "fieldname": scrub(period), "fieldtype": "Float", "width": 120}
+			{"label": label, "fieldname": scrub(period), "fieldtype": "Float", "width": 120}
 		)
 
 	return period_columns
@@ -112,6 +116,15 @@ def round_down_to_nearest_frequency(date: str, frequency: str) -> datetime.datet
 		"Yearly": _get_first_day_of_fiscal_year,
 	}.get(frequency, getdate)
 	return round_down_function(date)
+
+
+def get_month_year_label(posting_date):
+	"""Format a visible month without changing the report's period fieldnames."""
+	locale = (frappe.local.lang or "en").replace("-", "_")
+	try:
+		return format_skeleton("yMMM", posting_date, locale=locale)
+	except (UnknownLocaleError, ValueError):
+		return posting_date.strftime("%b %Y")
 
 
 def get_period(posting_date, filters):

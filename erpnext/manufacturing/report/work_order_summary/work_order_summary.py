@@ -5,9 +5,13 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
+from frappe.desk.query_report import get_filtered_data
 from frappe.utils import date_diff, flt, getdate, today
 
-from erpnext.stock.report.stock_analytics.stock_analytics import get_period, get_period_date_ranges
+from erpnext.stock.report.stock_analytics.stock_analytics import (
+	get_month_year_label,
+	get_period_date_ranges,
+)
 
 
 def execute(filters=None):
@@ -18,6 +22,9 @@ def execute(filters=None):
 
 	data = get_data(filters)
 	columns = get_columns(filters)
+	if data:
+		# Query Report applies linked-document restrictions to rows after execute().
+		data = get_filtered_data("Work Order", columns, data, frappe.session.user)
 	chart_data = get_chart_data(data, filters)
 	return columns, data, None, chart_data
 
@@ -57,8 +64,8 @@ def get_data(filters):
 	else:
 		query_filters["creation"] = ("between", [filters.get("from_date"), filters.get("to_date")])
 
-	data = frappe.get_all(
-		"Work Order", fields=fields, filters=query_filters, order_by="planned_start_date asc"
+	data = frappe.get_list(
+		"Work Order", fields=fields, filters=query_filters, order_by="planned_start_date asc", limit=0
 	)
 
 	res = []
@@ -94,11 +101,14 @@ def get_chart_based_on_status(data):
 	for d in data:
 		status_wise_data[d.status] += 1
 
-	labels = [_(label) for label in labels]
 	values = [status_wise_data[label] for label in labels]
+	labels = [_(label) for label in labels]
 
 	chart = {
-		"data": {"labels": labels, "datasets": [{"name": "Qty Wise Chart", "values": values}]},
+		"data": {
+			"labels": labels,
+			"datasets": [{"name": _("Qty Wise Chart", context="Work Order Summary"), "values": values}],
+		},
 		"type": "donut",
 		"height": 300,
 	}
@@ -129,7 +139,10 @@ def get_chart_based_on_age(data):
 	]
 
 	chart = {
-		"data": {"labels": labels, "datasets": [{"name": "Qty Wise Chart", "values": values}]},
+		"data": {
+			"labels": labels,
+			"datasets": [{"name": _("Qty Wise Chart", context="Work Order Summary"), "values": values}],
+		},
 		"type": "donut",
 		"height": 300,
 	}
@@ -168,7 +181,7 @@ def prepare_chart_data(data, filters):
 
 	ranges = get_period_date_ranges(filters)
 	for from_date, end_date in ranges:
-		period = get_period(end_date, filters)
+		period = get_month_year_label(end_date)
 		if period not in labels:
 			labels.append(period)
 

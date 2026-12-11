@@ -4,15 +4,21 @@
 
 import frappe
 from frappe import _
+from frappe.desk.query_report import get_filtered_data
 from frappe.utils import getdate
 
-from erpnext.stock.report.stock_analytics.stock_analytics import get_period, get_period_date_ranges
+from erpnext.stock.report.stock_analytics.stock_analytics import (
+	get_month_year_label,
+	get_period_date_ranges,
+)
 
 
 def execute(filters=None):
 	columns, data = [], []
 	data = get_data(filters)
 	columns = get_columns(filters)
+	if data:
+		data = get_filtered_data("Job Card", columns, data, frappe.session.user)
 	chart_data = get_chart_data(data, filters)
 	return columns, data, None, chart_data
 
@@ -44,7 +50,7 @@ def get_data(filters):
 		if filters.get(field):
 			query_filters[field] = filters.get(field)
 
-	data = frappe.get_all("Job Card", fields=fields, filters=query_filters)
+	data = frappe.get_list("Job Card", fields=fields, filters=query_filters, limit=0)
 
 	if not data:
 		return []
@@ -53,6 +59,8 @@ def get_data(filters):
 
 	job_card_time_filter = {
 		"docstatus": ("<", 2),
+		"parenttype": "Job Card",
+		"parentfield": "time_logs",
 		"parent": ("in", job_cards),
 	}
 
@@ -106,18 +114,14 @@ def prepare_chart_data(job_card_details, filters):
 
 	ranges = get_period_date_ranges(filters)
 	for from_date, end_date in ranges:
-		period = get_period(end_date, filters)
-		if period not in labels:
-			labels.append(period)
+		period = get_month_year_label(end_date)
+		labels.append(period)
+		periodic_data["Open"][period] = periodic_data["Completed"][period] = 0
 
 		for d in job_card_details:
-			if getdate(d.posting_date) > from_date and getdate(d.posting_date) <= end_date:
+			if from_date <= getdate(d.posting_date) <= end_date:
 				status = "Completed" if d.status == "Completed" else "Open"
-
-				if periodic_data.get(status).get(period):
-					periodic_data[status][period] += 1
-				else:
-					periodic_data[status][period] = 1
+				periodic_data[status][period] += 1
 
 	return labels, periodic_data
 
