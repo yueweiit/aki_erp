@@ -1924,3 +1924,6 @@ Only the responsible sales person or a master data maintainer may convert this c
 A formal customer already has this name. Confirm these are different customers?,已有同名正式客户。已核实是两个不同的客户吗？
 A formal customer already has this name. Ask a master data maintainer to review it.,已有同名正式客户，请联系主数据维护员核对。
 Save your changes before converting this customer.,请先保存当前修改，再将客户转正。
+Original Workbook Loan Qty,原表借用数量
+Already Returned in Workbook,原表已归还数量
+Actual Return Date in Workbook,原表实际归还日期

@@ -12,6 +12,9 @@
   "internal_model",
   "external_model",
   "qty",
+  "historical_loan_qty",
+  "historical_returned_qty",
+  "historical_return_date",
   "status",
   "return_date",
   "loaned_by",
@@ -75,6 +78,30 @@
    "in_list_view": 1,
    "label": "借出数量",
    "read_only": 1
+  },
+  {
+   "fieldname": "historical_loan_qty",
+   "fieldtype": "Float",
+   "label": "Original Workbook Loan Qty",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "eval:doc.historical_loan_qty > 0"
+  },
+  {
+   "fieldname": "historical_returned_qty",
+   "fieldtype": "Float",
+   "label": "Already Returned in Workbook",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "eval:doc.historical_loan_qty > 0"
+  },
+  {
+   "fieldname": "historical_return_date",
+   "fieldtype": "Date",
+   "label": "Actual Return Date in Workbook",
+   "read_only": 1,
+   "no_copy": 1,
+   "depends_on": "eval:doc.historical_loan_qty > 0"
   },
   {
    "default": "借出中",
