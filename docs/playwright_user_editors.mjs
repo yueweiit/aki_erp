@@ -42,6 +42,8 @@ try {
 				inputs: cur_frm.fields_dict.modules_html.$wrapper.find('input[type="checkbox"]').length,
 				controls: cur_frm.fields_dict.modules_html.$wrapper.find('[data-fieldtype="MultiCheck"]').length,
 				profile: Boolean(cur_frm.doc.module_profile),
+				automatic: !cur_frm.doc.module_profile && cur_frm.doc.custom_aki_module_selection === "By Role Profile",
+				visibleInputs: cur_frm.fields_dict.modules_html.$wrapper.find('input[type="checkbox"]:visible').length,
 				disabled: Boolean(cur_frm.module_editor?.disable),
 				disabledInputs: cur_frm.fields_dict.modules_html.$wrapper.find('input[type="checkbox"]:disabled').length,
 				visible: cur_frm.fields_dict.modules_html.$wrapper.is(":visible"),
@@ -55,9 +57,11 @@ try {
 			assert.equal(state.inputs, state.allModules.length, `${label}: all module options`);
 			assert.equal(state.controls, 1, `${label}: no duplicate editor`);
 			assert.deepEqual([...state.checked].sort(), state.allModules.filter((module) => !state.blocked.includes(module)).sort(), `${label}: saved module selection`);
-			assert.equal(state.disabled, state.profile, `${label}: profile lock`);
-			assert.equal(state.disabledInputs, state.profile ? state.inputs : 0, `${label}: checkbox lock`);
-			assert.deepEqual(state.bulkDisabled, [state.profile, state.profile], `${label}: module bulk actions follow only the module profile`);
+			const locked = state.profile || state.automatic;
+			assert.equal(state.disabled, locked, `${label}: profile lock`);
+			assert.equal(state.disabledInputs, locked ? state.inputs : 0, `${label}: checkbox lock`);
+			assert.equal(state.visibleInputs, state.automatic ? state.checked.length : state.inputs, `${label}: relevant module choices`);
+			assert.deepEqual(state.bulkDisabled, [locked, locked], `${label}: module bulk actions follow the selection mode`);
 			assert.deepEqual(state.roleBulkDisabled, [state.roleProfile, state.roleProfile], `${label}: role bulk actions follow only the role profile`);
 		}
 
@@ -91,13 +95,31 @@ try {
 
 			if (process.env.ERP_TEST_ROLE_PROFILE) {
 				await setRoleProfile(process.env.ERP_TEST_ROLE_PROFILE);
-				await checkModules("role profile leaves module bulk actions enabled");
+				const recommended = await page.evaluate((profile) => cur_frm.doc.__onload.aki_profile_modules?.[profile], process.env.ERP_TEST_ROLE_PROFILE);
+				if (recommended) {
+					await checkModules("AKI job selects and locks only relevant modules");
+					const grants = await page.evaluate(() => cur_frm.doc.roles.map(row => row.custom_aki_from_job_profile));
+					assert(grants.length && grants.every(Number), "the native picker identifies grants from the job");
+					const selection = await page.evaluate(() => ({
+						mode: cur_frm.doc.custom_aki_module_selection,
+						checked: cur_frm.module_editor.multicheck.get_checked_options(),
+						all: cur_frm.doc.__onload.all_modules,
+					}));
+					assert.equal(selection.mode, "By Role Profile");
+					assert.deepEqual(selection.checked.sort(), selection.all.filter((module) => recommended.includes(module)).sort());
+					await page.evaluate(() => cur_frm.set_value("custom_aki_module_selection", "Choose Modules Manually"));
+				}
+				await checkModules("manual module selection remains editable with a role profile");
 				await page.locator('[data-fieldname="modules_html"] .deselect-all').click();
 				assert(await page.evaluate(() => cur_frm.doc.block_modules.length === cur_frm.doc.__onload.all_modules.length), "module unselect-all works with a role profile");
 				await page.locator('[data-fieldname="modules_html"] .select-all').click();
 				assert.equal(await page.evaluate(() => cur_frm.doc.block_modules.length), 0, "module select-all works with a role profile");
 				await setRoleProfile("");
 				await checkModules("removing role profile restores role bulk actions");
+				if (recommended) {
+					assert.deepEqual(await page.evaluate(() => cur_frm.roles_editor.multicheck.get_checked_options()), [],
+						"removing the last AKI job clears its role checkboxes before saving");
+				}
 			}
 
 			if (process.env.ERP_QA_CREATE_USER === "1") {

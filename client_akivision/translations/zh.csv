@@ -1215,6 +1215,11 @@ AKI General Management,AKI总经理岗位
 AKI Finance,AKI财务岗位
 AKI Sales Lead,AKI销售主管岗位
 AKI Sales,AKI业务岗位
+Module Selection,模块选择方式
+Assigned by Job Profile,由岗位授予
+By Role Profile,按岗位自动选择
+Choose Modules Manually,手工选择模块
+Job profiles select the visible modules. A Module Profile takes precedence. Document access follows the user's permissions.,岗位决定可见的模块，指定了「模块集合」时以该集合为准。可查看的单据由用户的数据权限决定。
 AKI Purchasing,AKI采购岗位
 AKI Engineering,AKI研发岗位
 AKI Production,AKI生产岗位

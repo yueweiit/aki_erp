@@ -48,12 +48,19 @@ def add_module_options(doc, method=None):
 
 def configure_entries(bootinfo):
 	"""Run last so other boot hooks cannot restore a hidden custom entry."""
-	blocked = set(frappe.get_cached_doc("User", frappe.session.user).get_blocked_modules())
+	user = frappe.get_cached_doc("User", frappe.session.user)
+	blocked = set(user.get_blocked_modules())
 	blocked.update(frappe.get_cached_doc("User", "Administrator").get_blocked_modules())
-	for _, _, sidebar in ENTRIES:
-		if sidebar not in blocked:
-			continue
-		bootinfo.get("workspace_sidebar_item", {}).pop(sidebar.lower(), None)
-		bootinfo["desktop_icons"] = [icon for icon in bootinfo.get("desktop_icons", [])
-			if not (icon.get("name") == sidebar or icon.get("label") == sidebar
-				or (icon.get("link_type") == "Workspace Sidebar" and icon.get("link_to") == sidebar))]
+	sidebars = bootinfo.get("workspace_sidebar_item", {})
+	# A sidebar may belong to another module (Subcontracting uses Buying).
+	# An explicit exclusion applies to its target under every selection mode.
+	hidden = {module.lower() for module in blocked if module}
+	hidden.update(key for key, entry in sidebars.items() if entry.get("module") in blocked)
+	for key in hidden:
+		sidebars.pop(key, None)
+	if hidden:
+		bootinfo["desktop_icons"] = [
+			icon for icon in bootinfo.get("desktop_icons", [])
+			if not any((icon.get(field) or "").lower() in hidden for field in ("name", "label", "parent_icon"))
+			and not (icon.get("link_type") == "Workspace Sidebar" and (icon.get("link_to") or "").lower() in hidden)
+		]

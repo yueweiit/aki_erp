@@ -392,7 +392,15 @@ has_permission = {
 doc_events = {
 	"Customer": {"after_insert": "client_akivision.utils.quick_party_entry.after_customer_insert"},
 	"Supplier": {"after_insert": "client_akivision.utils.quick_party_entry.after_supplier_insert"},
-	"User": {"onload": "client_akivision.utils.custom_module_navigation.add_module_options"},
+	"User": {
+		"onload": [
+			"client_akivision.utils.custom_module_navigation.add_module_options",
+			"client_akivision.utils.user_form.load_module_defaults",
+		],
+		"before_validate": "client_akivision.utils.user_form.prepare_job_roles",
+		"populate_role_profile_roles": "client_akivision.utils.user_form.load_job_role_preview",
+		"validate": "client_akivision.utils.user_form.apply_module_defaults",
+	},
 	"Item": {
 		"before_validate": "client_akivision.utils.item_product_identity.validate_item_product_identity",
 		"validate": "client_akivision.utils.inventory_impairment.assess_item",
@@ -642,6 +650,7 @@ scheduler_events = {
 # 	"Task": "client_akivision.custom.task.CustomTaskMixin"
 # }
 extend_doctype_class = {
+	"User": ["client_akivision.utils.user_form.JobModuleUserMixin"],
 	"Recorder": ["client_akivision.overrides.virtual_pagination.PagedRecorderMixin"],
 	"RQ Job": ["client_akivision.overrides.virtual_pagination.PagedRQJobMixin"],
 	"Bulk Transaction Log": ["client_akivision.overrides.bulk_transaction_log.PagedBulkTransactionLogMixin"],
