@@ -3,6 +3,8 @@
 import json
 
 import frappe
+from frappe import _
+from frappe.utils import flt, getdate
 
 
 def enforce_tax_inclusive_sales_pricing(doc, method=None):
@@ -10,8 +12,15 @@ def enforce_tax_inclusive_sales_pricing(doc, method=None):
 	for tax in doc.get("taxes") or []:
 		if tax.charge_type == "On Net Total" and frappe.utils.flt(tax.rate) == 13:
 			tax.included_in_print_rate = 1
-from frappe import _
-from frappe.utils import getdate
+
+
+def set_source_amount_status(doc, method=None):
+	for row in doc.get("items") or ():
+		# Existing currency columns store both an absent amount and an explicit zero as 0.
+		if flt(row.get("custom_excel_order_amount")):
+			row.custom_aki_source_amount_status = "Provided"
+		elif row.is_new() and row.get("custom_aki_source_amount_status") != "Provided":
+			row.custom_aki_source_amount_status = "Not Provided"
 
 
 def sync_sales_order_period(doc, method=None):

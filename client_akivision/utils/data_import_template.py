@@ -13,6 +13,7 @@ from frappe.core.doctype.data_import.importer import (
 	match_column_header,
 	qualified_column_fieldname,
 )
+from frappe.utils import create_batch
 from openpyxl import load_workbook
 
 
@@ -20,6 +21,16 @@ FLAT_LEDGER_DOCTYPES = frozenset({
 	"Purchase Order", "Purchase Receipt", "Payment Entry", "Payment Terms Template", "Stock Entry", "Sample Loan Out",
 })
 DOCUMENT_TEMPLATE_CATEGORY = "AKI Data Import"
+SALES_ORDER_SOURCE_LABELS = {
+	"items.custom_excel_model": ("Source Sheet Model", "原表型号"),
+	"items.custom_excel_order_amount": ("Source Sheet Order Amount", "原表订单金额"),
+}
+SALES_ORDER_SOURCE_HEADERS = {
+	label + suffix: fieldname
+	for fieldname, labels in SALES_ORDER_SOURCE_LABELS.items()
+	for label in labels
+	for suffix in ("", " (明细)", " (Items)")
+}
 
 
 def document_template_config(sheet_id, doctype):
@@ -110,9 +121,24 @@ class AKIDataImportExporter(Exporter):
 				headers[0] = f"{headers[0]} [{fieldname}]"
 
 	def needs_fieldname(self, label, fieldname, fields_by_header):
+		if self.doctype == "Sales Order" and fieldname in SALES_ORDER_SOURCE_LABELS:
+			return True
 		return self.legacy_aliases.get(label, fieldname) != fieldname or super().needs_fieldname(
 			label, fieldname, fields_by_header
 		)
+
+	def group_children_data_by_parent(self, children_data):
+		# A populated template must not turn an unknown or omitted amount into an explicit zero.
+		if self.doctype == "Sales Order":
+			zero_rows = [row for row in children_data.get("items", ()) if row.get("custom_excel_order_amount") == 0]
+			for batch in create_batch(zero_rows, 500):
+				provided = set(frappe.get_all("Sales Order Item", filters={
+					"name": ["in", [row.name for row in batch]], "custom_aki_source_amount_status": "Provided",
+				}, pluck="name"))
+				for row in batch:
+					if row.name not in provided:
+						row.custom_excel_order_amount = None
+		return super().group_children_data_by_parent(children_data)
 
 	def build_response(self):
 		super().build_response()

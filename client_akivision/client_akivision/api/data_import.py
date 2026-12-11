@@ -7,6 +7,7 @@ from datetime import date, datetime, time, timedelta
 from functools import cache, partial
 from html import unescape
 from io import BytesIO
+from math import isfinite
 from pathlib import Path
 from zipfile import BadZipFile
 
@@ -45,6 +46,7 @@ from client_akivision.utils.customer_numbering import CODE_FIELD as CUSTOMER_COD
 from client_akivision.utils.data_import_template import (
 	DOCUMENT_TEMPLATE_CATEGORY,
 	FLAT_LEDGER_DOCTYPES,
+	SALES_ORDER_SOURCE_HEADERS,
 	document_template_config,
 	is_document_template,
 )
@@ -175,8 +177,17 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 	def parse_data_from_template(self):
 		if self.doctype in SALES_IMPORT_DOCTYPES and not self.google_sheets_url:
 			_check_sales_import_sheet(self.raw_data)
+		if self.doctype == "Sales Order":
+			headers = next((row for row in self.raw_data if any(v not in (None, "") for v in row)), ())
+			mapping = dict(self.column_to_field_map or {})
+			for index, title in enumerate(headers):
+				if field := SALES_ORDER_SOURCE_HEADERS.get(str(title or "").strip()):
+					mapping.setdefault(str(index), field)
+			self.column_to_field_map = mapping
 		super().parse_data_from_template()
 		self._resolve_original_customer_numbers()
+		if self.doctype == "Sales Order":
+			self._track_order_source_amounts()
 		if self.doctype not in SALES_IMPORT_DOCTYPES or self.google_sheets_url:
 			return
 		self.header.excel_epoch = self.excel_epoch
@@ -186,6 +197,26 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 				and not _is_calendar_date_format(column.date_format)
 			):
 				column.date_format = "%Y-%m-%d"
+
+	def _track_order_source_amounts(self):
+		for col in self.columns:
+			if col.df and column_fieldname(col.df) == "items.custom_aki_source_amount_status":
+				col.skip_import = True
+		column = next((c for c in self.columns if not c.skip_import and c.df
+			and column_fieldname(c.df) == "items.custom_excel_order_amount"), None)
+		if not column:
+			return
+		for row in self.data:
+			if column.index >= len(row.data):
+				continue
+			value = row.get(column.index)
+			if _source_amount_supplied(value, row.row_number):
+				# Both the native importer and the grouped worker parse child rows through this method.
+				row.parse_doc = partial(_parse_with_source_amount, row.parse_doc)
+			elif value not in (None, ""):
+				# Native updates skip empty cells but would otherwise coerce a whitespace string to zero.
+				row.data = list(row.data)
+				row.data[column.index] = None
 
 	def _resolve_original_customer_numbers(self):
 		"""Validate actual Customer links under their current ID, retaining the original workbook."""
@@ -313,6 +344,24 @@ class _SalesExcelImportFile(_frappe_importer.ImportFile):
 			if warning not in first_row.warnings:
 				first_row.warnings.append(warning)
 		return payloads
+
+
+def _source_amount_supplied(value, row_number):
+	if value is None or (isinstance(value, str) and not value.strip()):
+		return False
+	try:
+		if isfinite(float(str(value).replace(",", ""))):
+			return True
+	except (TypeError, ValueError, OverflowError):
+		pass
+	frappe.throw(_("Enter a numeric source sheet amount in row {0}.").format(row_number))
+
+
+def _parse_with_source_amount(parse, doctype, parent_doc=None, table_df=None):
+	doc = parse(doctype, parent_doc, table_df)
+	if doc is not None and doctype == "Sales Order Item" and table_df and table_df.fieldname == "items":
+		doc.update({"custom_aki_source_amount_status": "Provided"})
+	return doc
 
 
 _frappe_importer.ImportFile = _SalesExcelImportFile
@@ -760,7 +809,12 @@ def legacy_column_aliases(doctype, filename=""):
 		alias_key = "SupplierReview"
 	aliases = IMPORT_HEADER_ALIASES.get(alias_key, {})
 	if doctype == "Sales Order":
-		return {**aliases, "订单类型": "order_type", "物料编码": "items.item_code", "产品\n代码": "items.item_code"}
+		return {
+			**aliases, "订单类型": "order_type", "物料编码": "items.item_code", "产品\n代码": "items.item_code",
+			# In older templates the unqualified model column belonged to the imported value.
+			"型号 (明细)": "items.custom_excel_model", "型号 (Items)": "items.custom_excel_model",
+			**SALES_ORDER_SOURCE_HEADERS,
+		}
 	return aliases
 
 
@@ -3539,14 +3593,41 @@ def import_sample_loan_in_excel(import_file):
 	frappe.db.commit()
 	return {"status":"Success", "count":len(created), "names":created}
 
+def _sales_order_excel_item(doc, row, index):
+	code = _excel_text(_row_value(row, "产品代码", "产品 代码", "物料编码", "items.item_code"))
+	candidates = [item for item in doc.items if not code or item.item_code == code]
+	if len(candidates) == 1:
+		return candidates[0]
+	matches = [item for item in candidates if item.custom_excel_source_row == index]
+	if len(matches) == 1:
+		return matches[0]
+	frappe.throw(_("Row {0} does not identify a single sales order item.").format(index))
+
+
 @frappe.whitelist()
 def sync_sales_order_excel(import_file):
-	rows = _raw_excel_rows(import_file); updated = 0
-	for index, row in enumerate(rows, start=2):
-		po = _excel_text(_row_value(row, "客户订单号"))
-		name = frappe.db.get_value("Sales Order", {"po_no": po}, "name") if po else None
-		if not name: continue
-		doc = frappe.get_doc("Sales Order", name)
+	frappe.get_doc("File", {"file_url": import_file}).check_permission("read")
+	rows = enumerate(_raw_excel_matrix(import_file), start=1)
+	headers = next((cells for _, cells in rows if any(_excel_text(v) for v in cells)), ())
+	labels = [str(v or "").strip() for v in headers]
+	headers = [qualified_column_fieldname(label) or SALES_ORDER_SOURCE_HEADERS.get(label, label) for label in labels]
+	updated = 0
+	for index, cells in rows:
+		row = dict(zip(headers, cells, strict=False))
+		po = _excel_text(_row_value(row, "客户订单号", "po_no"))
+		if not po:
+			continue
+		filters = {"po_no": po}
+		if company := _excel_text(_row_value(row, "公司", "Company", "company")):
+			filters["company"] = company
+		names = frappe.get_list("Sales Order", filters=filters, pluck="name", limit_page_length=2)
+		if not names:
+			continue
+		if len(names) != 1:
+			frappe.throw(_("Row {0} matches multiple sales orders.").format(index))
+		doc = frappe.get_doc("Sales Order", names[0])
+		doc.check_permission("write")
+		item = _sales_order_excel_item(doc, row, index)
 		_set_if_field(doc, "custom_excel_import_status", "导入")
 		# Keep the ERP Link field as the customer name; preserve the Excel code separately.
 		customer_name = _excel_text(row.get("客户名称"))
@@ -3556,12 +3637,24 @@ def sync_sales_order_excel(import_file):
 		_set_if_field(doc, "custom_excel_payment_days", row.get("帐期"))
 		_set_if_field(doc, "custom_excel_customer_code", row.get("客户代码"))
 		for field, value in (("custom_excel_year",row.get("年份")),("custom_excel_month",row.get("月份")),("custom_excel_order_status",row.get("订单完成状态")),("custom_excel_completion_flag",row.get("订单完成标记")),("custom_excel_sales_person",row.get("业务员")),("custom_excel_invoice_no",row.get("发票号")),("custom_excel_invoice_date",_excel_date(row.get("开票日期"))), ("custom_excel_received_amount",row.get("已收金额")),("custom_excel_unreceived_amount",row.get("未收金额")),("custom_excel_reconcile_cycle",row.get("对账周期")),("custom_excel_agreed_payment_date",_excel_date(row.get("约定收款日期"))), ("custom_excel_full_completion",row.get("整单全部型号完成")),("custom_excel_payment_days",row.get("帐期"))): _set_if_field(doc, field, value)
-		for item in doc.items:
-			goods = _excel_text(row.get("货物名称"))
-			if goods:
-				item.item_name = goods
-			for field, value in (("custom_excel_model",row.get("型号")),("custom_excel_order_amount",row.get("订单金额")),("custom_excel_cumulative_delivery_qty",row.get("该型号累计送货量")),("custom_excel_model_completion",row.get("型号是否完成")),("custom_excel_goods_name",row.get("货物名称")),("custom_excel_undelivered_qty",row.get("未送货件数")),("custom_excel_source_row",index)): _set_if_field(item, field, value)
-		doc.save(ignore_permissions=True); updated += 1
+		goods = _excel_text(row.get("货物名称"))
+		if goods:
+			item.item_name = goods
+		amount = _row_value(row, "items.custom_excel_order_amount", "订单金额")
+		if _source_amount_supplied(amount, index):
+			item.custom_excel_order_amount = frappe.utils.flt(amount)
+			item.custom_aki_source_amount_status = "Provided"
+		_set_if_field(item, "custom_excel_model", _row_value(row, "items.custom_excel_model", "型号"))
+		_set_if_field(item, "custom_excel_source_row", index)
+		for field, label in (
+			("custom_excel_cumulative_delivery_qty", "该型号累计送货量"),
+			("custom_excel_model_completion", "型号是否完成"),
+			("custom_excel_goods_name", "货物名称"),
+			("custom_excel_undelivered_qty", "未送货件数"),
+		):
+			_set_if_field(item, field, row.get(label))
+		doc.save()
+		updated += 1
 	return {"status":"Success", "updated":updated}
 
 @frappe.whitelist()

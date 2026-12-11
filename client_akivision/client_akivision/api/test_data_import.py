@@ -57,6 +57,29 @@ class TestTemplateFieldMapping(TestCase):
 			"0": "custom_excel_total_amount", "1": "received_amount",
 		})
 
+	def test_order_source_columns_keep_their_original_meaning(self):
+		headers = ["型号", "订单金额", "型号 (明细)", "订单金额 (明细)", "型号 (明细) [items.custom_external_model]",
+			"订单金额 (明细) [items.custom_excel_order_amount]", "原表型号", "原表订单金额"]
+		expected = ["custom_excel_model", "custom_excel_order_amount", "custom_excel_model", "amount",
+			"custom_external_model", "custom_excel_order_amount", "custom_excel_model", "custom_excel_order_amount"]
+		self.assertEqual(list(data_import.map_import_headers("Sales Order", headers, sales_insert=True).values()),
+			[f"items.{name}" for name in expected])
+		fields = {"items": ["custom_excel_model", "custom_excel_order_amount"]}
+		headings = AKIDataImportExporter("Sales Order", export_fields=fields).get_csv_array()[0]
+		self.assertEqual([column_fieldname(get_df_for_column_header("Sales Order", h)) for h in headings],
+			["items.custom_excel_model", "items.custom_excel_order_amount"])
+		for heading, field in zip(headings, fields["items"], strict=True):
+			self.assertTrue(heading.endswith(f"[items.{field}]"))
+		frappe.local.lang = "en"
+		old_headings = ["原表型号 (明细)", "原表订单金额 (明细)"]
+		expected = {"0": "items.custom_excel_model", "1": "items.custom_excel_order_amount"}
+		for mode in (True, False):
+			for labels in (headings, old_headings):
+				self.assertEqual(data_import.map_import_headers("Sales Order", labels, sales_insert=mode), expected)
+		meta = frappe.get_meta("Sales Order Item")
+		self.assertEqual([meta.get_field(f).in_list_view for f in ("custom_external_model", "amount",
+			"custom_excel_model", "custom_excel_order_amount")], [1, 1, 0, 0])
+
 	def test_document_templates_use_native_fields_while_old_ledgers_keep_their_headers(self):
 		for sheet_id, legacy_headers in (
 			("purchase_order", ["单号", "供应商", "物料编码", "数量"]),
@@ -1741,6 +1764,109 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual([order.order_type for order in orders], ["Sales", "Maintenance"])
 		self.assertEqual([row.item_code for row in orders[0]["items"]], [code, code, numeric_code])
 		self.assertEqual(orders[0]["items"][0].custom_excel_model, "External model")
+
+	def test_order_worker_preserves_zero_and_differing_source_amounts(self):
+		code = self.add_item(self.prefix, "Finished item")
+		rows = [
+			["order_type", "po_no", "items.item_code", "items.qty", "items.rate", "订单金额", "型号"],
+			["Sales", "SOURCE-A", code, 5, 100, 0, "Old A"],
+			["Sales", "SOURCE-B", code, 5, 100, 425, "Old B"],
+		]
+		url = self.attachment(self.order_workbook(rows), "source-values")
+		task = data_import.create_inline_import("Sales Order")
+		preview = data_import.preview_inline_import(task["name"], url)
+		self.assertFalse([w for w in preview.warnings if w.get("type") != "info"])
+		result, orders = self.run_worker(task["name"], preview.preview_revision)
+		self.assertEqual(result["status"], "Success")
+		lines = [order["items"][0] for order in orders]
+		self.assertEqual([(r.custom_excel_model, r.custom_excel_order_amount) for r in lines], [("Old A", 0), ("Old B", 425)])
+		self.assertEqual([r.qty * r.rate for r in lines], [500, 500])
+		self.assertEqual([r.custom_aki_source_amount_status for r in lines], ["Provided", "Provided"])
+
+	def test_source_amount_survives_draft_save_update_and_export(self):
+		from frappe.model.meta import get_field_currency
+
+		customer, code = self.draft_customer_and_item()
+		warehouse = self.add_sales_warehouse("-available")
+		headers = ["customer", "po_no", "items.item_code", "items.qty", "items.rate", "原表订单金额 (明细)", "items.warehouse"]
+		numbers = [self.prefix + suffix for suffix in ("-zero", "-empty", "-value")]
+		rows = [headers, *[[customer.name, no, code, 5, 100, value, warehouse]
+			for no, value in zip(numbers, [0, None, 425], strict=True)]]
+		url = self.attachment(self.workbook(rows), "source-amounts")
+		task = data_import.create_inline_import("Sales Order")["name"]
+		preview = data_import.preview_inline_import(task, url)
+		self.assertFalse([w for w in preview.warnings if w.get("type") != "info"])
+		result = self.write_drafts(task, preview.preview_revision)
+		self.assertEqual(result["status"], "Success", data_import.get_inline_import_status(task)["failures"])
+		orders = [frappe.get_doc("Sales Order", {"customer": customer.name, "po_no": no}) for no in numbers]
+		lines = [order.items[0] for order in orders]
+		self.assertEqual([(r.amount, r.custom_excel_order_amount, r.custom_aki_source_amount_status) for r in lines],
+			[(500, 0, "Provided"), (500, 0, "Not Provided"), (500, 425, "Provided")])
+
+		def export_source():
+			rows = AKIDataImportExporter("Sales Order", export_fields={"Sales Order": ["po_no"],
+				"items": ["custom_excel_order_amount"]}, export_filters={"name": ["in", [o.name for o in orders]]},
+				export_data=True).get_csv_array()
+			return dict(rows[1:])
+
+		self.assertEqual(export_source(), dict(zip(numbers, [0, None, 425], strict=True)))
+		# An older zero can only be verified from the original sheet. A blank update keeps that uncertainty.
+		frappe.db.set_value("Sales Order Item", lines[0].name, "custom_aki_source_amount_status", "Unverified")
+		self.assertIsNone(export_source()[numbers[0]])
+		frappe.db.set_value("Sales Order", orders[0].name, "currency", "USD")
+		self.assertEqual(get_field_currency(lines[0].meta.get_field("custom_excel_order_amount"), lines[0]), "USD")
+		frappe.db.set_value("Sales Order", orders[0].name, "currency", orders[0].currency)
+		for value, expected in (("   ", "Unverified"), (0, "Provided")):
+			url = self.attachment(self.workbook([["name", "items.name", "原表型号 (明细)", "原表订单金额 (明细)"],
+				[orders[0].name, lines[0].name, "M", value]]), "update-" + expected)
+			importer = Importer("Sales Order", file_path=url, import_type="Update Existing Records")
+			payload = importer.import_file.get_payloads_for_import()[0].doc
+			row = payload["items"][0]
+			self.assertEqual((row.custom_excel_model, row.custom_excel_order_amount, row.custom_aki_source_amount_status),
+				("M", 0, expected))
+			importer.process_doc(payload)
+			self.assertEqual(frappe.db.get_value("Sales Order Item", lines[0].name, "custom_aki_source_amount_status"), expected)
+
+	def test_legacy_sync_marks_only_the_matching_order_item(self):
+		customer, code = self.draft_customer_and_item()
+		second = self.add_item(self.prefix + "-second", "Second")
+		frappe.db.set_value("Item", second, {"stock_uom": "Nos", "is_stock_item": 1, "is_sales_item": 1})
+		warehouse = self.add_sales_warehouse("-available")
+		url = self.attachment(self.workbook([["customer", "po_no", "items.item_code", "items.qty", "items.rate", "items.warehouse"],
+			[customer.name, self.prefix, code, 1, 100, warehouse], [None, None, second, 2, 100, warehouse]]), "two-lines")
+		task = data_import.create_inline_import("Sales Order")["name"]
+		preview = data_import.preview_inline_import(task, url)
+		self.assertEqual(self.write_drafts(task, preview.preview_revision)["status"], "Success")
+		url = self.attachment(self.workbook([["客户订单号", "产品代码", "订单金额"], [None, None, None],
+			[self.prefix, second, 0]]), "old-sync")
+		for _ in range(2):
+			self.assertEqual(data_import.sync_sales_order_excel(url)["updated"], 1)
+		lines = frappe.get_doc("Sales Order", {"po_no": self.prefix}).items
+		self.assertEqual([(r.item_code, r.custom_aki_source_amount_status, r.amount) for r in lines],
+			[(code, "Not Provided", 100), (second, "Provided", 200)])
+		self.assertEqual(lines[1].custom_excel_source_row, 3)
+
+	def test_absent_or_skipped_amount_column_and_legacy_row_selection(self):
+		from client_akivision.utils.sales_order_fields import set_source_amount_status
+
+		code = self.add_item(self.prefix, "Finished item")
+		for suffix, headings, cells, mapping in (
+			("absent", [], [], {}), ("skipped", ["原表订单金额 (明细)"], [0], {"4": "Don't Import"}),
+			("status", ["items.custom_aki_source_amount_status"], ["Provided"], {}),
+		):
+			url = self.attachment(self.order_workbook([["order_type", "po_no", "items.item_code", "items.qty", *headings],
+				["Sales", self.prefix, code, 1, *cells]]), suffix)
+			source = data_import._SalesExcelImportFile("Sales Order", url,
+				frappe._dict(column_to_field_map=mapping), import_type="Insert New Records")
+			doc = frappe.get_doc({"doctype": "Sales Order", **source.get_payloads_for_import()[0].doc})
+			set_source_amount_status(doc)
+			self.assertEqual(doc.items[0].custom_aki_source_amount_status, "Not Provided")
+		with self.assertRaises(frappe.ValidationError):
+			data_import._source_amount_supplied("n/a", 2)
+		another = doc.append("items", {"item_code": code, "custom_excel_source_row": 7})
+		self.assertIs(data_import._sales_order_excel_item(doc, {"产品代码": code}, 7), another)
+		with self.assertRaises(frappe.ValidationError):
+			data_import._sales_order_excel_item(doc, {"产品代码": code}, 8)
 
 	def test_order_can_resolve_items_from_an_internal_model_column_without_item_codes(self):
 		model = f"MODEL-{self.prefix}"

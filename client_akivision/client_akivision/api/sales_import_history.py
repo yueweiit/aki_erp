@@ -52,7 +52,8 @@ ORDER_HEADERS = {
 	"po_no": ("客户订单号", "客户采购订单号", "Customer Order No", "Customer PO No", "Customer's Purchase Order No"),
 	"transaction_date": ("日期", "订单日期", "Date", "Order Date", "Transaction Date"),
 	"gross_amount": (*COMMON_HEADERS["gross_amount"], "订单含税金额", "Tax Inclusive Order Amount"),
-	"unclassified_amount": ("订单金额", "明细金额", "订单明细金额", "Order Amount", "Line Amount", "items.custom_excel_order_amount"),
+	"unclassified_amount": ("订单金额", "原表订单金额", "明细金额", "订单明细金额", "Order Amount",
+		"Source Sheet Order Amount", "Line Amount", "items.custom_excel_order_amount"),
 }
 DELIVERY_HEADERS = {
 	"custom_excel_delivery_no": ("送货单号", "原送货单号", "Delivery Note No", "Original Delivery Note No"),

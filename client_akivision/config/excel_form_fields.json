@@ -216,9 +216,10 @@
         "insert_after": "item_name",
         "in_list_view": 1
       },
-      {"fieldname":"custom_excel_model","label":"型号","fieldtype":"Data","insert_after":"custom_external_model","in_list_view":1},
-      {"fieldname":"custom_excel_order_amount","label":"订单金额","fieldtype":"Currency","insert_after":"custom_excel_model","in_list_view":1},
-      {"fieldname":"custom_excel_cumulative_delivery_qty","label":"该型号累计送货量","fieldtype":"Float","insert_after":"custom_excel_order_amount"},
+      {"fieldname":"custom_excel_model","label":"Source Sheet Model","fieldtype":"Data","insert_after":"custom_external_model","in_list_view":0},
+      {"fieldname":"custom_excel_order_amount","label":"Source Sheet Order Amount","fieldtype":"Currency","options":"currency","insert_after":"custom_excel_model","depends_on":"eval:doc.custom_aki_source_amount_status == 'Provided' || !!doc.custom_excel_order_amount","in_list_view":0},
+      {"fieldname":"custom_aki_source_amount_status","label":"Source Sheet Amount Status","fieldtype":"Select","options":"Unverified\nNot Provided\nProvided","default":"Unverified","read_only":1,"print_hide":1,"insert_after":"custom_excel_order_amount","depends_on":"eval:doc.custom_aki_source_amount_status != 'Provided' && !doc.custom_excel_order_amount"},
+      {"fieldname":"custom_excel_cumulative_delivery_qty","label":"该型号累计送货量","fieldtype":"Float","insert_after":"custom_aki_source_amount_status"},
       {"fieldname":"custom_excel_model_completion","label":"型号是否完成","fieldtype":"Data","insert_after":"custom_excel_cumulative_delivery_qty"},
       {"fieldname":"custom_excel_goods_name","label":"货物名称","fieldtype":"Data","insert_after":"custom_excel_model_completion"},
       {"fieldname":"custom_excel_source_row","label":"行号","fieldtype":"Int","insert_after":"custom_excel_goods_name"}

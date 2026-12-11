@@ -5,6 +5,7 @@ frappe.ui.form.on("Sales Order", {
 		}));
 	},
 	async onload(frm) {
+		(frm.doc.items || []).forEach(set_new_source_amount_status);
 		set_sales_order_period(frm);
 		hide_sales_order_import_status(frm);
 		if (frm.is_new()) await set_current_sales_person(frm);
@@ -173,6 +174,18 @@ function balance_sales_order_cost_layout(frm) {
 function can_view_sales_order_finance() {
 	return frappe.user_roles.some(role => ["Accounts User", "Accounts Manager", "China Finance User", "China Finance Manager", "China Finance Auditor", "Sales Order Finance Reader", "Sales Order Finance Editor", "System Manager"].includes(role));
 }
+
+function set_new_source_amount_status(row) {
+	if (row.__islocal && !row.custom_excel_order_amount && row.custom_aki_source_amount_status === "Unverified") {
+		row.custom_aki_source_amount_status = "Not Provided";
+	}
+}
+
+frappe.ui.form.on("Sales Order Item", {
+	items_add(_frm, cdt, cdn) {
+		set_new_source_amount_status(frappe.get_doc(cdt, cdn));
+	},
+});
 
 frappe.ui.form.on("Sales Taxes and Charges", {
 	rate(frm) {

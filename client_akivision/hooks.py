@@ -539,6 +539,7 @@ doc_events = {
 		"before_validate": [
 			"client_akivision.utils.sales_order_fields.enforce_tax_inclusive_sales_pricing",
 			"client_akivision.utils.sales_order_fields.sync_sales_order_period",
+			"client_akivision.utils.sales_order_fields.set_source_amount_status",
 			"client_akivision.utils.sales_order_fields.sync_customer_code",
 			"client_akivision.utils.sales_order_fields.sync_customer_sales_person",
 			"client_akivision.utils.sales_order_fields.enforce_current_user_sales_person",
