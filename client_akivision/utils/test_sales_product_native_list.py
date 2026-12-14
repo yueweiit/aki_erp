@@ -143,8 +143,83 @@ class TestSalesProductNativeList(FrappeTestCase):
 		)
 		self.assertEqual(created["item_code"], code)
 		self.assertEqual(frappe.db.get_value("Item", code, "is_sales_item"), 1)
+		self.assertEqual(frappe.db.get_value("Item", code, "has_serial_no"), 0)
 		self.assertEqual(frappe.get_list("Item", filters={"name": code}, pluck="name"), [code])
 		self.assertIn(code, [row.item_code for row in get_sales_products(search=code)])
+
+	def test_new_product_can_enable_serial_tracking_with_or_without_a_series(self):
+		group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
+		uom = frappe.db.get_value("UOM", {}, "name")
+		if not group or not uom:
+			self.skipTest("Item Group and UOM fixtures are required")
+		frappe.db.set_single_value("Stock Settings", "enable_serial_and_batch_no_for_item", 1)
+
+		for has_serial_no, series, expected_series in (
+			(1, None, None),
+			(1, "SAMPLE-QA-.#####", "SAMPLE-QA-.#####"),
+			(0, "SAMPLE-QA-.#####", None),
+		):
+			with self.subTest(has_serial_no=has_serial_no, series=series):
+				code = "TEST-SERIAL-PRODUCT-" + uuid4().hex[:12]
+				create_sales_product(
+					code, code, group, uom,
+					custom_internal_model=code + "-internal",
+					custom_external_model=code + "-external",
+					has_serial_no=has_serial_no, serial_no_series=series,
+				)
+				item = frappe.get_doc("Item", code)
+				self.assertEqual(item.has_serial_no, has_serial_no)
+				self.assertEqual(item.serial_no_series or None, expected_series)
+
+	def test_invalid_serial_settings_do_not_leave_a_product(self):
+		group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
+		uom = frappe.db.get_value("UOM", {}, "name")
+		if not group or not uom:
+			self.skipTest("Item Group and UOM fixtures are required")
+
+		for enabled, stock_item, series in ((0, 1, None), (1, 0, None), (1, 1, "SAMPLE#####"), (1, 1, "SN001")):
+			with self.subTest(enabled=enabled, stock_item=stock_item, series=series):
+				frappe.db.set_single_value("Stock Settings", "enable_serial_and_batch_no_for_item", enabled)
+				code = "TEST-BAD-SERIAL-PRODUCT-" + uuid4().hex[:12]
+				with self.assertRaises(frappe.ValidationError):
+					create_sales_product(
+						code, code, group, uom,
+						custom_internal_model=code + "-internal",
+						custom_external_model=code + "-external",
+						is_stock_item=stock_item, has_serial_no=1, serial_no_series=series,
+					)
+				self.assertFalse(frappe.db.exists("Item", code))
+
+	def test_native_item_save_checks_current_stock_settings_and_series(self):
+		from frappe.client import save
+
+		group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
+		uom = frappe.db.get_value("UOM", {}, "name")
+		if not group or not uom:
+			self.skipTest("Item Group and UOM fixtures are required")
+		code = "TEST-NATIVE-SERIAL-" + uuid4().hex[:12]
+		values = {
+			"doctype": "Item", "item_code": code, "item_name": code, "item_group": group,
+			"stock_uom": uom, "is_stock_item": 1, "has_serial_no": 1,
+		}
+		setting = "enable_serial_and_batch_no_for_item"
+		frappe.db.set_single_value("Stock Settings", setting, 0)
+		with self.assertRaises(frappe.ValidationError):
+			save(values)
+		self.assertFalse(frappe.db.exists("Item", code))
+
+		frappe.db.set_single_value("Stock Settings", setting, 1)
+		with self.assertRaises(frappe.ValidationError):
+			save({**values, "serial_no_series": "SN001"})
+		self.assertFalse(frappe.db.exists("Item", code))
+
+		item = frappe.get_doc("Item", save({**values, "serial_no_series": " SN-.##### "})["name"])
+		self.assertEqual(item.serial_no_series, "SN-.#####")
+		frappe.db.set_single_value("Stock Settings", setting, 0)
+		item.item_name = "Renamed " + code
+		item.save()
+		self.assertEqual(item.has_serial_no, 1)
+		self.assertEqual(item.serial_no_series, "SN-.#####")
 
 	def test_product_table_creation_stays_in_list_scope(self):
 		group = frappe.db.get_value("Item Group", FINISHED_GOODS_ITEM_GROUP, "is_group")

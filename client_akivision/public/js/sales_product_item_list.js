@@ -133,6 +133,7 @@
 		}
 	};
 	window.client_akivision_create_sales_product = function (listview, item_group) {
+		const aki = window.client_akivision;
 		const dialog = new frappe.ui.Dialog({
 			title: __("新增产品"), size: "large",
 			fields: [
@@ -143,6 +144,7 @@
 				{ fieldname: "stock_uom", fieldtype: "Link", options: "UOM", label: __("库存单位"), reqd: 1 },
 				{ fieldname: "brand", fieldtype: "Link", options: "Brand", label: __("品牌") },
 				{ fieldname: "is_stock_item", fieldtype: "Check", label: __("维护库存"), default: 1 },
+				...(aki?.item_creation_serial_fields?.() || []),
 				{ fieldtype: "Column Break" },
 				{ fieldname: "custom_product_name", fieldtype: "Data", label: __("对外产品名"), reqd: 1 },
 				{ fieldname: "custom_product_category", fieldtype: "Data", label: __("产品分类") },
@@ -189,6 +191,7 @@
 				}
 			},
 		});
+		aki?.bind_item_creation_serial_fields?.(dialog);
 		dialog.show();
 	};
 })();

@@ -2021,6 +2021,8 @@ Enter the customer purchase order number for each selected customer.,请为每�
 Customer Purchase Order for {0},{0} 的客户订单号
 Settle converted samples using their lent serial numbers in the on-loan warehouse.,请使用外借在外仓中已借出的序列号办理转销售样品的结算出库。
 Serial No / Sample ID,序列号 / 机身号
+Serial and Batch No for Item Disabled,请先在库存设置中启用物料序列号/批号。
+The serial number series must include a counter such as SN-.#####.,序列号模板须包含递增段，例如 SN-.#####。
 Use as Sample Warehouse,用作样品仓
 Sample Number Key,机身号匹配键
 The sample workbook could not be opened. Save an unencrypted XLSX file and upload it again.,无法打开样品工作簿，请另存为未加密的 XLSX 文件后重新上传。

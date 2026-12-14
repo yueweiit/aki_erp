@@ -2,15 +2,20 @@
 
 import frappe
 from frappe import _
+from frappe.database.query import Engine
 from frappe.desk.reportview import get_match_cond
+from frappe.permissions import get_allowed_docs_for_doctype, get_user_permissions
+from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, flt
 from frappe.utils.formatters import format_value
+from pypika.terms import Criterion, ExistsCriterion
 
 from client_akivision.utils import sample_custody as custody
 from client_akivision.utils import sample_loan_settings as settings
 from client_akivision.utils.supply_stock import EPSILON
 
 PARENTS = {"Sample Loan In Item": "Sample Loan In", "Sample Loan Out Item": "Sample Loan Out"}
+NUMBER_LIMIT = 30
 
 
 def visible_warehouses(names):
@@ -28,8 +33,72 @@ def context(company, warehouse):
 	return settings.require_warehouse(company, selected) if selected in stores else None
 
 
+def _lending_serial_choices(filters):
+	"""Expose available numbers for a new loan in the already-validated sample warehouse."""
+	loan_out = "Sample Loan Out"
+	serial_doctype = "Serial No"
+	if not frappe.has_permission(loan_out, "create") or not frappe.has_permission(
+		"Company", "select", doc=filters["company"]
+	):
+		return []
+
+	# Loan creation grants this projection. Keep the Serial No row restrictions in the query.
+	engine = Engine()
+	query = engine.get_query(
+		serial_doctype, fields=["name"], filters=filters, order_by="name asc", limit=NUMBER_LIMIT
+	)
+	serial = engine.table
+	conditions = engine.get_user_permission_conditions(serial_doctype, serial)
+	conditions.extend(engine.get_permission_query_conditions(serial_doctype))
+	user_permissions = get_user_permissions(frappe.session.user)
+	strict = frappe.get_system_settings("apply_strict_user_permissions")
+	for doctype, field in (
+		("Company", "company"), ("Warehouse", "warehouse"), ("Item", "item_code"),
+		("Batch", "batch_no"), (serial_doctype, "name"),
+	):
+		allowed = get_allowed_docs_for_doctype(user_permissions.get(doctype, []), loan_out)
+		if allowed:
+			condition = serial[field].isin(allowed)
+			if field == "batch_no" and not strict:
+				condition |= Coalesce(serial.batch_no, "") == ""
+			conditions.append(condition)
+
+	# An active borrowed unit can only be lent onward by someone who can read its receipt.
+	receipt = frappe.qb.DocType("Sample Loan In")
+	row = frappe.qb.DocType("Sample Loan In Item")
+	restricted_receipts = (
+		frappe.qb.from_(row).join(receipt).on(row.parent == receipt.name).select(row.name)
+		.where(
+			(receipt.company == serial.company)
+			& (receipt.docstatus == 1)
+			& (row.item_code == serial.item_code)
+			& (row.returned == 0)
+			& (
+				(row.serial_no == serial.name)
+				| ((Coalesce(row.serial_no, "") == "") & (row.sample_number == serial.name))
+			)
+		)
+	)
+	if frappe.has_permission("Sample Loan In", "read"):
+		visible_receipts = frappe.qb.get_query(
+			"Sample Loan In", fields=["name"],
+			filters={"company": filters["company"], "docstatus": 1}, ignore_permissions=False,
+		)
+		restricted_receipts = restricted_receipts.where(receipt.name.notin(visible_receipts))
+	conditions.append(~ExistsCriterion(restricted_receipts))
+	return query.where(Criterion.all(conditions)).run(pluck=True)
+
+
 @frappe.whitelist()
-def sample_numbers(company, item_code=None, warehouse=None, batch_no=None, outward=0, txt="", **kwargs):
+def sample_numbers(
+	company: str | None,
+	item_code: str | None = None,
+	warehouse: str | None = None,
+	batch_no: str | None = None,
+	outward=0,
+	txt: str | None = "",
+	**kwargs,
+):
 	if not company or not item_code:
 		return []
 	warehouse = context(company, warehouse)
@@ -43,14 +112,17 @@ def sample_numbers(company, item_code=None, warehouse=None, batch_no=None, outwa
 	if batch_no:
 		filters["batch_no"] = batch_no
 	if item.has_serial_no:
-		if not frappe.has_permission("Serial No", "read"):
-			return []
 		filters.update(name=["like", f"%{txt or ''}%"], warehouse=warehouse if outward else ["is", "not set"])
 		if outward:
 			filters["status"] = "Active"
-		numbers = frappe.get_list(
-			"Serial No", filters=filters, pluck="name", order_by="name", limit_page_length=30
-		)
+		if frappe.has_permission("Serial No", "read"):
+			numbers = frappe.get_list(
+				"Serial No", filters=filters, pluck="name", order_by="name", limit_page_length=NUMBER_LIMIT
+			)
+		elif outward and item.is_stock_item and not item.disabled:
+			numbers = _lending_serial_choices(filters)
+		else:
+			return []
 	elif outward:
 		filters.update(warehouse=warehouse, sample_number=["like", f"%{txt or ''}%"])
 		units = frappe.get_all(
@@ -58,7 +130,7 @@ def sample_numbers(company, item_code=None, warehouse=None, batch_no=None, outwa
 			filters=filters,
 			fields=["sample_number", "origin_row"],
 			order_by="sample_number",
-			limit_page_length=30,
+			limit_page_length=NUMBER_LIMIT,
 		)
 		origins = {u.origin_row for u in units if u.origin_row}
 		parents = (

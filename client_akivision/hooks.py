@@ -44,6 +44,7 @@ app_include_js = [
 	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026120801",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
+	"/assets/client_akivision/js/item_quick_entry.js",
 	"/assets/client_akivision/js/stock_settings_naming.js",
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
 	"/assets/client_akivision/js/desktop_icon_logo.js?v=2026110402",
@@ -405,7 +406,10 @@ doc_events = {
 		"validate": "client_akivision.utils.user_form.apply_module_defaults",
 	},
 	"Item": {
-		"before_validate": "client_akivision.utils.item_product_identity.validate_item_product_identity",
+		"before_validate": [
+			"client_akivision.utils.item_product_identity.validate_item_product_identity",
+			"client_akivision.utils.item_serial_settings.validate_item_serial_settings",
+		],
 		"validate": "client_akivision.utils.inventory_impairment.assess_item",
 	},
 	"Contact": {

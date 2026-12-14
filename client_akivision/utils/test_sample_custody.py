@@ -259,6 +259,63 @@ class TestSampleCustody(unittest.TestCase):
 		self.assertEqual(frappe.db.get_value("Serial No", number, "warehouse"), self.storage)
 		self.assertEqual(self.lend(1, sample_number=number).items[0].serial_no, number)
 
+	def test_sales_serial_choices_keep_warehouse_owner_and_user_permissions(self):
+		from client_akivision.utils.sample_loan_ui import sample_numbers
+
+		self.direct_receipts()
+		second = self.second_storage()
+		self.serial_item(0)
+		item = frappe.get_doc("Item", self.item)
+		item.serial_no_series = f"QA-LEND-{frappe.generate_hash(length=8)}-.#####"
+		item.save()
+		self.movement(2, target=self.storage)
+		self.movement(1, target=second)
+		owned = frappe.get_all(
+			"Serial No", filters={"item_code": self.item, "warehouse": self.storage},
+			order_by="name asc", pluck="name",
+		)
+		elsewhere = frappe.db.get_value("Serial No", {"item_code": self.item, "warehouse": second}, "name")
+		self.assertEqual(len(owned), 2)
+		self.assertTrue(elsewhere)
+		borrowed = f"QA-BORROWED-{frappe.generate_hash(length=8)}"
+		self.borrow(1, sample_number=borrowed, loan_warehouse=self.storage)
+		user = frappe.get_doc({
+			"doctype": "User", "email": f"sample-picker-{frappe.generate_hash(length=10)}@example.test",
+			"first_name": "Sample picker", "send_welcome_email": 0, "roles": [{"role": "Sales User"}],
+		}).insert().name
+
+		def choices(warehouse, txt=""):
+			return [
+				choice["value"]
+				for choice in sample_numbers(self.company.name, self.item, warehouse, outward=1, txt=txt)
+			]
+
+		self.assertEqual(set(choices(self.storage)), {*owned, borrowed})
+		frappe.set_user(user)
+		self.assertTrue(frappe.has_permission("Sample Loan Out", "create"))
+		self.assertFalse(frappe.has_permission("Serial No", "read"))
+		self.assertEqual(choices(self.storage), owned)
+		self.assertEqual(choices(self.storage, borrowed), [])
+		self.assertEqual(choices(second), [elsewhere])
+		self.assertFalse(frappe.has_permission("Serial No", "read"))
+
+		frappe.set_user("Administrator")
+		frappe.get_doc({
+			"doctype": "User Permission", "user": user, "allow": "Warehouse", "for_value": self.storage,
+			"apply_to_all_doctypes": 0, "applicable_for": "Sample Loan Out",
+		}).insert()
+		frappe.set_user(user)
+		self.assertEqual(choices(self.storage), owned)
+		self.assertEqual(choices(second), [])
+
+		frappe.set_user("Administrator")
+		frappe.get_doc({
+			"doctype": "User Permission", "user": user, "allow": "Serial No", "for_value": owned[0],
+			"apply_to_all_doctypes": 0, "applicable_for": "Serial No",
+		}).insert()
+		frappe.set_user(user)
+		self.assertEqual(choices(self.storage), owned[:1])
+
 	def test_item_rename_preserves_unit_identity_and_previous_stock_entry(self):
 		from frappe.model.rename_doc import rename_doc
 		from client_akivision.utils import sample_units

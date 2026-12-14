@@ -300,7 +300,7 @@ def create_sales_product(item_code, item_name, item_group, stock_uom, descriptio
 		custom_product_name=None, custom_product_category=None, custom_product_status=None,
 		custom_remarks=None, price_list=None, price=None, currency=None,
 		custom_internal_model=None, custom_external_model=None, brand=None, image=None,
-		is_stock_item=1, product_table=0):
+		is_stock_item=1, product_table=0, has_serial_no=0, serial_no_series: str | None = None):
 	"""Create one Item and its optional selling price atomically."""
 	_require_sales_role()
 	if frappe.utils.cint(product_table) and item_group != FINISHED_GOODS_ITEM_GROUP:
@@ -309,6 +309,7 @@ def create_sales_product(item_code, item_name, item_group, stock_uom, descriptio
 		)
 	if not item_code or not item_name or not item_group or not stock_uom:
 		frappe.throw(_("产品编码、名称、分类和单位均为必填。"))
+	has_serial_no = int(bool(frappe.utils.cint(has_serial_no)))
 	if (price_list is None) != (price is None):
 		frappe.throw(_("销售价目表与价格必须同时填写。"))
 	if price_list:
@@ -330,6 +331,7 @@ def create_sales_product(item_code, item_name, item_group, stock_uom, descriptio
 		"item_group": item_group, "stock_uom": stock_uom, "description": description,
 		"custom_product_type": "销售产品", "is_sales_item": 1,
 		"brand": brand, "image": image, "is_stock_item": frappe.utils.cint(is_stock_item),
+		"has_serial_no": has_serial_no, "serial_no_series": serial_no_series if has_serial_no else None,
 		"custom_product_name": custom_product_name or item_name,
 		"custom_product_category": custom_product_category,
 		"custom_product_status": custom_product_status,
