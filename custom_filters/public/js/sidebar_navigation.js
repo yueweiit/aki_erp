@@ -52,11 +52,11 @@
 		}
 	}
 
-	function candidates_for(identity) {
-		return Object.entries(frappe.boot.workspace_sidebar_item || {})
+	function candidates_for(identity, sidebars = frappe.boot.workspace_sidebar_item || {}) {
+		return Object.entries(sidebars)
 			.filter(([, sidebar]) => sidebar.items?.some(item => link_matches(item, identity)))
 			.map(([name, sidebar]) => sidebar.label || name)
-			.filter(name => frappe.boot.workspace_sidebar_item[name.toLowerCase()]);
+			.filter(name => sidebars[name.toLowerCase()]);
 	}
 
 	function remember(identity, title, candidates) {
@@ -82,11 +82,14 @@
 		Sidebar.prototype.resolve_sidebar = function (entity, module) {
 			const identity = route_identity();
 			if (!identity) return original_resolve.call(this, entity, module);
-			const candidates = candidates_for(identity);
+			// Another app can expose its rendered links without changing the saved sidebar.
+			const view = this.get_sidebar_route_view?.(identity);
+			const candidates = candidates_for(identity, view?.sidebars);
 			this.preferred_sidebars = candidates;
 			const saved = embedded_desk ? undefined : read_map(storage_key())[identity.key];
 			let target = candidates.includes(this.sidebar_title) ? this.sidebar_title : null;
 			if (!target && candidates.includes(saved)) target = saved;
+			if (!target && candidates.includes(view?.preferred)) target = view.preferred;
 			// The legacy sidebar_item_map has no owner, so it cannot be migrated
 			// safely into a preference scoped to the current site and user.
 			if (!target) {
@@ -102,7 +105,9 @@
 		};
 		Sidebar.prototype.store_last_show_sidebar_for_item = function () {
 			const identity = route_identity();
-			if (identity) remember(identity, this.sidebar_title, candidates_for(identity));
+			if (!identity) return;
+			const view = this.get_sidebar_route_view?.(identity);
+			remember(identity, this.sidebar_title, candidates_for(identity, view?.sidebars));
 		};
 		Sidebar.prototype.__custom_filters_navigation = true;
 		return true;

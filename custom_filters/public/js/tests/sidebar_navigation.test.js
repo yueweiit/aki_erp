@@ -156,6 +156,35 @@ test("An explicit module switch takes precedence over the earlier saved choice",
 	assert.equal(environment({storage: first.storage}).sidebar.resolve_sidebar("Item", "Stock"), "Home");
 });
 
+test("A route view supplies the default and the links used for remembering the sidebar", () => {
+	const sidebars = fixture();
+	const user = link("DocType", "User");
+	sidebars.users = {label: "Users", app: "frappe", items: [user]};
+	sidebars.organization = {label: "Organization", app: "erpnext", items: [user]};
+	const env = environment({sidebars, route: ["List", "User", "List"], url: "http://qa.test/desk/user"});
+	const identity = JSON.stringify(["DocType", "User"]);
+	env.storage.set(env.key, JSON.stringify({[identity]: "Users"}));
+	env.sidebar.get_sidebar_route_view = () => ({
+		preferred: "基础资料",
+		sidebars: {
+			...sidebars,
+			"基础资料": {...sidebars["基础资料"], items: [user]},
+			users: {...sidebars.users, items: []},
+		},
+	});
+	assert.equal(env.sidebar.resolve_sidebar("User", "Core"), "基础资料");
+	assert.equal(JSON.parse(env.storage.get(env.key))[identity], "基础资料");
+
+	env.sidebar.sidebar_title = "Users";
+	env.sidebar.store_last_show_sidebar_for_item();
+	assert.equal(JSON.parse(env.storage.get(env.key))[identity], "基础资料");
+
+	env.sidebar.sidebar_title = "Organization";
+	env.sidebar.store_last_show_sidebar_for_item();
+	env.sidebar.sidebar_title = "";
+	assert.equal(env.sidebar.resolve_sidebar("User", "Core"), "Organization");
+});
+
 test("An Item form inherits the recently selected Stock URL context", () => {
 	const stock = environment({url: "http://qa.test/desk/item?item_view=stock"});
 	stock.sidebar.sidebar_title = "Stock"; stock.sidebar.store_last_show_sidebar_for_item();
