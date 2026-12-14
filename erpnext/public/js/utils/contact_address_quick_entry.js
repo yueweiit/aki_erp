@@ -13,11 +13,8 @@ frappe.ui.form.ContactAddressQuickEntryForm = class ContactAddressQuickEntryForm
 		super.render_dialog();
 	}
 
-	insert() {
-		/**
-		 * Using alias fieldnames because the doctype definition define "email_id" and "mobile_no" as readonly fields.
-		 * This results in the fields being "hidden".
-		 */
+	update_doc() {
+		// Both quick save and Edit Full Form serialize the document through update_doc.
 		const map_field_names = {
 			email_address: "email_id",
 			mobile_number: "mobile_no",
@@ -26,12 +23,18 @@ frappe.ui.form.ContactAddressQuickEntryForm = class ContactAddressQuickEntryForm
 			country_address: "country",
 		};
 
-		Object.entries(map_field_names).forEach(([fieldname, new_fieldname]) => {
-			this.dialog.doc[new_fieldname] = this.dialog.doc[fieldname];
-			delete this.dialog.doc[fieldname];
-		});
+		// Keep the initial party values available when an optional input is cleared on retry.
+		this.contact_address_defaults ??= Object.fromEntries(
+			Object.values(map_field_names).map((fieldname) => [fieldname, this.doc[fieldname]])
+		);
+		for (const [alias, fieldname] of Object.entries(map_field_names)) {
+			const value = this.get_value(alias);
+			this.doc[fieldname] = is_null(value) ? this.contact_address_defaults[fieldname] : value;
+		}
 
-		return super.insert();
+		// The base form also copies the other dialog fields, including any standard
+		// party fields explicitly included in a customized quick-entry dialog.
+		return super.update_doc();
 	}
 
 	get_variant_fields() {
