@@ -62,7 +62,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_identifier_columns.js?v=2026121102",
 	"/assets/client_akivision/js/list_pagination.js?v=2026121007",
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
-	"/assets/client_akivision/js/list_quick_entry.js?v=2026121402",
+	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
 	"/assets/client_akivision/css/desk_layout.css?v=2026120903",

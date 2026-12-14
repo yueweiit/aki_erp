@@ -1,5 +1,77 @@
 (function () {
 	const settings = frappe.listview_settings.Item = frappe.listview_settings.Item || {};
+	const currency_requests = new WeakMap();
+
+	async function load_price_list_currency(dialog) {
+		const price_list = dialog.get_value("price_list");
+		const request = { price_list, pending: Boolean(price_list) };
+		currency_requests.set(dialog, request);
+		const button = dialog.get_primary_btn();
+		button.prop("disabled", request.pending);
+		const is_current = () => currency_requests.get(dialog) === request &&
+			dialog.get_value("price_list") === price_list;
+
+		try {
+			await dialog.set_value("currency", "");
+			if (!price_list || !is_current()) return;
+
+			const result = await frappe.db.get_value("Price List", price_list, "currency");
+			if (!is_current()) return;
+			const currency = result?.message?.currency;
+			if (!currency) throw new Error("Price List currency is missing");
+
+			await dialog.set_value("currency", currency);
+			if (is_current()) {
+				request.currency = currency;
+				return currency;
+			}
+		} catch {
+			if (dialog.is_visible && is_current()) {
+				frappe.show_alert({
+					message: __("Could not load the sales price list currency. Please try again."),
+					indicator: "red",
+				});
+			}
+		} finally {
+			if (currency_requests.get(dialog) === request) {
+				request.pending = false;
+				button.prop("disabled", false);
+			}
+		}
+	}
+
+	function prepare_sales_price(dialog, values) {
+		const request = currency_requests.get(dialog);
+		if (dialog.saving || request?.pending) return false;
+
+		const has_price_list = !is_null(values.price_list);
+		const has_price = !is_null(values.price);
+		if (has_price_list !== has_price) {
+			frappe.msgprint(has_price_list ? __("请填写销售价格。") : __("请先选择销售价目表。"));
+			return false;
+		}
+
+		if (!has_price_list) {
+			delete values.price_list;
+			delete values.price;
+			delete values.currency;
+			delete values.price_name;
+			return true;
+		}
+
+		if (request?.price_list !== values.price_list || !request.currency) {
+			load_price_list_currency(dialog).then(currency => {
+				if (currency && dialog.is_visible) {
+					frappe.show_alert(__("Currency loaded. Confirm the sales price and save again."));
+				}
+			});
+			return false;
+		}
+
+		values.currency = request.currency;
+		return true;
+	}
+
 	window.client_akivision_show_sales_product = async function (item_code) {
 		const response = await frappe.call({
 			method: "client_akivision.utils.item_product_identity.get_sales_product_detail",
@@ -19,43 +91,39 @@
 					{ fieldname: "item_name", fieldtype: "Data", label: __("物料名称"), default: product.item_name, reqd: 1 },
 					{ fieldname: "item_group", fieldtype: "Link", options: "Item Group", label: __("物料组"), default: product.item_group, reqd: 1 },
 					{ fieldname: "stock_uom", fieldtype: "Link", options: "UOM", label: __("库存单位"), default: product.stock_uom, reqd: 1 },
-					{ fieldname: "brand", fieldtype: "Link", options: "Brand", label: __("品牌"), default: product.brand },
+					{ fieldtype: "Column Break" },
 					{ fieldname: "custom_product_name", fieldtype: "Data", label: __("对外产品名"), default: product.custom_product_name, reqd: 1 },
-					{ fieldname: "custom_product_category", fieldtype: "Data", label: __("产品分类"), default: product.custom_product_category },
-					{ fieldname: "custom_product_status", fieldtype: "Select", label: __("产品状态"), options: "\n开发\n已打样\n已量产", default: product.custom_product_status },
-					{ fieldname: "custom_remarks", fieldtype: "Small Text", label: __("曾用名/备注"), default: product.custom_remarks },
 					{ fieldname: "custom_internal_model", fieldtype: "Data", label: __("内部型号"), default: product.custom_internal_model, reqd: 1 },
 					{ fieldname: "custom_external_model", fieldtype: "Data", label: __("外部型号"), default: product.custom_external_model, reqd: 1 },
-					{ fieldname: "image", fieldtype: "Attach Image", label: __("图片"), default: product.image },
-					{ fieldname: "description", fieldtype: "Text Editor", label: __("详细描述 / 规格"), default: product.description },
-					{ fieldname: "is_stock_item", fieldtype: "Check", label: __("维护库存"), default: product.is_stock_item === undefined ? 1 : product.is_stock_item },
+					{ fieldname: "custom_product_category", fieldtype: "Data", label: __("产品分类"), default: product.custom_product_category },
 					{ fieldtype: "Section Break", label: __("产品定价") },
 					{ fieldname: "price_name", fieldtype: "Data", default: current_price.name, hidden: 1 },
 					{ fieldname: "price_list", fieldtype: "Link", options: "Price List", label: __("销售价目表"), default: current_price.price_list,
 						get_query: () => ({ filters: { enabled: 1, selling: 1, buying: 0 } }),
-						onchange: async () => {
+						onchange: () => {
 							const name = editor.get_value("price_list");
 							const selected = (detail.prices || []).find(row => row.price_list === name);
 							editor.set_value("price_name", selected?.name || "");
 							editor.set_value("price", selected?.price_list_rate ?? null);
-							if (!name) return editor.set_value("currency", "");
-							const result = await frappe.db.get_value("Price List", name, "currency");
-							if (editor.get_value("price_list") === name) editor.set_value("currency", result.message?.currency || "");
+							load_price_list_currency(editor);
 						} },
-					{ fieldname: "currency", fieldtype: "Data", label: __("币种"), default: current_price.currency, read_only: 1 },
+					{ fieldtype: "Column Break" },
+					{ fieldname: "currency", fieldtype: "Data", label: __("币种"), read_only: 1 },
+					{ fieldtype: "Column Break" },
 					{ fieldname: "price", fieldtype: "Currency", options: "currency", label: __("销售价格"), default: current_price.price_list_rate },
+					{ fieldtype: "Section Break" },
+					{ fieldname: "brand", fieldtype: "Link", options: "Brand", label: __("品牌"), default: product.brand },
+					{ fieldname: "is_stock_item", fieldtype: "Check", label: __("维护库存"), default: product.is_stock_item === undefined ? 1 : product.is_stock_item },
+					{ fieldname: "image", fieldtype: "Attach Image", label: __("图片"), default: product.image },
+					{ fieldtype: "Column Break" },
+					{ fieldname: "custom_product_status", fieldtype: "Select", label: __("产品状态"), options: "\n开发\n已打样\n已量产", default: product.custom_product_status },
+					{ fieldname: "custom_remarks", fieldtype: "Small Text", label: __("曾用名/备注"), default: product.custom_remarks },
+					{ fieldtype: "Section Break" },
+					{ fieldname: "description", fieldtype: "Text Editor", label: __("详细描述 / 规格"), default: product.description },
 				],
 				primary_action_label: __("保存产品"),
 				primary_action: async values => {
-					if (editor.saving) return;
-					if (values.price_list && (values.price === undefined || values.price === null || values.price === "")) {
-						frappe.msgprint(__("请填写销售价格。"));
-						return;
-					}
-					if (!values.price_list && values.price !== undefined && values.price !== null && values.price !== "") {
-						frappe.msgprint(__("请先选择销售价目表。"));
-						return;
-					}
+					if (!prepare_sales_price(editor, values)) return;
 					editor.saving = true;
 					try {
 						await frappe.call({
@@ -142,40 +210,37 @@
 				{ fieldname: "item_name", fieldtype: "Data", label: __("物料名称"), reqd: 1 },
 				{ fieldname: "item_group", fieldtype: "Link", options: "Item Group", label: __("物料组"), default: item_group, read_only: 1 },
 				{ fieldname: "stock_uom", fieldtype: "Link", options: "UOM", label: __("库存单位"), reqd: 1 },
+				{ fieldtype: "Column Break" },
+				{ fieldname: "custom_product_name", fieldtype: "Data", label: __("对外产品名"), reqd: 1 },
+				{ fieldname: "custom_internal_model", fieldtype: "Data", label: __("内部型号"), reqd: 1 },
+				{ fieldname: "custom_external_model", fieldtype: "Data", label: __("外部型号"), reqd: 1 },
+				{ fieldname: "custom_product_category", fieldtype: "Data", label: __("产品分类") },
+				{ fieldtype: "Section Break", label: __("销售定价") },
+				{ fieldname: "price_list", fieldtype: "Link", options: "Price List", label: __("销售价目表"),
+					get_query: () => ({ filters: { enabled: 1, selling: 1, buying: 0 } }),
+						onchange: () => {
+							load_price_list_currency(dialog);
+						} },
+				{ fieldtype: "Column Break" },
+				{ fieldname: "currency", fieldtype: "Data", label: __("币种"), read_only: 1 },
+				{ fieldtype: "Column Break" },
+				{ fieldname: "price", fieldtype: "Currency", options: "currency", label: __("销售价格") },
+				{ fieldtype: "Section Break" },
 				{ fieldname: "brand", fieldtype: "Link", options: "Brand", label: __("品牌") },
 				{ fieldname: "is_stock_item", fieldtype: "Check", label: __("维护库存"), default: 1 },
 				...(aki?.item_creation_serial_fields?.() || []),
+				{ fieldname: "image", fieldtype: "Attach Image", label: __("图片") },
 				{ fieldtype: "Column Break" },
-				{ fieldname: "custom_product_name", fieldtype: "Data", label: __("对外产品名"), reqd: 1 },
-				{ fieldname: "custom_product_category", fieldtype: "Data", label: __("产品分类") },
 				{ fieldname: "custom_product_status", fieldtype: "Select", label: __("产品状态"), options: "\n开发\n已打样\n已量产" },
 				{ fieldname: "custom_remarks", fieldtype: "Small Text", label: __("曾用名/备注") },
-				{ fieldname: "custom_internal_model", fieldtype: "Data", label: __("内部型号"), reqd: 1 },
-				{ fieldname: "custom_external_model", fieldtype: "Data", label: __("外部型号"), reqd: 1 },
-				{ fieldname: "image", fieldtype: "Attach Image", label: __("图片") },
 				{ fieldtype: "Section Break" },
 				{ fieldname: "description", fieldtype: "Text Editor", label: __("详细描述 / 规格") },
-				{ fieldtype: "Section Break", label: __("销售定价") },
-				{ fieldname: "price_list", fieldtype: "Link", options: "Price List", label: __("销售价目表"), get_query: () => ({ filters: { enabled: 1, selling: 1, buying: 0 } }), onchange: async () => {
-					const name = dialog.get_value("price_list");
-					if (!name) return dialog.set_value("currency", "");
-					const result = await frappe.db.get_value("Price List", name, "currency");
-					if (dialog.get_value("price_list") === name) dialog.set_value("currency", result.message?.currency);
-				} },
-				{ fieldname: "currency", fieldtype: "Link", options: "Currency", label: __("币种"), read_only: 1 },
-				{ fieldname: "price", fieldtype: "Currency", options: "currency", label: __("销售价格") },
 			],
 			primary_action_label: __("创建产品"),
 			primary_action: async (values) => {
-				if (dialog.saving) return;
+				if (!prepare_sales_price(dialog, values)) return;
 				dialog.saving = true;
 				try {
-					if (!values.price_list) {
-						if (values.price) return frappe.msgprint(__("请同时填写销售价目表与销售价格。"));
-						delete values.price_list;
-						delete values.price;
-						delete values.currency;
-					}
 					const result = await frappe.call({
 						method: "client_akivision.utils.item_product_identity.create_sales_product",
 						args: { ...values, item_group, product_table: 1 },

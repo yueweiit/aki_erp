@@ -34,19 +34,43 @@ frappe.provide("client_akivision.list_quick_entry");
 	};
 
 	const list = frappe.views.ListView.prototype;
+	const setup_new_doc_event = list.setup_new_doc_event;
+	list.setup_new_doc_event = function (...args) {
+		if (this.doctype === "Item" && this.view_name === "List" && frappe.boot?.read_only) {
+			this.$no_result.find(".btn-new-doc").remove();
+			return;
+		}
+		return setup_new_doc_event.apply(this, args);
+	};
+
 	const make_new_doc = list.make_new_doc;
 	list.make_new_doc = function (...args) {
-		if (!frappe.boot?.aki_expand_list_quick_entry || this.view_name !== "List") {
+		const list_doctype = this.doctype;
+		const open_item_form = list_doctype === "Item" && !this._sales_product_view;
+		if (this.view_name !== "List" || (!open_item_form && !frappe.boot?.aki_expand_list_quick_entry)) {
 			return make_new_doc.apply(this, args);
 		}
+		if (open_item_form && (!this.can_create || frappe.boot?.read_only)) return;
 
-		const list_doctype = this.doctype;
 		const new_doc = frappe.new_doc;
-		// ListView calls new_doc synchronously with defaults from its filters. Pass the
-		// layout through its callback so it also reaches a dialog rendered after metadata loads.
+		// Reuse the defaults derived by the list from its current filters.
 		const new_doc_from_list = function (doctype, options, init_callback) {
 			if (doctype !== list_doctype) return new_doc.apply(this, arguments);
 			frappe.new_doc = new_doc;
+			if (open_item_form) {
+				return frappe.model.with_doctype(doctype).then(() => {
+					const defaults = { ...options };
+					frappe.route_options = defaults;
+					try {
+						const doc = frappe.model.get_new_doc(doctype, null, null, true);
+						const route = frappe.set_route("Form", doctype, doc.name);
+						init_callback?.call(this, doc);
+						return route.then(() => doc);
+					} finally {
+						if (frappe.route_options === defaults) frappe.route_options = null;
+					}
+				});
+			}
 			return new_doc.call(this, doctype, options, function (entry) {
 				if (entry instanceof frappe.ui.form.QuickEntryForm) {
 					layout.expand_dialog(entry);

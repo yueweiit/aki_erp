@@ -32,6 +32,17 @@ function setup(enabled = true, viewport) {
 		constructor(doctype = "Customer", view_name = "List") {
 			this.doctype = doctype;
 			this.view_name = view_name;
+			this.can_create = true;
+			this.$no_result = {
+				find: (selector) => {
+					assert.equal(selector, ".btn-new-doc");
+					return {remove: () => { this.empty_create_removed = true; }};
+				},
+			};
+		}
+
+		setup_new_doc_event() {
+			this.empty_create_bound = true;
 		}
 
 		make_new_doc(options, init_callback) {
@@ -47,12 +58,25 @@ function setup(enabled = true, viewport) {
 		init_callback?.call(entry, entry);
 		return entry;
 	};
+	const routes = [];
 	const frappe = {
 		provide() {},
 		boot: {aki_expand_list_quick_entry: enabled},
 		ui: {form: {QuickEntryForm}},
 		views: {ListView},
 		new_doc: native_new_doc,
+		model: {
+			async with_doctype() {},
+			get_new_doc(doctype, parent, parentfield, with_mandatory_children) {
+				assert.ok(with_mandatory_children);
+				const doc = {doctype, name: "new-item-test", ...frappe.route_options};
+				frappe.route_options = null;
+				return doc;
+			},
+		},
+		async set_route(...route) {
+			routes.push(route);
+		},
 	};
 	const layout = {};
 	const context = vm.createContext({
@@ -61,7 +85,7 @@ function setup(enabled = true, viewport) {
 		window: {visualViewport: viewport},
 	});
 	vm.runInContext(script, context);
-	return {frappe, ListView, Dialog, layout, native_new_doc, context};
+	return {frappe, ListView, Dialog, layout, native_new_doc, context, routes};
 }
 
 test("only list-created dialogs expand when native initialization is asynchronous", async () => {
@@ -101,6 +125,64 @@ test("the site preference controls both standard lists and the product dialog", 
 	layout.expand_dialog(product);
 	assert.ok(product.classes.has(expanded_class));
 	assert.equal((await new ListView("Customer", "Kanban").make_new_doc()).classes.size, 0);
+});
+
+test("the Item list opens a full form with list defaults under either dialog preference", async () => {
+	for (const enabled of [true, false]) {
+		const {frappe, ListView, native_new_doc, routes} = setup(enabled);
+		let received;
+		const pending = new ListView("Item").make_new_doc({item_group: "Materials"}, (doc) => {
+			received = doc;
+		});
+		assert.equal(frappe.new_doc, native_new_doc);
+		const link_dialog = await frappe.new_doc("Item");
+		assert.equal(link_dialog.classes.size, 0);
+
+		const doc = await pending;
+		assert.deepEqual(doc, {doctype: "Item", name: "new-item-test", item_group: "Materials"});
+		assert.equal(received, doc);
+		assert.deepEqual(routes, [["Form", "Item", doc.name]]);
+		assert.equal(frappe.route_options, null);
+	}
+});
+
+test("full Item creation respects permission and read-only mode and excludes the product list", async () => {
+	const {frappe, ListView, routes} = setup();
+	const item_list = new ListView("Item");
+	item_list.can_create = false;
+	assert.equal(item_list.make_new_doc(), undefined);
+	item_list.can_create = true;
+	frappe.boot.read_only = true;
+	assert.equal(item_list.make_new_doc(), undefined);
+
+	frappe.boot.read_only = false;
+	const product_list = new ListView("Item");
+	product_list._sales_product_view = true;
+	const dialog = await product_list.make_new_doc();
+	assert.ok(dialog.classes.has(expanded_class));
+	assert.deepEqual(routes, []);
+});
+
+test("the empty Item list only binds its create action when the site is writable", () => {
+	const {frappe, ListView} = setup();
+	const writable = new ListView("Item");
+	writable.setup_new_doc_event();
+	assert.ok(writable.empty_create_bound);
+	assert.ok(!writable.empty_create_removed);
+
+	frappe.boot.read_only = true;
+	for (const product_view of [false, true]) {
+		const readonly = new ListView("Item");
+		readonly._sales_product_view = product_view;
+		readonly.setup_new_doc_event();
+		assert.ok(readonly.empty_create_removed);
+		assert.ok(!readonly.empty_create_bound);
+	}
+
+	const other_list = new ListView("Customer");
+	other_list.setup_new_doc_event();
+	assert.ok(other_list.empty_create_bound);
+	assert.ok(!other_list.empty_create_removed);
 });
 
 test("expanded dialogs follow the visible viewport only while open", async () => {
