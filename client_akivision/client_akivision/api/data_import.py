@@ -1,7 +1,7 @@
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from functools import cache, partial
@@ -25,9 +25,10 @@ from frappe.core.doctype.data_import.importer import (
 	qualified_column_fieldname,
 	template_field_label,
 )
-from frappe.utils import cint, create_batch, escape_html, get_time, guess_date_format, now, strip_html
+from frappe.utils import cint, create_batch, escape_html, flt, get_time, getdate, guess_date_format, now, strip_html
 from frappe.utils.background_jobs import get_job_status, is_job_enqueued
 from frappe.utils.csvutils import read_csv_content
+from frappe.utils.file_manager import get_content_hash
 from frappe.utils.xlsxutils import read_xls_file_from_attached_file, read_xlsx_file_from_attached_file as _read_xlsx_file
 from openpyxl import load_workbook
 from openpyxl.styles.numbers import is_timedelta_format
@@ -42,7 +43,7 @@ from client_akivision.client_akivision.api import sales_import_staging as stagin
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
 from client_akivision.utils import customer_excel_import, item_excel_import, supplier_excel_import
-from client_akivision.utils import sample_loan_excel
+from client_akivision.utils import import_rows, legacy_ledger, sample_loan_excel
 from client_akivision.utils import temporary_customer
 from client_akivision.utils.customer_numbering import CODE_FIELD as CUSTOMER_CODE
 from client_akivision.utils.data_import_template import (
@@ -490,6 +491,22 @@ class AKIDataImportMixin:
 
 	def validate(self):
 		before = self.get_doc_before_save()
+		if before and _legacy_receipt_digest(before):
+			prior = frappe.parse_json(before.template_options or "{}")
+			options = frappe.parse_json(self.template_options or "{}")
+			fields = ("reference_doctype", "import_type", "import_file", "google_sheets_url", "mute_emails",
+				"submit_after_import", "use_csv_sniffer", "custom_delimiters", "delimiter_options")
+			changed = any(self.get(field) != before.get(field) for field in fields)
+			changed |= any(options.get(key) != prior.get(key) for key in ("legacy_company", "column_to_field_map"))
+			if changed:
+				_check_inline_import_idle(before)
+				if _inline_import_has_success(before):
+					frappe.throw(_sales_import_retry_file_message())
+			for key in (legacy_ledger.RECEIPT_DIGEST, legacy_ledger.RECEIPT_DEFAULT_COMPANY):
+				options.pop(key, None)
+				if not changed and key in prior:
+					options[key] = prior[key]
+			self.template_options = json.dumps(options, ensure_ascii=False)
 		if before and _effective_import_type(before) == UPSERT and not self.flags.inline_preview:
 			if (self.reference_doctype != before.reference_doctype or self.import_type != before.import_type
 				or self.google_sheets_url):
@@ -569,7 +586,10 @@ class AKIDataImportMixin:
 
 	def start_import(self):
 		staging.use_workspace(self)
-		if _effective_import_type(self) == UPSERT or sales_batch.applies(self) or _has_inline_sales_plan(self):
+		legacy_receipt = self.reference_doctype == "Purchase Receipt" and self.import_file and (
+			_legacy_receipt_digest(self) or not _document_importer(self)
+		)
+		if legacy_receipt or _effective_import_type(self) == UPSERT or sales_batch.applies(self) or _has_inline_sales_plan(self):
 			return start_inline_import(self.name)["queued"]
 		return super().start_import()
 
@@ -1288,6 +1308,10 @@ def _raw_excel_matrix(import_file, *, sample_ledger=False, use_sniffer=False):
 	"""Read the source matrix without converting duplicate headers to a dict."""
 	file_doc = _readable_import_file(import_file)
 	content = file_doc.get_content()
+	return _excel_matrix(file_doc, content, sample_ledger=sample_ledger, use_sniffer=use_sniffer)
+
+
+def _excel_matrix(file_doc, content, *, sample_ledger=False, use_sniffer=False):
 	extension = (file_doc.get_extension()[1] or "").lower().lstrip(".")
 	if sample_ledger and extension in ("xls", "xlsx"):
 		return sample_loan_excel.ledger_rows(content, extension)
@@ -1334,26 +1358,14 @@ def _apply_item_source_values(payloads, import_file, *, use_sniffer=False):
 	return payloads
 
 
-def _raw_excel_rows(import_file, *, use_sniffer=False):
-	try:
-		file_doc = frappe.get_doc("File", {"file_url": import_file})
-		content = file_doc.get_content()
-	except Exception:
-		path = frappe.get_site_path("private", "files", import_file.rsplit("/", 1)[-1])
-		with open(path, "rb") as handle:
-			content = handle.read()
-	extension = (file_doc.get_extension()[1] or "").lower().lstrip(".")
-	if extension == "xlsx":
-		rows = read_xlsx_file_from_attached_file(fcontent=content, read_only=True)
-	elif extension == "xls":
-		rows = read_xls_file_from_attached_file(content)
-	else:
-		rows = read_csv_content(content, use_sniffer=use_sniffer)
-	header_index = next((index for index, row in enumerate(rows) if any(str(value or "").strip() for value in row)), None)
-	if header_index is None:
-		return []
-	headers = [str(value or "").strip() for value in rows[header_index]]
-	return [{headers[i]: row[i] if i < len(row) else None for i in range(len(headers))} for row in rows[header_index + 1:] if any(str(value or "").strip() for value in row)]
+def _legacy_workbook(doc):
+	file_doc = _readable_import_file(doc.import_file)
+	content = file_doc.get_content()
+	digest = legacy_ledger.file_digest(content)
+	matrix = _excel_matrix(file_doc, content, use_sniffer=doc.use_csv_sniffer)
+	# Frappe's attachment hash preserves the original bytes of non-UTF-8 CSV files.
+	source_hash = (file_doc.content_hash or get_content_hash(content)) if doc.reference_doctype == "Purchase Receipt" else None
+	return digest, legacy_ledger.numbered_rows(matrix), source_hash
 
 
 def _row_value(row, *names):
@@ -2270,376 +2282,481 @@ def _set_if_field(doc, fieldname, value):
 
 
 def _run_purchase_order_import(doc):
-	"""Import the flat purchase ledger as one Purchase Order per source order number."""
-	from frappe.core.doctype.data_import.importer import create_import_log
-
-	matrix = _raw_excel_matrix(doc.import_file, use_sniffer=doc.use_csv_sniffer)
-	if not matrix:
-		doc.db_set("status", "Error")
-		return {"name": doc.name, "status": "Error"}
-	header_index = next((i for i, row in enumerate(matrix) if any(str(v or "").strip() for v in row)), None)
-	headers = [str(v or "").strip() for v in matrix[header_index]]
-	seen_headers = {}
-	unique_headers = []
-	for header in headers:
-		count = seen_headers.get(header, 0)
-		unique_headers.append(header if count == 0 else f"{header}.{count}")
-		seen_headers[header] = count + 1
-	rows = [{unique_headers[i]: row[i] if i < len(row) else None for i in range(len(unique_headers))}
-		for row in matrix[header_index + 1:] if any(str(v or "").strip() for v in row)]
-	company = _first_existing("Company")
-	warehouse = _default_warehouse(company)
+	digest, rows, _source_hash = _legacy_workbook(doc)
+	selected = frappe.parse_json(doc.template_options or "{}").get("legacy_company")
+	fallback_company = selected
+	if not selected and any(not legacy_ledger.company_column(row) for _, row in rows):
+		fallback_company = legacy_ledger.default_company()
 	groups = {}
-	for index, row in enumerate(rows, start=2):
-		order_no = _excel_text(_row_value(row, "单号")) or f"ROW-{index}"
-		groups.setdefault(order_no, []).append((index, row))
-	logs = []
-	for order_index, (order_no, source_rows) in enumerate(groups.items()):
-		try:
-			existing = frappe.db.get_value("Purchase Order", {"custom_excel_order_no": order_no}, "name")
-			if existing:
-				create_import_log(doc.name, order_index, {"success": True, "docname": existing, "row_indexes": [i for i, _ in source_rows]})
-				logs.append(True)
-				continue
-			first = source_rows[0][1]
-			supplier_value = _row_value(first, "供应商")
-			supplier = _ensure_excel_supplier(supplier_value)
-			if not supplier:
-				frappe.throw(_("采购订单 {0} 无法建立供应商：{1}").format(order_no, supplier_value or "空值"))
-			po = frappe.new_doc("Purchase Order")
-			po.company = company
-			po.supplier = supplier
-			po.transaction_date = _excel_date(_row_value(first, "订单日期")) or frappe.utils.today()
-			po.schedule_date = _excel_date(_row_value(first, "最新\n交期", "最新交期")) or po.transaction_date
-			_set_if_field(po, "custom_excel_category", _excel_text(_row_value(first, "分类")))
-			_set_if_field(po, "custom_excel_order_no", order_no)
-			_set_if_field(po, "custom_excel_import_status", "导入")
-			_set_if_field(po, "custom_excel_source_file", Path(doc.import_file or "").name)
-			_set_if_field(po, "custom_excel_source_rows", ",".join(str(i) for i, _ in source_rows))
-			_set_if_field(po, "custom_excel_remarks", _excel_text(_row_value(first, "备注")))
-			_set_if_field(po, "custom_excel_reconciliation_status", _excel_text(_row_value(first, "对账\n/开票\n状况", "对账/开票\n状况", "对账/开票状况")))
-			order_total = 0
-			for source_index, row in source_rows:
-				item_code = _ensure_excel_item({"物料编码": _row_value(row, "物料编码"), "物料名称": _row_value(row, "物料名称"), "版本": None, "适用机种": _row_value(row, "机种")})
-				if not item_code:
-					frappe.throw(_("第 {0} 行无法建立物料：{1}").format(source_index, _row_value(row, "物料编码") or "空值"))
-				qty = float(_row_value(row, "数量") or 0)
-				rate = float(_row_value(row, "含税价") or 0)
-				amount = _row_value(row, "含税\n金额", "含税金额")
-				amount = float(amount) if amount not in (None, "") and not (isinstance(amount, str) and amount.startswith("=")) else qty * rate
-				order_total += amount
-				line = po.append("items", {})
-				line.item_code = item_code
-				line.qty = qty
-				raw_uom = _excel_text(_row_value(row, "单位"))
-				line.uom = raw_uom if raw_uom and frappe.db.exists("UOM", raw_uom) else (frappe.db.get_value("Item", item_code, "stock_uom") or "Nos")
-				line.rate = rate
-				line.schedule_date = _excel_date(_row_value(row, "最新\n交期", "最新交期")) or po.schedule_date
-				for field, value in {
-					"custom_excel_sequence": int(float(_row_value(row, "序号") or 0)),
-					"custom_excel_item_name": _excel_text(_row_value(row, "物料名称")),
-					"custom_excel_amount": amount,
-					"custom_excel_tax_rate": _row_value(row, "税率"),
-					"custom_excel_model": _excel_text(_row_value(row, "机种")),
-					"custom_excel_order_qty": _row_value(row, "订单\n总数", "订单总数"),
-					"custom_excel_delivered_qty": _row_value(row, "已交"),
-					"custom_excel_undelivered_qty": _row_value(row, "未交"),
-					"custom_excel_reconciled_qty": _row_value(row, "对帐\n数量", "对帐数量"),
-					"custom_excel_reconciliation_status": _excel_text(_row_value(row, "对账\n/开票\n状况", "对账/开票\n状况", "对账/开票状况")),
-					"custom_excel_item_remarks": _excel_text(_row_value(row, "备注")),
-					"custom_excel_source_row": source_index,
-				}.items():
-					_set_if_field(line, field, value)
-				for n in range(1, 8):
-					_set_if_field(line, f"custom_excel_delivery_{n}_qty", _row_value(row, f"交货{n}"))
-					date_key = "日期" if n == 1 else f"日期.{n - 1}"
-					_set_if_field(line, f"custom_excel_delivery_{n}_date", _excel_date(_row_value(row, date_key)))
-				for n in range(1, 3):
-					_set_if_field(line, f"custom_excel_return_{n}_qty", _row_value(row, f"退货{n}"))
-					_set_if_field(line, f"custom_excel_return_{n}_date", _excel_date(_row_value(row, f"日期.{6 + n}")))
-				_set_if_field(line, "custom_excel_replenished_qty", _row_value(row, "已补"))
-				_set_if_field(line, "custom_excel_replenished_date", _excel_date(_row_value(row, "日期.9")))
-				_set_if_field(line, "custom_excel_pending_replenishment_qty", _row_value(row, "待补"))
-				if not line.warehouse and warehouse:
-					line.warehouse = warehouse
-			_set_if_field(po, "custom_excel_total_amount", _row_value(first, "含税总额") or order_total)
-			po.insert(ignore_permissions=True)
-			create_import_log(doc.name, order_index, {"success": True, "docname": po.name, "row_indexes": [i for i, _ in source_rows]})
-			logs.append(True)
-			frappe.db.commit()
-		except Exception:
-			frappe.db.rollback()
-			create_import_log(doc.name, order_index, {"success": False, "exception": frappe.get_traceback(), "messages": frappe.local.message_log, "row_indexes": [i for i, _ in source_rows]})
-			frappe.clear_messages()
-			logs.append(False)
-	status = "Success" if logs and all(logs) else ("Partial Success" if any(logs) else "Error")
-	doc.db_set("status", status)
-	doc.db_set("payload_count", len(groups))
-	return {"name": doc.name, "status": status}
+	for index, old_number, row in legacy_ledger.with_old_row_numbers(rows):
+		number = _excel_text(_row_value(row, "单号"))
+		order_no = number or f"ROW-{digest[:24]}-{index}"
+		key = (legacy_ledger.company_column(row) or fallback_company, order_no, None if number else old_number)
+		groups.setdefault(key, []).append((index, row))
+
+	def save(group):
+		(source_company, order_no, old_number), source_rows = group
+		company = legacy_ledger.resolve_company(source_company, selected)
+		frappe.db.get_value("Company", company, "name", for_update=True)
+		return _save_legacy_purchase_order(doc, company, order_no, source_rows, old_number)
+
+	units = [([index for index, row in records], (key, records)) for key, records in groups.items()]
+	return import_rows.run(doc, units, save)
+
+
+def _save_legacy_purchase_order(doc, company, order_no, source_rows, old_number):
+	matches = frappe.db.get_values("Purchase Order", {"company": company, "custom_excel_order_no": order_no},
+		["name", "docstatus"], as_dict=True, for_update=True)
+	active = [match.name for match in matches if match.docstatus != 2]
+	if matches and not active:
+		frappe.throw(_("The purchase order for source number {0} was cancelled. Review it before importing again.").format(order_no))
+	if len(active) > 1:
+		frappe.throw(_("Source number {0} matches more than one active purchase order in this company.").format(order_no))
+	existing = frappe.get_doc("Purchase Order", active[0], for_update=True) if active else None
+	if existing:
+		existing.check_permission("read")
+	elif old_number is not None:
+		legacy_ledger.check_old_document_number("Purchase Order", company, "custom_excel_order_no",
+			"ROW", source_rows[0][0], old_number)
+
+	warehouse = _default_warehouse(company)
+	first = source_rows[0][1]
+	suppliers = {_excel_text(_row_value(row, "供应商")) for _, row in source_rows} - {None, ""}
+	if len(suppliers) > 1:
+		frappe.throw(_("Source purchase order {0} lists more than one supplier.").format(order_no))
+	supplier_value = next(iter(suppliers), None)
+	supplier = _ensure_excel_supplier(supplier_value)
+	if not supplier:
+		frappe.throw(_("采购订单 {0} 无法建立供应商：{1}").format(order_no, supplier_value or "空值"))
+	po = frappe.new_doc("Purchase Order")
+	po.company = company
+	po.supplier = supplier
+	source_date = _excel_date(_row_value(first, "订单日期"))
+	po.transaction_date = source_date or (existing.transaction_date if existing else frappe.utils.today())
+	po.schedule_date = _excel_date(_row_value(first, "最新\n交期", "最新交期")) or po.transaction_date
+	_set_if_field(po, "custom_excel_category", _excel_text(_row_value(first, "分类")))
+	_set_if_field(po, "custom_excel_order_no", order_no)
+	_set_if_field(po, "custom_excel_import_status", "导入")
+	_set_if_field(po, "custom_excel_source_file", Path(doc.import_file or "").name)
+	_set_if_field(po, "custom_excel_source_rows", ",".join(str(i) for i, _ in source_rows))
+	_set_if_field(po, "custom_excel_remarks", _excel_text(_row_value(first, "备注")))
+	_set_if_field(po, "custom_excel_reconciliation_status", _excel_text(_row_value(first, "对账\n/开票\n状况", "对账/开票\n状况", "对账/开票状况")))
+	order_total = 0
+	for source_index, row in source_rows:
+		item_code = _ensure_excel_item({"物料编码": _row_value(row, "物料编码"), "物料名称": _row_value(row, "物料名称"), "版本": None, "适用机种": _row_value(row, "机种")})
+		if not item_code:
+			frappe.throw(_("第 {0} 行无法建立物料：{1}").format(source_index, _row_value(row, "物料编码") or "空值"))
+		qty = float(_row_value(row, "数量") or 0)
+		rate = float(_row_value(row, "含税价") or 0)
+		amount = _row_value(row, "含税\n金额", "含税金额")
+		amount = float(amount) if amount not in (None, "") and not (isinstance(amount, str) and amount.startswith("=")) else qty * rate
+		order_total += amount
+		line = po.append("items", {})
+		line.item_code = item_code
+		line.qty = qty
+		raw_uom = _excel_text(_row_value(row, "单位"))
+		line.uom = raw_uom if raw_uom and frappe.db.exists("UOM", raw_uom) else (frappe.db.get_value("Item", item_code, "stock_uom") or "Nos")
+		line.rate = rate
+		line.schedule_date = _excel_date(_row_value(row, "最新\n交期", "最新交期")) or po.schedule_date
+		for field, value in {
+			"custom_excel_sequence": int(float(_row_value(row, "序号") or 0)),
+			"custom_excel_item_name": _excel_text(_row_value(row, "物料名称")),
+			"custom_excel_amount": amount,
+			"custom_excel_tax_rate": _row_value(row, "税率"),
+			"custom_excel_model": _excel_text(_row_value(row, "机种")),
+			"custom_excel_order_qty": _row_value(row, "订单\n总数", "订单总数"),
+			"custom_excel_delivered_qty": _row_value(row, "已交"),
+			"custom_excel_undelivered_qty": _row_value(row, "未交"),
+			"custom_excel_reconciled_qty": _row_value(row, "对帐\n数量", "对帐数量"),
+			"custom_excel_reconciliation_status": _excel_text(_row_value(row, "对账\n/开票\n状况", "对账/开票\n状况", "对账/开票状况")),
+			"custom_excel_item_remarks": _excel_text(_row_value(row, "备注")),
+			"custom_excel_source_row": source_index,
+		}.items():
+			_set_if_field(line, field, value)
+		for n in range(1, 8):
+			_set_if_field(line, f"custom_excel_delivery_{n}_qty", _row_value(row, f"交货{n}"))
+			date_key = "日期" if n == 1 else f"日期.{n - 1}"
+			_set_if_field(line, f"custom_excel_delivery_{n}_date", _excel_date(_row_value(row, date_key)))
+		for n in range(1, 3):
+			_set_if_field(line, f"custom_excel_return_{n}_qty", _row_value(row, f"退货{n}"))
+			_set_if_field(line, f"custom_excel_return_{n}_date", _excel_date(_row_value(row, f"日期.{6 + n}")))
+		_set_if_field(line, "custom_excel_replenished_qty", _row_value(row, "已补"))
+		_set_if_field(line, "custom_excel_replenished_date", _excel_date(_row_value(row, "日期.9")))
+		_set_if_field(line, "custom_excel_pending_replenishment_qty", _row_value(row, "待补"))
+		if not line.warehouse and warehouse:
+			line.warehouse = warehouse
+	_set_if_field(po, "custom_excel_total_amount", _row_value(first, "含税总额") or order_total)
+	if existing:
+		if (existing.supplier != po.supplier
+			or getdate(existing.transaction_date) != getdate(po.transaction_date)
+			or _purchase_order_line_counts(existing) != _purchase_order_line_counts(po)):
+			frappe.throw(_("Source purchase order {0} differs from the existing order. Review its supplier and lines before importing.").format(order_no))
+		return existing.name
+	po.insert()
+	return po.name
+
+
+def _purchase_order_line_counts(order):
+	return Counter(
+		(line.item_code, line.uom, flt(line.qty, line.precision("qty")), getdate(line.schedule_date),
+		 flt(line.rate, line.precision("rate")), flt(line.get("custom_excel_amount"), line.precision("amount")))
+		for line in order.items
+	)
+
+
+def _legacy_receipt_digest(doc):
+	if doc.reference_doctype == "Purchase Receipt":
+		return frappe.parse_json(doc.template_options or "{}").get(legacy_ledger.RECEIPT_DIGEST)
+
+
+def _completed_receipt_source(doc):
+	source = _legacy_receipt_digest(doc)
+	if source and _inline_import_has_success(doc):
+		return source
+
+
+def _check_receipt_source(expected, current):
+	if expected != current:
+		frappe.throw(_("The receipt workbook has changed since rows were imported. Start a new import task."))
 
 
 def _run_row_based_import(doc):
-	"""Import legacy flat Excel rows into one valid document per row."""
-	from frappe.core.doctype.data_import.importer import create_import_log
+	digest, rows, source_hash = _legacy_workbook(doc)
+	options = frappe.parse_json(doc.template_options or "{}")
+	selected = options.get("legacy_company")
+	fallback = None
+	if doc.reference_doctype == "Purchase Receipt":
+		if _inline_import_has_success(doc):
+			_check_receipt_source(options.get(legacy_ledger.RECEIPT_DIGEST), digest)
+			fallback = options.get(legacy_ledger.RECEIPT_DEFAULT_COMPANY)
+		else:
+			if not selected and any(not legacy_ledger.company_column(row) for _, row in rows):
+				fallback = legacy_ledger.default_company()
+			options[legacy_ledger.RECEIPT_DIGEST] = digest
+			options[legacy_ledger.RECEIPT_DEFAULT_COMPANY] = fallback
+			doc.db_set("template_options", json.dumps(options, ensure_ascii=False))
 
-	rows = _raw_excel_rows(doc.import_file, use_sniffer=doc.use_csv_sniffer)
-	company = _first_existing("Company")
-	warehouse = _default_warehouse(company)
-	logs = []
-	for index, row in enumerate(rows, start=2):
-		try:
-			if doc.reference_doctype == "Purchase Receipt":
-				existing = frappe.db.get_value("Purchase Receipt", {"custom_excel_source_row": index}, "name")
-				existing = existing or frappe.db.get_value("Stock Entry", {"custom_excel_source_row": index}, "name")
-				if existing:
-					create_import_log(doc.name, index - 2, {"success": True, "docname": existing, "row_indexes": [index]})
-					logs.append(True)
-					frappe.db.commit()
-					continue
-			if doc.reference_doctype == "Stock Entry":
-				# The outbound workbook is a flat ledger. Grouping by its business
-				# document number keeps all material lines on the same Stock Entry.
-				outbound_no = _excel_text(_row_value(row, "出库单号")) or f"EXCEL-OUT-{index}"
-				existing = frappe.db.get_value("Stock Entry", {"custom_excel_outbound_no": outbound_no}, "name")
-				entry = frappe.get_doc("Stock Entry", existing) if existing else frappe.new_doc("Stock Entry")
-				if not existing:
-					entry.company = company
-				raw_type = _excel_text(_row_value(row, "出库类型")) or "Material Issue"
-				# Chinese business labels are preserved in custom_issue_category;
-				# Stock Entry.purpose receives a valid ERPNext purpose.
-				entry.stock_entry_type = raw_type if frappe.db.exists("Stock Entry Type", raw_type) else "Material Issue"
-				if not frappe.db.exists("Stock Entry Type", entry.stock_entry_type):
-					entry.stock_entry_type = "Material Issue"
-				entry.posting_date = _excel_date(_row_value(row, "出库日期")) or frappe.utils.today()
-				entry.remarks = _excel_text(_row_value(row, "备注")) or _excel_text(_row_value(row, "说明"))
-				for fieldname, value in {
-					"custom_excel_outbound_no": outbound_no,
-					"custom_excel_issue_category": _excel_text(_row_value(row, "出库类别")),
-					"custom_excel_model": _excel_text(_row_value(row, "机种")),
-					"custom_excel_explanation": _excel_text(_row_value(row, "说明")),
-					"custom_excel_operator": _excel_text(_row_value(row, "操作员")),
-					"custom_excel_source_row": index,
-				}.items():
-					if not existing:
-						_set_if_field(entry, fieldname, value)
-				item_code = _ensure_excel_item(row)
-				if not item_code:
-					frappe.throw(_("第 {0} 行无法建立物料：{1}").format(index, _row_value(row, "物料编码") or "空值"))
-				qty = float(_row_value(row, "出库数量") or 0)
-				line = entry.append("items", {})
-				line.item_code = item_code
-				line.qty = abs(qty)
-				line.uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Nos"
-				raw_warehouse = _excel_text(_row_value(row, "库位"))
-				line.s_warehouse = raw_warehouse if raw_warehouse and frappe.db.exists("Warehouse", raw_warehouse) else warehouse
-				line.basic_rate = float(_row_value(row, "单价") or 0)
-				for fieldname, value in {
-					"custom_excel_item_name": _excel_text(_row_value(row, "物料名称")),
-					"custom_excel_version": _excel_text(_row_value(row, "版本")),
-					"custom_excel_applicable_model": _excel_text(_row_value(row, "适用机种")),
-					"custom_excel_item_group": _excel_text(_row_value(row, "物料类别")),
-					"custom_excel_expected_qty": _row_value(row, "应出库"),
-					"custom_excel_source_qty": qty,
-					"custom_excel_total_amount": _row_value(row, "出库金额"),
-					"custom_excel_warehouse": raw_warehouse,
-					"custom_excel_model": _excel_text(_row_value(row, "机种")),
-					"custom_excel_issue_category": _excel_text(_row_value(row, "出库类别")),
-					"custom_excel_explanation": _excel_text(_row_value(row, "说明")),
-					"custom_excel_source_row": index,
-				}.items():
-					_set_if_field(line, fieldname, value)
-				if existing:
-					entry.save(ignore_permissions=True)
-				else:
-					entry.insert(ignore_permissions=True)
-				name = entry.name
-				create_import_log(doc.name, index - 2, {"success": True, "docname": name, "row_indexes": [index]})
-				logs.append(True); frappe.db.commit(); continue
-			if doc.reference_doctype == "Payment Terms Template":
-				code = _row_value(row, "模式编号")
-				name = _row_value(row, "收款模式名称")
-				existing_name = frappe.db.get_value("Payment Terms Template", {"custom_mode_code": code}, "name") if code else None
-				template = frappe.get_doc("Payment Terms Template", existing_name) if existing_name else frappe.new_doc("Payment Terms Template")
-				template.template_name = name or template.template_name or f"Excel付款模式-{code}"
-				template.custom_mode_code = code
-				template.set("terms", [])
-				term = template.append("terms", {})
-				term.credit_days = int(float(_row_value(row, "默认账期天数") or 0))
-				term.payment_term = _ensure_payment_term(name or template.template_name, term.credit_days)
-				term.invoice_portion = 100
-				term.due_date_based_on = "Day(s) after invoice date"
-				template.save(ignore_permissions=True) if existing_name else template.insert(ignore_permissions=True)
-				name = template.name
-			elif doc.reference_doctype == "Payment Entry":
-				is_purchase = "供应商名称" in row
-				if not is_purchase and "回款记录" in (doc.import_file or ""):
-					payment = frappe.new_doc("Payment Entry")
-					company = _first_existing("Company")
-					party_value = _row_value(row, "客户代码", "客户名称")
-					party = _resolve_reference("Customer", str(party_value or "").strip()) if party_value else None
-					if not party: party = _first_existing("Customer")
-					amount = float(_row_value(row, "已收金额", "收款金额", "总金额") or 0)
-					payment.payment_type = "Receive"; payment.party_type = "Customer"; payment.party = party; payment.company = company
-					payment.posting_date = _excel_date(_row_value(row, "收款日期")) or frappe.utils.today(); payment.paid_amount = amount; payment.received_amount = amount
-					payment.paid_from = frappe.db.get_value("Company", company, "default_receivable_account"); payment.paid_to = frappe.db.get_value("Company", company, "default_cash_account")
-					for field, value in (("custom_excel_year", _row_value(row,"年份")), ("custom_excel_month", _row_value(row,"月份")), ("custom_excel_delivery_date", _excel_date(_row_value(row,"送货日期"))), ("custom_excel_customer_name", _row_value(row,"客户名称")), ("custom_excel_customer_code", _row_value(row,"客户代码")), ("custom_excel_order_no", _row_value(row,"订单号")), ("custom_excel_delivery_note", _row_value(row,"送货单号")), ("custom_excel_internal_model", _row_value(row,"内部机号")), ("custom_excel_model", _row_value(row,"型号")), ("custom_excel_total_amount", _row_value(row,"总金额")), ("custom_excel_unreceived_amount", _row_value(row,"未收金额")), ("custom_excel_agreed_payment_date", _excel_date(_row_value(row,"约定收款日期"))), ("custom_excel_receivable_days", _row_value(row,"应收账天数")), ("custom_excel_payment_term_range", _row_value(row,"账期区间")), ("custom_excel_sales_person", _row_value(row,"业务员")), ("custom_excel_invoice_date", _excel_date(_row_value(row,"开票日期"))), ("custom_excel_invoice_issued", _row_value(row,"是否开发票")), ("custom_excel_payment_status", _row_value(row,"收款状态"))):
-						if frappe.get_meta("Payment Entry").has_field(field): setattr(payment, field, value)
-					payment.insert(ignore_permissions=True); name = payment.name
-					create_import_log(doc.name, index - 2, {"success": True, "docname": name, "row_indexes": [index]}); logs.append(True); frappe.db.commit(); continue
-				payment_type = "Pay" if is_purchase else "Receive"
-				party_type = "Supplier" if is_purchase else "Customer"
-				party_value = _row_value(row, "供应商名称") if is_purchase else _row_value(row, "客户代码", "客户名称")
-				party = _ensure_excel_supplier(party_value) if is_purchase else _resolve_reference(party_type, str(party_value or "").strip())
-				if not party:
-					frappe.throw(_("第 {0} 行无法匹配{1}：{2}").format(index, party_type, party_value or "空值"))
-				amount = _row_value(row, "付款金额", "已收金额", "收款金额", "总金额")
-				amount = float(amount or 1111)
-				if amount <= 0: amount = 1111
-				payment = frappe.new_doc("Payment Entry")
-				payment.payment_type = payment_type
-				payment.party_type = party_type
-				payment.party = party
-				payment.company = company
-				payment.posting_date = _row_value(row, "收款日期", "付款日期", "送货日期") or frappe.utils.today()
-				payment.paid_amount = amount
-				payment.received_amount = amount
-				if payment_type == "Receive":
-					payment.paid_from = frappe.db.get_value("Company", company, "default_receivable_account")
-					payment.paid_to = frappe.db.get_value("Company", company, "default_cash_account")
-				else:
-					payment.paid_from = frappe.db.get_value("Company", company, "default_cash_account")
-					payment.paid_to = frappe.db.get_value("Company", company, "default_payable_account")
-				payment.insert(ignore_permissions=True)
-				name = payment.name
-			else:
-				is_stock = doc.reference_doctype == "Stock Entry"
-				if is_stock:
-					entry = frappe.new_doc("Stock Entry")
-					entry.company = company
-					entry.stock_entry_type = _row_value(row, "出库类型", "出库类别") or "Material Issue"
-					if not frappe.db.exists("Stock Entry Type", entry.stock_entry_type):
-						entry.stock_entry_type = "Material Issue"
-					item_code = _row_value(row, "物料编码", "产品代码", "产品 代码")
-					qty = float(_row_value(row, "出库数量", "数量") or 0)
-					item = entry.append("items", {})
-					item.item_code = item_code
-					item.qty = qty
-					item.s_warehouse = _row_value(row, "库位") if frappe.db.exists("Warehouse", _row_value(row, "库位")) else warehouse
-					item.uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Nos"
-					entry.posting_date = _row_value(row, "出库日期") or frappe.utils.today()
-					entry.insert(ignore_permissions=True)
-					name = entry.name
-				elif doc.reference_doctype == "Purchase Receipt":
-					# The source sheet is a flat receipt ledger. Keep one document per
-					# row so every source line remains independently traceable.
-					receipt_type = _excel_text(_row_value(row, "入库类型")) or "采购入库"
-					item_code = _ensure_excel_item(row)
-					if not item_code:
-						frappe.throw(_("第 {0} 行无法建立物料：{1}").format(index, _row_value(row, "物料编码") or "空值"))
-					supplier_value = _row_value(row, "供应商")
-					supplier = _ensure_excel_supplier(supplier_value)
-					if not supplier:
-						frappe.throw(_("第 {0} 行无法建立供应商：{1}").format(index, supplier_value or "空值"))
-					qty_source = float(_row_value(row, "入库数量") or 0)
-					is_return = receipt_type == "采购退料" or qty_source < 0
-					if receipt_type == "借样出库":
-						entry = frappe.new_doc("Stock Entry")
-						entry.company = company
-						entry.stock_entry_type = "Material Issue"
-						entry.allow_zero_valuation_rate = 1
-						entry.posting_date = _excel_date(_row_value(row, "入库日期")) or frappe.utils.today()
-						entry.remarks = _excel_text(_row_value(row, "备注"))
-						for fieldname, value in {
-							"custom_excel_receipt_type": receipt_type,
-							"custom_excel_delivery_note": _excel_text(_row_value(row, "送货单")),
-							"custom_excel_supplier_name": _excel_text(supplier_value),
-							"custom_excel_lens_receipt_no": _excel_text(_row_value(row, "镜片入库单/退料单")),
-							"custom_excel_reconciliation_date": _excel_date(_row_value(row, "对帐日期")),
-							"custom_excel_operator": _excel_text(_row_value(row, "操作员")),
-							"custom_excel_source_row": index,
-						}.items():
-							_set_if_field(entry, fieldname, value)
-						line = entry.append("items", {})
-						line.item_code = item_code
-						line.qty = abs(qty_source)
-						line.basic_rate = float(_row_value(row, "单价") or 0)
-						line.allow_zero_valuation_rate = 1
-						line.uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Nos"
-						raw_purchase_order = _excel_text(_row_value(row, "采购单号"))
-						if raw_purchase_order and frappe.db.exists("Purchase Order", raw_purchase_order):
-							line.purchase_order = raw_purchase_order
-						raw_warehouse = _excel_text(_row_value(row, "库位"))
-						line.s_warehouse = raw_warehouse if raw_warehouse and frappe.db.exists("Warehouse", raw_warehouse) else warehouse
-						for fieldname, value in {
-							"custom_excel_item_name": _excel_text(_row_value(row, "物料名称")),
-							"custom_excel_version": _excel_text(_row_value(row, "版本")),
-							"custom_excel_applicable_model": _excel_text(_row_value(row, "适用机种")),
-							"custom_excel_item_group": _excel_text(_row_value(row, "物料类别")),
-							"custom_excel_source_qty": qty_source,
-							"custom_excel_total_amount": _row_value(row, "总价"),
-							"custom_excel_delivery_note": _excel_text(_row_value(row, "送货单")),
-							"custom_excel_purchase_order": _excel_text(_row_value(row, "采购单号")),
-							"custom_excel_warehouse": raw_warehouse,
-							"custom_excel_source_row": index,
-						}.items():
-							_set_if_field(line, fieldname, value)
-						entry.insert(ignore_permissions=True)
-						name = entry.name
-					else:
-						receipt = frappe.new_doc("Purchase Receipt")
-						receipt.company = company
-						receipt.supplier = supplier
-						receipt.posting_date = _excel_date(_row_value(row, "入库日期")) or frappe.utils.today()
-						receipt.is_return = 1 if is_return else 0
-						receipt.remarks = _excel_text(_row_value(row, "备注"))
-						receipt.supplier_delivery_note = _excel_text(_row_value(row, "送货单"))
-						for fieldname, value in {
-							"custom_lens_receipt_no": _excel_text(_row_value(row, "镜片入库单/退料单")),
-							"custom_reconciliation_date": _excel_date(_row_value(row, "对帐日期")),
-							"custom_excel_receipt_type": receipt_type,
-							"custom_excel_delivery_note": _excel_text(_row_value(row, "送货单")),
-							"custom_excel_supplier_name": _excel_text(supplier_value),
-							"custom_excel_operator": _excel_text(_row_value(row, "操作员")),
-							"custom_excel_source_row": index,
-						}.items():
-							_set_if_field(receipt, fieldname, value)
-						line = receipt.append("items", {})
-						line.item_code = item_code
-						line.qty = abs(qty_source)
-						line.uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Nos"
-						raw_purchase_order = _excel_text(_row_value(row, "采购单号"))
-						if raw_purchase_order and frappe.db.exists("Purchase Order", raw_purchase_order):
-							line.purchase_order = raw_purchase_order
-						raw_warehouse = _excel_text(_row_value(row, "库位"))
-						line.warehouse = raw_warehouse if raw_warehouse and frappe.db.exists("Warehouse", raw_warehouse) else warehouse
-						line.rate = float(_row_value(row, "单价") or 0)
-						for fieldname, value in {
-							"custom_excel_item_name": _excel_text(_row_value(row, "物料名称")),
-							"custom_excel_version": _excel_text(_row_value(row, "版本")),
-							"custom_excel_applicable_model": _excel_text(_row_value(row, "适用机种")),
-							"custom_excel_item_group": _excel_text(_row_value(row, "物料类别")),
-							"custom_excel_source_qty": qty_source,
-							"custom_excel_total_amount": _row_value(row, "总价"),
-							"custom_excel_delivery_note": _excel_text(_row_value(row, "送货单")),
-							"custom_excel_purchase_order": _excel_text(_row_value(row, "采购单号")),
-							"custom_excel_warehouse": raw_warehouse,
-							"custom_excel_source_row": index,
-						}.items():
-							_set_if_field(line, fieldname, value)
-						receipt.insert(ignore_permissions=True)
-						name = receipt.name
-			create_import_log(doc.name, index - 2, {"success": True, "docname": name, "row_indexes": [index]})
-			logs.append(True)
-			frappe.db.commit()
-		except Exception:
-			frappe.db.rollback()
-			create_import_log(doc.name, index - 2, {"success": False, "exception": frappe.get_traceback(), "messages": frappe.local.message_log, "row_indexes": [index]})
-			frappe.clear_messages()
-			logs.append(False)
-	status = "Success" if logs and all(logs) else ("Partial Success" if any(logs) else "Error")
-	doc.db_set("status", status)
-	doc.db_set("payload_count", len(rows))
-	return {"name": doc.name, "status": status}
+	def save(record):
+		index, old_number, row = record
+		if doc.reference_doctype == "Payment Terms Template":
+			return _save_legacy_payment_terms(row)
+		company = legacy_ledger.resolve_company(legacy_ledger.company_column(row) or fallback, selected)
+		if doc.reference_doctype == "Payment Entry":
+			return _save_legacy_payment(doc, row, index, company)
+		warehouse = _default_warehouse(company)
+		if doc.reference_doctype == "Stock Entry":
+			return _save_legacy_outbound(row, index, company, warehouse, digest, old_number)
+		return _save_legacy_receipt(row, index, company, warehouse, digest, old_number, source_hash)
+
+	units = [([record[0]], record) for record in legacy_ledger.with_old_row_numbers(rows)]
+	return import_rows.run(doc, units, save, retry_conflicts=doc.reference_doctype == "Purchase Receipt")
+
+
+def _save_legacy_outbound(row, index, company, warehouse, digest, old_number):
+	outbound_no = _excel_text(_row_value(row, "出库单号"))
+	if not outbound_no:
+		legacy_ledger.check_old_document_number("Stock Entry", company, "custom_excel_outbound_no",
+			"EXCEL-OUT", index, old_number)
+		outbound_no = f"EXCEL-OUT-{digest[:24]}-{index}"
+	existing = frappe.db.get_value("Stock Entry", {"company": company, "custom_excel_outbound_no": outbound_no}, "name")
+	entry = frappe.get_doc("Stock Entry", existing) if existing else frappe.new_doc("Stock Entry")
+	if not existing:
+		entry.company = company
+	raw_type = _excel_text(_row_value(row, "出库类型")) or "Material Issue"
+	# Chinese business labels are preserved in custom_issue_category;
+	# Stock Entry.purpose receives a valid ERPNext purpose.
+	entry.stock_entry_type = raw_type if frappe.db.exists("Stock Entry Type", raw_type) else "Material Issue"
+	if not frappe.db.exists("Stock Entry Type", entry.stock_entry_type):
+		entry.stock_entry_type = "Material Issue"
+	entry.posting_date = _excel_date(_row_value(row, "出库日期")) or frappe.utils.today()
+	entry.remarks = _excel_text(_row_value(row, "备注")) or _excel_text(_row_value(row, "说明"))
+	for fieldname, value in {
+		"custom_excel_outbound_no": outbound_no,
+		"custom_excel_issue_category": _excel_text(_row_value(row, "出库类别")),
+		"custom_excel_model": _excel_text(_row_value(row, "机种")),
+		"custom_excel_explanation": _excel_text(_row_value(row, "说明")),
+		"custom_excel_operator": _excel_text(_row_value(row, "操作员")),
+		"custom_excel_source_row": index,
+	}.items():
+		if not existing:
+			_set_if_field(entry, fieldname, value)
+	item_code = _ensure_excel_item(row)
+	if not item_code:
+		frappe.throw(_("第 {0} 行无法建立物料：{1}").format(index, _row_value(row, "物料编码") or "空值"))
+	qty = float(_row_value(row, "出库数量") or 0)
+	line = entry.append("items", {})
+	line.item_code = item_code
+	line.qty = abs(qty)
+	line.uom = frappe.db.get_value("Item", item_code, "stock_uom") or "Nos"
+	raw_warehouse = _excel_text(_row_value(row, "库位"))
+	line.s_warehouse = raw_warehouse if raw_warehouse and frappe.db.exists("Warehouse", raw_warehouse) else warehouse
+	line.basic_rate = float(_row_value(row, "单价") or 0)
+	for fieldname, value in {
+		"custom_excel_item_name": _excel_text(_row_value(row, "物料名称")),
+		"custom_excel_version": _excel_text(_row_value(row, "版本")),
+		"custom_excel_applicable_model": _excel_text(_row_value(row, "适用机种")),
+		"custom_excel_item_group": _excel_text(_row_value(row, "物料类别")),
+		"custom_excel_expected_qty": _row_value(row, "应出库"),
+		"custom_excel_source_qty": qty,
+		"custom_excel_total_amount": _row_value(row, "出库金额"),
+		"custom_excel_warehouse": raw_warehouse,
+		"custom_excel_model": _excel_text(_row_value(row, "机种")),
+		"custom_excel_issue_category": _excel_text(_row_value(row, "出库类别")),
+		"custom_excel_explanation": _excel_text(_row_value(row, "说明")),
+		"custom_excel_source_row": index,
+	}.items():
+		_set_if_field(line, fieldname, value)
+	if existing:
+		entry.save()
+	else:
+		entry.insert()
+	return entry.name
+
+
+def _save_legacy_payment_terms(row):
+	code = _row_value(row, "模式编号")
+	name = _row_value(row, "收款模式名称")
+	existing_name = frappe.db.get_value("Payment Terms Template", {"custom_mode_code": code}, "name") if code else None
+	template = frappe.get_doc("Payment Terms Template", existing_name) if existing_name else frappe.new_doc("Payment Terms Template")
+	template.template_name = name or template.template_name or f"Excel付款模式-{code}"
+	template.custom_mode_code = code
+	template.set("terms", [])
+	term = template.append("terms", {})
+	term.credit_days = int(float(_row_value(row, "默认账期天数") or 0))
+	term.payment_term = _ensure_payment_term(name or template.template_name, term.credit_days)
+	term.invoice_portion = 100
+	term.due_date_based_on = "Day(s) after invoice date"
+	template.save(ignore_permissions=True) if existing_name else template.insert(ignore_permissions=True)
+	return template.name
+
+
+def _save_legacy_payment(doc, row, index, company):
+	is_purchase = "供应商名称" in row
+	party_type = "Supplier" if is_purchase else "Customer"
+	party_value = _excel_text(_row_value(row, "供应商名称") if is_purchase
+		else _row_value(row, "客户代码", "客户名称"))
+	party = _legacy_payment_party(party_type, party_value, index)
+	raw_amount = _row_value(row, "付款金额") if is_purchase else _row_value(row, "已收金额", "收款金额")
+	try:
+		amount = float(raw_amount) if not isinstance(raw_amount, bool) else 0
+	except (TypeError, ValueError, OverflowError):
+		amount = 0
+	if not isfinite(amount) or amount <= 0:
+		frappe.throw(_("Enter an actual payment or receipt amount greater than zero on workbook row {0}.").format(index))
+	payment = frappe.new_doc("Payment Entry")
+	payment.payment_type = "Pay" if is_purchase else "Receive"
+	payment.party_type = party_type
+	payment.party = party
+	payment.company = company
+	payment.posting_date = _excel_date(_row_value(row, "付款日期", "收款日期", "送货日期")) or frappe.utils.today()
+	payment.paid_amount = amount
+	payment.received_amount = amount
+	if not is_purchase:
+		payment.paid_from = frappe.db.get_value("Company", company, "default_receivable_account")
+		payment.paid_to = frappe.db.get_value("Company", company, "default_cash_account")
+	else:
+		payment.paid_from = frappe.db.get_value("Company", company, "default_cash_account")
+		payment.paid_to = frappe.db.get_value("Company", company, "default_payable_account")
+	if not is_purchase and "回款记录" in (doc.import_file or ""):
+		for field, column in {
+			"custom_excel_year": "年份", "custom_excel_month": "月份",
+			"custom_excel_customer_name": "客户名称", "custom_excel_customer_code": "客户代码",
+			"custom_excel_order_no": "订单号", "custom_excel_delivery_note": "送货单号",
+			"custom_excel_internal_model": "内部机号", "custom_excel_model": "型号",
+			"custom_excel_total_amount": "总金额", "custom_excel_unreceived_amount": "未收金额",
+			"custom_excel_receivable_days": "应收账天数", "custom_excel_payment_term_range": "账期区间",
+			"custom_excel_sales_person": "业务员", "custom_excel_invoice_issued": "是否开发票",
+			"custom_excel_payment_status": "收款状态",
+		}.items():
+			_set_if_field(payment, field, _row_value(row, column))
+		for field, column in {
+			"custom_excel_delivery_date": "送货日期", "custom_excel_agreed_payment_date": "约定收款日期",
+			"custom_excel_invoice_date": "开票日期",
+		}.items():
+			_set_if_field(payment, field, _excel_date(_row_value(row, column)))
+	payment.insert()
+	return payment.name
+
+
+def _legacy_payment_party(doctype, value, row_number):
+	if value:
+		if frappe.db.exists(doctype, value):
+			doc = frappe.get_doc(doctype, value)
+			doc.check_permission("read")
+			return doc.name
+		if doctype == "Customer" and (name := temporary_customer.original_number_match(value)):
+			return name
+		codes, label = ("custom_customer_code", "customer_name") if doctype == "Customer" else (
+			"custom_supplier_code", "supplier_name")
+		matches = frappe.get_all(doctype, or_filters={codes: value, label: value}, pluck="name", limit_page_length=2)
+		if len(matches) == 1:
+			doc = frappe.get_doc(doctype, matches[0])
+			doc.check_permission("read")
+			return doc.name
+	frappe.throw(_("Workbook row {0} must identify one existing {1}.").format(row_number, _(doctype)))
+
+
+def _save_legacy_receipt(row, index, company, warehouse, digest, old_number, source_hash=None):
+	receipt_type = _excel_text(_row_value(row, "入库类型")) or "采购入库"
+	target = "Stock Entry" if receipt_type == "借样出库" else "Purchase Receipt"
+	key = legacy_ledger.receipt_identity(company, digest, index)
+	if existing := legacy_ledger.existing_receipt(target, company, key, index):
+		return existing
+	frappe.has_permission(target, "create", throw=True)
+	item_code = _ensure_excel_item(row)
+	if not item_code:
+		frappe.throw(_("第 {0} 行无法建立物料：{1}").format(index, _row_value(row, "物料编码") or "空值"))
+	supplier_value = _row_value(row, "供应商")
+	supplier = _ensure_excel_supplier(supplier_value)
+	if not supplier:
+		frappe.throw(_("第 {0} 行无法建立供应商：{1}").format(index, supplier_value or "空值"))
+	qty_source = float(_row_value(row, "入库数量") or 0)
+	if not isfinite(qty_source) or not qty_source:
+		frappe.throw(_("Enter a valid nonzero receipt quantity on workbook row {0}.").format(index))
+	is_return = target == "Purchase Receipt" and (receipt_type == "采购退料" or qty_source < 0)
+	posting_date = _excel_date(_row_value(row, "入库日期"))
+	delivery_note = _excel_text(_row_value(row, "送货单"))
+	lens_receipt = _excel_text(_row_value(row, "镜片入库单/退料单"))
+	reconciliation_date = _excel_date(_row_value(row, "对帐日期"))
+	source_warehouse = _excel_text(_row_value(row, "库位"))
+	purchase_order = _excel_text(_row_value(row, "采购单号"))
+	original_receipt = _excel_text(_row_value(row, "原采购入库单", "Original Purchase Receipt"))
+	original_item = _excel_text(_row_value(row, "原入库明细编号", "Original Receipt Item ID"))
+
+	def matches(older):
+		if older.get("custom_excel_receipt_type") != receipt_type or bool(older.get("is_return")) != is_return:
+			return False
+		if older.get("supplier") != supplier and older.get("custom_excel_supplier_name") != _excel_text(supplier_value):
+			return False
+		if posting_date and getdate(older.posting_date) != getdate(posting_date):
+			return False
+		if delivery_note and older.get("custom_excel_delivery_note") != delivery_note:
+			return False
+		if lens_receipt and (older.get("custom_lens_receipt_no") or older.get("custom_excel_lens_receipt_no")) != lens_receipt:
+			return False
+		if original_receipt and older.get("return_against") and older.return_against != original_receipt:
+			return False
+		if len(older.items) != 1:
+			return False
+		line = older.items[0]
+		return (
+			line.item_code == item_code
+			and flt(line.get("custom_excel_source_qty") or line.qty, 6) == flt(qty_source, 6)
+			and (not source_warehouse or line.get("custom_excel_warehouse") == source_warehouse)
+			and (not purchase_order or line.get("custom_excel_purchase_order") == purchase_order)
+			and (not original_item or not line.get("purchase_receipt_item") or line.purchase_receipt_item == original_item)
+		)
+
+	confirmed = _excel_text(_row_value(row, "旧单据编号", "Existing Receipt Document"))
+	if existing := legacy_ledger.recover_receipt(
+		target, company, key, index, old_number, source_hash, matches, confirmed=confirmed,
+	):
+		return existing
+
+	linked_order = purchase_order if purchase_order and frappe.db.exists("Purchase Order", purchase_order) else None
+	if is_return:
+		doc = _make_legacy_purchase_return(
+			company, supplier, item_code, qty_source, index, original_receipt, original_item,
+			delivery_note=delivery_note, warehouse=source_warehouse, purchase_order=linked_order,
+		)
+		line = doc.items[0]
+	else:
+		doc = frappe.new_doc(target)
+		doc.company = company
+		price = float(_row_value(row, "单价") or 0)
+		if source_warehouse and frappe.db.exists("Warehouse", source_warehouse):
+			warehouse = source_warehouse
+		line = doc.append("items", {
+			"item_code": item_code, "qty": abs(qty_source),
+			"uom": frappe.db.get_value("Item", item_code, "stock_uom") or "Nos",
+		})
+		if linked_order and target == "Purchase Receipt":
+			line.purchase_order = linked_order
+
+	doc.posting_date = posting_date or frappe.utils.today()
+	doc.remarks = _excel_text(_row_value(row, "备注"))
+	doc.set(legacy_ledger.RECEIPT_KEY, key)
+	if target == "Stock Entry":
+		doc.stock_entry_type = "Material Issue"
+		doc.allow_zero_valuation_rate = 1
+		line.s_warehouse = warehouse
+		line.basic_rate = price
+		line.allow_zero_valuation_rate = 1
+		_set_if_field(doc, "custom_excel_lens_receipt_no", lens_receipt)
+		_set_if_field(doc, "custom_excel_reconciliation_date", reconciliation_date)
+	else:
+		doc.supplier = supplier
+		doc.supplier_delivery_note = delivery_note
+		if not is_return:
+			line.warehouse = warehouse
+			line.rate = price
+		_set_if_field(doc, "custom_lens_receipt_no", lens_receipt)
+		_set_if_field(doc, "custom_reconciliation_date", reconciliation_date)
+
+	for field, value in {
+		"custom_excel_receipt_type": receipt_type, "custom_excel_delivery_note": delivery_note,
+		"custom_excel_supplier_name": _excel_text(supplier_value), "custom_excel_source_row": index,
+		"custom_excel_operator": _excel_text(_row_value(row, "操作员")),
+	}.items():
+		_set_if_field(doc, field, value)
+	for field, value in {
+		"custom_excel_item_name": _excel_text(_row_value(row, "物料名称")),
+		"custom_excel_version": _excel_text(_row_value(row, "版本")),
+		"custom_excel_applicable_model": _excel_text(_row_value(row, "适用机种")),
+		"custom_excel_item_group": _excel_text(_row_value(row, "物料类别")),
+		"custom_excel_source_qty": qty_source, "custom_excel_total_amount": _row_value(row, "总价"),
+		"custom_excel_delivery_note": delivery_note, "custom_excel_purchase_order": purchase_order,
+		"custom_excel_warehouse": source_warehouse, "custom_excel_source_row": index,
+	}.items():
+		_set_if_field(line, field, value)
+	doc.insert()
+	return doc.name
+
+
+def _make_legacy_purchase_return(company, supplier, item_code, qty_source, index, original, original_item,
+	*, delivery_note, warehouse, purchase_order):
+	from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+	filters = {"company": company, "supplier": supplier, "docstatus": 1, "is_return": 0}
+	if original:
+		filters["name"] = original
+	elif delivery_note:
+		filters["supplier_delivery_note"] = delivery_note
+	else:
+		frappe.throw(_("Enter the original purchase receipt on workbook row {0}.").format(index))
+	sources = frappe.get_list("Purchase Receipt", filters=filters, pluck="name", limit_page_length=2)
+	if len(sources) != 1:
+		frappe.throw(_("Workbook row {0} must identify one submitted original purchase receipt for this supplier and company.").format(index))
+	source = frappe.get_doc("Purchase Receipt", sources[0], for_update=True)
+	lines = [line for line in source.items if line.item_code == item_code
+		and (not original_item or line.name == original_item)
+		and (not warehouse or warehouse in (line.warehouse, line.rejected_warehouse))
+		and (not purchase_order or line.purchase_order == purchase_order)]
+	if len(lines) != 1:
+		frappe.throw(_("Workbook row {0} must identify one original purchase receipt item. Enter the original receipt item ID when needed.").format(index))
+	original_line = lines[0]
+	from_rejected = bool(warehouse and warehouse == original_line.rejected_warehouse and warehouse != original_line.warehouse)
+	selected_children = frappe.flags.selected_children
+	try:
+		frappe.flags.selected_children = {"items": [original_line.name]}
+		doc = make_return_doc("Purchase Receipt", source.name, return_against_rejected_qty=from_rejected)
+	finally:
+		frappe.flags.selected_children = selected_children
+	if not doc.items or flt(original_line.conversion_factor) <= 0:
+		frappe.throw(_("The original purchase receipt on workbook row {0} has no returnable quantity.").format(index))
+	line = doc.items[0]
+	factor = original_line.conversion_factor
+	qty_precision, stock_precision = line.precision("qty"), line.precision("stock_qty")
+	qty = flt(-abs(qty_source) / factor, qty_precision)
+	stock_qty = flt(qty * factor, stock_precision)
+	if qty >= 0 or qty < flt(line.qty, qty_precision) or stock_qty != flt(-abs(qty_source), stock_precision):
+		frappe.throw(_("The quantity on workbook row {0} exceeds the original receipt's returnable quantity or precision.").format(index))
+	line.qty = line.received_qty = qty
+	line.stock_qty = line.received_stock_qty = stock_qty
+	line.rejected_qty = 0
+	line.rejected_warehouse = None
+	line.rejected_serial_no = None
+	return doc
 
 
 def _can_import(doctype):
@@ -3085,7 +3202,7 @@ def _inline_task_name(doctype, request_key):
 @frappe.whitelist()
 def create_inline_import(
 	doctype, import_type="Insert New Records", mute_emails=1, submit_after_import=0,
-	import_mode="standard", company=None, quantity=1, is_default=0, request_key=None, google_sheets_url=None,
+	import_mode="standard", company=None, quantity=1, is_default=0, request_key=None, google_sheets_url=None, legacy_company=None,
 ):
 	"""Create a standard Data Import task without navigating to its form route."""
 	meta = _validate_inline_import_target(doctype)
@@ -3111,6 +3228,8 @@ def create_inline_import(
 	doc.mute_emails = cint(mute_emails)
 	doc.submit_after_import = cint(submit_after_import)
 	options = {}
+	if legacy_company and doctype in legacy_ledger.COMPANY_LEDGERS:
+		options["legacy_company"] = legacy_ledger.resolve_company(None, legacy_company)
 	if import_type == UPSERT:
 		options["aki_upsert"] = True
 	if doctype == "Delivery Note" and not google_sheets_url:
@@ -3180,7 +3299,7 @@ def preview_inline_import(
 	company=None,
 	quantity=1,
 	is_default=0,
-	use_csv_sniffer=None, custom_delimiters=None, delimiter_options=None,
+	use_csv_sniffer=None, custom_delimiters=None, delimiter_options=None, legacy_company=None,
 ):
 	"""Save the uploaded file and return the standard importer preview for the modal."""
 	doc = _get_inline_import_task(data_import, for_update=True)
@@ -3237,7 +3356,17 @@ def preview_inline_import(
 	doc.submit_after_import = cint(submit_after_import)
 	doc.template_warnings = ""
 	options = frappe.parse_json(doc.template_options or "{}")
+	if doc.reference_doctype in legacy_ledger.COMPANY_LEDGERS and legacy_company is not None:
+		if (options.get("legacy_company") or "") != legacy_company and _inline_import_has_success(doc):
+			frappe.throw(_sales_import_retry_file_message())
+		if legacy_company:
+			options["legacy_company"] = legacy_ledger.resolve_company(None, legacy_company)
+		else:
+			options.pop("legacy_company", None)
 	options.pop("aki_upsert", None)
+	if doc.reference_doctype == "Purchase Receipt" and not same_file:
+		options.pop(legacy_ledger.RECEIPT_DIGEST, None)
+		options.pop(legacy_ledger.RECEIPT_DEFAULT_COMPANY, None)
 	if fixed := _fixed_importer(doc, import_file, import_type):
 		options = {"import_mode": FIXED_IMPORTERS[doc.reference_doctype][0]}
 		if import_type == UPSERT:
@@ -3353,6 +3482,8 @@ def start_inline_import(data_import, preview_revision=None):
 		if not approved or plan.revision != approved:
 			frappe.throw(_sales_import_changed_message())
 		sales_options["sales_preview_revision"] = approved
+	elif source := _completed_receipt_source(doc):
+		_check_receipt_source(source, legacy_ledger.file_digest(_readable_import_file(doc.import_file).get_content()))
 	elif importer := _document_importer(doc):
 		warnings = _document_import_warnings(importer)
 		if warnings:
@@ -3517,6 +3648,8 @@ def run_inline_import(data_import, sales_preview_revision=None):
 	import_type = _effective_import_type(doc)
 	if fixed := _fixed_importer(doc, doc.import_file, import_type):
 		return fixed.run(doc, import_type)
+	if _completed_receipt_source(doc):
+		return _run_row_based_import(doc)
 	if importer := _document_importer(doc):
 		importer.import_data()
 		return {"name": doc.name, "status": doc.status}
@@ -3924,6 +4057,7 @@ def get_inline_import_status(data_import):
 		running = job_state in ("queued", "started")
 
 	failures = []
+	legacy_receipt = bool(_legacy_receipt_digest(doc))
 	if _uses_sales_import(doc):
 		batch = sales_batch.BATCH in frappe.parse_json(doc.template_options or "{}")
 		include_messages = (batch or _is_inline_delivery_note(doc)) and not running
@@ -3949,6 +4083,15 @@ def get_inline_import_status(data_import):
 		)
 		success = sum(cint(row.success) for row in logs)
 		failed = len(logs) - success
+		if failed and not running and legacy_receipt:
+			for log in frappe.get_all("Data Import Log", filters={"data_import": doc.name, "success": 0},
+					fields=["row_indexes", "messages"], order_by="log_index", limit_page_length=20):
+				messages = frappe.parse_json(log.messages or "[]") or []
+				reason = next((entry["message"] for entry in reversed(messages) if isinstance(entry, dict)
+					and entry.get("raise_exception") and entry.get("message")), None)
+				failures.append({"rows": frappe.parse_json(log.row_indexes or "[]"), "retryable": True,
+					"message": reason or _("The row could not be imported. See the data import log for details.")})
+
 
 	status = doc.status
 	warnings = frappe.parse_json(doc.template_warnings or "[]") or []
@@ -3974,6 +4117,7 @@ def get_inline_import_status(data_import):
 		"warnings": warnings,
 		"failures": failures,
 		"retryable": retryable,
+		"legacy_receipt": legacy_receipt,
 	}
 
 

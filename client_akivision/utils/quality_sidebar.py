@@ -2,14 +2,19 @@
 
 import frappe
 
-from client_akivision.utils.buying_sidebar import _ensure_single_link, _reindex
+from client_akivision.utils.workspace_sidebar import (
+	SIDEBAR_ROUTE_FIELDS,
+	reindex_sidebar_items as _reindex,
+)
+
+from client_akivision.utils.buying_sidebar import _ensure_single_link
 
 
 def sync_quality_sidebar_entries():
 	if not frappe.db.exists("Workspace Sidebar", "Quality"):
 		return
 	items = frappe.get_all("Workspace Sidebar Item", filters={"parent": "Quality"},
-		fields=["name", "idx", "label", "type", "link_type", "link_to"], order_by="idx, creation")
+		fields=["name", "idx", "label", "type", *SIDEBAR_ROUTE_FIELDS], order_by="idx, creation")
 	target = _ensure_single_link(items, link_type="Report", link_to="Quality Nonconforming Items",
 		label="质量不合格", icon="clipboard-x", child=0, parent="Quality")
 	ordered = [item for item in items if item.name != target.name]

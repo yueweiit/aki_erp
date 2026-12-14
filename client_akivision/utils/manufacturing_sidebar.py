@@ -2,7 +2,12 @@
 
 import frappe
 
-from client_akivision.utils.buying_sidebar import _create_item, _ensure_single_link, _reindex
+from client_akivision.utils.workspace_sidebar import (
+	SIDEBAR_ROUTE_FIELDS,
+	reindex_sidebar_items as _reindex,
+)
+
+from client_akivision.utils.buying_sidebar import _create_item, _ensure_single_link
 
 
 SIDEBAR_NAME = "Manufacturing"
@@ -91,7 +96,7 @@ def _get_items():
 	return frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": SIDEBAR_NAME},
-		fields=["name", "idx", "label", "type", "link_type", "link_to"],
+		fields=["name", "idx", "label", "type", *SIDEBAR_ROUTE_FIELDS],
 		order_by="idx, creation",
 	)
 

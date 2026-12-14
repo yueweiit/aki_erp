@@ -4,12 +4,19 @@ from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 
 def ensure_schema():
+	"""Full standalone installer retained for scripts and site recovery."""
+	from client_akivision.utils import manufacture_quality_gate, supplier_fields
+
+	manufacture_quality_gate.ensure_schema()
+	supplier_fields.ensure_schema()
+	ensure_rollout_fields()
+
+
+def ensure_rollout_fields():
 	from client_akivision.utils.supplier_numbering import SERIES
 	frappe.db.sql("INSERT IGNORE INTO `tabSeries` (name, current) VALUES (%s, 0)", SERIES)
 	from client_akivision.patches.v0_0_1.add_auto_fulfilment_source_fields import execute as fulfilment_schema
-	from client_akivision.utils.manufacture_quality_gate import ensure_schema as inspection_schema
 	fulfilment_schema()
-	inspection_schema()
 	create_custom_fields({
 		"Project": [
 			{"fieldname": "custom_purchase_links", "label": "Historical Purchase Associations", "fieldtype": "Table", "options": "Project Purchase Link", "permlevel": 9, "read_only": 1, "insert_after": "total_purchase_cost"},
@@ -44,6 +51,4 @@ def ensure_schema():
 	frappe.db.set_value("Custom Field", {"dt": "Delivery Note", "fieldname": ["in", [
 		"custom_auto_fulfilment", "custom_auto_fulfilment_sales_order", "custom_aki_dispatch_status",
 		"custom_aki_dispatched_by", "custom_aki_dispatched_on"]]}, "no_copy", 1)
-	from client_akivision.utils.supplier_fields import ensure_schema as supplier_schema
-	supplier_schema()
 	frappe.clear_cache()

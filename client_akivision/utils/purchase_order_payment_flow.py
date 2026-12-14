@@ -40,11 +40,20 @@ def sync_purchase_order_flow(doc=None, method=None, purchase_order=None):
 		_recalculate(name)
 
 
-def _recalculate(name):
-	po = frappe.get_doc("Purchase Order", name)
-	if po.docstatus == 2:
-		return
-	received = flt(po.per_received)
+def reconciliation_available():
+	"""The reconciliation DocTypes are supplied by the optional china_finance app."""
+	has_header = frappe.db.exists("DocType", "Purchase Follow Up", cache=True)
+	has_lines = frappe.db.exists("DocType", "Purchase Follow Up Item", cache=True)
+	if has_header and has_lines:
+		return True
+	if has_header or has_lines or "china_finance" in frappe.get_installed_apps():
+		frappe.throw(_("The purchase reconciliation schema is incomplete. Migrate the finance app before continuing."))
+	return False
+
+
+def _reconciliation_status(name):
+	if not reconciliation_available():
+		return "未对账"
 	receipts = frappe.db.sql("""select i.name,
 		exists(select 1 from `tabPurchase Follow Up Item` fi
 		join `tabPurchase Follow Up` f on f.name=fi.parent
@@ -53,8 +62,16 @@ def _recalculate(name):
 		from `tabPurchase Receipt Item` i join `tabPurchase Receipt` p on p.name=i.parent
 		where i.purchase_order=%s and p.docstatus=1 and p.is_return=0
 	""", name, as_dict=True)
-	recon_status = "已对账" if receipts and all(r.reconciled for r in receipts) else (
+	return "已对账" if receipts and all(r.reconciled for r in receipts) else (
 		"对账中" if any(r.reconciled for r in receipts) else "未对账")
+
+
+def _recalculate(name):
+	po = frappe.get_doc("Purchase Order", name)
+	if po.docstatus == 2:
+		return
+	received = flt(po.per_received)
+	recon_status = _reconciliation_status(name)
 	invoices = frappe.db.sql("""select distinct p.name, p.grand_total, p.outstanding_amount
 		from `tabPurchase Invoice` p join `tabPurchase Invoice Item` i on i.parent=p.name
 		left join `tabPurchase Receipt Item` ri on ri.name=i.pr_detail
@@ -88,6 +105,8 @@ def validate_invoice_reconciliation(doc, method=None):
 			or (receipt.company, receipt.supplier, receipt.currency) != (doc.company, doc.supplier, doc.currency)
 		):
 			frappe.throw(_("第 {0} 行采购入库来源不匹配或尚未提交。").format(row.idx))
+		if not reconciliation_available():
+			frappe.throw(_("Purchase reconciliation must be installed and confirmed before submitting an order-backed invoice."))
 		confirmed = frappe.db.sql("""select f.name from `tabPurchase Follow Up` f
 			join `tabPurchase Follow Up Item` i on i.parent=f.name
 			where i.source_type='Purchase Receipt' and i.source_detail=%s and i.source_name=%s
@@ -104,6 +123,8 @@ def backfill_purchase_order_flow_status():
 
 
 def prevent_cancel_reconciled_receipt(doc, method=None):
+	if not reconciliation_available():
+		return
 	if frappe.db.sql("""select f.name from `tabPurchase Follow Up` f
 		join `tabPurchase Follow Up Item` i on i.parent=f.name
 		where i.source_type='Purchase Receipt' and i.source_name=%s and f.docstatus=1 limit 1

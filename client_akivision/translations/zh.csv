@@ -2191,3 +2191,31 @@ Expand New Record Dialogs from Lists,列表新建弹窗全屏显示
 Reload Desk after saving to apply the layout to new record dialogs opened from lists.,保存设置并刷新工作台后，从列表打开的新建弹窗会应用所选布局。
 Could not load the sales price list currency. Please try again.,销售价目表币种加载失败，请重试。
 Currency loaded. Confirm the sales price and save again.,币种已加载，请确认销售价格后再次保存。
+Legacy Receipt Source Identifier,旧入库台账来源标识
+Company for legacy ledgers,旧台账所属公司
+Used when the legacy workbook has no Company column.,旧台账没有公司列时使用此公司。
+The workbook company differs from the selected ledger company.,工作表中的公司与所选台账公司不一致。
+Choose a company for this ledger or add a Company column to the workbook.,请为台账选择公司，或在工作表中添加公司列。
+The document for workbook row {0} was cancelled. Review it before importing again.,工作表第 {0} 行对应的单据已取消，请先核对再导入。
+Select a warehouse you can read in this company.,请选择当前公司下有权查看的仓库。
+The workbook rows differ from the completed rows. Start a new import task.,工作表行与已导入记录不一致，请新建导入任务。
+The receipt workbook has changed since rows were imported. Start a new import task.,已有入库行导入后工作表内容发生变化，请新建导入任务。
+The row could not be imported. See the data import log for details.,本行导入失败，请查看数据导入日志。
+The purchase reconciliation schema is incomplete. Migrate the finance app before continuing.,采购对账单据结构不完整，请先更新财务应用并执行站点迁移。
+Purchase reconciliation must be installed and confirmed before submitting an order-backed invoice.,请先启用采购对账并完成对账确认，再提交关联采购单的发票。
+Workbook row {0} has no document number and may match an older ledger. Review the existing document.,工作表第 {0} 行没有单号且可能对应旧台账，请核对已有单据。
+The existing document entered on workbook row {0} does not match this legacy receipt.,工作表第 {0} 行填写的旧单据编号与本行入库信息不一致。
+"Workbook row {0} matches an older receipt. Check its source and enter the existing document number, or provide the actual source date or delivery number.",工作表第 {0} 行与历史入库记录匹配。请核对来源后填写旧单据编号，或补齐本次业务实际的入库日期或送货单号。
+The older purchase return for workbook row {0} needs a valid original receipt and negative quantities.,工作表第 {0} 行对应的旧采购退料单需关联有效原入库单并填写负数数量。
+The purchase order for source number {0} was cancelled. Review it before importing again.,台账单号 {0} 对应的采购订单已取消，请先核对再导入。
+Source number {0} matches more than one active purchase order in this company.,台账单号 {0} 在本公司匹配到多张有效采购订单。
+Source purchase order {0} lists more than one supplier.,台账采购订单 {0} 填写了多个供应商。
+Source purchase order {0} differs from the existing order. Review its supplier and lines before importing.,台账采购订单 {0} 与现有采购单不一致，请核对供应商和明细后再导入。
+Enter an actual payment or receipt amount greater than zero on workbook row {0}.,请在工作表第 {0} 行填写大于零的实际付款或收款金额。
+Workbook row {0} must identify one existing {1}.,工作表第 {0} 行必须唯一匹配一个已有的{1}。
+Enter a valid nonzero receipt quantity on workbook row {0}.,请在工作表第 {0} 行填写有效的非零入库数量。
+Enter the original purchase receipt on workbook row {0}.,请在工作表第 {0} 行填写原采购入库单。
+Workbook row {0} must identify one submitted original purchase receipt for this supplier and company.,工作表第 {0} 行必须唯一匹配该供应商和公司的已提交原采购入库单。
+Workbook row {0} must identify one original purchase receipt item. Enter the original receipt item ID when needed.,工作表第 {0} 行必须唯一匹配一条原采购入库明细，请按需填写原入库明细编号。
+The original purchase receipt on workbook row {0} has no returnable quantity.,工作表第 {0} 行的原采购入库单没有可退数量。
+The quantity on workbook row {0} exceeds the original receipt's returnable quantity or precision.,工作表第 {0} 行的数量超过原入库明细可退数量或无法按原单位精度换算。

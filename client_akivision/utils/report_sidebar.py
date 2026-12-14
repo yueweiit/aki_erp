@@ -2,6 +2,13 @@
 
 import frappe
 
+from client_akivision.utils.workspace_sidebar import (
+	SIDEBAR_ROUTE_FIELDS,
+	is_plain_link,
+	place_sidebar_items_after as _place_after,
+	reindex_sidebar_items as _reindex,
+)
+
 
 SIDEBAR_LINKS = {
 	"Selling": {
@@ -115,7 +122,7 @@ def sync_report_sidebar_entries():
 def _remove_links(sidebar_name, targets):
 	items = _get_items(sidebar_name)
 	for item in items:
-		if (item.link_type, item.link_to) in targets:
+		if (item.link_type, item.link_to) in targets and is_plain_link(item, item.link_type, item.link_to):
 			frappe.delete_doc("Workspace Sidebar Item", item.name, force=True, ignore_permissions=True)
 
 	_reindex(_get_items(sidebar_name))
@@ -157,28 +164,20 @@ def _sync_section(sidebar_name, section_key, links):
 		)
 		items.append(section)
 
-	targets = {(link_type, link_to) for link_type, link_to, *_ in links}
-	for item in items:
-		if (item.link_type, item.link_to) in targets:
-			frappe.delete_doc("Workspace Sidebar Item", item.name, force=True, ignore_permissions=True)
-
-	items = [item for item in _get_items(sidebar_name) if (item.link_type, item.link_to) not in targets]
-	section = _find_section(items, SECTION_DEFS[section_key]["labels"])
-	link_items = [
-		_create_item(
-			sidebar_name,
-			{
-				"label": label,
-				"type": "Link",
-				"link_type": link_type,
-				"link_to": link_to,
-				"child": 1,
-				**_optional_link_values(link_type),
-			},
-		)
-		for link_type, link_to, label, *_ in links
-	]
-	items.extend(link_items)
+	link_items = []
+	for link_type, link_to, label, *_ in links:
+		matches = [item for item in items if is_plain_link(item, link_type, link_to)]
+		values = {"label": label, "child": 1, **_optional_link_values(link_type)}
+		if matches:
+			link, *duplicates = matches
+			frappe.db.set_value("Workspace Sidebar Item", link.name, values, update_modified=False)
+			for duplicate in duplicates:
+				frappe.delete_doc("Workspace Sidebar Item", duplicate.name, force=True, ignore_permissions=True)
+				items.remove(duplicate)
+		else:
+			link = _create_item(sidebar_name, {"type": "Link", "link_type": link_type, "link_to": link_to, **values})
+			items.append(link)
+		link_items.append(link)
 	items = _place_after(items, [item.name for item in link_items], section.name)
 	_reindex(items)
 
@@ -195,7 +194,7 @@ def _get_items(sidebar_name):
 	return frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": sidebar_name},
-		fields=["name", "idx", "label", "type", "link_type", "link_to"],
+		fields=["name", "idx", "label", "type", *SIDEBAR_ROUTE_FIELDS],
 		order_by="idx, creation",
 	)
 
@@ -231,16 +230,3 @@ def _create_item(sidebar_name, values):
 			"link_to": item.link_to,
 		}
 	)
-
-
-def _place_after(items, item_names, anchor_name):
-	by_name = {item.name: item for item in items}
-	ordered = [item for item in items if item.name not in item_names]
-	anchor_index = next(index for index, item in enumerate(ordered) if item.name == anchor_name)
-	ordered[anchor_index + 1 : anchor_index + 1] = [by_name[name] for name in item_names]
-	return ordered
-
-
-def _reindex(items):
-	for idx, item in enumerate(items, start=1):
-		frappe.db.set_value("Workspace Sidebar Item", item.name, "idx", idx, update_modified=False)

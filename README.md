@@ -101,6 +101,8 @@ mit
 
 ### 本地采购与发料（2026-11-30）
 
+采购单的对账状态来源于财务扩展 `china_finance` 的采购跟进单。独立安装时，采购收货和库存统计可正常使用，采购单显示“未对账”。提交关联采购单的发票仍需先启用对账功能并确认对应入库明细。实现见 [采购对账流程](client_akivision/utils/purchase_order_payment_flow.py)。
+
 AKI 运行环境移除 MES 接入后，本 App 承接普通采购及库存辅助：采购申请合并、按同物料库存单位合计数量的阶梯报价、实际到货汇总、本地发料/批量发料、物料具体明细及已发料进度。采购规则继续复用 ERPNext Pricing Rule；现有客户 App 缺料对话框及分层生产入口沿用原实现。
 
 - `utils/material_request_workflow.py`：采购申请映射、本地发料明细校验、缺料查询和批量处理。写入接口 `issue_from_dialog`、`submit_and_issue`、`batch_issue_material_requests` 仅接受 POST；使用原生库存单创建/提交权限、物料需求读取权限和仓库公司范围校验。父单锁和当前读取限制重复/超量发料；不强制允许零估值。批量业务校验失败逐单回滚，数据库死锁/超时完整回滚并抛出。

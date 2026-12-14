@@ -3,6 +3,7 @@ from frappe import _
 from frappe.utils import flt, nowdate
 
 from erpnext.stock.report.stock_balance.stock_balance import execute as execute_stock_balance
+from client_akivision.utils.access_policy_inventory import visible_item_groups, visible_warehouse_names
 
 
 def execute(filters=None):
@@ -14,13 +15,17 @@ def execute(filters=None):
     company = filters.get("company") or frappe.defaults.get_user_default("Company")
     if not company:
         frappe.throw(_("请先选择公司"))
-    if policy.enabled():
-        frappe.has_permission("Company", "read", doc=company, throw=True)
+    frappe.has_permission("Company", "read", doc=company, throw=True)
 
     from_date = filters.get("from_date") or nowdate()
     to_date = filters.get("to_date") or nowdate()
     warehouse = filters.get("warehouse")
     item_group = filters.get("item_group")
+
+    warehouses = visible_warehouse_names(company, warehouse)
+    if not warehouses:
+        return get_columns(), []
+    item_groups = visible_item_groups(item_group) if item_group else None
 
     _columns, stock_rows = execute_stock_balance(
         frappe._dict(
@@ -39,8 +44,10 @@ def execute(filters=None):
         )
     )
 
-    in_transit = get_purchase_in_transit(company, to_date, warehouse, item_group)
-    historical_locations = get_historical_locations(from_date, item_group)
+    stock_rows = [row for row in stock_rows if row.warehouse in warehouses]
+    in_transit = get_purchase_in_transit(company, to_date, warehouses, item_groups)
+    codes = {row.item_code for row in stock_rows} | in_transit.keys()
+    historical_locations = get_historical_locations(company, from_date, warehouses, codes)
     return get_columns(), summarize_by_item(stock_rows, from_date, to_date, in_transit, historical_locations)
 
 
@@ -67,51 +74,63 @@ def get_columns():
     ]
 
 
-def get_purchase_in_transit(company, to_date, warehouse=None, item_group=None):
-    conditions = [
-        "po.docstatus = 1",
-        "po.status != 'Closed'",
-        "po.company = %(company)s",
-        "po.transaction_date <= %(to_date)s",
-    ]
-    params = {"company": company, "to_date": to_date}
-    if warehouse:
-        conditions.append("poi.warehouse = %(warehouse)s")
-        params["warehouse"] = warehouse
-    if item_group:
-        conditions.append("i.item_group = %(item_group)s")
-        params["item_group"] = item_group
-
+def get_purchase_in_transit(company, to_date, warehouses, item_groups=None):
+    if not warehouses:
+        return {}
+    params = {"company": company, "to_date": to_date, "warehouses": tuple(warehouses)}
+    group_condition = ""
+    if item_groups is not None:
+        group_condition = "AND i.item_group IN %(item_groups)s"
+        params["item_groups"] = tuple(item_groups)
     rows = frappe.db.sql(
-        f"""SELECT poi.item_code, SUM(GREATEST(poi.qty - IFNULL(poi.received_qty, 0), 0)) AS in_transit_qty
-        FROM `tabPurchase Order` po
-        INNER JOIN `tabPurchase Order Item` poi ON poi.parent = po.name
-        INNER JOIN `tabItem` i ON i.name = poi.item_code
-        WHERE {' AND '.join(conditions)}
-        GROUP BY poi.item_code
-        HAVING SUM(GREATEST(poi.qty - IFNULL(poi.received_qty, 0), 0)) > 0""",
-        params,
-        as_dict=True,
+        f"""WITH order_lines AS (
+            SELECT poi.name, poi.item_code, poi.stock_qty
+            FROM `tabPurchase Order` po
+            JOIN `tabPurchase Order Item` poi ON poi.parent = po.name
+            JOIN `tabItem` i ON i.name = poi.item_code
+            WHERE po.docstatus = 1 AND po.status != 'Closed' AND po.company = %(company)s
+              AND po.transaction_date <= %(to_date)s AND poi.warehouse IN %(warehouses)s
+              {group_condition}
+        ), receipt_quantities AS (
+            SELECT ri.purchase_order_item AS order_line, SUM(COALESCE(ri.received_qty, 0)
+                * COALESCE(NULLIF(ri.conversion_factor, 0), 1)) AS received
+            FROM order_lines ordered
+            JOIN `tabPurchase Receipt Item` ri ON ri.purchase_order_item = ordered.name
+            JOIN `tabPurchase Receipt` pr ON pr.name = ri.parent
+            WHERE pr.docstatus = 1 AND pr.company = %(company)s AND pr.posting_date <= %(to_date)s
+            GROUP BY ri.purchase_order_item
+            UNION ALL
+            SELECT ii.po_detail AS order_line, SUM(COALESCE(ii.received_qty, 0)
+                * COALESCE(NULLIF(ii.conversion_factor, 0), 1)) AS received
+            FROM order_lines ordered
+            JOIN `tabPurchase Invoice Item` ii ON ii.po_detail = ordered.name
+            JOIN `tabPurchase Invoice` pi ON pi.name = ii.parent
+            WHERE pi.docstatus = 1 AND pi.update_stock = 1 AND pi.company = %(company)s
+              AND pi.posting_date <= %(to_date)s
+            GROUP BY ii.po_detail
+        ), received_per_line AS (
+            SELECT order_line, SUM(received) AS received
+            FROM receipt_quantities GROUP BY order_line
+        )
+        SELECT ordered.item_code,
+            SUM(GREATEST(ordered.stock_qty - COALESCE(receipts.received, 0), 0)) AS in_transit_qty
+        FROM order_lines ordered
+        LEFT JOIN received_per_line receipts ON receipts.order_line = ordered.name
+        GROUP BY ordered.item_code HAVING in_transit_qty > 0""",
+        params, as_dict=True,
     )
     return {row.item_code: flt(row.in_transit_qty) for row in rows}
 
 
-def get_historical_locations(from_date, item_group=None):
-    conditions = ["sle.posting_date < %(from_date)s", "sle.is_cancelled = 0"]
-    params = {"from_date": from_date}
-    if item_group:
-        conditions.append("i.item_group = %(item_group)s")
-        params["item_group"] = item_group
-
+def get_historical_locations(company, from_date, warehouses, item_codes):
+    if not item_codes or not warehouses:
+        return {}
     rows = frappe.db.sql(
-        f"""SELECT sle.item_code, sle.warehouse
-        FROM `tabStock Ledger Entry` sle
-        INNER JOIN `tabItem` i ON i.name = sle.item_code
-        WHERE {' AND '.join(conditions)}
-          AND sle.warehouse IS NOT NULL AND sle.warehouse != ''
-        GROUP BY sle.item_code, sle.warehouse""",
-        params,
-        as_dict=True,
+        """SELECT DISTINCT item_code, warehouse FROM `tabStock Ledger Entry`
+        WHERE company = %(company)s AND warehouse IN %(warehouses)s AND item_code IN %(item_codes)s
+          AND posting_date < %(from_date)s AND is_cancelled = 0""",
+        {"company": company, "from_date": from_date, "warehouses": tuple(warehouses),
+         "item_codes": tuple(item_codes)}, as_dict=True,
     )
     locations = {}
     for row in rows:
@@ -126,7 +145,7 @@ def summarize_by_item(stock_rows, from_date, to_date, in_transit=None, historica
     if not item_codes:
         return []
 
-    item_fields = ["name"]
+    item_fields = ["name", "item_group", "item_name"]
     item_meta = frappe.get_meta("Item")
     if item_meta.has_field("custom_version"):
         item_fields.append("custom_version")
@@ -135,23 +154,25 @@ def summarize_by_item(stock_rows, from_date, to_date, in_transit=None, historica
 
     item_details = {
         row.name: row
-        for row in frappe.get_all(
+        for row in frappe.get_list(
             "Item",
             filters={"name": ["in", item_codes]},
-            fields=item_fields,
+            fields=item_fields, limit_page_length=0,
         )
     }
 
     summary = {}
     for row in stock_rows:
+        if row.item_code not in item_details:
+            continue
         data = summary.setdefault(
             row.item_code,
             frappe._dict(
                 {
                     "item_code": row.item_code,
                     "item_name": row.item_name,
-                    "version": item_details.get(row.item_code, {}).get("custom_version") or "",
-                    "applicable_model": item_details.get(row.item_code, {}).get("custom_applicable_model") or "",
+                    "version": item_details[row.item_code].get("custom_version") or "",
+                    "applicable_model": item_details[row.item_code].get("custom_applicable_model") or "",
                     "item_group": row.item_group,
                     "opening_qty": 0.0,
                     "in_qty": 0.0,
@@ -184,18 +205,17 @@ def summarize_by_item(stock_rows, from_date, to_date, in_transit=None, historica
         result.append(row)
 
     for item_code, qty in in_transit.items():
-        if item_code in summary:
+        if item_code in summary or item_code not in item_details:
             continue
-        item = frappe.db.get_value("Item", item_code, ["item_name", "item_group"], as_dict=True) or {}
-        details = item_details.get(item_code, {})
+        details = item_details[item_code]
         result.append(
             frappe._dict(
                 {
                     "item_code": item_code,
-                    "item_name": item.get("item_name") or item_code,
+                    "item_name": details.get("item_name") or item_code,
                     "version": details.get("custom_version") or "",
                     "applicable_model": details.get("custom_applicable_model") or "",
-                    "item_group": item.get("item_group") or "",
+                    "item_group": details.get("item_group") or "",
                     "opening_qty": 0.0,
                     "in_qty": 0.0,
                     "out_qty": 0.0,

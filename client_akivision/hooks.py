@@ -55,7 +55,7 @@ app_include_js = [
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
 	"/assets/client_akivision/js/data_transfer_fields.js?v=2026121101",
 	"/assets/client_akivision/js/desk_data_export.js?v=2026121101",
-	"/assets/client_akivision/js/inline_data_import.js?v=2026121102",
+	"/assets/client_akivision/js/inline_data_import.js?v=2026121402",
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026101602",
 	"/assets/client_akivision/js/desk_amount_format.js?v=2026121102",
 	"/assets/client_akivision/js/list_horizontal_scroll.js?v=2026112701",
@@ -130,7 +130,6 @@ doctype_js = {
 	"Stock Entry": "public/js/stock_entry_labor.js",
 	"Purchase Receipt": "public/js/purchase_receipt_quality_gate.js",
 	"Engineering Drawing": "public/js/engineering_drawing.js",
-	"KPI Metric Definition": "public/js/kpi_metric_definition.js",
 	"Project": ["public/js/project_cost_detail.js", "public/js/project_progress.js", "public/js/project_files.js", "public/js/project_development_application_visibility.js"],
 	"Timesheet": "public/js/timesheet_hide_company_customer.js?v=2026102101",
 }
@@ -229,7 +228,6 @@ after_migrate = [
 	"client_akivision.utils.delivery_trip_express.ensure_schema",
 	"client_akivision.utils.custom_field_schema.sync_standard_custom_fields",
 	"client_akivision.utils.purchase_order_fields.ensure_schema",
-	"client_akivision.utils.item_product_identity.ensure_schema",
 	"client_akivision.utils.item_categories.sync_item_categories",
 	"client_akivision.utils.sales_order_product_cost.ensure_schema",
 	"client_akivision.utils.item_product_identity.ensure_sales_product_permissions",
@@ -249,10 +247,8 @@ after_migrate = [
 	"client_akivision.utils.manufacturing_sidebar.sync_manufacturing_sidebar_entries",
 	"client_akivision.utils.quality_sidebar.sync_quality_sidebar_entries",
 	"client_akivision.utils.accounts_setup_sidebar.sync_accounts_setup_sidebar_entries",
-	"client_akivision.utils.project_progress.ensure_schema",
 	"client_akivision.utils.other_forms_sidebar.sync_other_forms_sidebar_entries",
 	"client_akivision.utils.misc_purchase.ensure_schema",
-	"client_akivision.utils.supplier_fields.ensure_schema",
 	"client_akivision.utils.selling_dashboard_metrics.ensure_selling_dashboard_cards",
 	"client_akivision.utils.buying_dashboard_metrics.ensure_buying_dashboard_chart",
 	"client_akivision.utils.manufacturing_dashboard_metrics.ensure_manufacturing_dashboard_cards",
@@ -266,16 +262,11 @@ after_migrate = [
 	"client_akivision.utils.supplier_purchase_consolidation.ensure_schema",
 	"client_akivision.utils.sales_order_production_cost.ensure_schema",
 	"client_akivision.utils.manufacture_quality_gate.ensure_schema",
-	"client_akivision.utils.purchase_order_drawing.ensure_schema",
-	"client_akivision.utils.purchase_order_tracking.ensure_schema",
 	"client_akivision.utils.purchase_quality_flow.ensure_schema",
 	"client_akivision.utils.quality_inspection_layout.ensure_layout",
 	"client_akivision.utils.purchase_order_payment_flow.ensure_schema",
-	"client_akivision.utils.bom.ensure_schema",
 	"client_akivision.utils.bom_version.ensure_schema",
-	"client_akivision.utils.project_cost.ensure_schema",
 	"client_akivision.utils.project_permissions.ensure_schema",
-	"client_akivision.utils.project_development_application.ensure_schema",
 	"client_akivision.client_akivision.doctype.material_stocktake_summary.material_stocktake_summary.ensure_stocktake_difference_reasons",
 	"client_akivision.utils.inventory_impairment.ensure_schema",
 	"client_akivision.utils.sales_product_field_permissions.ensure_schema",
@@ -785,6 +776,7 @@ override_whitelisted_methods.update({
 after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")
 after_migrate.append("client_akivision.utils.user_form.ensure_schema")
 after_install = [
+	"client_akivision.utils.custom_field_schema.sync_standard_custom_fields",
 	"client_akivision.utils.list_quick_entry.ensure_schema",
 	"client_akivision.utils.manufacturing_dashboard_metrics.ensure_manufacturing_dashboard_cards",
 	"client_akivision.utils.customer_order_reference.ensure_schema",
@@ -849,9 +841,9 @@ override_whitelisted_methods.update({
 })
 
 # Phased ERP rollout: additive schema and server-side association validation.
-after_migrate.append("client_akivision.utils.erp_rollout.ensure_schema")
+after_migrate.append("client_akivision.utils.erp_rollout.ensure_rollout_fields")
 after_migrate.append("client_akivision.utils.stock_movement.backfill")
-after_install.append("client_akivision.utils.stock_movement.install")
+after_install.append("client_akivision.utils.stock_movement.backfill")
 after_migrate.append("client_akivision.utils.customer_numbering.ensure_schema")
 after_install.append("client_akivision.utils.customer_numbering.ensure_schema")
 after_migrate.append("client_akivision.utils.temporary_customer.ensure_schema")

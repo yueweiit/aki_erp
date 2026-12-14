@@ -70,6 +70,7 @@
 			submit_after_import: values.submit_after_import ? 1 : 0,
 			import_mode: values.import_mode || "standard",
 			company: values.flat_company || "",
+			legacy_company: dialog.get_value("legacy_company") || "",
 			quantity: values.flat_quantity || 1,
 			is_default: values.flat_is_default ? 1 : 0,
 		};
@@ -391,7 +392,11 @@
 					}
 					const details = messages.length ? `<ul class="mb-0">${messages.join("")}</ul>` : "";
 					set_status(dialog, `${format_status(status.status)}：${counts}${details}`, indicator);
-					if (state.sales_import && status.status !== "Success") {
+					if ((state.sales_import || status.legacy_receipt) && status.status !== "Success") {
+						if (status.legacy_receipt && status.success) {
+							dialog.set_df_property("import_file", "read_only", 1);
+							dialog.set_df_property("legacy_company", "read_only", 1);
+						}
 						state.has_blocking_warnings = !status.retryable;
 						if (failures.length && !status.retryable) {
 							dialog.set_primary_action(__("Preview Again"), () => dialog.fields_dict.import_file.reload_attachment());
@@ -621,7 +626,7 @@
 			if (!visible) state.picker?.hide_hint();
 			dialog.get_secondary_btn().toggleClass("hide", !visible);
 			state.advanced_visible = visible;
-			["template_sheet", "template_fields_html", "use_csv_sniffer", "custom_delimiters", "delimiter_options", "import_mode", "flat_company", "flat_quantity", "flat_is_default", "mute_emails", "submit_after_import"].forEach((fieldname) => {
+			["template_sheet", "template_fields_html", "legacy_company", "use_csv_sniffer", "custom_delimiters", "delimiter_options", "import_mode", "flat_company", "flat_quantity", "flat_is_default", "mute_emails", "submit_after_import"].forEach((fieldname) => {
 				const field = dialog.fields_dict[fieldname];
 				if (!field) return;
 				const selected = fieldname === "template_sheet" ? state.template_sheet :
@@ -631,6 +636,7 @@
 					&& (!is_upsert() || (fieldname !== "template_sheet" && (fieldname !== "template_fields_html" || doctype !== "Item")))
 					&& (fieldname !== "custom_delimiters" || dialog.get_value("use_csv_sniffer"))
 					&& (fieldname !== "delimiter_options" || (dialog.get_value("use_csv_sniffer") && dialog.get_value("custom_delimiters")))
+					&& (fieldname !== "legacy_company" || ["Purchase Order", "Purchase Receipt", "Stock Entry", "Payment Entry"].includes(doctype))
 					&& (!fieldname.startsWith("flat_") || state.import_mode === "bom_flattened");
 				field.df.hidden = show ? 0 : 1;
 				field.refresh?.();
@@ -818,6 +824,9 @@
 						}
 					},
 				},
+				{fieldname: "legacy_company", label: __("Company for legacy ledgers"), fieldtype: "Link", options: "Company", hidden: 1,
+					description: __("Used when the legacy workbook has no Company column."),
+					onchange: () => state.file_url && prepare_preview(state.file_url)},
 				...(doctype === "BOM"
 					? [
 						{fieldname: "flat_company", label: __("公司"), fieldtype: "Link", options: "Company", hidden: 1, description: __("展开表没有公司列，必须在这里选择。")},

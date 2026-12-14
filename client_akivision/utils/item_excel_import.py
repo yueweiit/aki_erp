@@ -103,27 +103,6 @@ def save_row(row, import_type):
 
 
 def run(task, import_type=None):
-	from frappe.core.doctype.data_import.importer import create_import_log
-	import_type = import_type or task.import_type
-	rows, warnings = plan(task.import_file, import_type, use_sniffer=task.use_csv_sniffer)
-	if warnings:
-		task.db_set("status", "Error")
-		create_import_log(task.name, 0, {"success": False, "messages": warnings, "row_indexes": []})
-		return {"status": "Error"}
-	task.db_set("payload_count", len(rows))
-	success = []
-	for index, row in enumerate(rows):
-		try:
-			name = save_row(row, import_type)
-			create_import_log(task.name, index, {"success": True, "docname": name, "row_indexes": [row["excel_row"]]})
-			success.append(True)
-			frappe.db.commit()
-		except Exception:
-			frappe.db.rollback()
-			create_import_log(task.name, index, {"success": False, "exception": frappe.get_traceback(),
-				"messages": frappe.local.message_log, "row_indexes": [row["excel_row"]]})
-			frappe.clear_messages()
-			success.append(False)
-	status = "Success" if all(success) else "Partial Success" if any(success) else "Error"
-	task.db_set("status", status)
-	return {"name": task.name, "status": status}
+	from client_akivision.utils.import_rows import run_fixed
+
+	return run_fixed(task, import_type, plan, save_row)

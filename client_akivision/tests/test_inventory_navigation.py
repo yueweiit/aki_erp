@@ -6,10 +6,43 @@ from unittest.mock import patch
 
 import frappe
 
-from client_akivision.utils import master_data_sidebar, other_forms_sidebar, stock_sidebar
+from client_akivision.utils import buying_sidebar, master_data_sidebar, other_forms_sidebar, stock_sidebar
 
 
 class TestInventoryNavigation(unittest.TestCase):
+	def test_stock_groups_keep_scoped_pick_lists_and_remove_only_exact_duplicates(self):
+		sections = [frappe._dict(name=label, type="Section Break", label=label)
+			for label in ("入库与出库", "报表", "其他表单")]
+		pick_list = frappe._dict(name="standard", type="Link", link_type="DocType", link_to="Pick List")
+		scoped = [frappe._dict(pick_list, name=field, **{field: value}) for field, value in (
+			("filters", '[["Pick List","status","=","Open"]]'), ("navigate_to_tab", "Report"),
+			("route_options", '{"company":"Company A"}'), ("url", "/desk/pick-list?company=Company A"),
+		)]
+		duplicate = frappe._dict(scoped[0], name="duplicate")
+		with (
+			patch.object(frappe, "get_all", return_value=[*sections, pick_list, *scoped, duplicate]),
+			patch.object(frappe, "delete_doc") as remove,
+			patch.object(frappe.db, "set_value"),
+			patch.object(frappe, "clear_cache"),
+		):
+			stock_sidebar.group_stock_sidebar_entries()
+			remove.assert_called_once_with("Workspace Sidebar Item", "duplicate", ignore_permissions=True)
+
+	def test_buying_only_merges_plain_links(self):
+		plain = frappe._dict(name="standard", type="Link", link_type="Report", link_to="Purchase List")
+		duplicate = frappe._dict(plain, name="duplicate", route_options="{}")
+		scoped = [frappe._dict(plain, name=key, **{key: value}) for key, value in (
+			("filters", '{"warehouse":"A"}'), ("route_options", '{"company":"B"}'),
+			("navigate_to_tab", "details"), ("url", "/custom-purchases"))]
+		items = [*scoped, plain, duplicate]
+		with patch.object(frappe, "delete_doc") as remove, patch.object(frappe.db, "set_value"):
+			for _ in range(2):
+				link = buying_sidebar._ensure_single_link(items, link_type="Report", link_to="Purchase List",
+					label="Purchase List", icon="sheet", child=1)
+				self.assertEqual(link.name, "standard")
+			remove.assert_called_once_with("Workspace Sidebar Item", "duplicate", force=True, ignore_permissions=True)
+		self.assertEqual(items, [*scoped, plain])
+
 	def test_sidebar_sync_keeps_stock_shortcuts_with_distinct_routes(self):
 		definition = {"link_type": "DocType", "link_to": "Stock Entry", "label": "Stock Movements"}
 		heading = frappe._dict(name="common", type="Section Break", label="Common Forms", child=0)

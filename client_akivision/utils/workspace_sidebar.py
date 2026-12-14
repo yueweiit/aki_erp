@@ -113,9 +113,31 @@ def _sidebar_link_route_key(row):
                     value = json.loads(value)
                 except ValueError:
                     pass
-            value = json.dumps(value, sort_keys=True, separators=(",", ":"))
+            value = "" if value in ({}, [], None, "") else json.dumps(value, sort_keys=True, separators=(",", ":"))
         key.append(value)
     return tuple(key)
+
+
+SIDEBAR_ROUTE_FIELDS = ["link_type", "link_to", "url", "filters", "route_options", "navigate_to_tab"]
+
+
+def is_plain_link(row, link_type, link_to):
+    return row.get("type") == "Link" and _sidebar_link_route_key(row) == _sidebar_link_route_key(
+        {"link_type": link_type, "link_to": link_to}
+    )
+
+
+def reindex_sidebar_items(items):
+    for idx, item in enumerate(items, start=1):
+        frappe.db.set_value("Workspace Sidebar Item", item.name, "idx", idx, update_modified=False)
+
+
+def place_sidebar_items_after(items, item_names, anchor_name):
+    by_name = {item.name: item for item in items}
+    ordered = [item for item in items if item.name not in item_names]
+    anchor_index = next(index for index, item in enumerate(ordered) if item.name == anchor_name)
+    ordered[anchor_index + 1 : anchor_index + 1] = [by_name[name] for name in item_names]
+    return ordered
 
 
 def add_users_to_build_sidebar(sidebars):

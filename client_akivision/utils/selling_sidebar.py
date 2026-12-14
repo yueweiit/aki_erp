@@ -2,6 +2,13 @@
 
 import frappe
 
+from client_akivision.utils.workspace_sidebar import (
+	SIDEBAR_ROUTE_FIELDS,
+	is_plain_link,
+	place_sidebar_items_after as _place_after,
+	reindex_sidebar_items as _reindex,
+)
+
 
 SIDEBAR_NAME = "Selling"
 REPORTS = (
@@ -16,16 +23,13 @@ def sync_selling_sidebar_entries():
 		return
 
 	items = _get_items()
-	existing_product_link = next((item for item in items if item.type == "Link" and item.link_type == "Page"
-		and item.link_to == "sales-products"), None)
-	item_link = next((item for item in items if item.type == "Link" and item.link_type == "DocType"
-		and item.link_to == "Item"), None)
+	existing_product_link = next((item for item in items if is_plain_link(item, "Page", "sales-products")), None)
+	item_link = next((item for item in items if is_plain_link(item, "DocType", "Item")), None)
 	item_position = items.index(item_link) if item_link else None
 	if item_link:
 		frappe.delete_doc("Workspace Sidebar Item", item_link.name, ignore_permissions=True)
 		items.remove(item_link)
-	price_link = next((item for item in items if item.type == "Link" and item.link_type == "DocType"
-		and item.link_to == "Item Price"), None)
+	price_link = next((item for item in items if is_plain_link(item, "DocType", "Item Price")), None)
 	price_position = items.index(price_link) if price_link else None
 	if price_link:
 		frappe.delete_doc("Workspace Sidebar Item", price_link.name, ignore_permissions=True)
@@ -50,7 +54,7 @@ def sync_selling_sidebar_entries():
 	# ERPNext's fixture labels this native DocType as Tax Template. Keep its
 	# technical link unchanged while using the business-facing label.
 	for item in items:
-		if item.type == "Link" and item.link_type == "DocType" and item.link_to == "Sales Taxes and Charges Template":
+		if is_plain_link(item, "DocType", "Sales Taxes and Charges Template"):
 			frappe.db.set_value(
 				"Workspace Sidebar Item",
 				item.name,
@@ -109,7 +113,7 @@ def sync_selling_sidebar_entries():
 def hide_selling_item_entry():
 	"""Hide only the raw material list entry in the Selling sidebar."""
 	for item in _get_items():
-		if item.type == "Link" and item.link_type == "DocType" and item.link_to == "Item":
+		if is_plain_link(item, "DocType", "Item"):
 			frappe.delete_doc("Workspace Sidebar Item", item.name, ignore_permissions=True)
 	_reindex(_get_items())
 	frappe.cache.delete_key("bootinfo")
@@ -140,14 +144,14 @@ def _get_items():
 	return frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": SIDEBAR_NAME},
-		fields=["name", "idx", "label", "type", "link_type", "link_to"],
+		fields=["name", "idx", "label", "type", *SIDEBAR_ROUTE_FIELDS],
 		order_by="idx, creation",
 	)
 
 
 def _ensure_link(items, *, link_type, link_to, label, icon, child):
 	item = next(
-		(item for item in items if item.type == "Link" and item.link_type == link_type and item.link_to == link_to),
+		(item for item in items if is_plain_link(item, link_type, link_to)),
 		None,
 	)
 	if not item:
@@ -216,16 +220,3 @@ def _move_after(items, item_name, anchor_link_to):
 		return items
 	ordered.insert(anchor_index + 1, target)
 	return ordered
-
-
-def _place_after(items, item_names, anchor_name):
-	by_name = {item.name: item for item in items}
-	ordered = [item for item in items if item.name not in item_names]
-	anchor_index = next(index for index, item in enumerate(ordered) if item.name == anchor_name)
-	ordered[anchor_index + 1 : anchor_index + 1] = [by_name[name] for name in item_names]
-	return ordered
-
-
-def _reindex(items):
-	for idx, item in enumerate(items, start=1):
-		frappe.db.set_value("Workspace Sidebar Item", item.name, "idx", idx, update_modified=False)

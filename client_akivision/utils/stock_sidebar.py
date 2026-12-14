@@ -1,9 +1,16 @@
 """Idempotent Stock sidebar entries owned by client_akivision."""
 
 import frappe
+
+from client_akivision.utils.workspace_sidebar import (
+	SIDEBAR_ROUTE_FIELDS,
+	_sidebar_link_route_key,
+	is_plain_link,
+	reindex_sidebar_items as _reindex,
+)
 from frappe import _
 
-from client_akivision.utils.buying_sidebar import _ensure_single_link, _reindex
+from client_akivision.utils.buying_sidebar import _ensure_single_link
 
 
 SIDEBAR_NAME = "Stock"
@@ -29,7 +36,7 @@ def is_standard_inventory_link(item):
 	return (
 		item.get("type") == "Link"
 		and (item.get("link_type"), item.get("link_to")) in STANDARD_INVENTORY_LABELS
-		and not any(item.get(field) for field in ("filters", "route_options", "tab", "navigate_to_tab"))
+		and is_plain_link(item, item.get("link_type"), item.get("link_to"))
 	)
 
 
@@ -63,7 +70,7 @@ def sync_stock_sidebar_entries():
 	items = frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": SIDEBAR_NAME},
-		fields=["name", "idx", "label", "type", "link_type", "link_to", "filters", "route_options", "navigate_to_tab"],
+		fields=["name", "idx", "label", "type", *SIDEBAR_ROUTE_FIELDS],
 		order_by="idx, creation",
 	)
 	section_types = {"Section Break", "Card Break", "Sidebar Item Group"}
@@ -86,7 +93,7 @@ def sync_stock_sidebar_entries():
 		)
 
 	for item in items:
-		target = LINK_LABELS.get(item.link_to)
+		target = LINK_LABELS.get(item.link_to) if is_plain_link(item, "DocType", item.link_to) else None
 		if is_standard_inventory_link(item):
 			target = STANDARD_INVENTORY_LABELS[item.link_type, item.link_to]
 		if item.type == "Link" and target and item.label != target:
@@ -128,7 +135,7 @@ def sync_stock_sidebar_entries():
 			label="物料折旧汇总", icon="chart-line", child=1, parent=SIDEBAR_NAME,
 		)
 	items = frappe.get_all("Workspace Sidebar Item", filters={"parent": SIDEBAR_NAME},
-		fields=["name", "idx", "label", "type", "link_type", "link_to"], order_by="idx, creation")
+		fields=["name", "idx", "label", "type", *SIDEBAR_ROUTE_FIELDS], order_by="idx, creation")
 	items = _move_after_dashboard(items, bin_item.name)
 	items = _move_after_item(items, stocktake_item.name, bin_item.name)
 	_reindex(items)
@@ -140,14 +147,12 @@ def sync_stock_sidebar_entries():
 
 def group_stock_sidebar_entries():
 	"""Put every uncategorized inventory link in one final ``其他表单`` group."""
-	from client_akivision.utils.workspace_sidebar import _sidebar_link_route_key
-
 	items = frappe.get_all("Workspace Sidebar Item", filters={"parent": SIDEBAR_NAME},
-		fields=["name", "label", "type", "link_type", "link_to", "filters", "route_options", "navigate_to_tab"],
+		fields=["name", "label", "type", *SIDEBAR_ROUTE_FIELDS],
 		order_by="idx, creation")
 	links = [item for item in items if item.type == "Link"]
 	for item in list(links):
-		if item.link_to == "Product List":
+		if item.link_to == "Product List" and is_plain_link(item, item.link_type, item.link_to):
 			frappe.delete_doc("Workspace Sidebar Item", item.name, ignore_permissions=True)
 			links.remove(item)
 	groups = [
@@ -170,19 +175,16 @@ def group_stock_sidebar_entries():
 			{"label": label, "child": 0, "collapsible": 1, "keep_closed": int(keep_closed)}, update_modified=False)
 		ordered.append(section)
 		used.add(section.name)
-		seen_targets = set()
+		seen_routes = set()
 		for target in target_links:
 			matches = [item for item in links if item.name not in used and item.link_to == target]
 			for item in matches:
-				# Do not show duplicate navigation rows (not duplicate business data).
-				key = item.link_to
-				if item.link_to in STANDARD_INVENTORY_TARGETS:
-					key = _sidebar_link_route_key({**item, "tab": item.get("navigate_to_tab")})
-				if key in seen_targets:
+				key = _sidebar_link_route_key(item)
+				if key in seen_routes:
 					frappe.delete_doc("Workspace Sidebar Item", item.name, ignore_permissions=True)
 					used.add(item.name)
 					continue
-				seen_targets.add(key)
+				seen_routes.add(key)
 				used.add(item.name)
 				frappe.db.set_value("Workspace Sidebar Item", item.name, "child", 1, update_modified=False)
 				ordered.append(item)

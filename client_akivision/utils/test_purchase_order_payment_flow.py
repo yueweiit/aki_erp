@@ -24,6 +24,25 @@ class TestPurchaseOrderPaymentFlow(unittest.TestCase):
 				_recalculate("PO")
 				self.assertEqual(mock.db.set_value.call_args.args[2]["custom_procurement_flow_status"], expected)
 
+	def test_without_finance_orders_remain_unreconciled_and_invoices_require_reconciliation(self):
+		with patch("client_akivision.utils.purchase_order_payment_flow.frappe") as mock:
+			mock.db.exists.return_value = None
+			mock.get_installed_apps.return_value = ["erpnext", "client_akivision"]
+			mock.get_doc.return_value = frappe._dict(docstatus=1, per_received=100, per_billed=0)
+			mock.db.sql.return_value = []
+			_recalculate("PO")
+			self.assertEqual(mock.db.set_value.call_args.args[2]["custom_procurement_flow_status"], "待对账")
+			self.assertNotIn("Purchase Follow Up", mock.db.sql.call_args.args[0])
+			mock.db.get_value.side_effect = [
+				frappe._dict(docstatus=1, company="C", supplier="S", currency="CNY", is_return=0),
+				frappe._dict(parent="PR", item_code="ITEM", purchase_order="PO", purchase_order_item="POI")]
+			mock.throw.side_effect = ValueError
+			row = frappe._dict(idx=1, purchase_order="PO", po_detail="POI", purchase_receipt="PR",
+				pr_detail="PRI", item_code="ITEM")
+			with self.assertRaises(ValueError):
+				validate_invoice_reconciliation(frappe._dict(items=[row], company="C", supplier="S", currency="CNY"))
+			self.assertEqual(mock.db.sql.call_count, 1)
+
 	def test_invoice_requires_confirmed_matching_receipt(self):
 		row = frappe._dict(idx=1, purchase_order="PO", po_detail="POI", purchase_receipt="PR",
 			pr_detail="PRI", item_code="ITEM")

@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from client_akivision.utils.stock_entry_types import get_stock_entry_type_label
+
 
 def execute(filters=None):
 	filters = frappe._dict(filters or {})
@@ -61,22 +63,6 @@ def get_columns():
 		{"label": _("来源单据"), "fieldname": "source_document", "fieldtype": "Data", "width": 160},
 		{"label": _("状态"), "fieldname": "document_status", "fieldtype": "Data", "width": 90},
 	]
-
-
-def get_stock_entry_type_label(stock_entry_type, purpose):
-	type_label_map = {
-		"Material Issue": _("物料发放"),
-		"Material Receipt": _("物料接收"),
-		"Material Transfer": _("物料调拨"),
-		"Material Transfer for Manufacture": _("生产领料"),
-		"Manufacture": _("生产制造"),
-		"Repack": _("重新包装"),
-		"Send to Subcontractor": _("外发加工"),
-		"Material Consumption for Manufacture": _("生产消耗"),
-	}
-	if stock_entry_type:
-		return type_label_map.get(stock_entry_type) or _(stock_entry_type)
-	return type_label_map.get(purpose) or _(purpose) or purpose
 
 
 def get_data(filters):

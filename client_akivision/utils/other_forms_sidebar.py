@@ -5,7 +5,11 @@ from pathlib import Path
 
 import frappe
 
-from client_akivision.utils.workspace_sidebar import _sidebar_link_route_key
+from client_akivision.utils.workspace_sidebar import (
+	SIDEBAR_ROUTE_FIELDS,
+	_sidebar_link_route_key,
+	reindex_sidebar_items as _reindex,
+)
 
 
 SECTION_TYPES = {"Section Break", "Card Break", "Sidebar Item Group"}
@@ -251,8 +255,7 @@ def _get_items(sidebar_name):
 	return frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": sidebar_name},
-		fields=["name", "idx", "label", "type", "link_type", "link_to", "icon", "child",
-			"url", "filters", "route_options", "navigate_to_tab"],
+		fields=["name", "idx", "label", "type", "icon", "child", *SIDEBAR_ROUTE_FIELDS],
 		order_by="idx, creation",
 	)
 
@@ -274,8 +277,3 @@ def _create_item(sidebar_name, values):
 	)
 	item.insert(ignore_permissions=True)
 	return frappe._dict({"name": item.name, **values})
-
-
-def _reindex(items):
-	for idx, item in enumerate(items, start=1):
-		frappe.db.set_value("Workspace Sidebar Item", item.name, "idx", idx, update_modified=False)

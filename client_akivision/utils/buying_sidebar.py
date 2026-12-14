@@ -2,6 +2,12 @@
 
 import frappe
 
+from client_akivision.utils.workspace_sidebar import (
+	SIDEBAR_ROUTE_FIELDS,
+	is_plain_link,
+	reindex_sidebar_items as _reindex,
+)
+
 
 SIDEBAR_NAME = "Buying"
 
@@ -39,28 +45,23 @@ def sync_buying_sidebar_entries():
 
 	# Keep purchasing users focused on purchase requests while retaining the
 	# native DocType link so the sidebar item remains visible in Desk.
-	material_request = next(
-		(
-			item
-			for item in items
-			if item.type == "Link"
-			and (
-				(item.link_type == "DocType" and item.link_to == "Material Request")
-				or (item.link_type == "URL" and "material-request" in (item.link_to or ""))
-			)
-		),
-		None,
-	)
-	if material_request:
-		frappe.db.set_value(
-			"Workspace Sidebar Item",
-			material_request.name,
-			{"label": "Purchase Request", "link_type": "DocType", "link_to": "Material Request"},
-			update_modified=False,
-		)
-		material_request.label = "Purchase Request"
-		material_request.link_type = "DocType"
-		material_request.link_to = "Material Request"
+	# Older sidebars may store the plain URL in either URL field.
+	for item in items:
+		if item.link_type != "URL":
+			continue
+		route = item.get("url") or item.link_to
+		if route not in ("/app/material-request", "/desk/material-request"):
+			continue
+		if item.get("url") and item.link_to not in (None, "", route):
+			continue
+		if not is_plain_link({**item, "url": "", "link_to": route}, "URL", route):
+			continue
+		values = {"link_type": "DocType", "link_to": "Material Request", "url": ""}
+		frappe.db.set_value("Workspace Sidebar Item", item.name, values, update_modified=False)
+		item.update(values)
+	request_link = next((item for item in items if is_plain_link(item, "DocType", "Material Request")), None)
+	_ensure_single_link(items, link_type="DocType", link_to="Material Request", label="Purchase Request",
+		icon=request_link.icon if request_link else "list", child=request_link.child if request_link else 0)
 
 	purchase_receipt = _ensure_single_link(
 		items,
@@ -243,7 +244,7 @@ def _get_items():
 	return frappe.get_all(
 		"Workspace Sidebar Item",
 		filters={"parent": SIDEBAR_NAME},
-		fields=["name", "idx", "label", "type", "link_type", "link_to"],
+		fields=["name", "idx", "label", "type", "icon", "child", *SIDEBAR_ROUTE_FIELDS],
 		order_by="idx, creation",
 	)
 
@@ -254,15 +255,15 @@ def _find_section(items, labels):
 
 
 def _remove_links(link_type, link_to):
-	"""Delete every sidebar link matching (link_type, link_to). Idempotent."""
+	"""Delete plain links to this destination, retaining configured views."""
 	for item in _get_items():
-		if item.type == "Link" and item.link_type == link_type and item.link_to == link_to:
+		if is_plain_link(item, link_type, link_to):
 			frappe.delete_doc("Workspace Sidebar Item", item.name, force=True, ignore_permissions=True)
 
 
 def _ensure_single_link(items, *, link_type, link_to, label, icon, child, parent=SIDEBAR_NAME):
 	matches = [
-		item for item in items if item.type == "Link" and item.link_type == link_type and item.link_to == link_to
+		item for item in items if is_plain_link(item, link_type, link_to)
 	]
 	item = matches[0] if matches else None
 
@@ -357,8 +358,3 @@ def _move_before_section(items, item_name, section_labels):
 	else:
 		ordered.insert(section_index, target)
 	return ordered
-
-
-def _reindex(items):
-	for idx, item in enumerate(items, start=1):
-		frappe.db.set_value("Workspace Sidebar Item", item.name, "idx", idx, update_modified=False)

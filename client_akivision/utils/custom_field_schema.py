@@ -188,7 +188,7 @@ REQUIRED_FIELDS = {
 		"custom_progress_actual_completed_on",
 	),
 	"Sales Invoice": ("custom_progress_milestone_code", "custom_progress_step_name", "custom_progress_actual_completed_on"),
-	"Purchase Invoice": ("custom_progress_milestone_code", "custom_progress_step_name", "custom_progress_actual_completed_on", "custom_purchase_follow_up"),
+	"Purchase Invoice": ("custom_progress_milestone_code", "custom_progress_step_name", "custom_progress_actual_completed_on"),
 	"BOM Item": (
 		"custom_import_level",
 		"custom_engineering_drawing",
@@ -281,7 +281,6 @@ REQUIRED_FIELDS = {
 def sync_standard_custom_fields():
 	"""Restore every standard-DocType Custom Field owned by this app."""
 	from client_akivision.utils.item_product_identity import ensure_schema as ensure_item_product_identity_schema
-	ensure_item_product_identity_schema()
 	from client_akivision.patches.v0_0_1 import (
 		add_buying_settings_supplier_quotation_warehouse,
 		add_engineering_drawing_custom_fields,
@@ -292,7 +291,7 @@ def sync_standard_custom_fields():
 		add_safety_stock_custom_fields,
 		add_sales_order_delivery_note_remarks,
 		add_sales_order_high_tech_field,
-	add_sample_loan_in_custom_fields,
+		add_sample_loan_in_custom_fields,
 		add_sample_management_custom_fields,
 		add_supplier_quote_column_mapping_field,
 		add_supplier_quote_item_mapping_field,
@@ -332,14 +331,17 @@ def sync_standard_custom_fields():
 	add_sample_loan_in_custom_fields.create_serial_no_custom_fields()
 	ensure_user_title_field_in_link()
 	ensure_manual_batch_field()
+	ensure_purchase_follow_up_field()
+	# The Excel property setters reference BOM.custom_bom_code and BOM Item.custom_import_level.
+	ensure_bom_schema()
+	ensure_excel_form_fields()
+	# Domain definitions determine the final metadata of fields also present in Excel templates.
+	ensure_item_product_identity_schema()
 	ensure_purchase_order_drawing_schema()
 	ensure_purchase_order_tracking_schema()
-	ensure_bom_schema()
 	ensure_project_cost_schema()
 	ensure_project_development_application_schema()
 	ensure_project_progress_schema()
-	ensure_purchase_follow_up_field()
-	ensure_excel_form_fields()
 	ensure_customer_salesperson_layout()
 	# Customer links store the customer document name and display its human-
 	# readable customer name. Business codes are exposed in dedicated fields.
@@ -650,7 +652,11 @@ def ensure_purchase_follow_up_field():
 
 def validate_standard_custom_fields():
 	missing = []
-	for doctype, fieldnames in REQUIRED_FIELDS.items():
+	required = dict(REQUIRED_FIELDS)
+	from client_akivision.utils.purchase_order_payment_flow import reconciliation_available
+	if reconciliation_available():
+		required["Purchase Invoice"] += ("custom_purchase_follow_up",)
+	for doctype, fieldnames in required.items():
 		if not frappe.db.exists("DocType", doctype):
 			missing.extend(f"{doctype}.{fieldname} (DocType missing)" for fieldname in fieldnames)
 			continue

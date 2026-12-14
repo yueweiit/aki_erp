@@ -3,8 +3,30 @@
 import frappe
 from frappe import _
 from frappe.utils import flt, getdate, nowdate
+from frappe.utils.nestedset import get_descendants_of
 
 from client_akivision.utils import access_policy as policy
+
+
+def visible_warehouse_names(company, requested=None, *, include_disabled=True):
+	filters = {"company": company}
+	if not include_disabled:
+		filters["disabled"] = 0
+	rows = frappe.get_list("Warehouse", filters=filters, fields=["name", "is_group", "lft", "rgt"],
+		limit_page_length=0)
+	if requested:
+		branch = next((row for row in rows if row.name == requested), None)
+		if not branch:
+			frappe.throw(_("Select a warehouse you can read in this company."), frappe.PermissionError)
+		if not branch.is_group:
+			return {branch.name}
+		rows = [row for row in rows if branch.lft < row.lft < branch.rgt]
+	return {row.name for row in rows if not row.is_group}
+
+
+def visible_item_groups(item_group):
+	frappe.has_permission("Item Group", "read", doc=item_group, throw=True)
+	return [item_group, *get_descendants_of("Item Group", item_group)]
 
 
 def execute(filters):
@@ -13,16 +35,10 @@ def execute(filters):
 		frappe.throw(_("Please select a company."))
 	frappe.has_permission("Company", "read", doc=company, throw=True)
 	frappe.has_permission("Bin", "read", throw=True)
-	warehouses = frappe.get_list("Warehouse", filters={"company": company, "disabled": 0},
-		pluck="name", limit_page_length=0)
-	requested = filters.get("warehouse")
-	if requested:
-		if requested not in warehouses:
-			frappe.throw(_("You do not have permission to read this warehouse."), frappe.PermissionError)
-		warehouses = [requested]
+	warehouses = visible_warehouse_names(company, filters.get("warehouse"), include_disabled=False)
 	item_filters = {"is_stock_item": 1}
 	if filters.get("item_group"):
-		item_filters["item_group"] = filters["item_group"]
+		item_filters["item_group"] = ["in", visible_item_groups(filters["item_group"])]
 	items = frappe.get_list("Item", filters=item_filters,
 		fields=["name", "item_name", "stock_uom"], limit_page_length=0)
 	columns = [{"label": _(label), "fieldname": name, "fieldtype": kind, **extra} for label, name, kind, extra in [
@@ -40,7 +56,7 @@ def execute(filters):
 		FROM `tabStock Ledger Entry` WHERE company=%s AND warehouse IN %s AND item_code IN %s
 		AND posting_date<=%s AND is_cancelled=0 GROUP BY item_code,warehouse
 		HAVING ABS(SUM(actual_qty))>0.000001 ORDER BY item_code,warehouse""",
-		(company, warehouses, [i.name for i in items], to_date), as_dict=True)
+		(company, tuple(warehouses), [i.name for i in items], to_date), as_dict=True)
 	by_code = {i.name: i for i in items}
 	return columns, [{**row, "item_name": by_code[row.item_code].item_name,
 		"stock_uom": by_code[row.item_code].stock_uom, "actual_qty": flt(row.actual_qty)} for row in quantities]

@@ -42,6 +42,22 @@ PURCHASE_RECEIPT_REASON = "采购入库"
 WORK_ORDER_REASONS = {"生产领料", "生产补料", "生产退料", "生产入库"}
 
 
+def get_stock_entry_type_label(stock_entry_type, purpose):
+	type_label_map = {
+		"Material Issue": _("物料发放"),
+		"Material Receipt": _("物料接收"),
+		"Material Transfer": _("物料调拨"),
+		"Material Transfer for Manufacture": _("生产领料"),
+		"Manufacture": _("生产制造"),
+		"Repack": _("重新包装"),
+		"Send to Subcontractor": _("外发加工"),
+		"Material Consumption for Manufacture": _("生产消耗"),
+	}
+	if stock_entry_type:
+		return type_label_map.get(stock_entry_type) or _(stock_entry_type)
+	return type_label_map.get(purpose) or _(purpose) or purpose
+
+
 def is_work_order_return(doc):
 	if not cint(doc.get("is_return")):
 		return False
