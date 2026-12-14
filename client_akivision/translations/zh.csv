@@ -2187,3 +2187,5 @@ Custom Delimiters,自定义分隔符
 Delimiter Options,候选分隔符
 Fields and import options,字段和导入选项
 Hide import options,收起导入选项
+Expand New Record Dialogs from Lists,列表新建弹窗全屏显示
+Reload Desk after saving to apply the layout to new record dialogs opened from lists.,保存设置并刷新工作台后，从列表打开的新建弹窗会应用所选布局。

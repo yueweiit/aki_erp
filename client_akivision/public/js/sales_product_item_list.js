@@ -192,6 +192,7 @@
 			},
 		});
 		aki?.bind_item_creation_serial_fields?.(dialog);
+		window.client_akivision?.list_quick_entry?.expand_dialog(dialog);
 		dialog.show();
 	};
 })();

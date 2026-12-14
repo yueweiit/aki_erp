@@ -62,9 +62,11 @@ app_include_js = [
 	"/assets/client_akivision/js/list_identifier_columns.js?v=2026121102",
 	"/assets/client_akivision/js/list_pagination.js?v=2026121007",
 	"/assets/client_akivision/js/list_field_selector_search.js?v=2026092301",
+	"/assets/client_akivision/js/list_quick_entry.js?v=2026121402",
 ]
 app_include_css = [
 	"/assets/client_akivision/css/desk_layout.css?v=2026120903",
+	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
 	"/assets/client_akivision/css/hide_fieldname_tooltips.css?v=2026102201",
@@ -204,6 +206,7 @@ boot_session = ["client_akivision.utils.workspace_sidebar.hide_selling_pos_and_n
 	"client_akivision.utils.branding.apply_boot_branding",
 	"client_akivision.utils.product_cost_navigation.configure_entries",
 	"client_akivision.utils.custom_module_navigation.configure_entries"]
+extend_bootinfo = ["client_akivision.utils.list_quick_entry.extend_bootinfo"]
 
 # Separate costing branches; preserve every existing form script and API.
 for _pcq_doctype in ("Item", "Project", "Work Order"):
@@ -212,6 +215,7 @@ for _pcq_doctype in ("Item", "Project", "Work Order"):
 	doctype_js[_pcq_doctype] = _pcq_scripts + ["public/js/product_cost_entry.js"]
 doctype_js["Sales Order"].append("public/js/sales_order_cost_quote.js")
 after_migrate = [
+	"client_akivision.utils.list_quick_entry.ensure_schema",
 	"client_akivision.utils.customer_order_reference.ensure_schema",
 	"client_akivision.utils.sample_loan_settings.ensure_schema",
 	"client_akivision.utils.custom_module_navigation.ensure_schema",
@@ -781,6 +785,7 @@ override_whitelisted_methods.update({
 after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")
 after_migrate.append("client_akivision.utils.user_form.ensure_schema")
 after_install = [
+	"client_akivision.utils.list_quick_entry.ensure_schema",
 	"client_akivision.utils.manufacturing_dashboard_metrics.ensure_manufacturing_dashboard_cards",
 	"client_akivision.utils.customer_order_reference.ensure_schema",
 	"client_akivision.utils.user_form.ensure_schema",

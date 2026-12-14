@@ -1,0 +1,33 @@
+.modal.aki-expanded-list-entry {
+	--aki-list-entry-viewport-height: 100vh;
+	--aki-list-entry-margin: 16px;
+	top: var(--aki-list-entry-viewport-top, 0px);
+	bottom: auto;
+	height: var(--aki-list-entry-viewport-height);
+}
+
+@supports (height: 100dvh) {
+	.modal.aki-expanded-list-entry {
+		--aki-list-entry-viewport-height: 100dvh;
+	}
+}
+
+.modal.aki-expanded-list-entry > .modal-dialog {
+	width: auto;
+	max-width: none;
+	margin: var(--aki-list-entry-margin);
+}
+
+.modal.aki-expanded-list-entry > .modal-dialog > .modal-content {
+	min-height: calc(var(--aki-list-entry-viewport-height) - 2 * var(--aki-list-entry-margin));
+}
+
+@media (max-width: 575.98px) {
+	.modal.aki-expanded-list-entry {
+		--aki-list-entry-margin: 0px;
+	}
+
+	.modal.aki-expanded-list-entry > .modal-dialog > .modal-content {
+		border-radius: 0;
+	}
+}
