@@ -119,9 +119,11 @@ AKI 两个站点已通过定向 schema 同步和原生 App 卸载移除 MES；`r
 
 `docs/playwright_local_procurement.mjs` 只登录、打开未保存表单和空明细弹窗，验证入口与脚本加载，不保存业务单据。登录参数为 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD`；工具选择沿用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE_PATH`，结果可通过 `ERP_LOCAL_PROCUREMENT_RESULT_PATH` 输出。
 
-### 构建侧栏的用户管理入口
+### 基础资料的用户和角色入口
 
-`utils/workspace_sidebar.py:add_users_to_build_sidebar` 在当前用户的 Desk boot 数据中，将原生 Users 侧栏已获授权的用户、角色、权限及审计日志入口补入 Build（构建）侧栏；保留原分组和目标路由，不复制 Users 首页。去重比较目标类型、名称、URL、路由、筛选、路由参数和表单标签，JSON 参数按规范化内容比较；带不同筛选或标签的同一 DocType 入口可以并存。已有同名分组时将缺失子项插入该组，保留原有折叠、缩进和排序设置，避免产生第二个权限/审计分组。无 Build 或 Users 侧栏时不新增入口，空权限/审计分组不会加入。原生用户入口和构建工具继续可用，操作及数据权限沿用 Frappe；仅调整内存中的导航展示，不修改 Workspace Sidebar 数据或 Frappe 核心，无需数据库迁移。
+通过「基础资料 → 用户与角色」打开原生用户和角色列表。每项入口要求对应的列表读取权限，个人资料的共享权限可用于查看自己的用户记录。如果「基础资料」可见，用户、构建和组织侧栏中的同路由标准快捷项会收起。若岗位隐藏了「基础资料」，原来可见的快捷项继续提供访问。带筛选或表单标签的链接按各自用途显示，权限和审计可从 DLP Framework 进入。
+
+`utils/workspace_sidebar.py:configure_user_role_sidebar` 基于已通过权限和模块筛选的入口计算展示方式。`public/js/sidebar_icons.js` 用当前侧栏数据生成显示项，工作区更新后继续按同一规则收起重复入口。`custom_filters` 根据这份显示结果定位和记忆侧栏。进入侧栏编辑时使用原有条目，拖拽定位到当前渲染的分组。两个 App 的代码和静态资源更新后，重新加载桌面即可生效。
 
 ### AKI 岗位、负责范围与金额权限（2026-12-02）
 

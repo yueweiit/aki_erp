@@ -48,7 +48,7 @@ app_include_js = [
 	"/assets/client_akivision/js/stock_settings_naming.js",
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
 	"/assets/client_akivision/js/desktop_icon_logo.js?v=2026110402",
-	"/assets/client_akivision/js/sidebar_icons.js?v=2026120701",
+	"/assets/client_akivision/js/sidebar_icons.js?v=2026121402",
 	"/assets/client_akivision/js/auto_fulfilment_badges.js?v=2026121103",
 	"/assets/client_akivision/js/project_progress_click_fix.js?v=2026091501",
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
@@ -204,7 +204,8 @@ for _auto_draft_doctype in ("Sales Order", "Delivery Note", "Work Order", "China
 boot_session = ["client_akivision.utils.workspace_sidebar.hide_selling_pos_and_non_delivery_reports",
 	"client_akivision.utils.branding.apply_boot_branding",
 	"client_akivision.utils.product_cost_navigation.configure_entries",
-	"client_akivision.utils.custom_module_navigation.configure_entries"]
+	"client_akivision.utils.custom_module_navigation.configure_entries",
+	"client_akivision.utils.workspace_sidebar.configure_user_role_sidebar"]
 extend_bootinfo = ["client_akivision.utils.list_quick_entry.extend_bootinfo"]
 
 # Separate costing branches; preserve every existing form script and API.

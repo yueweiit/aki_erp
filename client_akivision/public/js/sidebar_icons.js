@@ -427,6 +427,103 @@
 		data.__client_akivision_layout_v1 = true;
 	};
 
+	const user_role_layout = () => {
+		const boot = window.frappe?.boot;
+		const layout = boot?.aki_user_role_sidebar;
+		return layout && Array.isArray(boot.workspace_sidebar_item?.[layout.title.toLowerCase()]?.items)
+			? layout : null;
+	};
+
+	const old_user_role_sidebars = (layout) => layout.source_sidebars || ["users", "build", "organization"];
+
+	function empty_link_options(value) {
+		if (typeof value === "string" && value) {
+			try {
+				value = JSON.parse(value);
+			} catch {
+				return false;
+			}
+		}
+		return value == null || value === "" || (typeof value === "object" && !Object.keys(value).length);
+	}
+
+	function without_relocated_links(items, layout) {
+		// Workspace creation can replace the whole sidebar map with native rows.
+		// Compute the move from each current route, preserving custom shortcuts.
+		return items.filter(item => !(item.type === "Link" && item.link_type === "DocType"
+			&& layout.links.some(link => link.link_to === item.link_to)
+			&& !item.url && !item.route && !item.tab && !item.navigate_to_tab
+			&& empty_link_options(item.filters) && empty_link_options(item.route_options)));
+	}
+
+	function user_role_items(sidebar, items, layout) {
+		const displayed = without_relocated_links(items, layout).map(item => {
+			if (!item.nested_items?.length) return item;
+			const children = without_relocated_links(item.nested_items, layout);
+			return children.length === item.nested_items.length ? item : { ...item, nested_items: children };
+		});
+		if (sidebar.workspace_title !== layout.title.toLowerCase()) return displayed;
+
+		const index = displayed.findIndex(item => item.type === "Section Break" && item.label === layout.section_label);
+		const existing = displayed[index];
+		const group = existing ? { ...existing } : {
+			type: "Section Break", label: layout.section_label, icon: "users",
+			child: 0, indent: 1, collapsible: 1, keep_closed: 0,
+		};
+		group.nested_items = [
+			...(existing?.nested_items || []),
+			...layout.links.map(item => ({ ...item, parent: group })),
+		];
+		if (existing) displayed[index] = group;
+		else displayed.push(group);
+		return displayed;
+	}
+
+	function user_role_display_applies(sidebar, layout = user_role_layout()) {
+		return layout && (sidebar.workspace_title === layout.title.toLowerCase()
+			|| old_user_role_sidebars(layout).includes(sidebar.workspace_title));
+	}
+
+	function render_sidebar_with_current_items(sidebar, create_sidebar, items) {
+		const container = sidebar.$items_container?.[0];
+		if (container) {
+			// Frappe looks up section objects for drag and drop in this registry.
+			sidebar.items = sidebar.items.filter(item => {
+				const element = item.wrapper?.[0];
+				return element?.isConnected && !container.contains(element);
+			});
+		}
+		return create_sidebar.call(sidebar, items);
+	}
+
+	function use_original_items_in_editor(sidebar, create_sidebar) {
+		const editor = sidebar.editor;
+		if (!editor || editor.__akiUserRoleEditing) return;
+		const start = editor.start;
+		const stop = editor.stop;
+		editor.start = function () {
+			// Native drag and edit handlers need the same rows as the original data.
+			if (user_role_display_applies(sidebar)) {
+				render_sidebar_with_current_items(sidebar, create_sidebar, sidebar.workspace_sidebar_items);
+				sidebar.set_active_workspace_item();
+			}
+			return start.apply(this, arguments);
+		};
+		editor.stop = function () {
+			const restore_display = this.edit_mode && user_role_display_applies(sidebar);
+			const result = stop.apply(this, arguments);
+			if (restore_display) {
+				sidebar.__akiRestoreUserRoleDisplay = true;
+				queueMicrotask(() => {
+					// Save and discard already redraw the sidebar themselves.
+					if (sidebar.__akiRestoreUserRoleDisplay && !this.edit_mode) sidebar.make_sidebar();
+				});
+			}
+			return result;
+		};
+		editor.__akiUserRoleEditing = true;
+	}
+
 	// prepare() runs after Frappe assigns workspace_title and before it groups
 	// section children, making this the safe point to alter only the in-memory
 	// payload while still leaving Sidebar Editor mode untouched.
@@ -434,9 +531,38 @@
 		const Sidebar = window.frappe?.ui?.Sidebar;
 		if (!Sidebar?.prototype || Sidebar.prototype.__clientAkivisionLayout) return Boolean(Sidebar);
 		const original_prepare = Sidebar.prototype.prepare;
+		const original_create_sidebar = Sidebar.prototype.create_sidebar;
 		Sidebar.prototype.prepare = function () {
 			apply_layout(this);
+			use_original_items_in_editor(this, original_create_sidebar);
 			return original_prepare.apply(this, arguments);
+		};
+		Sidebar.prototype.create_sidebar = function (items) {
+			this.__akiRestoreUserRoleDisplay = false;
+			const layout = user_role_layout();
+			if (Array.isArray(items) && user_role_display_applies(this, layout)) {
+				const displayed = this.editor?.edit_mode ? items : user_role_items(this, items, layout);
+				return render_sidebar_with_current_items(this, original_create_sidebar, displayed);
+			}
+			return original_create_sidebar.call(this, items);
+		};
+		Sidebar.prototype.get_sidebar_route_view = function ({type, entity}) {
+			const layout = user_role_layout();
+			if (this.editor?.edit_mode || type !== "DocType" || !layout?.links.some(link => link.link_to === entity)) {
+				return;
+			}
+
+			// custom_filters resolves and remembers routes against the same links we render.
+			const sidebars = { ...frappe.boot.workspace_sidebar_item };
+			const destination = layout.title.toLowerCase();
+			for (const key of [destination, ...old_user_role_sidebars(layout)]) {
+				const sidebar = sidebars[key];
+				if (!Array.isArray(sidebar?.items)) continue;
+				const items = without_relocated_links(sidebar.items, layout);
+				if (key === destination) items.push(...layout.links);
+				sidebars[key] = { ...sidebar, items };
+			}
+			return { sidebars, preferred: layout.title };
 		};
 		Sidebar.prototype.__clientAkivisionLayout = true;
 		return true;

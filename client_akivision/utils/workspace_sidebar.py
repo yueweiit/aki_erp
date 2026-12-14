@@ -2,6 +2,7 @@ import json
 from copy import deepcopy
 
 import frappe
+from frappe import _
 
 
 def hide_selling_pos_and_non_delivery_reports(bootinfo):
@@ -180,6 +181,45 @@ def add_users_to_build_sidebar(sidebars):
             item["child"] = 0
             items.append(item)
         existing.add(target)
+
+
+def configure_user_role_sidebar(bootinfo):
+    """Publish the authorized shortcuts after filtering module visibility."""
+    from client_akivision.utils.master_data_sidebar import SIDEBAR_NAME
+
+    sidebars = bootinfo.get("workspace_sidebar_item", {})
+    master_data = sidebars.get(SIDEBAR_NAME.lower())
+    if not master_data or not any(
+        icon.get("link_type") == "Workspace Sidebar" and icon.get("link_to") == SIDEBAR_NAME
+        for icon in bootinfo.get("desktop_icons", [])
+    ):
+        return
+
+    source_sidebars = ("users", "build", "organization")
+    old_items = [
+        item
+        for key in source_sidebars
+        for item in sidebars.get(key, {}).get("items", [])
+    ]
+    links = []
+    for doctype, icon in (("User", "user"), ("Role", "users")):
+        # Frappe shares each User record with its owner for personal settings.
+        if not any(is_plain_link(item, "DocType", doctype) for item in old_items) or not frappe.has_permission(
+            doctype, "read", ignore_share_permissions=True
+        ):
+            continue
+        links.append({
+            "type": "Link", "link_type": "DocType", "link_to": doctype,
+            "label": _(doctype), "icon": icon, "child": 1,
+        })
+
+    if links:
+        bootinfo["aki_user_role_sidebar"] = {
+            "title": master_data.get("label") or SIDEBAR_NAME,
+            "section_label": _("Users and Roles"),
+            "links": links,
+            "source_sidebars": list(source_sidebars),
+        }
 
 
 def ensure_stock_entry_creation_links(sidebars):
