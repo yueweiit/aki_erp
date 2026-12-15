@@ -2,10 +2,11 @@
 
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate, nowdate
+from frappe.utils import cint, flt, getdate, nowdate
 from frappe.utils.nestedset import get_descendants_of
 
 from client_akivision.utils import access_policy as policy
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
 def visible_warehouse_names(company, requested=None, *, include_disabled=True):
@@ -29,6 +30,33 @@ def visible_item_groups(item_group):
 	return [item_group, *get_descendants_of("Item Group", item_group)]
 
 
+def show_current_zero_finished_goods(filters):
+	today = nowdate()
+	return cint(filters.get("show_zero_finished_goods")) and getdate(filters.get("to_date") or today) == getdate(today)
+
+
+def get_finished_goods_bins(warehouses, item_groups=None):
+	"""Get current finished goods positions within the report's readable warehouse and item scope."""
+	if not warehouses or (item_groups is not None and FINISHED_GOODS_ITEM_GROUP not in item_groups):
+		return []
+	if not frappe.has_permission("Bin", "read"):
+		return []
+	item_codes = frappe.get_list(
+		"Item", filters={"item_group": FINISHED_GOODS_ITEM_GROUP, "is_stock_item": 1},
+		pluck="name", limit_page_length=0,
+	)
+	if not item_codes:
+		return []
+	return frappe.get_list(
+		"Bin", filters={"warehouse": ["in", tuple(warehouses)], "item_code": ["in", item_codes]},
+		fields=["item_code", "warehouse", "planned_qty"], limit_page_length=0,
+	)
+
+
+def pending_production_column():
+	return {"label": _("Pending Production Qty"), "fieldname": "planned_qty", "fieldtype": "Float", "width": 120}
+
+
 def execute(filters):
 	company = filters.get("company") or frappe.defaults.get_user_default("Company")
 	if not company:
@@ -36,9 +64,11 @@ def execute(filters):
 	frappe.has_permission("Company", "read", doc=company, throw=True)
 	frappe.has_permission("Bin", "read", throw=True)
 	warehouses = visible_warehouse_names(company, filters.get("warehouse"), include_disabled=False)
+	show_zero = show_current_zero_finished_goods(filters)
+	item_groups = visible_item_groups(filters["item_group"]) if filters.get("item_group") else None
 	item_filters = {"is_stock_item": 1}
-	if filters.get("item_group"):
-		item_filters["item_group"] = ["in", visible_item_groups(filters["item_group"])]
+	if item_groups is not None:
+		item_filters["item_group"] = ["in", item_groups]
 	items = frappe.get_list("Item", filters=item_filters,
 		fields=["name", "item_name", "stock_uom"], limit_page_length=0)
 	columns = [{"label": _(label), "fieldname": name, "fieldtype": kind, **extra} for label, name, kind, extra in [
@@ -48,6 +78,8 @@ def execute(filters):
 		("Actual Qty", "actual_qty", "Float", {"width": 120}),
 		("Stock UOM", "stock_uom", "Link", {"options": "UOM", "width": 90}),
 	]]
+	if show_zero:
+		columns.insert(4, pending_production_column())
 	if not warehouses or not items:
 		return columns, []
 	to_date = getdate(filters.get("to_date") or nowdate())
@@ -58,8 +90,25 @@ def execute(filters):
 		HAVING ABS(SUM(actual_qty))>0.000001 ORDER BY item_code,warehouse""",
 		(company, tuple(warehouses), [i.name for i in items], to_date), as_dict=True)
 	by_code = {i.name: i for i in items}
-	return columns, [{**row, "item_name": by_code[row.item_code].item_name,
+	if show_zero:
+		by_position = {(row.item_code, row.warehouse): row for row in quantities}
+		for bin_row in get_finished_goods_bins(warehouses, item_groups):
+			if bin_row.item_code not in by_code:
+				continue
+			position = (bin_row.item_code, bin_row.warehouse)
+			row = by_position.get(position)
+			if row is None:
+				row = by_position[position] = frappe._dict(
+					item_code=bin_row.item_code, warehouse=bin_row.warehouse, actual_qty=0,
+				)
+			row.planned_qty = flt(bin_row.planned_qty)
+		quantities = [by_position[position] for position in sorted(by_position)]
+	rows = [{**row, "item_name": by_code[row.item_code].item_name,
 		"stock_uom": by_code[row.item_code].stock_uom, "actual_qty": flt(row.actual_qty)} for row in quantities]
+	if show_zero:
+		for row in rows:
+			row.setdefault("planned_qty", 0.0)
+	return columns, rows
 
 
 @frappe.whitelist()

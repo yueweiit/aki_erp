@@ -82,6 +82,8 @@ Click to view details,点击查看明细
 No data matching the current filters.,暂无符合当前筛选条件的数据。
 Unable to load KPI data.,无法加载运营指标数据。
 Realtime Inventory,实时库存
+Show Zero-stock Finished Goods,显示零库存成品
+Pending Production Qty,待生产数量
 Delivery List,送货清单
 Supplier Performance Evaluation,供应商回顾
 Average Delay Days,平均延迟天数

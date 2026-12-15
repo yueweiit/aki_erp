@@ -3,12 +3,74 @@ from uuid import uuid4
 
 import frappe
 from frappe.tests import IntegrationTestCase
+from frappe.utils import add_days, nowdate
 
 from client_akivision.client_akivision.report.realtime_inventory import realtime_inventory as report
 from client_akivision.utils import access_policy_inventory
 
 
 class TestRealtimeInventory(IntegrationTestCase):
+	def test_zero_finished_goods_adds_planned_qty_without_changing_ledger_balance(self):
+		today = nowdate()
+		filters = frappe._dict(company="one", item_group="成品", to_date=today, show_zero_finished_goods=1)
+		stock = frappe._dict(
+			item_code="stocked", warehouse="fg", item_group="成品", item_name="Stocked",
+			opening_qty=4, bal_qty=4, bal_val=80,
+		)
+		bins = [
+			frappe._dict(item_code="stocked", warehouse="fg", actual_qty=4, planned_qty=2),
+			frappe._dict(item_code="pending", warehouse="fg", actual_qty=0, planned_qty=10),
+			frappe._dict(item_code="late-receipt", warehouse="fg", actual_qty=5, planned_qty=3),
+		]
+		with (
+			patch.object(access_policy_inventory.policy, "enabled", return_value=False),
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(report, "visible_warehouse_names", return_value={"fg"}),
+			patch.object(report, "visible_item_groups", return_value=["成品"]),
+			patch.object(report, "execute_stock_balance", return_value=([], [stock])) as balance,
+			patch.object(report, "get_purchase_in_transit", return_value={}),
+			patch.object(report, "get_historical_locations", return_value={}),
+			patch.object(report, "get_finished_goods_bins", return_value=bins) as finished_bins,
+			patch.object(frappe, "get_list", return_value=[
+				frappe._dict(name=row.item_code, item_group="成品", item_name=row.item_code) for row in bins
+			]),
+		):
+			columns, rows = report.execute(filters)
+			self.assertIn("planned_qty", {column["fieldname"] for column in columns})
+			self.assertEqual(
+				[(row.item_code, row.actual_qty, row.planned_qty) for row in rows],
+				[("late-receipt", 0, 3), ("pending", 0, 10), ("stocked", 4, 2)],
+			)
+			self.assertEqual(balance.call_args.args[0].include_zero_stock_items, 1)
+
+			filters.to_date = add_days(today, -1)
+			columns, rows = report.execute(filters)
+			self.assertNotIn("planned_qty", {column["fieldname"] for column in columns})
+			self.assertEqual([(row.item_code, row.actual_qty) for row in rows], [("stocked", 4)])
+			self.assertEqual(balance.call_args.args[0].include_zero_stock_items, 0)
+			finished_bins.assert_called_once_with({"fg"}, ["成品"])
+
+	def test_scoped_zero_finished_goods_keeps_readable_item_and_warehouse_scope(self):
+		items = [frappe._dict(name="pending", item_name="Pending", stock_uom="Nos")]
+		bins = [
+			frappe._dict(item_code="pending", warehouse="visible", actual_qty=5, planned_qty=10),
+			frappe._dict(item_code="hidden", warehouse="visible", actual_qty=0, planned_qty=20),
+		]
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(access_policy_inventory, "visible_warehouse_names", return_value={"visible"}),
+			patch.object(access_policy_inventory, "get_finished_goods_bins", return_value=bins) as finished_bins,
+			patch.object(frappe, "get_list", return_value=items),
+			patch.object(frappe.db, "sql", return_value=[]),
+		):
+			columns, rows = access_policy_inventory.execute(frappe._dict(
+				company="one", to_date=nowdate(), show_zero_finished_goods=1,
+			))
+		self.assertEqual([(row["item_code"], row["actual_qty"], row["planned_qty"]) for row in rows],
+			[("pending", 0, 10)])
+		self.assertNotIn("stock_value", {column["fieldname"] for column in columns})
+		finished_bins.assert_called_once_with({"visible"}, None)
+
 	def test_historical_locations_and_purchase_units_use_the_report_scope(self):
 		key = uuid4().hex[:12]
 		item = f"item-{key}"

@@ -9,7 +9,8 @@
   {"fieldname": "from_date", "fieldtype": "Date", "label": "起始日期", "mandatory": 1, "default": "Today"},
   {"fieldname": "to_date", "fieldtype": "Date", "label": "截止日期", "mandatory": 1, "default": "Today"},
   {"fieldname": "item_group", "fieldtype": "Link", "label": "物料组", "options": "Item Group"},
-  {"fieldname": "warehouse", "fieldtype": "Link", "label": "仓库", "options": "Warehouse"}
+  {"fieldname": "warehouse", "fieldtype": "Link", "label": "仓库", "options": "Warehouse"},
+  {"fieldname": "show_zero_finished_goods", "fieldtype": "Check", "label": "Show Zero-stock Finished Goods"}
  ],
  "idx": 0,
  "is_standard": "Yes",

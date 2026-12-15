@@ -3,7 +3,15 @@ from frappe import _
 from frappe.utils import flt, nowdate
 
 from erpnext.stock.report.stock_balance.stock_balance import execute as execute_stock_balance
-from client_akivision.utils.access_policy_inventory import visible_item_groups, visible_warehouse_names
+
+from client_akivision.utils.access_policy_inventory import (
+    get_finished_goods_bins,
+    pending_production_column,
+    show_current_zero_finished_goods,
+    visible_item_groups,
+    visible_warehouse_names,
+)
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
 def execute(filters=None):
@@ -21,10 +29,12 @@ def execute(filters=None):
     to_date = filters.get("to_date") or nowdate()
     warehouse = filters.get("warehouse")
     item_group = filters.get("item_group")
+    show_zero = show_current_zero_finished_goods(filters)
+    columns = get_columns(show_zero)
 
     warehouses = visible_warehouse_names(company, warehouse)
     if not warehouses:
-        return get_columns(), []
+        return columns, []
     item_groups = visible_item_groups(item_group) if item_group else None
 
     _columns, stock_rows = execute_stock_balance(
@@ -36,7 +46,7 @@ def execute(filters=None):
                 "item_group": item_group,
                 "warehouse": [warehouse] if warehouse else None,
                 "ignore_closing_balance": 0,
-                "include_zero_stock_items": 0,
+                "include_zero_stock_items": int(show_zero),
                 "show_stock_ageing_data": 0,
                 "show_variant_attributes": 0,
                 "show_alt_uom_balance": 0,
@@ -44,15 +54,32 @@ def execute(filters=None):
         )
     )
 
-    stock_rows = [row for row in stock_rows if row.warehouse in warehouses]
+    stock_rows = [
+        row for row in stock_rows
+        if row.warehouse in warehouses
+        and (not show_zero or row.bal_qty or row.bal_val or row.item_group == FINISHED_GOODS_ITEM_GROUP)
+    ]
+    planned_qty = {}
+    if show_zero:
+        stock_positions = {(row.item_code, row.warehouse) for row in stock_rows}
+        for row in get_finished_goods_bins(warehouses, item_groups):
+            planned_qty[row.item_code] = planned_qty.get(row.item_code, 0.0) + flt(row.planned_qty)
+            if (row.item_code, row.warehouse) not in stock_positions:
+                stock_rows.append(frappe._dict(
+                    item_code=row.item_code, warehouse=row.warehouse, item_group=FINISHED_GOODS_ITEM_GROUP,
+                ))
     in_transit = get_purchase_in_transit(company, to_date, warehouses, item_groups)
     codes = {row.item_code for row in stock_rows} | in_transit.keys()
     historical_locations = get_historical_locations(company, from_date, warehouses, codes)
-    return get_columns(), summarize_by_item(stock_rows, from_date, to_date, in_transit, historical_locations)
+    rows = summarize_by_item(stock_rows, from_date, to_date, in_transit, historical_locations)
+    if show_zero:
+        for row in rows:
+            row.planned_qty = planned_qty.get(row.item_code, 0.0)
+    return columns, rows
 
 
-def get_columns():
-    return [
+def get_columns(show_zero=False):
+    columns = [
         {"label": "物料编码", "fieldname": "item_code", "fieldtype": "Link", "options": "Item", "width": 150},
         {"label": "物料名称", "fieldname": "item_name", "fieldtype": "Data", "width": 180},
         {"label": "版本", "fieldname": "version", "fieldtype": "Data", "width": 70},
@@ -72,6 +99,9 @@ def get_columns():
         {"label": "理论余数", "fieldname": "theoretical_qty", "fieldtype": "Float", "width": 100},
         {"label": "差值", "fieldname": "difference_qty", "fieldtype": "Float", "width": 80},
     ]
+    if show_zero:
+        columns.insert(9, pending_production_column())
+    return columns
 
 
 def get_purchase_in_transit(company, to_date, warehouses, item_groups=None):
@@ -170,7 +200,7 @@ def summarize_by_item(stock_rows, from_date, to_date, in_transit=None, historica
             frappe._dict(
                 {
                     "item_code": row.item_code,
-                    "item_name": row.item_name,
+                    "item_name": row.item_name or item_details[row.item_code].get("item_name") or row.item_code,
                     "version": item_details[row.item_code].get("custom_version") or "",
                     "applicable_model": item_details[row.item_code].get("custom_applicable_model") or "",
                     "item_group": row.item_group,
