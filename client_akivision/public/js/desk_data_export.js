@@ -62,13 +62,14 @@
 			purpose.find('option[value="update"]').prop("disabled", !message.can_update);
 			const groups = message.groups;
 			if (view && mode === "view") {
-				const visible = new Set((view.columns || []).map(column => column.df?.fieldname)
+				const default_columns = view.export_columns ?? view.columns ?? [];
+				const default_fields = new Set(default_columns.map(column => column.df?.fieldname)
 					.map(name => name === "custom_order_number" ? "name" : name));
 				const main = groups.find(g => g.key === doctype);
-				if (main?.fields.some(f => visible.has(f.fieldname))) {
+				if (main?.fields.some(f => default_fields.has(f.fieldname))) {
 					const by_name = new Map(main.fields.map(f => [f.fieldname, f]));
-					for (const field of main.fields) field.default_selected = visible.has(field.fieldname);
-					main.fields = [...Array.from(visible, name => by_name.get(name)).filter(Boolean),
+					for (const field of main.fields) field.default_selected = default_fields.has(field.fieldname);
+					main.fields = [...Array.from(default_fields, name => by_name.get(name)).filter(Boolean),
 						...main.fields.filter(f => !f.default_selected)];
 				}
 			}

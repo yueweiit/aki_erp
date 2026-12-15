@@ -177,6 +177,8 @@ Sample Loan In Return,借回样品归还单
 Sample Loan In Return Item,借回样品归还明细
 Finished Goods Status,成品状态
 Internal Model,内部机种
+The Product List shows Internal Model and hides Purpose. Edit shared columns from the Item list to update both views.,产品表固定显示「内部机种」、隐藏「目的」。如需调整两张表的共用列，请在物料表打开「列表设置」。
+Open Item List,打开物料表
 Applicable Model,适用机种
 Summary Calculation,汇总计算
 Version,版本

@@ -1,5 +1,6 @@
 frappe.pages["sales-products"].on_page_load = function (wrapper) {
 	const item_group = "成品";
+	const model_fieldname = "custom_internal_model";
 	const product_scopes = {
 		all: __("All Active Finished Goods"),
 		sellable: __("Sellable Finished Goods"),
@@ -16,6 +17,66 @@ frappe.pages["sales-products"].on_page_load = function (wrapper) {
 	};
 
 	class SalesProductListView extends frappe.views.ListView {
+		get_internal_model_field() {
+			const field = this.meta.fields.find((df) => df.fieldname === model_fieldname);
+			if (field && !field.is_virtual && frappe.perm.has_perm(this.doctype, field.permlevel, "read")) {
+				return field;
+			}
+		}
+
+		async set_fields() {
+			await super.set_fields();
+			const field = this.get_internal_model_field();
+			if (field) this._add_field(field.fieldname);
+		}
+
+		setup_columns() {
+			super.setup_columns();
+			this.export_columns = this.columns;
+			const field = this.get_internal_model_field();
+			this.columns = this.columns.filter((column) =>
+				column.type !== "Field" ||
+				!["is_sales_item", model_fieldname].includes(column.df?.fieldname),
+			);
+			if (!field || field.fieldname === this.meta.title_field) return;
+
+			const item_code_index = this.columns.findIndex((column) => column.df?.fieldname === "item_code");
+			// Keep the native Subject and Tag columns first even if Item Code is hidden.
+			this.columns.splice(Math.max(2, item_code_index + 1), 0, {
+				type: "Field",
+				df: { ...field, formatter: frappe.utils.escape_html },
+			});
+		}
+
+		setup_filterable() {
+			const prefix = `${model_fieldname},=,`;
+			this.$result.on("click", `.${model_fieldname} .filterable`, async (event) => {
+				if (event.ctrlKey || event.metaKey) return;
+				const filter = event.currentTarget.dataset.filter;
+				if (!filter?.startsWith(prefix)) return;
+
+				// Use the whole model value before the native handler splits filter delimiters.
+				event.stopImmediatePropagation();
+				await this.filter_area.remove(model_fieldname);
+				await this.filter_area.add([[this.doctype, model_fieldname, "=", filter.slice(prefix.length)]]);
+			});
+			super.setup_filterable();
+		}
+
+		show_list_settings() {
+			frappe.msgprint({
+				title: __("List Settings", null, "Button in list view menu"),
+				message: __("The Product List shows Internal Model and hides Purpose. Edit shared columns from the Item list to update both views."),
+				primary_action: {
+					label: __("Open Item List"),
+					action() {
+						frappe.hide_msgprint();
+						frappe.set_route("List", "Item", "List");
+					},
+				},
+			});
+		}
+
 		setup_page_head() {
 			super.setup_page_head();
 			this.product_scope_buttons = Object.entries(product_scopes).map(([scope, label]) => [
@@ -91,6 +152,13 @@ frappe.pages["sales-products"].on_page_load = function (wrapper) {
 
 		get_search_params() {
 			const params = super.get_search_params();
+			// Encode the operator so a model enclosed in brackets stays a literal on reload.
+			params.delete(model_fieldname);
+			for (const [doctype, fieldname, operator, value] of this.get_filters_for_args()) {
+				if (doctype === this.doctype && fieldname === model_fieldname) {
+					params.append(model_fieldname, JSON.stringify([operator, value]));
+				}
+			}
 			params.set("product_scope", this.product_scope);
 			return params;
 		}
