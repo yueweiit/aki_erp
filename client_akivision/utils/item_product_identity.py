@@ -2,7 +2,7 @@ import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
-from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP, product_table_filters
 
 
 PRODUCT_TYPES = ("销售产品", "Sales Product")
@@ -188,22 +188,29 @@ def get_sales_products(search="", limit=20, start=0):
 
 
 @frappe.whitelist()
-def get_sales_product_detail(item_code):
+def get_sales_product_detail(item_code, product_scope=None):
 	_require_sales_role()
-	items = frappe.get_list("Item", filters={"name": item_code,
-		"is_sales_item": 1, "disabled": 0},
+	filters = [["Item", "name", "=", item_code]]
+	filters.extend(
+		product_table_filters(product_scope) if product_scope
+		else [["Item", "is_sales_item", "=", 1], ["Item", "disabled", "=", 0]]
+	)
+	items = frappe.get_list("Item", filters=filters,
 		fields=["name as item_code", "item_name", "item_group", "brand", "stock_uom",
-			"description", "image", "is_stock_item", "custom_product_name", "custom_product_category",
+			"description", "image", "is_stock_item", "is_sales_item", "custom_product_name", "custom_product_category",
 			"custom_product_status", "custom_remarks", "custom_internal_model", "custom_external_model"],
 		page_length=1)
 	if not items:
 		frappe.throw(_("产品不存在或无权查看。"), frappe.PermissionError)
 	from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
 	from client_akivision.utils.item_purchase_average import get_item_selling_prices
-	return {"product": items[0],
-		"stock": get_item_list_stock_context([item_code], include_zero_qty=1, view="sales_product")["items"].get(item_code, {}),
+	product = items[0]
+	prices = get_item_selling_prices(item_code)["prices"] if frappe.utils.cint(product.is_sales_item) else []
+	return {"product": product,
+		"stock": get_item_list_stock_context([item_code], include_zero_qty=1, view="sales_product",
+			product_scope=product_scope)["items"].get(item_code, {}),
 		"prices": [{"name": row.name, "price_list": row.price_list, "price_list_rate": row.price_list_rate, "currency": row.currency}
-			for row in get_item_selling_prices(item_code)["prices"]]}
+			for row in prices]}
 
 
 @frappe.whitelist()

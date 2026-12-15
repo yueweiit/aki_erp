@@ -165,7 +165,7 @@ class BusinessExporter(DeskWorkbookExporter):
 		self.csv_array.append(headers)
 
 
-def _scope_filters(meta, scope, filters, names, product_table, excluded):
+def _scope_filters(meta, scope, filters, names, product_table, excluded, product_scope=None):
 	filters = [] if filters is None else frappe.parse_json(filters)
 	names = [] if names is None else frappe.parse_json(names)
 	if (
@@ -199,15 +199,16 @@ def _scope_filters(meta, scope, filters, names, product_table, excluded):
 	if cint(product_table):
 		if meta.name != "Item":
 			frappe.throw(_("Invalid export scope."))
-		filters.extend(product_table_filters())
+		filters.extend(product_table_filters(product_scope))
 	if not frappe.permissions.can_export(meta.name):
-		filters.append([meta.name, "owner", "=", frappe.session.user])
+		filters.append([meta.name, "owner", "in", [frappe.session.user]])
 	return filters
 
 
 @frappe.whitelist()
 def download_desk_export(
-	doctype, fields, purpose="view", scope="all", filters=None, names=None, file_type="Excel", product_table=0
+	doctype, fields, purpose="view", scope="all", filters=None, names=None, file_type="Excel",
+	product_table=0, product_scope=None,
 ):
 	meta = _context(doctype)
 	excluded = _blocked_columns(meta)
@@ -227,7 +228,7 @@ def download_desk_export(
 			frappe.throw(_("Invalid export field selection."), frappe.PermissionError)
 		if values:
 			columns[key] = list(dict.fromkeys((["name"] if purpose == "update" else []) + values))
-	query_filters = _scope_filters(meta, scope, filters, names, product_table, excluded)
+	query_filters = _scope_filters(meta, scope, filters, names, product_table, excluded, product_scope)
 	if purpose == "update":
 		return download_template(doctype, columns, "by_filter", query_filters, file_type)
 	BusinessExporter(

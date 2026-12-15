@@ -8,6 +8,14 @@ from client_akivision.utils.access_policy_setup import operation_doctypes, prote
 from client_akivision.utils.item_categories import product_table_filters
 
 
+def export_permission_filters(doctype):
+	frappe.has_permission(doctype, "read", throw=True)
+	if frappe.permissions.can_export(doctype):
+		return []
+	frappe.permissions.can_export(doctype, is_owner=True, raise_exception=True)
+	return [[doctype, "owner", "in", [frappe.session.user]]]
+
+
 def protected_fields(doctype, parenttype=None):
 	fields = base_protected_fields(doctype)
 	if not policy.can_view_costs():
@@ -118,12 +126,14 @@ def download_template(doctype, export_fields=None, export_records=None, export_f
 
 
 @frappe.whitelist()
-def download_product_table_template(export_fields, export_records="all", export_filters=None, file_type="CSV"):
+def download_product_table_template(
+	export_fields, export_records="all", export_filters=None, file_type="CSV", product_scope=None,
+):
 	filters = []
 	if export_records == "by_filter" and export_filters:
 		filters = frappe.parse_json(export_filters)
 		if not isinstance(filters, list):
 			frappe.throw(_("筛选条件无效。"))
 	return download_template(
-		"Item", export_fields, export_records or "all", [*product_table_filters(), *filters], file_type
+		"Item", export_fields, export_records or "all", [*product_table_filters(product_scope), *filters], file_type
 	)

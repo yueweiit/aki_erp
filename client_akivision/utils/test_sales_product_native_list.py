@@ -10,6 +10,7 @@ from client_akivision.utils.item_product_identity import (
 	create_sales_product,
 	update_sales_product,
 	get_sales_products,
+	get_sales_product_detail,
 	ensure_sales_product_permissions,
 	sales_item_has_permission,
 	sales_item_query_conditions,
@@ -246,6 +247,54 @@ class TestSalesProductNativeList(FrappeTestCase):
 		filters = [*product_table_filters(), ["Item", "name", "=", code]]
 		self.assertEqual(frappe.get_list("Item", filters=filters, pluck="name"), [code])
 
+	def test_all_enabled_products_include_read_only_purchase_items(self):
+		from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
+		from client_akivision.utils.item_information_export import build_item_information_rows
+
+		uom = frappe.db.get_value("UOM", {"enabled": 1}, "name")
+		other_group = frappe.db.get_value("Item Group", {"is_group": 0,
+			"name": ["!=", FINISHED_GOODS_ITEM_GROUP]}, "name")
+		if not uom or not other_group or not frappe.db.exists("Item Group", FINISHED_GOODS_ITEM_GROUP):
+			self.skipTest("Finished good, other group and UOM records are required")
+		code = "TEST-PRODUCT-SCOPE-" + uuid4().hex[:12]
+		items = {}
+		for suffix, group, sales, disabled in (
+			("sales", FINISHED_GOODS_ITEM_GROUP, 1, 0),
+			("purchase", FINISHED_GOODS_ITEM_GROUP, 0, 0),
+			("disabled", FINISHED_GOODS_ITEM_GROUP, 1, 1),
+			("other", other_group, 1, 0),
+		):
+			name = f"{code}-{suffix}"
+			items[suffix] = frappe.get_doc({
+				"doctype": "Item", "item_code": name, "item_name": name, "item_group": group,
+				"stock_uom": uom, "is_stock_item": 1, "is_sales_item": sales, "disabled": disabled,
+			}).insert().name
+		list_filter = ["Item", "name", "in", list(items.values())]
+		self.assertEqual(set(frappe.get_list("Item", filters=[list_filter, *product_table_filters("all")],
+			pluck="name")), {items["sales"], items["purchase"]})
+		self.assertEqual(frappe.get_list("Item", filters=[list_filter, *product_table_filters("sellable")],
+			pluck="name"), [items["sales"]])
+		for field, value in (("item_group", other_group), ("disabled", 1), ("is_sales_item", 0)):
+			with self.subTest(field=field):
+				filters = [list_filter, ["Item", field, "=", value], *product_table_filters("sellable")]
+				self.assertEqual(frappe.get_list("Item", filters=filters, pluck="name"), [])
+
+		for unavailable in (items["disabled"], items["other"]):
+			with self.assertRaises(frappe.PermissionError):
+				get_sales_product_detail(unavailable, product_scope="all")
+		with self.assertRaises(frappe.PermissionError):
+			get_sales_product_detail(items["purchase"])
+		detail = get_sales_product_detail(items["purchase"], product_scope="all")
+		self.assertFalse(detail["product"]["is_sales_item"])
+		self.assertEqual(detail["stock"]["stock_uom"], uom)
+		self.assertEqual(detail["prices"], [])
+		stock = get_item_list_stock_context(list(items.values()), view="sales_product", product_scope="all")
+		self.assertEqual(set(stock["items"]), {items["sales"], items["purchase"]})
+		summary, _ = build_item_information_rows([items["purchase"]], product_table=1, product_scope="all")
+		self.assertEqual(summary[0][0], items["purchase"])
+		with self.assertRaises(frappe.PermissionError):
+			build_item_information_rows([items["purchase"]], product_table=1)
+
 	@patch("client_akivision.utils.access_policy_output.download_template")
 	def test_native_product_export_always_applies_scope(self, download):
 		fields = {"Item": ["name", "item_group"]}
@@ -258,6 +307,11 @@ class TestSalesProductNativeList(FrappeTestCase):
 					filters.extend(selected)
 				download.assert_called_once_with("Item", fields, mode, filters, "CSV")
 				download.reset_mock()
+		download_product_table_template(fields, "by_filter", frappe.as_json(selected), product_scope="all")
+		download.assert_called_once_with("Item", fields, "by_filter", [
+			["Item", "item_group", "in", [FINISHED_GOODS_ITEM_GROUP]], ["Item", "disabled", "in", [0]],
+			*selected,
+		], "CSV")
 
 	@patch("frappe.get_roles", return_value=["Sales User"])
 	def test_sales_only_user_cannot_remove_sales_filter(self, get_roles):

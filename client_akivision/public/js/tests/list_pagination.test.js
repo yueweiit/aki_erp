@@ -5,6 +5,9 @@ const test = require("node:test");
 
 const source = fs.readFileSync(require.resolve("../list_pagination.js"), "utf8");
 const bom_source = fs.readFileSync(require.resolve("../bom_list.js"), "utf8");
+const sales_products_source = fs.readFileSync(
+	require.resolve("../../../client_akivision/page/sales_products/sales_products.js"), "utf8"
+);
 
 // The DOM layout is exercised in Desk. This small stand-in lets the data and
 // selection tests control the order in which native list/count promises resolve.
@@ -465,6 +468,37 @@ test("a pending or failed new filter cannot navigate or act on the old rows", as
 	assert.equal(pager.total, 1);
 });
 
+test("a product view switch preserves the visible page on failure and applies its filters on retry", async () => {
+	const { state, view, pager, response } = setup({ route: "sales-products" });
+	await view.refresh();
+	await pager.go(2);
+	const previous_rows = view.data;
+	state.selection = [previous_rows[0].name];
+
+	const filters = [...view.filters, ["Item", "is_sales_item", "in", [1]]];
+	const filter_change = { filters, apply: () => { view.filters = filters; } };
+	const failed = deferred();
+	state.read = () => failed.promise;
+	const pending = pager.load({ filter_change });
+	assert.equal(view.data, previous_rows);
+	assert.equal(pager.page, 2);
+	assert.notEqual(view.filters, filters);
+	failed.reject(new Error("offline"));
+	await pending;
+	assert.match(pager.$feedback.content, /try again/);
+	assert.equal(view.data, previous_rows);
+	assert.deepEqual(state.selection, [previous_rows[0].name]);
+	assert.notEqual(view.filters, filters);
+
+	state.read = response;
+	await pager.load({ filter_change });
+	assert.equal(state.calls.at(-1).start, 0);
+	assert.equal(view.filters, filters);
+	assert.equal(pager.page, 1);
+	assert.deepEqual(state.selection, []);
+	assert.equal(view.data[0].name, "item-1");
+});
+
 test("a filter retires the in-flight old page during the native debounce, before any new read", async () => {
 	const { state, view, pager, response } = setup();
 	await view.refresh();
@@ -880,6 +914,46 @@ test("a full Desk list alias retains its business filters and owns its reload hi
 	await pager.go(2);
 	assert.deepEqual(state.calls.at(-1).filters, view.filters);
 	assert.equal(history.state.aki_list_page.route, "sales-products");
+});
+
+test("product links use the Desk route scope and clear filters absent from the new link", async () => {
+	const name_filter = ["Item", "name", "=", "item-21"];
+	const wrapper = { addEventListener() {} };
+	const handlers = {};
+	class ListView {
+		constructor(options) {
+			Object.assign(this, options);
+			this.filter_area = {
+				clear: async () => { this.applied = []; },
+				set: async (filters) => { this.applied = filters; },
+			};
+		}
+		parse_filters_from_route_options() {
+			return frappe.route_options.filters.slice();
+		}
+	}
+	const frappe = {
+		pages: { "sales-products": handlers },
+		ui: { make_app_page() {} },
+		views: { ListView },
+		route_options: {
+			product_scope: "sellable",
+			filters: [name_filter, ["Item", "is_sales_item", "=", "1"]],
+		},
+	};
+	vm.runInNewContext(sales_products_source, {
+		frappe, window: { location: { search: "" } }, URLSearchParams, __: (text) => text,
+	});
+	handlers.on_page_load(wrapper);
+	const view = wrapper.sales_product_listview;
+	assert.equal(view.product_scope, "sellable");
+	await view.before_refresh();
+	assert.deepEqual(view.applied, [name_filter]);
+
+	frappe.route_options = { product_scope: "all", filters: [] };
+	await view.before_refresh();
+	assert.equal(view.product_scope, "all");
+	assert.deepEqual(view.applied, []);
 });
 
 test("special view renderers receive only visible rows and File uses the active folder", async () => {

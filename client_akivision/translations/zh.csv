@@ -2220,3 +2220,6 @@ Workbook row {0} must identify one submitted original purchase receipt for this 
 Workbook row {0} must identify one original purchase receipt item. Enter the original receipt item ID when needed.,工作表第 {0} 行必须唯一匹配一条原采购入库明细，请按需填写原入库明细编号。
 The original purchase receipt on workbook row {0} has no returnable quantity.,工作表第 {0} 行的原采购入库单没有可退数量。
 The quantity on workbook row {0} exceeds the original receipt's returnable quantity or precision.,工作表第 {0} 行的数量超过原入库明细可退数量或无法按原单位精度换算。
+All Active Finished Goods,全部启用成品
+Sellable Finished Goods,可销售成品
+Invalid product scope.,产品范围无效。

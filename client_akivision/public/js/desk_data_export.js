@@ -6,6 +6,7 @@
 		const names = view?.get_checked_items(true) || [];
 		const list_filters = view?.get_filters_for_args() || [];
 		const product = Boolean(view?._sales_product_view);
+		const product_scope = product ? view.product_scope : undefined;
 		let picker, filter_group, request = 0;
 		const controls = $("<div>", {class: "aki-transfer-controls"}).appendTo(root);
 
@@ -88,6 +89,7 @@
 					doctype, purpose: purpose.val(), fields: selected, file_type: format.val(),
 					scope: range, filters: range === "filtered" ? filters : [],
 					names: range === "selected" ? names : [], product_table: Number(product),
+					...(product_scope ? {product_scope} : {}),
 				});
 			},
 			dispose() {

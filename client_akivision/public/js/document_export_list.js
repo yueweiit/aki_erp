@@ -40,6 +40,7 @@
 			setTimeout(() => listview.refresh(), 0);
 		}
 		if (listview._client_akivision_document_export) return;
+		if (doctype === "Item" && !frappe.model.can_export(doctype)) return;
 		listview._client_akivision_document_export = true;
 		const download = (filters) => {
 			open_url_post("/api/method/client_akivision.utils.document_export.download_document_export", {
@@ -47,6 +48,7 @@
 				document_names: filters ? "" : JSON.stringify(listview.get_checked_items(true)),
 				filters: filters ? JSON.stringify(filters) : "",
 				product_table: listview._sales_product_view ? 1 : 0,
+				...(listview.product_scope ? {product_scope: listview.product_scope} : {}),
 			});
 		};
 		listview.page.add_action_item(__("导出已选数据"), () => {

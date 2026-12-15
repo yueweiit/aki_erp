@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
+from client_akivision.utils.item_categories import product_table_filters
+
 
 MAX_ITEM_CODES = 100
 
@@ -17,7 +19,7 @@ def _parse_item_codes(item_codes):
 
 
 @frappe.whitelist()
-def get_item_list_stock_context(item_codes=None, warehouse=None, include_zero_qty=0, view=None):
+def get_item_list_stock_context(item_codes=None, warehouse=None, include_zero_qty=0, view=None, product_scope=None):
 	"""Return read-only warehouse stock and reorder context for Item List rows."""
 	if view == "sales_product":
 		roles = set(frappe.get_roles(frappe.session.user))
@@ -27,12 +29,24 @@ def get_item_list_stock_context(item_codes=None, warehouse=None, include_zero_qt
 	if not item_codes:
 		return {"items": {}}
 	for doctype in (("Item", "Bin", "Warehouse") if view == "sales_product" else ("Item", "Bin", "Item Reorder", "Warehouse")):
-		if not frappe.has_permission(doctype, "read"):
+		parent_doctype = "Item" if doctype == "Item Reorder" else None
+		if not frappe.has_permission(doctype, "read", parent_doctype=parent_doctype):
 			frappe.throw(_("You do not have permission to read {0}.").format(doctype), frappe.PermissionError)
+	if view != "sales_product" and frappe.session.user != "Administrator":
+		item_meta = frappe.get_meta("Item")
+		reorder_permlevel = item_meta.get_field("reorder_levels").permlevel
+		if reorder_permlevel and reorder_permlevel not in item_meta.get_permlevel_access("read"):
+			frappe.throw(
+				_("You do not have permission to read {0}.").format(_("Item Reorder")),
+				frappe.PermissionError,
+			)
 
-	item_filters = {"name": ["in", item_codes]}
+	item_filters = [["Item", "name", "in", item_codes]]
 	if view == "sales_product":
-		item_filters.update({"is_sales_item": 1, "disabled": 0})
+		item_filters.extend(
+			product_table_filters(product_scope) if product_scope
+			else [["Item", "is_sales_item", "=", 1], ["Item", "disabled", "=", 0]]
+		)
 	item_rows = frappe.get_list(
 		"Item",
 		filters=item_filters,
@@ -61,7 +75,12 @@ def get_item_list_stock_context(item_codes=None, warehouse=None, include_zero_qt
 		limit_page_length=0,
 	)
 
-	reorder_filters = {"parent": ["in", list(allowed_codes)], "warehouse": ["in", list(allowed_warehouses)]}
+	reorder_filters = {
+		"parenttype": "Item",
+		"parentfield": "reorder_levels",
+		"parent": ["in", list(allowed_codes)],
+		"warehouse": ["in", list(allowed_warehouses)],
+	}
 	if warehouse:
 		reorder_filters["warehouse"] = warehouse
 	reorder_rows = [] if view == "sales_product" else frappe.get_list(

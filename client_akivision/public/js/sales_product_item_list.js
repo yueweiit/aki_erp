@@ -72,14 +72,16 @@
 		return true;
 	}
 
-	window.client_akivision_show_sales_product = async function (item_code) {
+	window.client_akivision_show_sales_product = async function (item_code, product_scope) {
 		const response = await frappe.call({
 			method: "client_akivision.utils.item_product_identity.get_sales_product_detail",
-			args: { item_code }, freeze: true,
+			args: { item_code, product_scope }, freeze: true,
 		});
 		const detail = response.message;
 		if (!detail) return;
 		const product = detail.product;
+		const sellable = Number(product.is_sales_item) === 1;
+		const can_edit = sellable && !frappe.boot.read_only;
 		const escape = value => frappe.utils.escape_html(String(value ?? ""));
 		const open_editor = () => {
 			dialog.hide();
@@ -131,7 +133,7 @@
 							args: { ...values, item_code }, freeze: true,
 						});
 						editor.hide();
-						await window.client_akivision_show_sales_product(item_code);
+						await window.client_akivision_show_sales_product(item_code, product_scope);
 						if (window.cur_list?.doctype === "Item") await cur_list.refresh();
 					} finally { editor.saving = false; }
 				},
@@ -141,21 +143,27 @@
 		const dialog = new frappe.ui.Dialog({
 			title: __("产品详情"), size: "large",
 			fields: [{ fieldname: "detail", fieldtype: "HTML" }],
-			primary_action_label: __("编辑产品"),
-			primary_action: open_editor,
+			...(can_edit ? { primary_action_label: __("编辑产品"), primary_action: open_editor } : {}),
 		});
 		const cell = (label, value) => `<div class="sales-product-detail-field"><span class="text-muted">${escape(__(label))}</span><strong>${escape(value || "-")}</strong></div>`;
 		const prices = detail.prices || [];
 		const stock = detail.stock || {};
 		const quantities = (stock.warehouses || []).reduce((total, row) => total + Number(row.actual_qty || 0), 0);
-		const price_rows = prices.map(row => `<tr><td>${escape(row.price_list)}</td><td>${escape(format_currency(row.price_list_rate, row.currency))}</td><td class="text-right"><button type="button" class="btn btn-xs btn-default sales-product-edit-price" data-name="${escape(row.name)}" title="${escape(__("编辑销售价格"))}"><i class="fa fa-pencil" aria-hidden="true"></i> ${escape(__("编辑"))}</button></td></tr>`).join("");
+		const price_rows = prices.map(row => {
+			const edit = can_edit ? `<button type="button" class="btn btn-xs btn-default sales-product-edit-price"
+				data-name="${escape(row.name)}" title="${escape(__("编辑销售价格"))}">
+				<i class="fa fa-pencil" aria-hidden="true"></i> ${escape(__("编辑"))}</button>` : "";
+			return `<tr><td>${escape(row.price_list)}</td><td>${escape(format_currency(row.price_list_rate, row.currency))}</td>
+				<td class="text-right">${edit}</td></tr>`;
+		}).join("");
+		const price_section = sellable ? `<div class="sales-product-detail-section"><h5>${escape(__("销售价格"))}</h5><div class="table-responsive"><table class="table table-bordered"><thead><tr><th>${escape(__("销售价目表"))}</th><th>${escape(__("价格"))}</th><th></th></tr></thead><tbody>${price_rows || `<tr><td colspan="3" class="text-muted">${escape(__("暂无销售价格"))}</td></tr>`}</tbody></table></div></div>` : "";
 		dialog.fields_dict.detail.$wrapper.html(`
 			<div class="sales-product-detail-grid">
 				${product.image ? `<div class="sales-product-detail-image"><img src="${escape(product.image)}" alt="${escape(product.item_name)}"></div>` : ""}
-				<div class="sales-product-detail-fields">${cell("产品编码", product.item_code)}${cell("物料名称", product.item_name)}${cell("对外产品名", product.custom_product_name)}${cell("产品分类", product.custom_product_category)}${cell("产品状态", product.custom_product_status)}${cell("曾用名/备注", product.custom_remarks)}${cell("物料组", product.item_group)}${cell("品牌", product.brand)}${cell("内部型号", product.custom_internal_model)}${cell("外部型号", product.custom_external_model)}${cell("库存单位", product.stock_uom)}${cell("授权仓库实际库存", `${quantities} ${product.stock_uom || ""}`)}</div>
+				<div class="sales-product-detail-fields">${cell("产品编码", product.item_code)}${cell("物料名称", product.item_name)}${cell("对外产品名", product.custom_product_name)}${cell("产品分类", product.custom_product_category)}${cell("产品状态", product.custom_product_status)}${cell("曾用名/备注", product.custom_remarks)}${cell("物料组", product.item_group)}${cell("品牌", product.brand)}${cell("内部型号", product.custom_internal_model)}${cell("外部型号", product.custom_external_model)}${cell("库存单位", product.stock_uom)}${cell("授权仓库实际库存", `${quantities} ${product.stock_uom || ""}`)}${product_scope === "all" ? cell("Allow Sales", sellable ? __("Yes") : __("No")) : ""}</div>
 			</div>
 			<div class="sales-product-detail-section"><h5>${escape(__("详细描述 / 规格"))}</h5><div class="sales-product-detail-description">${escape(product.description || "-")}</div></div>
-			<div class="sales-product-detail-section"><h5>${escape(__("销售价格"))}</h5><div class="table-responsive"><table class="table table-bordered"><thead><tr><th>${escape(__("销售价目表"))}</th><th>${escape(__("价格"))}</th><th></th></tr></thead><tbody>${price_rows || `<tr><td colspan="3" class="text-muted">${escape(__("暂无销售价格"))}</td></tr>`}</tbody></table></div></div>
+			${price_section}
 		`);
 		dialog.fields_dict.detail.$wrapper.on("click", ".sales-product-edit-price", function () {
 			const row = prices.find(price => price.name === this.dataset.name);
@@ -175,7 +183,7 @@
 						await frappe.call({ method: "client_akivision.utils.item_product_identity.update_sales_product_price", args: { item_code, price_name: row.name, price: values.price }, freeze: true });
 						editor.hide();
 						dialog.hide();
-						await window.client_akivision_show_sales_product(item_code);
+						await window.client_akivision_show_sales_product(item_code, product_scope);
 					} finally { editor.saving = false; }
 				},
 			});
@@ -196,7 +204,9 @@
 				if (!link) return;
 				event.preventDefault();
 				event.stopImmediatePropagation();
-				window.client_akivision_show_sales_product?.(decodeURIComponent(link.pathname.split("/").pop()));
+				window.client_akivision_show_sales_product?.(
+					decodeURIComponent(link.pathname.split("/").pop()), listview.product_scope,
+				);
 			});
 		}
 	};

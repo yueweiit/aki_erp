@@ -326,7 +326,7 @@
 			if (this.has_selection()) this.view.clear_checked_items();
 		}
 
-		set_query(args) {
+		set_query(args, current_request) {
 			const key = JSON.stringify([
 				args.filters,
 				args.or_filters,
@@ -339,7 +339,7 @@
 			]);
 			if (key === this.key) return false;
 			this.key = key;
-			if (this.request) this.request.obsolete = true;
+			if (this.request && this.request !== current_request) this.request.obsolete = true;
 			if (this.end === undefined) return true;
 			this.clear_selection();
 			this.view.data = [];
@@ -354,21 +354,23 @@
 			return true;
 		}
 
-		load({ page, size, header = false } = {}) {
+		load({ page, size, header = false, filter_change } = {}) {
 			if (size !== undefined && !PAGE_SIZES.includes(size)) return;
 			this.feedback();
 			const call = list_call(this.view);
 			const args = call.args;
+			if (filter_change) args.filters = filter_change.filters;
 			const pending = this.request;
 			const first_query = !this.key;
-			const query_changed = this.set_query(args);
+			// A view switch replaces the displayed query only after its new rows load.
+			const query_changed = Boolean(filter_change) || this.set_query(args);
 			const target_size = size || pending?.size || this.size;
 			const pending_page = pending?.obsolete ? undefined : pending?.page;
 			let target_page = 1;
 			if (!query_changed && !size) {
 				const requested_page = this.end === undefined ? undefined : page;
 				target_page = requested_page ?? pending_page ?? this.page;
-			} else if (first_query && !pending && !size && page === undefined) {
+			} else if (!filter_change && first_query && !pending && !size && page === undefined) {
 				// The history entry already contains the native filter URL. Keep only
 				// the coordinates needed to restore that same list after a browser reload.
 				const saved = window.history.state?.aki_list_page;
@@ -388,7 +390,7 @@
 					target_page = saved.page;
 				}
 			}
-			const id = JSON.stringify([args, target_page, target_size]);
+			const id = JSON.stringify([args, target_page, target_size, Boolean(filter_change)]);
 			if (pending?.id === id && !pending.obsolete) {
 				pending.header ||= header;
 				return pending.promise;
@@ -399,6 +401,7 @@
 				page: target_page,
 				size: target_size,
 				header,
+				filter_change,
 				jump: page !== undefined && !query_changed,
 				refresh: page === undefined && size === undefined,
 			};
@@ -570,6 +573,10 @@
 			}
 
 			const view = this.view;
+			if (job.filter_change) {
+				this.set_query(job.call.args, job);
+				job.filter_change.apply();
+			}
 			const new_results = this.end === undefined || scope !== this.scope;
 			const changed = new_results || page !== this.page || job.size !== this.size;
 			// DataTable stores checks by row index. A same-page reload can sort or

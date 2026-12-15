@@ -1,6 +1,7 @@
 """Business item categories, without reclassifying historical items."""
 
 import frappe
+from frappe import _
 
 
 FINISHED_GOODS_ITEM_GROUP = "成品"
@@ -10,12 +11,15 @@ ITEM_CATEGORIES = (
 )
 
 
-def product_table_filters():
-	return [
-		["Item", "item_group", "=", FINISHED_GOODS_ITEM_GROUP],
-		["Item", "is_sales_item", "=", 1],
-		["Item", "disabled", "=", 0],
-	]
+def product_table_filters(product_scope=None):
+	if product_scope not in (None, "", "sellable", "all"):
+		frappe.throw(_("Invalid product scope."))
+	# Frappe collates repeated equality filters on a field into one IN condition.
+	filters = [["Item", "item_group", "in", [FINISHED_GOODS_ITEM_GROUP]]]
+	if product_scope != "all":
+		filters.append(["Item", "is_sales_item", "in", [1]])
+	filters.append(["Item", "disabled", "in", [0]])
+	return filters
 
 
 def sync_item_categories():

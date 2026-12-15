@@ -674,15 +674,53 @@ class TestAccessPolicy(unittest.TestCase):
 
 		item = PREFIX + "PRODUCT"
 		record("Item", item, item_code=item, item_group=FINISHED_GOODS_ITEM_GROUP, is_sales_item=1, disabled=0)
+		purchase_item = PREFIX + "PURCHASE_FINISHED"
+		record("Item", purchase_item, item_code=purchase_item, item_group=FINISHED_GOODS_ITEM_GROUP,
+			is_sales_item=0, disabled=0)
 		for scope, kwargs in (("selected", {"names": [item, PREFIX + "ITEM"]}),
 			("filtered", {"filters": [["Item", "name", "like", PREFIX + "%"]]}), ("all", {})):
 			export.download_desk_export("Item", {"Item": ["name"]}, scope=scope,
 				file_type="CSV", product_table=1, **kwargs)
 			self.assertIn(item, frappe.response.result)
 			self.assertNotIn(PREFIX + "ITEM", frappe.response.result)
+			self.assertNotIn(purchase_item, frappe.response.result)
+		export.download_desk_export("Item", {"Item": ["name"]}, scope="selected", file_type="CSV",
+			product_table=1, product_scope="all", names=[item, purchase_item, PREFIX + "ITEM"])
+		self.assertIn(item, frappe.response.result)
+		self.assertIn(purchase_item, frappe.response.result)
+		self.assertNotIn(PREFIX + "ITEM", frappe.response.result)
 		for scope in ("selected", "filtered"):
 			with self.assertRaises(frappe.ValidationError):
 				export.download_desk_export("Item", {"Item": ["name"]}, scope=scope)
+
+
+	def test_product_export_requires_export_grant_for_both_ranges(self):
+		from client_akivision.utils.document_export import download_document_export
+		from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
+
+		item = PREFIX + "PRODUCT-NO-EXPORT"
+		record("Item", item, item_code=item, item_group=FINISHED_GOODS_ITEM_GROUP, is_sales_item=1, disabled=0)
+		frappe.set_user(self.users["lead"])
+		self.assertIn(item, frappe.get_list("Item", filters={"name": item}, pluck="name"))
+		read_only = frappe._dict(read=1, export=0, if_owner={})
+		with patch("frappe.permissions.get_role_permissions", return_value=read_only):
+			for args in ({"document_names": [item]}, {"filters": [["Item", "name", "=", item]]}):
+				with self.subTest(args=args), self.assertRaises(frappe.PermissionError):
+					download_document_export("Item", product_table=1, product_scope="all", **args)
+
+	def test_item_export_owner_scope_intersects_requested_owner(self):
+		from client_akivision.utils.document_export import download_document_export
+		from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
+
+		own, other = (PREFIX + code for code in ("PRODUCT-OWN", "PRODUCT-OTHER"))
+		for item, owner in ((own, frappe.session.user), (other, self.users["buyer"])):
+			record("Item", item, item_code=item, item_group=FINISHED_GOODS_ITEM_GROUP, disabled=0, owner=owner)
+		with patch("frappe.permissions.can_export", side_effect=lambda doctype, is_owner=False, **kwargs: is_owner):
+			with patch("client_akivision.utils.document_export._response") as workbook:
+				download_document_export("Item", document_names=[other, own], product_table=1, product_scope="all")
+				self.assertEqual([row[0] for row in workbook.call_args.args[0][1:]], [own])
+			with self.assertRaises(frappe.ValidationError):
+				download_document_export("Item", filters={"owner": self.users["buyer"], "name": other})
 
 
 	def test_legacy_import_template_cannot_export_populated_costs(self):

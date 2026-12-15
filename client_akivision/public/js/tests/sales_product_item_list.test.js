@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const script = readFileSync(path.join(__dirname, "../sales_product_item_list.js"), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup() {
+function setup({is_sales_item = 1, read_only = false} = {}) {
 	const lookups = [];
 	const saves = [];
 	const messages = [];
@@ -59,6 +59,7 @@ function setup() {
 
 	const window = {};
 	const frappe = {
+		boot: {read_only},
 		listview_settings: {},
 		ui: {Dialog},
 		utils: {escape_html: String},
@@ -78,7 +79,7 @@ function setup() {
 		async call({method, args}) {
 			if (method.endsWith(".get_sales_product_detail")) {
 				return {message: {
-					product: {item_code: "ITEM"},
+						product: {item_code: "ITEM", is_sales_item},
 					prices: [{name: "PRICE-1", price_list: "Local", currency: "CNY", price_list_rate: 5}],
 				}};
 			}
@@ -103,6 +104,10 @@ function setup() {
 			window.client_akivision_create_sales_product({refresh() {}}, "成品");
 			return active_dialog;
 		},
+		async detail() {
+			await window.client_akivision_show_sales_product("ITEM", "all");
+			return active_dialog;
+		},
 		async edit() {
 			await window.client_akivision_show_sales_product("ITEM");
 			active_dialog.save();
@@ -111,6 +116,13 @@ function setup() {
 		},
 	};
 }
+
+test("purchase-only products and read-only sites offer no product editor", async () => {
+	for (const options of [{is_sales_item: 0}, {read_only: true}]) {
+		const dialog = await setup(options).detail();
+		assert.equal(dialog.primary_action, undefined);
+	}
+});
 
 test("zero is a sales price and pricing can be omitted only as a pair", async () => {
 	const {create, lookups, saves, messages} = setup();

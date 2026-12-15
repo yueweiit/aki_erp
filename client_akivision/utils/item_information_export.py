@@ -8,10 +8,11 @@ from frappe.desk.utils import provide_binary_file
 from frappe.utils import cint, flt, now_datetime
 
 from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
+from client_akivision.utils.access_policy_output import export_permission_filters
 from client_akivision.utils.item_categories import product_table_filters
 
 
-def build_item_information_rows(item_codes, product_table=0):
+def build_item_information_rows(item_codes, product_table=0, product_scope=None):
 	if isinstance(item_codes, str):
 		item_codes = frappe.parse_json(item_codes)
 	if not isinstance(item_codes, list) or not item_codes or any(not isinstance(code, str) or not code.strip() for code in item_codes):
@@ -19,16 +20,15 @@ def build_item_information_rows(item_codes, product_table=0):
 	codes = list(dict.fromkeys(item_codes))
 	if len(codes) > 2500:
 		frappe.throw("单次最多导出 2500 个物料，请缩小选择范围。")
-	frappe.has_permission("Item", "read", throw=True)
-	frappe.has_permission("Item", "export", throw=True)
+	permission_filters = export_permission_filters("Item")
 	fields = ["name", "item_name", "item_group", "disabled", "stock_uom", "safety_stock"]
 	meta = frappe.get_meta("Item")
 	readable = set(meta.get_permitted_fieldnames(user=frappe.session.user, permission_type="read"))
 	if not set(fields[1:]).issubset(readable):
 		frappe.throw("没有权限导出所需物料字段。", frappe.PermissionError)
-	filters = [["Item", "name", "in", codes]]
+	filters = [["Item", "name", "in", codes], *permission_filters]
 	if cint(product_table):
-		filters.extend(product_table_filters())
+		filters.extend(product_table_filters(product_scope))
 	items = frappe.get_list("Item", filters=filters, fields=fields, limit_page_length=0)
 	by_code = {item.name: item for item in items}
 	if set(codes) != set(by_code):
@@ -53,8 +53,8 @@ def build_item_information_rows(item_codes, product_table=0):
 
 
 @frappe.whitelist()
-def download_item_information(item_codes, product_table=0):
-	summary, details = build_item_information_rows(item_codes, product_table)
+def download_item_information(item_codes, product_table=0, product_scope=None):
+	summary, details = build_item_information_rows(item_codes, product_table, product_scope)
 	exported_at = now_datetime()
 	output = BytesIO()
 	workbook = xlsxwriter.Workbook(output, {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False})
