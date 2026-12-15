@@ -1,9 +1,12 @@
 import frappe
 
+from deeplinkerp_branding.brand_assets import APP_ICON_ROUTE, DEFAULT_ICON_URL, get_site_branding
+
 
 BRAND_NAME = "Deeplinkerp"
-BRAND_LOGO_URL = "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6"
+BRAND_LOGO_URL = DEFAULT_ICON_URL
 DEFAULT_APP_LOGO_PATHS = {
+	APP_ICON_ROUTE,
 	"/assets/frappe/images/frappe-framework-logo.svg",
 	"/assets/erpnext/images/erpnext-logo.svg",
 	BRAND_LOGO_URL.split("?", 1)[0],
@@ -99,6 +102,7 @@ def apply_deeplinkerp_settings_branding():
 
 
 def apply_erpnext_desktop_icon_branding():
+	logo_url = get_site_branding()["icon"]
 	if not frappe.db.exists("Desktop Icon", DEEPLINKERP_ICON_NAME):
 		icon = frappe.new_doc("Desktop Icon")
 		icon.update(
@@ -112,7 +116,7 @@ def apply_erpnext_desktop_icon_branding():
 				"idx": DLP_ERP_IDX,
 				"link": "/desk/home",
 				"link_type": "External",
-				"logo_url": BRAND_LOGO_URL,
+				"logo_url": logo_url,
 				"standard": 1,
 			}
 		)
@@ -130,7 +134,7 @@ def apply_erpnext_desktop_icon_branding():
 			"label": BRAND_NAME,
 			"link": "/desk/home",
 			"link_type": "External",
-			"logo_url": BRAND_LOGO_URL,
+			"logo_url": logo_url,
 			"standard": 1,
 		},
 		update_modified=False,
@@ -190,6 +194,7 @@ def apply_settings_desktop_icon_branding():
 
 
 def apply_framework_desktop_icon_branding():
+	logo_url = get_site_branding()["icon"]
 	if not frappe.db.exists("Desktop Icon", DLP_FRAMEWORK_NAME):
 		icon = frappe.new_doc("Desktop Icon")
 		icon.update(
@@ -203,7 +208,7 @@ def apply_framework_desktop_icon_branding():
 				"idx": DLP_FRAMEWORK_IDX,
 				"link": "/desk/build",
 				"link_type": "External",
-				"logo_url": BRAND_LOGO_URL,
+				"logo_url": logo_url,
 				"standard": 1,
 				"roles": [{"role": ADMIN_ONLY_ROLE}],
 			}
@@ -222,7 +227,7 @@ def apply_framework_desktop_icon_branding():
 			"label": DLP_FRAMEWORK_NAME,
 			"link": "/desk/build",
 			"link_type": "External",
-			"logo_url": BRAND_LOGO_URL,
+			"logo_url": logo_url,
 			"standard": 1,
 		},
 		update_modified=False,
@@ -242,13 +247,20 @@ def apply_logo_branding():
 		if frappe.db.exists("DocType", doctype):
 			frappe.db.set_single_value(doctype, "app_name", BRAND_NAME, update_modified=False)
 
+	# Earlier syncs may have stored the default image from the app assets directly.
+	site_icon_path = get_site_branding()["icon"].split("?", 1)[0]
+	managed_logo_paths = DEFAULT_APP_LOGO_PATHS.copy()
+	if site_icon_path.startswith("/assets/"):
+		managed_logo_paths.add(site_icon_path)
 	for doctype in ("Navbar Settings", "Website Settings"):
 		if frappe.db.exists("DocType", doctype):
 			current_logo = frappe.db.get_single_value(doctype, "app_logo")
-			# Customer-specific logos must survive subsequent branding migrations.
-			if current_logo and current_logo.split("?", 1)[0] not in DEFAULT_APP_LOGO_PATHS:
+			if current_logo == APP_ICON_ROUTE:
 				continue
-			frappe.db.set_single_value(doctype, "app_logo", BRAND_LOGO_URL, update_modified=False)
+			# Customer-specific logos must survive subsequent branding migrations.
+			if current_logo and current_logo.split("?", 1)[0] not in managed_logo_paths:
+				continue
+			frappe.db.set_single_value(doctype, "app_logo", APP_ICON_ROUTE, update_modified=False)
 
 
 def set_doc_roles(doctype, docname, roles):
@@ -341,6 +353,9 @@ def apply_boot_branding(bootinfo):
 	module_app = bootinfo.get("module_app", {})
 	show_admin_only_icons = can_access_admin_only_icons()
 	blocked_modules = get_blocked_modules_for_current_user()
+	branding = get_site_branding()
+	logo_url = branding["icon"]
+	bootinfo["deeplinkerp_web_app"] = {key: branding[key] for key in ("name", "manifest", "apple_touch_icon")}
 
 	for app in app_data:
 		app_name = app.get("app_name")
@@ -383,7 +398,7 @@ def apply_boot_branding(bootinfo):
 			icon["app"] = "deeplinkerp_branding"
 			icon["hidden"] = 1
 			icon["label"] = BRAND_NAME
-			icon["logo_url"] = BRAND_LOGO_URL
+			icon["logo_url"] = logo_url
 			icon["link"] = "/desk/home"
 			icon["link_type"] = "External"
 		elif icon.get("name") == "ERPNext Settings" or icon.get("label") == "ERPNext Settings":
@@ -404,7 +419,7 @@ def apply_boot_branding(bootinfo):
 			icon["app"] = "deeplinkerp_branding"
 			icon["hidden"] = 0
 			icon["label"] = DLP_FRAMEWORK_NAME
-			icon["logo_url"] = BRAND_LOGO_URL
+			icon["logo_url"] = logo_url
 
 		if icon.get("parent_icon") == DLP_FRAMEWORK_NAME and not show_admin_only_icons:
 			continue

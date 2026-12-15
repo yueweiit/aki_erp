@@ -1,12 +1,15 @@
+from deeplinkerp_branding.brand_assets import APP_ICON_ROUTE as _APP_ICON_ROUTE
+from deeplinkerp_branding.brand_assets import DEFAULT_BRANDING as _DEFAULT_BRANDING
+
 app_name = "deeplinkerp_branding"
 app_title = "Deeplinkerp Branding"
 app_publisher = "yuewei"
 app_description = "Deeplinkerp brand"
 app_email = "308642281@qq.com"
 app_license = "mit"
-app_logo_url = "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6"
-favicon = "/assets/deeplinkerp_branding/logo/tab_logo.svg?v=0.0.6"
-splash_image = "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6"
+app_logo_url = _APP_ICON_ROUTE
+favicon = _DEFAULT_BRANDING["favicon"]
+splash_image = _DEFAULT_BRANDING["icon"]
 
 # Apps
 # ------------------
@@ -14,7 +17,7 @@ splash_image = "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=
 add_to_apps_screen = [
 	{
 		"name": app_name,
-		"logo": "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6",
+		"logo": _APP_ICON_ROUTE,
 		"title": app_title,
 		"route": "/app/deeplinkerp-settings",
 	}
@@ -26,7 +29,7 @@ add_to_apps_screen = [
 # include js, css files in header of desk.html
 app_include_css = ["/assets/deeplinkerp_branding/css/data_import.css?v=0.0.1"]
 app_include_js = [
-	"/assets/deeplinkerp_branding/js/deeplinkerp_branding.js?v=0.0.7",
+	"/assets/deeplinkerp_branding/js/deeplinkerp_branding.js?v=0.0.9",
 	"/assets/deeplinkerp_branding/js/msgprint_action_fix.js?v=0.0.2",
 ]
 
@@ -124,38 +127,11 @@ after_migrate = [
 	"deeplinkerp_branding.deeplinkerp_branding.data_import.ensure_data_import_customization",
 ]
 website_context = {
-	"favicon": "/assets/deeplinkerp_branding/logo/tab_logo.svg?v=0.0.6",
-	"splash_image": "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6",
+	"favicon": favicon,
+	"splash_image": splash_image,
 }
 
-website_redirects = [
-	{
-		"source": "/favicon.ico",
-		"target": "/assets/deeplinkerp_branding/logo/tab_logo.svg?v=0.0.6",
-		"redirect_http_status": 302,
-	},
-	{
-		"source": "/apple-touch-icon.png",
-		"target": "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6",
-		"redirect_http_status": 302,
-	},
-	{
-		"source": "/apple-touch-icon-precomposed.png",
-		"target": "/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6",
-		"redirect_http_status": 302,
-	},
-	{
-		"source": "/site.webmanifest",
-		"target": "/assets/deeplinkerp_branding/manifest.webmanifest",
-		"redirect_http_status": 302,
-	},
-	{
-		"source": "/manifest.json",
-		"target": "/assets/deeplinkerp_branding/manifest.webmanifest",
-		"redirect_http_status": 302,
-	},
-]
-
+page_renderer = "deeplinkerp_branding.web_context.BrandAssetRedirect"
 update_website_context = "deeplinkerp_branding.web_context.update_context"
 # Desk Notifications
 # ------------------

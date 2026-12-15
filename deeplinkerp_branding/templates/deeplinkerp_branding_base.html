@@ -2,9 +2,9 @@
 
 {% block favicon %}
 {{ super() }}
-<link rel="icon" type="image/svg+xml" href="/assets/deeplinkerp_branding/logo/tab_logo.svg?v=0.0.6">
-<link rel="apple-touch-icon" href="/assets/deeplinkerp_branding/logo/deeplinkerp_logo_radius.png?v=0.0.6">
-<link rel="manifest" href="/assets/deeplinkerp_branding/manifest.webmanifest">
-<meta name="application-name" content="Deeplinkerp">
-<meta name="apple-mobile-web-app-title" content="Deeplinkerp">
+<link rel="icon" href="{{ favicon }}">
+<link rel="apple-touch-icon" href="{{ brand_apple_touch_icon }}">
+<link rel="manifest" href="{{ brand_manifest }}">
+<meta name="application-name" content="{{ brand_name }}">
+<meta name="apple-mobile-web-app-title" content="{{ brand_name }}">
 {% endblock %}

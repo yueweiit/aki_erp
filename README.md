@@ -12,6 +12,12 @@ bench get-app $URL_OF_THIS_REPO --branch main
 bench install-app deeplinkerp_branding
 ```
 
+### Web app branding
+
+The legacy `/assets/deeplinkerp_branding/manifest.webmanifest` URL resolves to the manifest for the current site.
+If the reverse proxy serves `/assets` directly, rewrite that exact URL to `/site.webmanifest` before serving static
+assets. The Frappe Docker Nginx template includes this rule.
+
 ### Contributing
 
 This app uses `pre-commit` for code formatting and linting. Please [install pre-commit](https://pre-commit.com/#installation) and enable it for this repository:

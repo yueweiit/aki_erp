@@ -12,25 +12,32 @@
 	const getBrandName = () => translate(DeeplinkERPBrandName);
 	const getSettingsName = () => translate(DeeplinkERPSettingsName);
 	const getFrameworkName = () => translate(DLPFrameworkName);
-	const FaviconURL = "/assets/deeplinkerp_branding/logo/tab_logo.svg?v=0.0.6";
 	let eventsBound = false;
 
-	function setFavicon() {
-		document
-			.querySelectorAll("link[rel~='icon'], link[rel='shortcut icon'], link[rel='apple-touch-icon']")
-			.forEach((link) => link.remove());
+	function addWebAppMetadata() {
+		const branding = window.frappe?.boot?.deeplinkerp_web_app;
+		if (!branding) return;
 
-		const favicon = document.createElement("link");
-		favicon.rel = "icon";
-		favicon.type = "image/svg+xml";
-		favicon.href = FaviconURL;
-		document.head.appendChild(favicon);
+		const links = {
+			manifest: branding.manifest,
+			"apple-touch-icon": branding.apple_touch_icon,
+		};
+		for (const [rel, href] of Object.entries(links)) {
+			if (!href || document.head.querySelector(`link[rel="${rel}"]`)) continue;
+			const link = document.createElement("link");
+			link.rel = rel;
+			link.href = href;
+			document.head.appendChild(link);
+		}
 
-		const shortcut = document.createElement("link");
-		shortcut.rel = "shortcut icon";
-		shortcut.type = "image/svg+xml";
-		shortcut.href = FaviconURL;
-		document.head.appendChild(shortcut);
+		if (!branding.name) return;
+		for (const name of ["application-name", "apple-mobile-web-app-title"]) {
+			if (document.head.querySelector(`meta[name="${name}"]`)) continue;
+			const meta = document.createElement("meta");
+			meta.name = name;
+			meta.content = branding.name;
+			document.head.appendChild(meta);
+		}
 	}
 
 	function replaceERPNextAppTitle() {
@@ -180,7 +187,6 @@
 
 	function applyBranding() {
 		try {
-			setFavicon();
 			replaceERPNextAppTitle();
 			replaceBootLabels();
 			replaceVisibleBranding();
@@ -240,6 +246,7 @@
 	}
 
 	function initialize() {
+		addWebAppMetadata();
 		refreshDeskEnhancements();
 		bindDeskEvents();
 	}

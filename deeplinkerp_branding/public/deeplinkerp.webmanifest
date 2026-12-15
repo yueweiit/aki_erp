@@ -1,6 +1,7 @@
 {
 	"name": "Deeplinkerp",
 	"short_name": "Deeplinkerp",
+	"id": "/login",
 	"start_url": "/login",
 	"scope": "/",
 	"display": "standalone",
