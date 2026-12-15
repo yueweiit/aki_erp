@@ -199,7 +199,7 @@
 		const is_item = preview_data.custom_mode === "item_three_columns";
 		const message = warnings.length
 			? warnings.map((w) => `<div>${escape(w.message)}</div>`).join("")
-			: (is_item ? __("已识别 {0} 个物料。新建物料默认不可销售、可采购、管理库存；更新时保留原业务设置。", [preview_data.payload_count]) : is_supplier
+			: (is_item ? __("Identified {0} items. New items can be purchased and tracked in stock. New finished goods are enabled for sales by default. Updates use the existing item settings.", [preview_data.payload_count]) : is_supplier
 				? __("已识别 {0} 个供应商。供应商编号作为系统编号；联系人、地址及银行账户自动关联。", [preview_data.payload_count])
 				: __("已识别 {0} 个客户。客户编号作为系统编号；负责业务关联业务人员。", [preview_data.payload_count]));
 		const hint = is_item ? __("分类必须是系统已有的末级物料分类；物料编码请使用 Excel 文本格式，保留前导零。库存单位使用库存设置中的默认单位，未设置时为 Nos。") : __("地址未提供独立城市列，城市暂记为“待补充”。更新时空白单元格保留原值。编号、电话及银行账号请使用 Excel 文本格式。");

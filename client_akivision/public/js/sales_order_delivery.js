@@ -3,6 +3,25 @@ frappe.ui.form.on("Sales Order", {
 		frm.set_query("custom_sales_person", () => ({
 			filters: { enabled: 1, is_group: 0 },
 		}));
+
+		const setup_queries = frm.cscript.setup_queries;
+		if (typeof setup_queries !== "function") return;
+
+		// Extend the item's query after the selling controller configures the grid.
+		frm.cscript.setup_queries = function (...args) {
+			const result = setup_queries.apply(this, args);
+			const get_item_query = frm.fields_dict.items?.grid?.get_field("item_code")?.get_query;
+			if (typeof get_item_query === "function") {
+				frm.set_query("item_code", "items", (...query_args) => {
+					const query = get_item_query(...query_args);
+					if (query?.query === "erpnext.controllers.queries.item_query") {
+						return { ...query, query: "client_akivision.utils.sales_order_entry.search_sales_order_items" };
+					}
+					return query;
+				});
+			}
+			return result;
+		};
 	},
 	async onload(frm) {
 		(frm.doc.items || []).forEach(set_new_source_amount_status);

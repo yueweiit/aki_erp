@@ -8,12 +8,15 @@ from openpyxl import Workbook, load_workbook
 
 from client_akivision.utils import item_excel_import as item_import
 from client_akivision.client_akivision.api import data_import
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
 class TestItemExcelImport(IntegrationTestCase):
 	def setUp(self):
 		self.code = "000-ITEM-" + uuid4().hex[:10]
-		self.group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
+		self.group = frappe.db.get_value(
+			"Item Group", {"is_group": 0, "name": ["!=", FINISHED_GOODS_ITEM_GROUP]}, "name"
+		)
 		workbook = Workbook()
 		workbook.active.append(list(item_import.HEADERS))
 		workbook.active.append([self.group, self.code, "三列物料测试"])
@@ -34,6 +37,7 @@ class TestItemExcelImport(IntegrationTestCase):
 		item = frappe.get_doc("Item", self.code)
 		self.assertEqual(item.item_group, self.group)
 		self.assertEqual(item.item_name, "三列物料测试")
+		self.assertEqual(item.is_sales_item, 0)
 		for field, default in item_import.DEFAULTS.items():
 			self.assertEqual(str(item.get(field)) if field == "end_of_life" else item.get(field), default, field)
 		self.assertEqual(item.stock_uom, item_import.stock_uom())
@@ -52,6 +56,18 @@ class TestItemExcelImport(IntegrationTestCase):
 		self.assertEqual(item.item_name, "更新名称")
 		self.assertEqual(item.is_sales_item, 1)
 		self.assertEqual(item.is_purchase_item, 0)
+
+	def test_new_finished_goods_are_sellable_and_updating_respects_existing_choice(self):
+		row = {"分类": FINISHED_GOODS_ITEM_GROUP, "物料编码": self.code, "物料名称": "成品测试"}
+		item_import.save_row(row, item_import.INSERT_OR_UPDATE)
+		self.assertEqual(frappe.db.get_value("Item", self.code, "is_sales_item"), 1)
+
+		frappe.db.set_value("Item", self.code, "is_sales_item", 0)
+		row["物料名称"] = "成品名称更新"
+		item_import.save_row(row, item_import.INSERT_OR_UPDATE)
+		item = frappe.get_doc("Item", self.code)
+		self.assertEqual(item.item_name, row["物料名称"])
+		self.assertEqual(item.is_sales_item, 0)
 
 	def test_invalid_group_duplicate_missing_and_extra_fields(self):
 		matrix = [list(item_import.HEADERS), ["不存在的分类", self.code, "测试"],

@@ -1557,6 +1557,7 @@ Row {0} must use payment type {1} and party type {2} for this template.,第 {0} 
 Enter the payment type in row {0} or download a new payment template.,请填写第 {0} 行的付款类型，或重新下载对应的收付款模板。
 Item {0} already exists. Use Update Existing Records.,物料 {0} 已存在，请使用「更新已有记录」。
 Use the three-column item template for inserting or updating records together.,请使用三列物料模板执行「新增或更新记录」。
+Identified {0} items. New items can be purchased and tracked in stock. New finished goods are enabled for sales by default. Updates use the existing item settings.,已识别 {0} 个物料。新建物料默认可采购并管理库存。新建成品默认允许销售。更新时沿用物料原有设置。
 This import has successful rows. Start a new task containing only the remaining rows.,此任务已有成功导入的行。请将剩余行放到新的导入任务中。
 The internal model and product code identify different items.,内部机种和产品代码分别匹配到不同物料，请核对这两列。
 Enter an internal model or a product code.,请填写内部机种或产品代码。

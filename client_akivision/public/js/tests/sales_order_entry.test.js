@@ -360,3 +360,48 @@ test("only a confirmed native save opens the next draft and retains the company"
 	assert.equal(gui.unreadUpdates, 1);
 	assert.deepEqual(gui.resets, ["QA"]);
 });
+
+test("the Sales Order grid adds model matching to each native item query", () => {
+	const handlers = {};
+	const source = fs.readFileSync(path.join(__dirname, "../sales_order_delivery.js"), "utf8");
+	vm.runInNewContext(source, {
+		window: {},
+		frappe: {
+			realtime: { on() {} },
+			ui: { form: { on: (doctype, events) => { handlers[doctype] = events; } } },
+		},
+	});
+
+	const item_field = {};
+	let query_method = "erpnext.controllers.queries.item_query";
+	const form = {
+		doc: { customer: "Customer A" },
+		fields_dict: { items: { grid: { get_field: () => item_field } } },
+		cscript: {
+			setup_queries() {
+				assert.equal(this, form.cscript);
+				form.set_query("item_code", "items", () => ({
+					query: query_method,
+					filters: { customer: form.doc.customer, is_sales_item: 1, has_variants: 0 },
+				}));
+			},
+		},
+		set_query(field, table, callback) {
+			if (field === "item_code" && table === "items") item_field.get_query = callback;
+		},
+	};
+	handlers["Sales Order"].setup(form);
+	form.cscript.setup_queries();
+	const sales_order_query = "client_akivision.utils.sales_order_entry.search_sales_order_items";
+	assert.equal(item_field.get_query().query, sales_order_query);
+	assert.deepEqual(item_field.get_query().filters, { customer: "Customer A", is_sales_item: 1, has_variants: 0 });
+
+	form.doc.customer = "Customer B";
+	form.cscript.setup_queries();
+	assert.equal(item_field.get_query().query, sales_order_query);
+	assert.equal(item_field.get_query().filters.customer, "Customer B");
+
+	query_method = "another_app.item_query";
+	form.cscript.setup_queries();
+	assert.equal(item_field.get_query().query, query_method);
+});

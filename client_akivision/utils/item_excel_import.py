@@ -3,12 +3,13 @@
 import frappe
 
 from client_akivision.utils.data_import_template import fixed_template_headers, normalize_fixed_headers
+from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 HEADERS = ("分类", "物料编码", "物料名称")
 HEADER_LABELS = {"分类": "Item Group"}
 INSERT_OR_UPDATE = "Insert or Update Records"
 DEFAULTS = {
-	"is_sales_item": 0, "is_purchase_item": 1, "is_stock_item": 1,
+	"is_purchase_item": 1, "is_stock_item": 1,
 	"disabled": 0, "is_fixed_asset": 0, "has_batch_no": 0,
 	"has_serial_no": 0, "has_variants": 0, "allow_negative_stock": 0,
 	"include_item_in_manufacturing": 1, "default_material_request_type": "Purchase",
@@ -92,6 +93,7 @@ def save_row(row, import_type):
 	item = frappe.get_doc("Item", code) if (import_type == "Update Existing Records" or (import_type == INSERT_OR_UPDATE and frappe.db.exists("Item", code))) else frappe.new_doc("Item")
 	if item.is_new():
 		item.update(DEFAULTS)
+		item.is_sales_item = int(row["分类"] == FINISHED_GOODS_ITEM_GROUP)
 		item.stock_uom = stock_uom()
 	item.update({"item_code": code, "item_name": row["物料名称"], "item_group": row["分类"]})
 	if item.is_new():

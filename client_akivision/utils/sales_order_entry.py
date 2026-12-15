@@ -1,14 +1,49 @@
-"""Use the native Sales Order create permission for the Desk entry."""
+"""Reuse the native Sales Order permissions and item lookup for Desk entry."""
 
 import frappe
+from erpnext.controllers.queries import item_query
 from frappe import _
+from frappe.desk.search import make_dict_from_filter_list
+from frappe.model import get_permitted_fields
 
 
 PAGE = "sales-order-entry"
+INTERNAL_MODEL = "custom_internal_model"
 
 
 def can_create_sales_order():
 	return frappe.session.user != "Guest" and frappe.has_permission("Sales Order", "create")
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def search_sales_order_items(doctype, txt, searchfield, start, page_len, filters, as_dict=False):
+	if doctype != "Item":
+		return []
+	can_read = frappe.has_permission(doctype, "read")
+	if not can_read and not frappe.has_permission(doctype, "select"):
+		return []
+
+	filters = frappe.parse_json(filters) or {}
+	if isinstance(filters, list):
+		filters = make_dict_from_filter_list(filters)
+	filters = {**filters, "is_sales_item": 1}
+	can_read_model = can_read and INTERNAL_MODEL in get_permitted_fields(doctype, ignore_virtual=True)
+	rows = item_query(doctype, txt, INTERNAL_MODEL if can_read_model else "name", start, page_len, filters, as_dict)
+	if not rows or not can_read_model or INTERNAL_MODEL in frappe.get_meta(doctype).get_search_fields():
+		return rows
+
+	# The native Link control checks the option text when accepting a keyboard selection.
+	names = [row["name"] if as_dict else row[0] for row in rows]
+	models = {
+		row.name: row[INTERNAL_MODEL]
+		for row in frappe.get_list(
+			doctype, filters={"name": ["in", names]}, fields=["name", INTERNAL_MODEL], limit=len(names)
+		)
+	}
+	if as_dict:
+		return [{**row, INTERNAL_MODEL: models.get(row["name"])} for row in rows]
+	return [(*row, models.get(row[0])) for row in rows]
 
 
 class SalesOrderEntryPageMixin:
