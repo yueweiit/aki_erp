@@ -67,6 +67,47 @@
 	padding: var(--padding-md);
 }
 
+.aki-order-register-tools {
+	display: flex;
+	justify-content: flex-end;
+	padding: .5rem var(--padding-md);
+}
+
+.aki-order-register-filters {
+	display: flex;
+	align-items: flex-end;
+	flex-wrap: wrap;
+	gap: .65rem;
+	margin-bottom: 1rem;
+}
+
+.aki-order-register-filters label,
+.aki-order-register-filters .frappe-control {
+	margin: 0;
+}
+
+.aki-order-register-filters label > span {
+	display: block;
+	margin-bottom: .25rem;
+}
+
+.aki-order-register-filters input[type="search"] {
+	width: min(18rem, 75vw);
+}
+
+.aki-order-register-table td {
+	overflow-wrap: anywhere;
+}
+
+.aki-order-register-table td .indicator-pill {
+	margin-top: .25rem;
+}
+
+.aki-order-register-history-link {
+	margin: .125rem .25rem;
+	white-space: normal;
+}
+
 .aki-history-meta,
 .aki-history-toolbar,
 .aki-history-search,

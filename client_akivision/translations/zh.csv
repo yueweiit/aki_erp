@@ -1711,6 +1711,22 @@ Historical sales records,销售历史台账
 Sales data scope,数据范围
 Current sales records,现有单据
 Archived sales records,历史台账
+Sales Order Search,销售订单查询
+All orders,全部订单
+Order or customer,订单或客户
+"Search orders, customers or archived items",搜索单号、客户或历史物料
+Work with current orders,办理现有单据
+Return to sales order search,返回订单查询
+Historical order details,历史订单明细
+Archive needs review,待核对
+Choose a valid order date range.,请选择有效的订单日期范围。
+Historical orders are temporarily unavailable.,历史订单暂时无法读取。
+The order list could not be loaded.,暂时无法读取订单列表。
+The historical order could not be loaded. Refresh the list and try again.,暂时无法读取历史订单，请刷新列表后重试。
+The archived workbook has changed. Refresh the order list.,归档来源已变化，请刷新订单列表。
+This historical order was not found.,未找到该历史订单。
+No matching sales orders,未找到匹配的销售订单
+Orders {0}–{1} of {2},第 {0}–{1} 条订单 · 共 {2} 条
 Order Date,订单日期,Sales history
 Delivery Note Date,送货日期,Sales history
 Product Name,商品名称,Sales history

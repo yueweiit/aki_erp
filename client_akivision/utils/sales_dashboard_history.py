@@ -86,8 +86,9 @@ def _can_use_archive(doctype, company):
 	return True
 
 
-def _source_rows(doctype, book):
-	columns = archive.source_columns(doctype, book["columns"])
+def _source_rows(doctype, book, *, columns=None):
+	if columns is None:
+		columns = archive.source_columns(doctype, book["columns"])
 	date_field = DOCUMENT_FIELDS[doctype][0]
 	for row in book["rows"]:
 		values = defaultdict(list)
@@ -135,42 +136,72 @@ def _source_customer(fields, customers):
 	return party, label or party, candidates | {party}, conflict
 
 
-def _group_rows(doctype, rows, companies, customers):
+def _link_po_only_blocks(blocks):
+	"""Use an original order number only when its PO and header identify it uniquely."""
+	numbered = defaultdict(list)
+	for block in blocks:
+		if block.original and block.number and not (block.conflict or block.customer_conflict or block.unassigned):
+			numbered[_identity(block.number)].append(block)
+
+	for block in blocks:
+		if block.original or not block.reference or block.conflict or block.customer_conflict or block.unassigned:
+			continue
+		scope = (block.company, _identity(block.customer), block.date)
+		candidates = {
+			candidate.reference for candidate in numbered[_identity(block.number)]
+			if all(not a or not b or a == b for a, b in zip(
+				scope, (candidate.company, _identity(candidate.customer), candidate.date), strict=True,
+			))
+		}
+		if len(candidates) == 1:
+			block.reference = next(iter(candidates))
+		elif candidates:
+			block.conflict = True
+
+
+def _group_rows(doctype, rows, companies, customers, *, original_number_field=None):
 	date_field, number_field = DOCUMENT_FIELDS[doctype]
 	company_by_id = {_identity(name): name for name in companies}
 	sole_company = companies[0] if len(companies) == 1 else ""
 	blocks = []
 	for row_number, fields in rows:
 		number, number_conflict = _collapse(fields[number_field])
+		original, original_conflict = _collapse(fields.get(original_number_field, ()))
 		company, company_conflict = _collapse(fields["company"])
 		party, label, candidates, customer_conflict = _source_customer(fields, customers)
 		date, date_conflict = _collapse(fields[date_field])
-		if not (number or company or party or date) and blocks:
+		if not (original or number or company or party or date) and blocks:
 			blocks[-1].rows.append((row_number, fields))
 			continue
+		reference = ("po", _identity(number)) if number else None
+		if original:
+			reference = ("original", _identity(original)) if not original_conflict else None
 		blocks.append(frappe._dict(
-			number=number, company=company_by_id.get(_identity(company), "") if company else sole_company,
+			number=number, original=original, reference=reference, date=date,
+			company=company_by_id.get(_identity(company), "") if company else sole_company,
 			unassigned=bool(company and _identity(company) not in company_by_id),
 			customer=party, label=label, rows=[(row_number, fields)],
-			conflict=number_conflict or company_conflict or date_conflict,
+			conflict=original_conflict or number_conflict or company_conflict or date_conflict,
 			customer_conflict=customer_conflict, candidates={_identity(c) for c in candidates if c},
 		))
+
+	if original_number_field:
+		_link_po_only_blocks(blocks)
 
 	scopes = defaultdict(set)
 	customer_conflicts = defaultdict(list)
 	for block in blocks:
-		if block.number:
-			number = _identity(block.number)
-			scopes[number].add((block.company, _identity(block.customer)))
+		if block.reference:
+			scopes[block.reference].add((block.company, _identity(block.customer)))
 			if block.customer_conflict:
-				customer_conflicts[number].append((block.company, block.candidates))
+				customer_conflicts[block.reference].append((block.company, block.candidates))
 	groups = defaultdict(list)
 	for block in blocks:
 		scope = (block.company, _identity(block.customer))
-		number = _identity(block.number)
-		if block.number and not block.unassigned:
+		reference = block.reference
+		if reference and not block.unassigned:
 			compatible = [
-				candidate for candidate in scopes[number]
+				candidate for candidate in scopes[reference]
 				if all(not a or not b or a == b for a, b in zip(scope, candidate, strict=True))
 			]
 			choices = [set(candidate[i] for candidate in compatible if candidate[i]) for i in range(2)]
@@ -179,11 +210,11 @@ def _group_rows(doctype, rows, companies, customers):
 			block.customer_conflict |= any(
 				(not company or not scope[0] or company == scope[0])
 				and (not scope[1] or scope[1] in candidates)
-				for company, candidates in customer_conflicts[number]
+				for company, candidates in customer_conflicts[reference]
 			)
 		# Delivery numbers are unique per company even when customer names vary across rows.
-		key = (scope[0], number, scope[1] if doctype == "Sales Order" else "")
-		groups[key if block.number and not block.unassigned else (block.rows[0][0],)].append(block)
+		key = (scope[0], reference, scope[1] if doctype == "Sales Order" else "")
+		groups[key if reference and not block.unassigned else (block.rows[0][0],)].append(block)
 	return groups.values()
 
 

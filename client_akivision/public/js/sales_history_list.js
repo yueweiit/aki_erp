@@ -4,6 +4,7 @@
 	function setup(listview) {
 		if (listview.view_name !== "List" || listview._aki_sales_history_scope) return;
 		const {wrapper} = listview.page;
+		const linked_filters = Boolean(window.location.search || Object.keys(frappe.route_options || {}).length);
 		const eligibility = {retry: check_source};
 		listview._aki_sales_history_scope = eligibility;
 		let checking = false;
@@ -22,7 +23,11 @@
 			}
 			eligibility.retry = null;
 			wrapper.off("show.akiSalesHistoryLookup", check_on_show);
-			if (source) mount_scope(listview);
+			if (source?.archived && listview.doctype === "Sales Order" && client_akivision.unified_sales_orders) {
+				client_akivision.unified_sales_orders.mount(listview, linked_filters, list_shortcut_guard(listview.page));
+			} else if (source) {
+				mount_scope(listview);
+			}
 		}
 
 		function check_on_show(event) {
@@ -31,6 +36,16 @@
 
 		wrapper.on("show.akiSalesHistoryLookup", check_on_show);
 		check_source();
+	}
+
+	function list_shortcut_guard(page) {
+		return (event) => {
+			if (event.target !== document.body && !page.wrapper[0].contains(event.target)) return;
+			const keys = frappe.ui.keys;
+			const handlers = keys.handlers[keys.get_key(event)];
+			// Frappe dispatches list shortcuts on window even with the toolbar hidden.
+			if (handlers?.some(handler => handler.page === page)) event.stopPropagation();
+		};
 	}
 
 	function mount_scope(listview) {
@@ -52,6 +67,7 @@
 			role: "tabpanel", "aria-labelledby": history_tab.attr("id"),
 		}).hide().insertAfter(listview.$frappe_list);
 		let history_request;
+		const suppress_list_shortcut = list_shortcut_guard(page);
 
 		function select_tab(active) {
 			for (const tab of [current_tab, history_tab]) {
@@ -61,14 +77,6 @@
 
 		function resize_current_list() {
 			if (listview.$frappe_list.is(":visible")) listview.set_result_height();
-		}
-
-		function suppress_list_shortcut(event) {
-			if (event.target !== document.body && !page_element.contains(event.target)) return;
-			const keys = frappe.ui.keys;
-			const handlers = keys.handlers[keys.get_key(event)];
-			// Frappe dispatches the list shortcuts on window, even with its toolbar hidden.
-			if (handlers?.some((handler) => handler.page === page)) event.stopPropagation();
 		}
 
 		function show_current() {

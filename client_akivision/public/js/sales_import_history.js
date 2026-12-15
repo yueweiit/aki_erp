@@ -365,8 +365,37 @@ client_akivision.sales_history = (function () {
 		}
 	}
 
+	function render_order_detail(root, data) {
+		const meta = $("<div>", {class: "aki-history-meta"}).appendTo(root);
+		$("<strong>", {text: data.file_name}).appendTo(meta);
+		$("<span>", {text: __("Worksheet {0}", [data.sheet])}).appendTo(meta);
+		const actions = $("<div>", {class: "aki-history-toolbar"}).appendTo(root);
+		const toggle = $("<button>", {type: "button", class: "btn btn-default btn-sm"}).appendTo(actions);
+		$("<a>", {
+			class: "btn btn-default btn-sm",
+			text: __("Download original workbook"),
+			href: url("download_source", {data_import: data.data_import}),
+		}).appendTo(actions);
+		const grid = $("<div>", {
+			class: "aki-history-grid", role: "region", tabindex: 0, "aria-label": __("Historical sales records"),
+		}).appendTo(root);
+		const columns = common_columns("Sales Order", data.columns);
+		let original = !columns.length;
+		function display() {
+			toggle.toggle(Boolean(columns.length)).text(original ? __("Show common columns") : __("Show all original columns"));
+			render_rows(grid, data, original ? null : [{kind: "row", label: __("Excel row")}, ...columns]);
+			if (!original) update_name_buttons(grid[0]);
+		}
+		toggle.on("click", () => {
+			original = !original;
+			display();
+		});
+		display();
+	}
+
 	return {
 		mount,
+		render_order_detail,
 		get_list_source(reference_doctype, signal) {
 			return read("get_list_history_source", {reference_doctype}, signal);
 		},

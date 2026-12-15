@@ -71,8 +71,9 @@ def _header(text):
 	return re.sub(r"\s+", "", TABLE_SUFFIX.sub("", text)).lower().replace("’", "'").replace("tax-", "tax")
 
 
-def source_columns(doctype, headers):
+def source_columns(doctype, headers, *, extra_headers=None):
 	aliases = {**COMMON_HEADERS, **(ORDER_HEADERS if doctype == "Sales Order" else DELIVERY_HEADERS)}
+	aliases.update(extra_headers or {})
 	keys = {_header(label): field for field, labels in aliases.items() for label in (field, *labels)}
 	keys.update({
 		"custom_excel_customer_name": "customer_name", "items.amount": "unclassified_amount", "items.net_amount": "net_amount",
@@ -391,20 +392,25 @@ def currency_confirmation(state):
 
 
 def _read_archived_page(content, doctype, state, start, search):
-	from client_akivision.utils.sales_dashboard_history import confirmed_zero_rate_rows
-
 	book = _read_rows(content, limit=None, include_numbers=True, archive_doctype=doctype)
 	matches = [row for row in book["rows"] if _matches_search(row["values"], search)]
 	rows = matches[start : start + PAGE_SIZE]
+	return {"sheet": book["sheet"], "columns": book["columns"], "total": book["total"],
+		"matched": len(matches), "rows": _display_archive_rows(book, doctype, state, rows)}
+
+
+def _display_archive_rows(book, doctype, state, rows):
+	from client_akivision.utils.sales_dashboard_history import confirmed_zero_rate_rows
+
 	page_candidates = {row["row"] for row in rows if row.get("blank_rate_columns")}
 	confirmed = confirmed_zero_rate_rows(doctype, book, currency_confirmation(state)["currency"], page_candidates)
+	result = []
 	for row in rows:
-		columns = row.pop("blank_rate_columns", ())
-		row.pop("numbers", None)
+		display = {"row": row["row"], "values": row["values"]}
 		if row["row"] in confirmed:
-			row["zero_rate_columns"] = columns
-	return {"sheet": book["sheet"], "columns": book["columns"], "total": book["total"],
-		"matched": len(matches), "rows": rows}
+			display["zero_rate_columns"] = row.get("blank_rate_columns", ())
+		result.append(display)
+	return result
 
 
 @frappe.whitelist(methods=["GET"])
