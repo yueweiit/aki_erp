@@ -5,6 +5,7 @@
 		open_url_post("/api/method/client_akivision.utils.item_information_export.download_item_information", {
 			item_codes: JSON.stringify(names),
 			product_table: listview._sales_product_view ? 1 : 0,
+			...(listview.product_scope ? {product_scope: listview.product_scope} : {}),
 		});
 	}
 
@@ -52,7 +53,7 @@
 			}
 
 			install_item_list_columns(listview);
-			if (!listview._item_information_export_button) {
+			if (frappe.model.can_export("Item") && !listview._item_information_export_button) {
 				listview._item_information_export_button = true;
 				listview.page.add_inner_button(__("导出物料信息"), () => download_item_information(listview));
 			}
