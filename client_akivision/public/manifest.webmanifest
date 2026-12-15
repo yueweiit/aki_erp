@@ -1,0 +1,22 @@
+{
+	"name": "AKI VISION",
+	"short_name": "AKI",
+	"id": "/login",
+	"start_url": "/login",
+	"scope": "/",
+	"display": "standalone",
+	"background_color": "#ffffff",
+	"theme_color": "#ffffff",
+	"icons": [
+		{
+			"src": "/assets/client_akivision/images/aki_app_icon_192.png",
+			"sizes": "192x192",
+			"type": "image/png"
+		},
+		{
+			"src": "/assets/client_akivision/images/aki_app_icon_512.png",
+			"sizes": "512x512",
+			"type": "image/png"
+		}
+	]
+}

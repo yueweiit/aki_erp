@@ -1,3 +1,5 @@
+from client_akivision.utils import branding as _branding
+
 app_name = "client_akivision"
 app_title = "Client Akivision"
 app_publisher = "yuewei"
@@ -6,9 +8,16 @@ app_email = "akivision@example.com"
 app_license = "mit"
 
 # Render company branding in the initial HTML, before Desk JavaScript loads.
-splash_image = "/assets/client_akivision/images/aki_vision_logo.png?v=2026110201"
-favicon = "/assets/client_akivision/images/aki_sidebar_icon.svg?v=2026110402"
+splash_image = _branding.SPLASH_IMAGE
+favicon = _branding.ICON_URL
 update_website_context = "client_akivision.utils.branding.update_context"
+deeplinkerp_brand_assets = {
+	"name": "AKI VISION",
+	"icon": favicon,
+	"favicon": favicon,
+	"apple_touch_icon": "/assets/client_akivision/images/aki_app_icon_180.png",
+	"manifest": "/assets/client_akivision/manifest.webmanifest",
+}
 
 fixtures = [
 	{"dt": "Custom Field", "filters": [["name", "=", "User-custom_department"]]},

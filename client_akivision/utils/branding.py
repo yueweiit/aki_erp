@@ -1,10 +1,11 @@
 """Company branding overrides for the initial website and Desk render."""
 
 SPLASH_IMAGE = "/assets/client_akivision/images/aki_vision_logo.png?v=2026110201"
+ICON_URL = "/assets/client_akivision/images/aki_sidebar_icon.svg?v=2026110402"
 
 
 def update_context(context):
-	return {"splash_image": SPLASH_IMAGE}
+	return {"splash_image": SPLASH_IMAGE, "favicon": ICON_URL}
 
 
 def apply_boot_branding(bootinfo):
@@ -18,7 +19,7 @@ def apply_boot_branding(bootinfo):
 			icon["parent_icon"] = "AKI Setting"
 		if icon.get("name") == "DLP Framework" or icon.get("label") == "DLP Framework":
 			# The framework label is also the key for its permitted child icons.
-			icon["logo_url"] = "/assets/client_akivision/images/aki_sidebar_icon.svg?v=2026110201"
+			icon["logo_url"] = ICON_URL
 			icon["app"] = "client_akivision"
 
 

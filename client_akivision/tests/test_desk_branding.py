@@ -1,9 +1,12 @@
 from unittest import TestCase
 
-from client_akivision.utils.branding import apply_boot_branding
+from client_akivision.utils.branding import ICON_URL, SPLASH_IMAGE, apply_boot_branding, update_context
 
 
 class TestDeskBranding(TestCase):
+	def test_initial_html_uses_the_aki_icon_and_wordmark(self):
+		self.assertEqual(update_context({}), {"favicon": ICON_URL, "splash_image": SPLASH_IMAGE})
+
 	def test_framework_branding_keeps_the_key_used_by_child_icons(self):
 		framework = {
 			"name": "DLP Framework",
@@ -17,4 +20,4 @@ class TestDeskBranding(TestCase):
 		self.assertEqual(framework["label"], "DLP Framework")
 		self.assertEqual(child["parent_icon"], framework["label"])
 		self.assertEqual(framework["link"], "/desk/build")
-		self.assertIn("aki_sidebar_icon.svg", framework["logo_url"])
+		self.assertEqual(framework["logo_url"], ICON_URL)
