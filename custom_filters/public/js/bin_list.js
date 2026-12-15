@@ -24,6 +24,7 @@
 			"item_code", "warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value", "company",
 		])];
 		settings.hide_name_column = true;
+		settings.hide_name_filter = true;
 		settings.onload = function (listview) {
 			if (original_onload) {
 				original_onload(listview);
@@ -31,6 +32,7 @@
 			if (listview.view !== "List") return;
 
 			install_inventory_columns(listview);
+			replace_item_code_filter(listview);
 			install_company_filter(listview);
 			replace_warehouse_filter(listview);
 		};
@@ -43,6 +45,91 @@
 		settings.__custom_filters_warehouse_scope = true;
 
 		return settings;
+	}
+
+	function replace_item_code_filter(listview, attempts = 0) {
+		const page = listview.page;
+		const original = page.fields_dict.item_code;
+		if (!original) {
+			if (attempts < 10) setTimeout(() => replace_item_code_filter(listview, attempts + 1), 100);
+			return;
+		}
+		if (original.df.fieldtype !== "Link") return;
+
+		const value = original.get_value();
+		const parent = original.$wrapper.parent();
+		const control = page.add_field({
+			fieldtype: "Data",
+			fieldname: "item_code",
+			label: __("Item Code Prefix"),
+			condition: "like",
+			onchange: original.df.onchange,
+		}, parent);
+		// Existing exact item selections from routes and saved filters keep their operator.
+		control.df.match_type = original.df.match_type || (value ? "=" : "like");
+		original.$wrapper.remove();
+		control.$wrapper.prependTo(parent);
+
+		const area = listview.filter_area;
+		const filter_list = area.filter_list;
+		const restored_id_filter = filter_list.get_filter("name");
+		const restored_id = restored_id_filter?.get_value();
+		const saved_filters = listview.view_user_settings?.filters;
+		const is_legacy_id_search = restored_id?.[0] === "Bin" && restored_id[2] === "like"
+			&& /^%[^%]+%$/.test(restored_id[3]) && Array.isArray(saved_filters)
+			&& saved_filters.some(filter => restored_id.every((part, index) => part === filter[index]));
+		const remove_restored_id = () => {
+			// The hidden ID search may have been restored into the advanced filters.
+			if (is_legacy_id_search && restored_id_filter.field
+				&& restored_id_filter.get_value().every((part, index) => part === restored_id[index])) {
+				restored_id_filter.remove();
+				return true;
+			}
+		};
+
+		const restored_filter = filter_list.get_filter("item_code");
+		const prefix = !value && read_item_code_prefix(restored_filter?.get_value());
+		control.set_input(prefix || value || "");
+		if (prefix) {
+			control.df.match_type = "like";
+			restored_filter.remove();
+			remove_restored_id();
+			filter_list.update_filters();
+		}
+
+		const set_standard_filter = area.set_standard_filter.bind(area);
+		area.set_standard_filter = function (filters) {
+			// Normalize prefixes from routes and saved filter presets before they enter the input.
+			return set_standard_filter(filters.map(filter => {
+				const restored_prefix = read_item_code_prefix(filter);
+				return restored_prefix ? [...filter.slice(0, 3), restored_prefix, ...filter.slice(4)] : filter;
+			}));
+		};
+
+		control.$input.on("input", () => {
+			control.df.match_type = "like";
+			if (control.get_input_value().trim() && remove_restored_id()) filter_list.update_filters();
+		});
+
+		const get_standard_filters = area.get_standard_filters.bind(area);
+		area.get_standard_filters = function () {
+			const filters = get_standard_filters();
+			const prefix = (control.get_value() || "").trim();
+			const item_filter = filters.find(row => row[0] === "Bin" && row[1] === "item_code" && row[2] === "like");
+			if (item_filter && prefix && !prefix.includes("%")) {
+				item_filter[3] = prefix.replace(/[\\_]/g, "\\$&") + "%";
+			}
+			return filters;
+		};
+	}
+
+	function read_item_code_prefix(filter = []) {
+		const [doctype, field, condition, pattern] = filter;
+		if (doctype !== "Bin" || field !== "item_code" || condition !== "like") return;
+		if (typeof pattern === "string" && /^(?:[^%_\\]|\\[\\_])+%$/.test(pattern)) {
+			const prefix = pattern.slice(0, -1).replace(/\\([\\_])/g, "$1");
+			if (prefix === prefix.trim()) return prefix;
+		}
 	}
 
 	function install_inventory_columns(listview) {

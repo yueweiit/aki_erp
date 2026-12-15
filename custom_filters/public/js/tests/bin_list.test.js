@@ -1,0 +1,137 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const source = fs.readFileSync(path.join(__dirname, "..", "bin_list.js"), "utf8");
+const company = ["Bin", "company", "=", "AKI"];
+const warehouse = ["Bin", "warehouse", "in", ["FG - AKI", "FG2 - AKI"]];
+const legacy_id = ["Bin", "name", "like", "%136820%"];
+
+function make_bin_list({exact = "", saved = [], advanced = []} = {}) {
+	const listview_settings = {};
+	vm.runInNewContext(source, {frappe: {listview_settings}, __: value => value});
+	const settings = listview_settings.Bin;
+
+	const fields_dict = {
+		item_code: {
+			df: {fieldtype: "Link", match_type: exact ? "=" : undefined},
+			get_value: () => exact,
+			$wrapper: {parent: () => ({}), remove() {}},
+		},
+		company: {_inventory_company_filter_installed: true},
+	};
+	let value;
+	let input;
+	const page = {
+		fields_dict,
+		wrapper: {find: () => ({length: 1})},
+		add_field(df) {
+			const control = {
+				df,
+				$wrapper: {prependTo() {}},
+				$input: {on: (_event, handler) => {input = handler;}},
+				set_input: incoming => {value = incoming;},
+				get_input_value: () => value,
+				get_value: () => value,
+			};
+			fields_dict[df.fieldname] = control;
+			return control;
+		},
+	};
+	const filter_list = {
+		filters: [],
+		add(filter) {
+			this.filters.push({
+				field: {df: {fieldname: filter[1]}},
+				get_value: () => [...filter],
+				remove() {this.field = null;},
+			});
+		},
+		get_filter(field) {
+			return this.filters.find(filter => filter.field?.df.fieldname === field);
+		},
+		update_filters() {
+			this.filters = this.filters.filter(filter => filter.field);
+		},
+	};
+	advanced.forEach(filter => filter_list.add(filter));
+	const filter_area = {
+		filter_list,
+		set_standard_filter(filters) {return structuredClone(filters);},
+		get_standard_filters() {
+			const {df} = fields_dict.item_code;
+			if (!value) return [company];
+			const term = df.match_type === "like" && !value.includes("%") ? "%" + value + "%" : value;
+			return [["Bin", "item_code", df.match_type, term], company];
+		},
+		get() {
+			return [...filter_list.filters.filter(filter => filter.field).map(filter => filter.get_value()),
+				...this.get_standard_filters()];
+		},
+	};
+	settings.onload({view: "List", page, filter_area, view_user_settings: {filters: saved}, _inventory_setup_columns: true});
+
+	return {
+		settings, filter_area, fields_dict, filter_list,
+		type(term) {value = term; input();},
+	};
+}
+
+test("Bin starts with an item code prefix filter and keeps exact route filters", () => {
+	const {settings, fields_dict, filter_area, type} = make_bin_list({exact: "1368201108-v0"});
+
+	assert.equal(settings.hide_name_filter, true);
+	assert.equal(fields_dict.item_code.df.fieldtype, "Data");
+	assert.deepEqual(filter_area.get_standard_filters(), [["Bin", "item_code", "=", "1368201108-v0"], company]);
+
+	type("136820");
+	assert.deepEqual(filter_area.get_standard_filters(), [["Bin", "item_code", "like", "136820%"], company]);
+
+	type("136820%");
+	assert.deepEqual(filter_area.get_standard_filters(), [["Bin", "item_code", "like", "136820%"], company]);
+
+	type("");
+	assert.deepEqual(filter_area.get_standard_filters(), [company]);
+});
+
+test("Bin promotes its restored prefix so changing it replaces the old predicate", () => {
+	const prefix = ["Bin", "item_code", "like", "136820%"];
+	const saved = [legacy_id, prefix, company, warehouse];
+	const {fields_dict, filter_area, type} = make_bin_list({saved, advanced: [legacy_id, prefix, warehouse]});
+
+	assert.equal(fields_dict.item_code.get_value(), "136820");
+	assert.deepEqual(filter_area.get(), [warehouse, prefix, company]);
+
+	type("100120");
+	assert.deepEqual(filter_area.get(), [warehouse, ["Bin", "item_code", "like", "100120%"], company]);
+
+	type("");
+	assert.deepEqual(filter_area.get(), [warehouse, company]);
+});
+
+test("Bin replaces the restored ID search and retains deliberate advanced filters", () => {
+	const contains = ["Bin", "item_code", "like", "%v0%"];
+	const {filter_area, filter_list, type} = make_bin_list({saved: [legacy_id], advanced: [legacy_id, contains]});
+	assert.deepEqual(filter_area.get(), [legacy_id, contains, company]);
+
+	type("136820");
+	const prefix = ["Bin", "item_code", "like", "136820%"];
+	assert.deepEqual(filter_area.get(), [contains, prefix, company]);
+
+	filter_list.add(legacy_id);
+	type("100120");
+	assert.deepEqual(filter_area.get(), [contains, legacy_id, ["Bin", "item_code", "like", "100120%"], company]);
+});
+
+test("Bin decodes prefix patterns while keeping explicitly routed conditions", () => {
+	const {filter_area} = make_bin_list();
+	const prefix = ["Bin", "item_code", "like", "AKI\\_MODEL%"];
+	assert.deepEqual(filter_area.set_standard_filter([prefix, legacy_id, warehouse]), [
+		["Bin", "item_code", "like", "AKI_MODEL"], legacy_id, warehouse,
+	]);
+	const exact = ["Bin", "item_code", "=", "1368201108-v0"];
+	const item_subset = ["Bin", "item_code", "in", ["1368201108-v0", "1001201000-v0"]];
+	assert.deepEqual(filter_area.set_standard_filter([exact, item_subset, warehouse]), [exact, item_subset, warehouse]);
+});
