@@ -253,15 +253,18 @@ def _line_amount(row, *, only_detail):
 	return gross
 
 
-def _amount(rows, base_currency, valid_currencies, confirmed_currency="", *, blank_rate_rows=frozenset()):
-	currency, conflict = _collapse(
+def _source_currency(rows):
+	return _collapse(
 		CURRENCY_ALIASES.get(_identity(value), _identity(value).upper())
 		for _, row in rows for value in row["currency"]
 	)
+
+
+def _amount(rows, base_currency, valid_currencies, confirmed_currency="", *, blank_rate_rows=frozenset()):
+	source_currency, conflict = _source_currency(rows)
 	if conflict:
 		return None, "", set()
-	source_currency = currency
-	currency = currency or confirmed_currency
+	currency = source_currency or confirmed_currency
 	gross_totals = [v for _, row in rows for v in row["grand_total"]]
 	base_totals = [v for _, row in rows for v in row["base_grand_total"]]
 	if not gross_totals and base_totals and source_currency in ("", base_currency) and base_currency in valid_currencies:

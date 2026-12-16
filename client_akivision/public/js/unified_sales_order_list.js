@@ -56,7 +56,7 @@ client_akivision.unified_sales_orders = (function () {
 		let request;
 		let mode = "pending";
 		let history_source;
-		let filters = {keyword: "", company: "", from_date: "", to_date: "", source: "formal", pending_only: 1};
+		let filters = {keyword: "", from_date: "", to_date: "", source: "formal", pending_only: 1};
 
 		const tools = $("<div>", {class: "aki-order-register-tools"}).insertBefore(page.page_form);
 		const modes = $("<div>", {
@@ -87,18 +87,6 @@ client_akivision.unified_sales_orders = (function () {
 			type: "search", class: "form-control input-sm", maxlength: 140,
 			placeholder: __("Search orders, customers or archived items"),
 		}).appendTo(search_label);
-		const company_box = $("<div>", {class: "aki-order-register-field aki-order-register-company"}).appendTo(form);
-		$("<span>", {text: __("Company")}).appendTo(company_box);
-		const company = frappe.ui.form.make_control({
-			parent: company_box, doctype: listview.doctype, doc: {doctype: listview.doctype},
-			df: {
-				fieldtype: "Link", fieldname: "company", label: __("Company"), options: "Company",
-				ignore_link_validation: true,
-			},
-			render_input: true, only_input: true,
-		});
-		company.$input?.attr("aria-label", __("Company"));
-
 		function date_control(label) {
 			const container = $("<label>", {class: "aki-order-register-field"}).appendTo(form);
 			$("<span>", {text: label}).appendTo(container);
@@ -106,23 +94,13 @@ client_akivision.unified_sales_orders = (function () {
 		}
 		const first_date = date_control(__("From Date"));
 		const last_date = date_control(__("To Date"));
-		const source_label = $("<label>", {class: "aki-order-register-field"}).hide().appendTo(form);
-		$("<span>", {text: __("Source")}).appendTo(source_label);
-		const source = $("<select>", {class: "form-control input-sm"}).appendTo(source_label);
-		for (const [value, label] of [
-			["all", __("All sources")], ["formal", __("Current sales records")], ["archive", __("Archived sales records")],
-		]) {
-			$("<option>", {value, text: label}).appendTo(source);
-		}
 		const filter_actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(form);
 		$("<button>", {type: "submit", class: "btn btn-default btn-sm", text: __("Search")}).appendTo(filter_actions);
 		$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Clear Filters")})
-			.on("click", async () => {
+			.on("click", () => {
 				keyword.val("");
 				first_date.val("");
 				last_date.val("");
-				source.val("all");
-				await company.set_value("", true);
 				search();
 			}).appendTo(filter_actions);
 
@@ -152,9 +130,7 @@ client_akivision.unified_sales_orders = (function () {
 			.appendTo(paging);
 
 		function show_archive_controls() {
-			const all = mode === "all";
-			source_label.toggle(all && Boolean(history_source?.archived));
-			archive_notice.toggle(all && Boolean(history_source && !history_source.archived));
+			archive_notice.toggle(mode === "all" && Boolean(history_source && !history_source.archived));
 			open_import.toggle(Boolean(history_source?.can_archive));
 		}
 
@@ -162,65 +138,81 @@ client_akivision.unified_sales_orders = (function () {
 			grid.empty().scrollTop(0).toggle(Boolean(data.rows.length));
 			if (!data.rows.length) return;
 			const table = $("<table>", {class: "aki-history-table aki-order-register-table"}).appendTo(grid);
-			const show_source = mode === "all" && Boolean(history_source?.archived);
 			const headings = [
-				["order", __("Sales Order")], ["date", __("Order Date", null, "Sales history")],
-				["customer", __("Customer")], ["company", __("Company")],
+				["po", __("Customer PO No")], ["system-order", __("System Order No")],
+				["date", __("Order Date", null, "Sales history")], ["customer", __("Customer")],
+				["internal-model", __("Internal Model", null, "Sales order list")],
+				["external-model", __("External Model")], ["goods", __("Goods Name")], ["qty", __("Quantity")],
 			];
-			if (show_source) headings.push(["source", __("Source")]);
-			headings.push(["status", __("Status")]);
-			if (data.read_amounts) headings.push(["amount", __("Tax-inclusive Order Amount")]);
+			if (data.read_prices) headings.push(["unit-price", __("Tax Inclusive Price")]);
+			if (data.read_amounts) headings.push(["amount", __("Order Total Amount")]);
+			headings.push(["status", __("Status")], ["sales-person", __("Sales Person")]);
 			const header = $("<tr>").appendTo($("<thead>").appendTo(table));
 			for (const [column, label] of headings) {
 				$("<th>", {class: "aki-order-column-" + column, text: label, scope: "col"}).appendTo(header);
 			}
+			for (const row of data.rows) render_order(table, row, data);
+		}
+
+		function render_order(table, row, data) {
 			const body = $("<tbody>").appendTo(table);
-			for (const row of data.rows) {
+			const items = row.items?.length ? row.items : [{}];
+			const formal = row.source === "formal";
+			const price_currency = formal ? row.currency : row.unit_price_currency;
+			for (const [index, item] of items.entries()) {
 				const tr = $("<tr>").appendTo(body);
-				const cell = (column, value = "") => $("<td>", {class: "aki-order-column-" + column, text: value}).appendTo(tr);
-				const formal = row.source === "formal";
-				const order_number = formal ? row.number : row.number || row.po_no;
-				const order = cell("order");
-				if (formal) {
-					$("<a>", {
-						class: "aki-order-register-link", href: frappe.utils.get_form_link("Sales Order", row.number), text: row.number,
-					}).appendTo(order);
+				const cell = (column, text, rowspan = 1) =>
+					$("<td>", {class: "aki-order-column-" + column, text, rowspan}).appendTo(tr);
+				const order_cell = (column, text) => cell(column, text, items.length);
+				if (!index) {
+					const po = order_cell("po", formal || !row.po_no ? row.po_no || "—" : "");
+					for (const ref of row.history || []) {
+						const primary = !formal && row.po_no;
+						let label = __("Historical order details");
+						if (primary) label = row.po_no;
+						else if (!formal && row.number) label = __("Original Order No {0}", [row.number]);
+						$("<button>", {
+							type: "button", class: "aki-order-register-link" + (primary ? "" : " aki-order-register-related"),
+							text: label,
+							title: [__("Historical order details"), formal ? "" : row.number, `${__("Excel row")} ${ref.row}`]
+								.filter(Boolean).join(" · "),
+						}).on("click", () => open_archive(ref)).appendTo(po);
+					}
+					const system_order = order_cell("system-order", formal ? "" : "—");
+					if (formal) {
+						$("<a>", {
+							class: "aki-order-register-link", href: frappe.utils.get_form_link("Sales Order", row.number), text: row.number,
+						}).appendTo(system_order);
+					}
+					order_cell("date", row.date ? frappe.datetime.str_to_user(row.date) : "—");
+					const customer = order_cell("customer", row.customer_name || row.customer_code || "—");
+					if (row.customer_name && row.customer_code && row.customer_name !== row.customer_code) {
+						$("<div>", {class: "aki-order-register-secondary", text: row.customer_code}).appendTo(customer);
+					}
 				}
-				for (const ref of row.history || []) {
-					$("<button>", {
-						type: "button", class: formal ? "aki-order-register-link aki-order-register-related" : "aki-order-register-link",
-						text: formal ? __("Historical order details") : order_number || __("Historical order details"),
-						title: `${__("Historical order details")} · ${__("Excel row")} ${ref.row}`,
-					}).on("click", () => open_archive(ref)).appendTo(order);
+
+				cell("internal-model", item.internal_model || "—");
+				cell("external-model", item.external_model || "—");
+				cell("goods", item.goods_name || "—");
+				cell("qty", item.qty == null ? "—" : format_number(item.qty, null, Number.isInteger(item.qty) ? 0 : undefined));
+				if (data.read_prices) {
+					cell("unit-price", item.unit_price == null ? "—" : price_currency
+						? format_currency(item.unit_price, price_currency) : format_number(item.unit_price));
 				}
-				if (row.po_no && row.po_no !== order_number) {
-					$("<div>", {
-						class: "aki-order-register-secondary", text: `${__("Customer PO No")} ${row.po_no}`,
-					}).appendTo(order);
-				}
-				cell("date", row.date ? frappe.datetime.str_to_user(row.date) : "—");
-				const customer = cell("customer", row.customer_name || row.customer_code || "—");
-				if (row.customer_name && row.customer_code && row.customer_name !== row.customer_code) {
-					$("<div>", {class: "aki-order-register-secondary", text: row.customer_code}).appendTo(customer);
-				}
-				cell("company", row.company || "—");
-				if (show_source) {
-					$("<span>", {
-						class: `indicator-pill no-indicator-dot ${formal ? "blue" : "gray"}`,
-						text: formal ? __("Current sales records") : __("Archived sales records"),
-					}).appendTo(cell("source"));
+
+				if (index) continue;
+				if (data.read_amounts) {
+					order_cell("amount", row.amount_review ? __("Archive needs review")
+						: row.amount != null && row.currency ? format_currency(row.amount, row.currency) : "—");
 				}
 				const indicator = formal ? formal_indicator(row) : null;
 				const label = formal && row.status ? __(row.status) : row.status;
-				const status_cell = cell("status", indicator ? "" : label || (row.review ? "" : "—"));
+				const status_cell = order_cell("status", indicator ? "" : label || (row.review ? "" : "—"));
 				if (indicator) {
 					$("<span>", {class: `indicator-pill no-indicator-dot ${indicator[1]}`, text: indicator[0]}).appendTo(status_cell);
 				}
 				if (row.review) $("<span>", {class: "indicator-pill orange", text: __("Archive needs review")}).appendTo(status_cell);
-				if (data.read_amounts) {
-					cell("amount", row.amount_review ? __("Archive needs review")
-						: row.amount != null && row.currency ? format_currency(row.amount, row.currency) : "—");
-				}
+				order_cell("sales-person", row.sales_person?.join(", ") || "—");
 			}
 		}
 
@@ -242,11 +234,6 @@ client_akivision.unified_sales_orders = (function () {
 				if (filters.source !== "formal" && !data.history_unavailable) {
 					history_source = data.history_source;
 					show_archive_controls();
-					if (filters.source === "archive" && !history_source?.archived) {
-						source.val("all");
-						filters.source = "all";
-						return load(0);
-					}
 				}
 				if (data.total && offset >= data.total) {
 					return load(Math.floor((data.total - 1) / data.page_size) * data.page_size);
@@ -282,17 +269,13 @@ client_akivision.unified_sales_orders = (function () {
 
 		function search(next_mode = mode) {
 			const dates = validate_dates();
-			if (!dates) {
-				if (mode === "all") source.val(filters.source);
-				return;
-			}
+			if (!dates) return;
 			mode = next_mode;
 			const pending = mode === "pending";
 			for (const [value, button] of mode_buttons) button.attr("aria-pressed", String(value === mode));
 			show_archive_controls();
 			filters = {
-				keyword: keyword.val().trim(), company: company.get_value() || "",
-				...dates, source: pending ? "formal" : source.val(), pending_only: Number(pending),
+				keyword: keyword.val().trim(), ...dates, source: pending ? "formal" : "all", pending_only: Number(pending),
 			};
 			load(0);
 		}
@@ -301,7 +284,6 @@ client_akivision.unified_sales_orders = (function () {
 			search();
 		});
 		first_date.add(last_date).on("input", validate_dates);
-		source.on("change", () => search());
 		retry.on("click", () => load(start));
 
 		function show_view(with_native_filters = false) {

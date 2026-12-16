@@ -137,15 +137,6 @@
 	flex: 1 1 13rem;
 }
 
-.aki-order-register-company {
-	flex-basis: 11rem;
-}
-
-.aki-order-register-company > .form-group.frappe-control:last-child {
-	height: var(--aki-order-input-height);
-	margin: 0;
-}
-
 .aki-order-register-filters .form-control {
 	width: 100%;
 	min-width: 0;
@@ -156,52 +147,61 @@
 	min-height: var(--aki-order-input-height);
 }
 
-.aki-order-register-filters select.form-control {
-	appearance: auto;
-}
-
 .aki-history-grid.aki-order-register-grid {
 	border: 1px solid var(--border-color);
 	border-radius: var(--border-radius-md);
 }
 
 .aki-order-register-table {
-	min-width: 45rem;
+	overflow-wrap: anywhere;
 }
 
-.aki-order-register-table .aki-order-column-order,
-.aki-order-register-table .aki-order-column-customer {
-	width: 23%;
+.aki-order-register-table .aki-order-column-po,
+.aki-order-register-table .aki-order-column-system-order {
+	min-width: 8.5rem;
+}
+
+.aki-order-register-table .aki-order-column-customer,
+.aki-order-register-table .aki-order-column-goods {
 	min-width: 9rem;
-	overflow-wrap: anywhere;
+	width: 14%;
 }
 
-.aki-order-register-table .aki-order-column-company {
-	width: 15%;
-	min-width: 7rem;
-	overflow-wrap: anywhere;
+.aki-order-register-table .aki-order-column-internal-model,
+.aki-order-register-table .aki-order-column-external-model,
+.aki-order-register-table .aki-order-column-sales-person {
+	min-width: 6rem;
 }
 
 .aki-order-register-table .aki-order-column-date,
+.aki-order-register-table .aki-order-column-qty,
+.aki-order-register-table .aki-order-column-unit-price,
 .aki-order-register-table .aki-order-column-amount {
 	white-space: nowrap;
 	font-variant-numeric: tabular-nums;
 }
 
+.aki-order-register-table .aki-order-column-qty,
+.aki-order-register-table .aki-order-column-unit-price,
 .aki-order-register-table .aki-order-column-amount {
 	text-align: end;
 }
 
-.aki-order-register-table .aki-order-column-status {
+.aki-order-register-table .aki-order-column-unit-price,
+.aki-order-register-table .aki-order-column-amount {
 	min-width: 7rem;
 }
 
-.aki-order-column-status .indicator-pill {
-	margin-inline-start: .25rem;
+.aki-order-register-table .aki-order-column-status {
+	min-width: 5rem;
 }
 
-.aki-order-column-source .indicator-pill {
+.aki-order-column-status .indicator-pill {
 	white-space: nowrap;
+}
+
+.aki-order-register-table tbody + tbody tr:first-child > td {
+	border-top: 1px solid var(--border-color);
 }
 
 .aki-order-register-secondary {

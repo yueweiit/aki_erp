@@ -15,12 +15,12 @@ from client_akivision.client_akivision.api import unified_sales_orders as orders
 ARCHIVE_SOURCE = {"data_import": "Sales Order Archive", "archived": True, "can_archive": False}
 
 
-def workbook_data(*, same_customer=False, rows=None):
+def workbook_data(*, same_customer=False, rows=None, extra_headers=()):
 	book = Workbook()
 	sheet = book.active
 	sheet.title = "Original orders"
 	sheet.append(["公司", "客户名称", "客户代码", "客户订单号", "订单日期", "编号",
-		"订单状态", "货币", "产品代码", "数量", "含税单价", "原表备注"])
+		"订单状态", "货币", "产品代码", "数量", "含税单价", "原表备注", *extra_headers])
 	if rows is None:
 		name, code = ("Buyer Alpha", "AC012") if same_customer else ("Buyer Beta", "AC023")
 		rows = [
@@ -45,23 +45,80 @@ def archived_order(row, day, *, po="PO-12", company="Test Company", customer="AC
 
 
 class TestUnifiedSalesOrders(TestCase):
-	def read_test_archive(self, *, rows=None):
+	def setUp(self):
+		# Load metadata before any test replaces list queries with fixture rows.
+		frappe.get_meta(orders.DOCTYPE)
+
+	def read_test_archive(self, *, rows=None, extra_headers=(), read_prices=True, confirmed_currency=""):
 		book = orders.archive._read_rows(
-			workbook_data(rows=rows), limit=None, include_numbers=True, archive_doctype=orders.DOCTYPE,
+			workbook_data(rows=rows, extra_headers=extra_headers), limit=None, include_numbers=True, archive_doctype=orders.DOCTYPE,
 		)
 
 		def records(doctype, **kwargs):
 			if doctype == "Company":
 				return [frappe._dict(name="Test Company", default_currency="CNY")]
 			self.assertEqual(doctype, "Currency")
-			return ["CNY"]
+			return ["CNY", "USD"]
 
 		with (
 			patch.object(frappe, "get_all", side_effect=records),
 			patch.object(orders.history, "_customers", return_value=defaultdict(set)),
 			patch.object(orders, "_readable_customers", return_value={}),
 		):
-			return list(orders._archived_orders(book, {"source_hash": "saved"}, True))
+			state = {"source_hash": "saved", "currency_confirmations": [{"currency": confirmed_currency}]}
+			return list(orders._archived_orders(book, state, True, read_prices=read_prices))
+
+	def test_archive_items_follow_workbook_order_and_keep_distinct_models(self):
+		rows = [
+			["Test Company", "Buyer Alpha", "AC012", "PO-12", "2026-08-01", "OLD-001",
+				"已关闭", "CNY", "Stock A", 2, 10, None, "01034", "EXT-1", "首件", "李明"],
+			[None] * 8 + ["Stock B", 3, 5, None, "02002", "EXT-2", "次件"],
+		]
+		headers = ("内部型号", "型号", "货物名称", "业务员")
+		order, = self.read_test_archive(rows=rows, extra_headers=headers)
+		self.assertEqual(order.summary["po_no"], "PO-12")
+		self.assertEqual(order.summary["number"], "OLD-001")
+		self.assertEqual(order.summary["amount"], 35)
+		self.assertEqual(order.summary["sales_person"], ["李明"])
+		self.assertEqual(order.summary["items"], [
+			{"internal_model": "01034", "external_model": "EXT-1", "goods_name": "首件", "qty": 2, "unit_price": 10},
+			{"internal_model": "02002", "external_model": "EXT-2", "goods_name": "次件", "qty": 3, "unit_price": 5},
+		])
+		restricted, = self.read_test_archive(rows=rows, extra_headers=headers, read_prices=False)
+		self.assertTrue(all("unit_price" not in item for item in restricted.summary["items"]))
+		self.assertEqual(restricted.summary["unit_price_currency"], "")
+
+	def test_archive_base_total_currency_does_not_label_unit_price(self):
+		rows = [["Test Company", "Buyer Alpha", "AC012", "PO-12", "2026-08-01", "OLD-001",
+			None, None, "Stock A", 1, 10, None, 72]]
+		for confirmed_currency in ("USD", ""):
+			with self.subTest(confirmed_currency=confirmed_currency):
+				order, = self.read_test_archive(
+					rows=rows, extra_headers=("本位币含税总计",), confirmed_currency=confirmed_currency,
+				)
+				self.assertEqual(order.summary["amount"], 72)
+				self.assertEqual(order.summary["currency"], "CNY")
+				self.assertEqual(order.summary["items"][0]["unit_price"], 10)
+				self.assertEqual(order.summary["unit_price_currency"], confirmed_currency)
+
+	def test_archive_unit_price_currency_respects_explicit_source_values(self):
+		first = ["Test Company", "Buyer Alpha", "AC012", "PO-12", "2026-08-01", "OLD-001",
+			None, "人民币", "Stock A", 1, 10]
+		second = [None] * 7 + ["USD", "Stock B", 1, 5]
+		order, = self.read_test_archive(rows=[first], confirmed_currency="USD")
+		self.assertEqual(order.summary["unit_price_currency"], "CNY")
+		conflict, = self.read_test_archive(rows=[first, second], confirmed_currency="USD")
+		self.assertEqual(conflict.summary["unit_price_currency"], "")
+		self.assertTrue(conflict.summary["amount_review"])
+
+	def test_archive_untaxed_rate_does_not_display_as_tax_inclusive(self):
+		order, = self.read_test_archive(
+			rows=[["Test Company", "Buyer Alpha", "AC012", "PO-12", "2026-08-01", None,
+				None, "CNY", "Stock A", 2, None, None, 25, 56.5]],
+			extra_headers=("不含税单价", "订单含税金额"),
+		)
+		self.assertEqual(order.summary["amount"], Decimal("56.5"))
+		self.assertIsNone(order.summary["items"][0]["unit_price"])
 
 	def test_archive_groups_lines_and_keeps_same_po_for_different_customers(self):
 		alpha, beta = self.read_test_archive()
@@ -195,7 +252,7 @@ class TestUnifiedSalesOrders(TestCase):
 				return [frappe._dict(total=1)]
 			return [frappe._dict(name="SO-linked")]
 
-		def archive_entries(*args):
+		def archive_entries(*args, **kwargs):
 			return [archived_order(2, date(2026, 8, 1)), archived_order(4, date(2026, 8, 2))]
 
 		with (
@@ -245,7 +302,7 @@ class TestUnifiedSalesOrders(TestCase):
 			patch.object(orders, "_archive_task", return_value=(object(), {"source_hash": "saved"})),
 			patch.object(orders.archive, "_workbook", return_value=("Fixture.xlsx", b"")),
 			patch.object(orders.archive, "_read_rows"),
-			patch.object(orders, "_archived_orders", side_effect=lambda *args: iter(historical)),
+			patch.object(orders, "_archived_orders", side_effect=lambda *args, **kwargs: iter(historical)),
 			patch.object(orders, "_link_archive_orders", side_effect=lambda rows, *args, **kwargs: (rows, {})),
 			patch.object(frappe, "get_list", side_effect=get_list),
 		):
@@ -324,6 +381,103 @@ class TestUnifiedSalesOrders(TestCase):
 				if not can_read_amount:
 					self.assertFalse(queried & orders.AMOUNT_FIELDS)
 					self.assertEqual(row["currency"], "")
+
+	def test_formal_items_use_the_visible_order_and_readable_models(self):
+		record = frappe._dict(name="SO-1", po_no="PO-A", currency="CNY", grand_total=25, base_grand_total=25)
+		line = dict(parent=record.name, item_code="PROD", item_name="Item snapshot",
+			custom_external_model="Customer model", custom_excel_model="Original model",
+			custom_excel_goods_name="Original goods", qty=2, rate=12.5)
+		other_line = dict(line, custom_external_model="", custom_excel_goods_name="", qty=1, rate=0)
+		permitted = {
+			"Sales Order": set(record),
+			"Sales Order Item": set(line),
+			"Item": {"custom_internal_model", "custom_external_model"},
+			"Sales Team": {"sales_person"},
+			"Sales Taxes and Charges": {"included_in_print_rate"},
+		}
+
+		def get_list(doctype, *, fields, **kwargs):
+			if doctype == "Sales Order":
+				return [frappe._dict(total=1)] if isinstance(fields[0], dict) else [record]
+			if doctype == "Item":
+				self.assertEqual(set(fields), {"name", *permitted["Item"]})
+				item = dict(name="PROD", custom_internal_model="0012", custom_external_model="Catalog model")
+				return [frappe._dict({field: item[field] for field in fields})]
+			self.assertEqual(kwargs["filters"]["parent"], ["in", ["SO-1"]])
+			self.assertEqual(kwargs["filters"]["parenttype"], "Sales Order")
+			self.assertEqual(kwargs["parent_doctype"], "Sales Order")
+			if doctype == "Sales Team":
+				return [frappe._dict(parent="SO-1", sales_person="Sales A")]
+			if doctype == "Sales Taxes and Charges":
+				return [] if included else [frappe._dict(parent="SO-1", included_in_print_rate=0)]
+			self.assertEqual(kwargs["filters"]["parentfield"], "items")
+			self.assertEqual("rate" in fields, "rate" in permitted["Sales Order Item"])
+			self.assertNotIn("custom_excel_model", fields)
+			return [frappe._dict({field: entry[field] for field in fields}) for entry in (line, other_line)]
+
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", side_effect=lambda doctype, **_: permitted[doctype]),
+			patch.object(frappe, "get_list", side_effect=get_list),
+		):
+			included = True
+			result = orders.get_orders(source="formal")
+			self.assertTrue(result["read_prices"])
+			row, = result["rows"]
+			self.assertEqual(row["sales_person"], ["Sales A"])
+			self.assertEqual(row["amount"], 25)
+			self.assertEqual(row["items"], [
+				{"internal_model": "0012", "external_model": "Customer model",
+					"goods_name": "Original goods", "qty": 2, "unit_price": 12.5},
+				{"internal_model": "0012", "external_model": "Catalog model",
+					"goods_name": "Item snapshot", "qty": 1, "unit_price": 0},
+			])
+			permitted["Item"].remove("custom_external_model")
+			no_master_model, = orders.get_orders(source="formal")["rows"]
+			self.assertEqual(no_master_model["items"][1]["external_model"], "")
+			included = False
+			self.assertNotIn("unit_price", orders.get_orders(source="formal")["rows"][0]["items"][0])
+			permitted["Sales Order Item"].remove("rate")
+			restricted = orders.get_orders(source="formal")
+			self.assertFalse(restricted["read_prices"])
+			self.assertNotIn("unit_price", restricted["rows"][0]["items"][0])
+			self.assertEqual(restricted["rows"][0]["amount"], 25)
+
+	def test_only_zero_fixed_charges_keep_an_already_inclusive_price(self):
+		names = ["Free shipping", "Paid shipping", "Unknown charge", "Percentage tax", "No tax"]
+		taxes = [
+			frappe._dict(parent=names[0], included_in_print_rate=1, charge_type="On Net Total", tax_amount=13),
+			frappe._dict(parent=names[0], included_in_print_rate=0, charge_type="Actual", tax_amount=0),
+			frappe._dict(parent=names[1], included_in_print_rate=0, charge_type="Actual", tax_amount=10),
+			frappe._dict(parent=names[2], included_in_print_rate=0, charge_type="Actual", tax_amount=None),
+			frappe._dict(parent=names[3], included_in_print_rate=0, charge_type="On Net Total", tax_amount=0),
+		]
+		fields = {"included_in_print_rate", "charge_type", "tax_amount"}
+
+		def children(doctype, parentfield, parents, selected_fields):
+			self.assertEqual((doctype, parentfield, parents), ("Sales Taxes and Charges", "taxes", names))
+			self.assertEqual(set(selected_fields), fields)
+			return [frappe._dict({key: row[key] for key in ("parent", *selected_fields)}) for row in taxes]
+
+		with (
+			patch.object(orders, "_readable_child_fields", return_value=fields),
+			patch.object(orders, "_order_children", side_effect=children),
+		):
+			self.assertEqual(orders._inclusive_price_orders(names), {"Free shipping", "No tax"})
+			fields.remove("tax_amount")
+			self.assertEqual(orders._inclusive_price_orders(names), {"No tax"})
+
+	def test_restricted_table_cannot_be_read_through_its_child_fields(self):
+		meta = frappe._dict(
+			get_field=lambda _: frappe._dict(options=orders.ITEM_DOCTYPE, permlevel=1),
+			get_permlevel_access=lambda _: [0],
+		)
+		with (
+			patch.object(frappe, "get_meta", return_value=meta),
+			patch.object(orders, "get_permitted_fields") as permitted_fields,
+		):
+			self.assertEqual(orders._readable_child_fields(orders.ITEM_DOCTYPE, "items"), set())
+		permitted_fields.assert_not_called()
 
 	def test_unarchived_workbook_keeps_formal_results_and_exposes_import_task(self):
 		source = {"data_import": "Sales Order Archive", "archived": False, "can_archive": True}

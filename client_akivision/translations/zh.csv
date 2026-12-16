@@ -1751,6 +1751,11 @@ Order or customer,订单或客户
 Work with current orders,办理现有单据
 Return to sales order search,返回订单查询
 Historical order details,历史订单明细
+System Order No,系统订单号
+Original Order No {0},原单号 {0}
+Internal Model,内部型号,Sales order list
+Goods Name,货物名称
+Order Total Amount,订单总金额
 Archive needs review,待核对
 Choose a valid order date range.,请选择有效的订单日期范围。
 Historical orders are temporarily unavailable.,历史订单暂时无法读取。

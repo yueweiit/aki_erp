@@ -15,16 +15,30 @@ from client_akivision.utils import sales_dashboard_history as history
 
 
 DOCTYPE = "Sales Order"
+ITEM_DOCTYPE = "Sales Order Item"
 PAGE_SIZE = 20
 TERMINAL_ORDER_STATUSES = ("Completed", "Closed", "Cancelled")
 SEARCH_FIELDS = ("name", "po_no", "customer", "customer_name", "custom_excel_customer_code")
 INDICATOR_FIELDS = (
 	"docstatus", "advance_payment_status", "skip_delivery_note", "per_delivered", "per_billed", "delivery_date",
 )
-FORMAL_FIELDS = (*SEARCH_FIELDS, "company", "transaction_date", "status", "currency", "grand_total", *INDICATOR_FIELDS)
+FORMAL_FIELDS = (
+	*SEARCH_FIELDS, "company", "transaction_date", "status", "currency", "grand_total",
+	"custom_sales_person", "custom_excel_sales_person", *INDICATOR_FIELDS,
+)
 AMOUNT_FIELDS = {"base_grand_total", "grand_total", "currency"}
+ITEM_FIELDS = ("item_code", "item_name", "custom_excel_goods_name", "custom_external_model", "qty")
+ITEM_MODEL_FIELDS = ("custom_internal_model", "custom_external_model")
 ORIGINAL_ORDER_HEADERS = {
 	"original_order_no": ("name", "编号", "ID", "销售订单编号", "原订单编号", "Original Sales Order No", "Sales Order ID"),
+}
+ARCHIVE_DISPLAY_HEADERS = {
+	"internal_model": ("内部机种", "内部型号", "内部机号", "items.custom_internal_model"),
+	"external_model": ("外部型号", "items.custom_external_model", "custom_external_model"),
+	"source_model": ("型号", "Model", "items.custom_excel_model"),
+	"goods_name": ("货物名称", "Goods Name", "items.custom_excel_goods_name"),
+	"item_name": ("物料名称", "商品名称", "产品名称", "Item Name", "Product Name", "items.item_name"),
+	"sales_person": ("业务员", "业务人员", "Sales Person", "custom_excel_sales_person", "custom_sales_person"),
 }
 
 
@@ -67,6 +81,10 @@ def _archive_groups(book, companies):
 	# A line ID in a child table is not the original order number.
 	columns = [(index, key) for index, key in columns if key != "original_order_no"
 		or not archive.TABLE_SUFFIX.search(archive.FIELD_SUFFIX.sub("", headers[index]))]
+	# Keep the original detail markers used for amounts while reading more specific display fields.
+	columns.extend((index, key) for index, key in archive.source_columns(
+		DOCTYPE, headers, extra_headers=ARCHIVE_DISPLAY_HEADERS,
+	) if key in ARCHIVE_DISPLAY_HEADERS)
 	parsed = dict(history._source_rows(DOCTYPE, book, columns=columns))
 	rows = [(row["row"], parsed.get(row["row"], defaultdict(list))) for row in book["rows"]]
 	return history._group_rows(DOCTYPE, rows, companies, history._customers(rows), original_number_field="original_order_no")
@@ -91,7 +109,27 @@ def _readable_customers(ids):
 	)}
 
 
-def _archived_orders(book, state, read_amounts):
+def _archived_items(rows, read_prices, zero_rates):
+	items = []
+	for index, row in rows:
+		if not any(row[key] for key in (
+			"detail", "internal_model", "external_model", "source_model", "goods_name", "item_name",
+			"items.qty", "items.rate", "net_rate", "unclassified_rate",
+		)):
+			continue
+		item = {
+			"internal_model": history._collapse(row["internal_model"])[0],
+			"external_model": history._collapse(row["external_model"] or row["source_model"])[0],
+			"goods_name": history._collapse(row["goods_name"] or row["item_name"])[0],
+			"qty": history._single_amount(row["items.qty"]),
+		}
+		if read_prices:
+			item["unit_price"] = 0 if index in zero_rates else history._single_amount(row["items.rate"])
+		items.append(item)
+	return items
+
+
+def _archived_orders(book, state, read_amounts, *, read_prices):
 	companies = {row.name: row.default_currency for row in frappe.get_all("Company", fields=["name", "default_currency"])}
 	groups = list(_archive_groups(book, list(companies)))
 	customers = _readable_customers({member.customer for group in groups for member in group if member.customer})
@@ -100,8 +138,8 @@ def _archived_orders(book, state, read_amounts):
 	blank_rates = {row["row"] for row in book["rows"] if row.get("blank_rate_columns")}
 	raw_values = {row["row"]: row["values"] for row in book["rows"]}
 	for members in groups:
-		rows = [row for member in members for row in member.rows]
-		origins = tuple(sorted(index for index, _ in rows))
+		rows = sorted((row for member in members for row in member.rows), key=lambda row: row[0])
+		origins = tuple(index for index, _ in rows)
 		dates = {history._date(value) for _, row in rows for value in row["transaction_date"]}
 		day = next(iter(dates)) if len(dates) == 1 else None
 		company = next((member.company for member in members if member.company), "")
@@ -117,18 +155,27 @@ def _archived_orders(book, state, read_amounts):
 			or original_conflict or po_conflict or code_conflict
 			or any(member.conflict or member.customer_conflict or member.unassigned for member in members)
 		)
-		amount, currency = None, ""
+		amount, currency, zero_rates = None, "", set()
 		if read_amounts and not identity_review:
-			amount, currency, _ = history._amount(
+			amount, currency, zero_rates = history._amount(
 				rows, companies.get(company, ""), currencies, confirmed_currency,
 				blank_rate_rows=blank_rates.intersection(origins),
 			)
+		price_currency = ""
+		if read_prices:
+			source_currency, currency_conflict = history._source_currency(rows)
+			candidate = source_currency or confirmed_currency
+			if not currency_conflict and candidate in currencies:
+				price_currency = candidate
 		summary = {
 			"source": "archive", "number": "" if original_conflict else original, "po_no": "" if po_conflict else po,
 			"customer_name": label, "customer_code": code or customer.get("custom_customer_code") or "",
 			"company": company, "date": day, "status": "" if status_conflict else status,
 			"amount": amount, "currency": currency, "amount_review": read_amounts and amount is None,
+			"unit_price_currency": price_currency,
 			"review": identity_review or status_conflict,
+			"sales_person": list(dict.fromkeys(value for _, row in rows for value in row["sales_person"])),
+			"items": _archived_items(rows, read_prices, zero_rates),
 			"history": [{"row": origins[0], "source_hash": state["source_hash"]}],
 		}
 		search = tuple(value for index in origins for value in raw_values[index] if value)
@@ -215,6 +262,7 @@ def _link_archive_orders(orders, task, fields, filters, search, *, collapse=True
 
 def _formal_summary(row, confirmed, customers, read_amounts):
 	customer = customers.get(row.get("customer"), {})
+	sales_person = row.get("custom_sales_person") or row.get("custom_excel_sales_person")
 	return {
 		"source": "formal", "number": row.name, "po_no": row.get("po_no") or "",
 		"company": row.get("company") or "", "customer_name": row.get("customer_name") or row.get("customer") or "",
@@ -224,8 +272,89 @@ def _formal_summary(row, confirmed, customers, read_amounts):
 		"indicator": {field: row[field] for field in INDICATOR_FIELDS if field in row},
 		"amount": row.get("grand_total") if read_amounts else None,
 		"currency": (row.get("currency") or "") if read_amounts else "",
+		"sales_person": [sales_person] if sales_person else [],
 		"history": [ref for order in confirmed.get(row.name, ()) for ref in order.summary["history"]],
 	}
+
+
+def _readable_child_fields(doctype, parentfield):
+	meta = frappe.get_meta(DOCTYPE)
+	table = meta.get_field(parentfield)
+	if not table or table.options != doctype:
+		return set()
+	if table.permlevel and table.permlevel not in meta.get_permlevel_access("read"):
+		return set()
+	if not frappe.has_permission(doctype, "read", parent_doctype=DOCTYPE):
+		return set()
+	return set(get_permitted_fields(doctype, parenttype=DOCTYPE))
+
+
+def _order_children(doctype, parentfield, orders, fields):
+	# Only query children of orders already selected with the caller's list permissions.
+	return frappe.get_list(doctype, parent_doctype=DOCTYPE,
+		filters={"parent": ["in", orders], "parenttype": DOCTYPE, "parentfield": parentfield},
+		fields=["parent", *fields], page_length=0, order_by="idx asc")
+
+
+def _readable_item_models(codes):
+	if not codes or not frappe.has_permission("Item", "read"):
+		return {}
+	permitted = set(get_permitted_fields("Item"))
+	fields = [field for field in ITEM_MODEL_FIELDS if field in permitted]
+	if not fields:
+		return {}
+	return {row.name: row for row in frappe.get_list(
+		"Item", fields=["name", *fields], filters={"name": ["in", sorted(codes)]}, page_length=0,
+	)}
+
+
+def _inclusive_price_orders(names):
+	tax_doctype = "Sales Taxes and Charges"
+	permitted = _readable_child_fields(tax_doctype, "taxes")
+	if "included_in_print_rate" not in permitted:
+		return set()
+	fields = [field for field in ("included_in_print_rate", "charge_type", "tax_amount") if field in permitted]
+	inclusive = set(names)
+	for row in _order_children(tax_doctype, "taxes", names, fields):
+		# A zero fixed charge contributes zero to every item.
+		zero_fixed_charge = row.get("charge_type") == "Actual" and row.get("tax_amount") == 0
+		if not cint(row.get("included_in_print_rate")) and not zero_fixed_charge:
+			inclusive.discard(row.parent)
+	return inclusive
+
+
+def _add_formal_details(rows, item_fields, read_prices):
+	formal = {row["number"]: row for row in rows if row["source"] == "formal"}
+	if not formal:
+		return
+	names = list(formal)
+	for row in formal.values():
+		row["items"] = []
+	fields = [field for field in ITEM_FIELDS if field in item_fields]
+	if read_prices:
+		fields.append("rate")
+	if fields:
+		items = _order_children(ITEM_DOCTYPE, "items", names, fields)
+		models = _readable_item_models({item.item_code for item in items if item.get("item_code")})
+		inclusive = _inclusive_price_orders(names) if read_prices and items else set()
+		for item in items:
+			master = models.get(item.get("item_code"), {})
+			detail = {
+				"internal_model": master.get("custom_internal_model") or "",
+				"external_model": item.get("custom_external_model") or master.get("custom_external_model") or "",
+				"goods_name": item.get("custom_excel_goods_name") or item.get("item_name") or "",
+				"qty": item.get("qty"),
+			}
+			if read_prices and item.parent in inclusive:
+				detail["unit_price"] = item.get("rate")
+			formal[item.parent]["items"].append(detail)
+
+	without_salesperson = [name for name, row in formal.items() if not row["sales_person"]]
+	if without_salesperson and "sales_person" in _readable_child_fields("Sales Team", "sales_team"):
+		for member in _order_children("Sales Team", "sales_team", without_salesperson, ["sales_person"]):
+			people = formal[member.parent]["sales_person"]
+			if member.sales_person and member.sales_person not in people:
+				people.append(member.sales_person)
 
 
 def _sort_key(row):
@@ -248,6 +377,8 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 	first_date, last_date = _dates(from_date, to_date)
 	fields = set(get_permitted_fields(DOCTYPE))
 	read_amounts = AMOUNT_FIELDS <= fields
+	item_fields = _readable_child_fields(ITEM_DOCTYPE, "items")
+	read_prices = read_amounts and "rate" in item_fields
 	filters, search = _formal_filters(fields, term, company, first_date, last_date) if source != "archive" else ([], [])
 	if pending_only:
 		if {"docstatus", "status"} <= fields:
@@ -263,7 +394,7 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 			if state:
 				_, content = archive._workbook(task, state)
 				book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=DOCTYPE)
-				historical = list(_select_archive(_archived_orders(book, state, read_amounts),
+				historical = list(_select_archive(_archived_orders(book, state, read_amounts, read_prices=read_prices),
 					term, company, first_date, last_date))
 				historical, confirmed = _link_archive_orders(historical, task, fields, filters, search,
 					collapse=source == "all")
@@ -293,9 +424,11 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 			rows.extend(_formal_summary(row, confirmed, customers, read_amounts) for row in formal)
 	rows.sort(key=_sort_key, reverse=True)
 	offset = start - skipped
-	return {"rows": rows[offset:offset + PAGE_SIZE], "total": len(historical) + official_count,
+	page = rows[offset:offset + PAGE_SIZE]
+	_add_formal_details(page, item_fields, read_prices)
+	return {"rows": page, "total": len(historical) + official_count,
 		"page_size": PAGE_SIZE, "history_source": history_source, "history_unavailable": unavailable,
-		"read_amounts": read_amounts}
+		"read_amounts": read_amounts, "read_prices": read_prices}
 
 
 @frappe.whitelist(methods=["GET"])
