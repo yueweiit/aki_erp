@@ -63,6 +63,23 @@ client_akivision.unified_sales_orders = (function () {
 			.filter(Boolean).join(" ");
 	}
 
+	function format_archive_delivery_progress(progress) {
+		const {matched_qty, qty, review} = progress ?? {};
+		if (review || !Number.isFinite(matched_qty) || !Number.isFinite(qty)
+			|| qty <= 0 || matched_qty < 0 || matched_qty > qty) {
+			return __("Archive needs review");
+		}
+		const percent = matched_qty / qty * 100;
+		const number_format = get_number_format();
+		const percent_format = {"#,###": "#,###.##", "#.###": "#.###,##"}[number_format] ?? number_format;
+		if (matched_qty > 0 && percent < 0.01) {
+			return "<" + format_number(0.01, percent_format, 2) + "%";
+		}
+		// Display 100% only when the matched delivery quantity equals the order quantity.
+		const rounded = matched_qty === qty ? 100 : Math.min(99.99, Math.round(percent * 100) / 100);
+		return format_number(rounded, percent_format, Number.isInteger(rounded) ? 0 : 2) + "%";
+	}
+
 	function open_progress(row) {
 		const args = row.source === "formal" ? {sales_order: row.number} : row.history[0];
 		open_detail(__("Delivery Progress"), "get_order_delivery_progress", args, true, render_progress);
@@ -294,12 +311,9 @@ client_akivision.unified_sales_orders = (function () {
 			}
 		}
 
-		function progress_button(cell, row, label, review) {
+		function progress_button(cell, row, label) {
 			$("<button>", {type: "button", class: "aki-order-register-link", text: label})
 				.on("click", () => open_progress(row)).appendTo(cell);
-			if (review) {
-				$("<div>", {class: "aki-order-register-secondary", text: __("Archive needs review")}).appendTo(cell);
-			}
 		}
 
 		function render_order(table, row, data) {
@@ -355,11 +369,8 @@ client_akivision.unified_sales_orders = (function () {
 				if (!formal) {
 					const progress = item.delivery_progress;
 					const progress_cell = cell("delivery-progress", "");
-					const known = progress?.matched_qty != null;
-					const text = known ? __("{0} / {1} matched", [
-						quantity(progress.matched_qty), quantity(progress.qty, progress.uom),
-					]) : __("Archive needs review");
-					if (progress) progress_button(progress_cell, row, text, known && progress.review);
+					const text = format_archive_delivery_progress(progress);
+					if (progress) progress_button(progress_cell, row, text);
 					else progress_cell.text(text);
 				}
 				if (index) continue;
