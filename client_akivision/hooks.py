@@ -74,7 +74,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
-	"/assets/client_akivision/css/desk_layout.css?v=2026121602",
+	"/assets/client_akivision/css/desk_layout.css?v=2026121603",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",

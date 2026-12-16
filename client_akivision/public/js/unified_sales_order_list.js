@@ -69,15 +69,35 @@ client_akivision.unified_sales_orders = (function () {
 			|| qty <= 0 || matched_qty < 0 || matched_qty > qty) {
 			return __("Archive needs review");
 		}
-		const percent = matched_qty / qty * 100;
+		return format_delivery_percent(matched_qty / qty * 100, matched_qty > 0);
+	}
+
+	function format_delivery_percent(value, has_delivery) {
+		const percent = typeof value === "string" && value.trim() ? Number(value) : value;
+		if (!Number.isFinite(percent) || percent < 0) return null;
+		const delivered = has_delivery ?? (percent > 0);
 		const number_format = get_number_format();
 		const percent_format = {"#,###": "#,###.##", "#.###": "#.###,##"}[number_format] ?? number_format;
-		if (matched_qty > 0 && percent < 0.01) {
+		if (delivered && percent < 0.01) {
 			return "<" + format_number(0.01, percent_format, 2) + "%";
 		}
-		// Display 100% only when the matched delivery quantity equals the order quantity.
-		const rounded = matched_qty === qty ? 100 : Math.min(99.99, Math.round(percent * 100) / 100);
-		return format_number(rounded, percent_format, Number.isInteger(rounded) ? 0 : 2) + "%";
+		// Keep nearly complete deliveries distinguishable from 100%.
+		const display = percent < 100 ? Math.min(99.99, Math.round(percent * 100) / 100) : percent;
+		return format_number(display, percent_format, Number.isInteger(display) ? 0 : 2) + "%";
+	}
+
+	function format_formal_delivery_progress(order) {
+		if (Number(order?.docstatus) !== 1) return null;
+		return format_delivery_percent(order.per_delivered);
+	}
+
+	function render_status(cell, label, review, color = "gray") {
+		const badge = (text, style) => $("<span>", {
+			class: `indicator-pill no-indicator-dot ${style}`, text,
+		}).appendTo(cell);
+		if (label) badge(label, color);
+		if (review) badge(__("Archive needs review"), "orange");
+		if (!label && !review) cell.text("—");
 	}
 
 	function open_progress(row) {
@@ -87,8 +107,9 @@ client_akivision.unified_sales_orders = (function () {
 
 	function render_progress(root, data, dialog) {
 		const formal = data.source === "formal";
-		if (formal && data.percent != null) {
-			$("<p>", {text: __("System delivered {0}%", [quantity(data.percent)])}).appendTo(root);
+		const progress = formal ? format_delivery_percent(data.percent) : null;
+		if (progress != null) {
+			$("<p>", {text: __("System delivered {0}", [progress])}).appendTo(root);
 		}
 		if (!data.items.length) {
 			$("<p>", {text: __("No delivery progress details")}).appendTo(root);
@@ -152,29 +173,42 @@ client_akivision.unified_sales_orders = (function () {
 		let mode = delivery ? "current" : "pending";
 		let history_source;
 		let filters = {keyword: "", from_date: "", to_date: "", source: "formal"};
-		if (!delivery) filters.pending_only = 1;
+		if (!delivery) {
+			filters.pending_only = 1;
+			listview.settings = {
+				...listview.settings,
+				formatters: {
+					...listview.settings?.formatters,
+					per_delivered(_value, _field, doc) {
+						// The native renderer passes an empty value for zero. Use the document value.
+						const label = format_formal_delivery_progress(doc) ?? "—";
+						return `<span class="aki-delivery-progress-value">${frappe.utils.escape_html(label)}</span>`;
+					},
+				},
+			};
+		}
 
 		const tools = $("<div>", {class: "aki-order-register-tools"}).insertBefore(page.page_form);
 		const modes = $("<div>", {
-			class: "aki-order-register-modes", role: "group", "aria-label": __("Sales data scope"),
+			class: "btn-group aki-order-register-modes", role: "group", "aria-label": __("Sales data scope"),
 		}).appendTo(tools);
 		const mode_buttons = new Map();
 		const tabs = delivery ? [["current", __("Current deliveries")], ["all", __("All deliveries")]]
 			: [["pending", __("Pending orders")], ["all", __("All orders")]];
 		for (const [value, label] of tabs) {
 			const button = $("<button>", {
-				type: "button", class: "btn btn-sm", text: label, "aria-pressed": String(value === mode),
+				type: "button", class: "btn btn-default btn-sm", text: label, "aria-pressed": String(value === mode),
 			}).on("click", () => { if (value !== mode) search(value); }).appendTo(modes);
 			mode_buttons.set(value, button);
 		}
 		const actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(tools);
-		const view_button = $("<button>", {type: "button", class: "btn btn-default btn-sm"}).appendTo(actions);
 		const create_button = !delivery && listview.can_create && !frappe.boot.read_only ? $("<button>", {
 			type: "button", class: "btn btn-primary btn-sm", text: __("Sales Order Entry"),
 		}).on("click", () => {
 			if (frappe.boot.page_info?.["sales-order-entry"]) frappe.set_route("sales-order-entry");
 			else frappe.new_doc(listview.doctype);
 		}).appendTo(actions) : null;
+		const view_button = $("<button>", {type: "button", class: "btn btn-default btn-sm"}).appendTo(actions);
 
 		const panel = $("<section>", {class: "aki-sales-history-panel aki-order-register-panel",
 			"aria-label": delivery ? __("Delivery Note Search") : __("Sales Order Search")})
@@ -304,15 +338,14 @@ client_akivision.unified_sales_orders = (function () {
 				cell("qty", quantity(item.qty));
 				cell("uom", item.uom ? __(item.uom) : "—");
 				if (!index) {
-					const text = row.status ? __(row.status) : (row.source === "archive" ? __("Archived sales records") : "—");
-					const status = group("status", text);
-					if (row.review) $("<div>", {text: __("Archive needs review")}).appendTo(status);
+					const label = row.status ? __(row.status) : (row.source === "archive" ? __("Archived sales records") : "");
+					render_status(group("status", ""), label, row.review);
 				}
 			}
 		}
 
 		function progress_button(cell, row, label) {
-			$("<button>", {type: "button", class: "aki-order-register-link", text: label})
+			$("<button>", {type: "button", class: "aki-order-register-link aki-delivery-progress-value", text: label})
 				.on("click", () => open_progress(row)).appendTo(cell);
 		}
 
@@ -375,17 +408,13 @@ client_akivision.unified_sales_orders = (function () {
 				}
 				if (index) continue;
 				if (formal) {
-					const percent = row.indicator?.docstatus === 1 ? row.indicator.per_delivered : null;
-					const progress = order_cell("delivery-progress", percent == null ? "—" : "");
-					if (percent != null) progress_button(progress, row, quantity(percent) + "%");
+					const text = format_formal_delivery_progress(row.indicator);
+					const progress = order_cell("delivery-progress", text == null ? "—" : "");
+					if (text != null) progress_button(progress, row, text);
 				}
 				const indicator = formal ? formal_indicator(row) : null;
 				const label = formal && row.status ? __(row.status) : row.status;
-				const status_cell = order_cell("status", indicator ? "" : label || (row.review ? "" : "—"));
-				if (indicator) {
-					$("<span>", {class: `indicator-pill no-indicator-dot ${indicator[1]}`, text: indicator[0]}).appendTo(status_cell);
-				}
-				if (row.review) $("<span>", {class: "indicator-pill orange", text: __("Archive needs review")}).appendTo(status_cell);
+				render_status(order_cell("status", ""), indicator?.[0] || label, row.review, indicator?.[1]);
 				order_cell("sales-person", row.sales_person?.join(", ") || "—");
 			}
 		}
@@ -470,7 +499,6 @@ client_akivision.unified_sales_orders = (function () {
 			active = use_register && !with_native_filters;
 			const delivery_view = active ? __("Work with current delivery notes") : __("Return to delivery note search");
 			view_button.text(delivery ? delivery_view : (active ? __("Work with current orders") : __("Return to sales order search")));
-			tools.toggleClass("aki-order-register-native", !active);
 			modes.toggle(active);
 			create_button?.toggle(active);
 			page.wrapper.toggleClass("aki-sales-history-active", active);

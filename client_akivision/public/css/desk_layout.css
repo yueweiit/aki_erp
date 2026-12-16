@@ -70,41 +70,29 @@
 .aki-order-register-tools {
 	display: flex;
 	align-items: center;
-	justify-content: space-between;
 	flex-wrap: wrap;
-	gap: .75rem;
-	padding: .75rem var(--padding-md);
+	gap: var(--margin-sm);
+	padding: var(--padding-xs) var(--padding-md);
+	background-color: var(--card-bg);
 	border-bottom: 1px solid var(--border-color);
 }
 
-.aki-order-register-tools.aki-order-register-native {
-	justify-content: flex-end;
-}
-
-.aki-order-register-modes,
 .aki-order-register-actions {
 	display: flex;
 	align-items: center;
 	flex-wrap: wrap;
-	gap: .5rem;
+	gap: var(--margin-xs);
 }
 
-.aki-order-register-modes {
-	gap: .125rem;
-	padding: .1875rem;
-	border-radius: var(--border-radius-md);
-	background: var(--control-bg);
-}
-
-.aki-order-register-modes .btn {
-	color: var(--text-muted);
+.aki-order-register-tools .aki-order-register-actions {
+	margin-inline-start: auto;
+	justify-content: flex-end;
 }
 
 .aki-order-register-modes .btn[aria-pressed="true"] {
-	background: var(--fg-color);
-	box-shadow: 0 0 0 1px var(--border-color);
+	background-color: var(--btn-default-hover-bg);
 	color: var(--text-color);
-	font-weight: 600;
+	font-weight: var(--weight-semibold);
 }
 
 .aki-order-register-actions .btn {
@@ -112,48 +100,73 @@
 }
 
 .aki-order-register-panel {
-	--aki-order-input-height: 2rem;
+	padding-block-start: 0;
 }
 
 .aki-order-register-filters {
 	display: flex;
 	align-items: flex-end;
 	flex-wrap: wrap;
-	gap: .625rem;
-	margin-bottom: .875rem;
+	gap: var(--margin-sm);
+	margin: 0;
+	padding-block: var(--padding-sm);
+	background-color: var(--card-bg);
 }
 
 .aki-order-register-field {
 	display: grid;
-	flex: 0 1 8rem;
-	min-width: 0;
-	gap: .25rem;
+	flex: 0 1 9rem;
+	min-width: min(100%, 9rem);
+	gap: var(--margin-xs);
 	margin: 0;
 	font-size: var(--text-sm);
 	color: var(--text-muted);
 }
 
 .aki-order-register-keyword {
-	flex: 1 1 13rem;
+	flex: 1 1 15rem;
 }
 
 .aki-order-register-filters .form-control {
 	width: 100%;
 	min-width: 0;
-	height: var(--aki-order-input-height);
+	height: var(--input-height);
 }
 
+.aki-order-register-tools .btn,
 .aki-order-register-filters .btn {
-	min-height: var(--aki-order-input-height);
+	min-height: var(--input-height);
 }
 
 .aki-history-grid.aki-order-register-grid {
-	border: 1px solid var(--border-color);
-	border-radius: var(--border-radius-md);
+	border-radius: var(--border-radius);
 }
 
-.aki-order-register-table {
+.aki-history-table.aki-order-register-table {
+	font-size: var(--text-base);
+	font-weight: var(--weight-regular);
+	line-height: var(--text-line-height-3xl);
 	overflow-wrap: anywhere;
+}
+
+.aki-history-table.aki-order-register-table th,
+.aki-history-table.aki-order-register-table td {
+	height: var(--list-row-height);
+	padding: var(--padding-xs) var(--padding-sm);
+	vertical-align: middle;
+}
+
+.aki-history-table.aki-order-register-table thead th {
+	color: var(--text-muted);
+	font-weight: var(--weight-regular);
+}
+
+.aki-order-register-table td[rowspan]:not([rowspan="1"]) {
+	vertical-align: top;
+}
+
+.aki-history-table.aki-order-register-table tbody tr:hover {
+	background-color: var(--highlight-color);
 }
 
 .aki-order-register-table .aki-order-column-po,
@@ -161,6 +174,7 @@
 .aki-order-register-table .aki-order-column-system-delivery,
 .aki-order-register-table .aki-order-column-original-delivery {
 	min-width: 8.5rem;
+	white-space: nowrap;
 }
 
 .aki-order-register-table .aki-order-column-customer,
@@ -185,7 +199,8 @@
 
 .aki-order-register-table .aki-order-column-qty,
 .aki-order-register-table .aki-order-column-unit-price,
-.aki-order-register-table .aki-order-column-amount {
+.aki-order-register-table .aki-order-column-amount,
+.aki-order-register-table .aki-order-column-delivery-progress {
 	text-align: end;
 }
 
@@ -202,12 +217,17 @@
 	min-width: 7rem;
 }
 
-.aki-order-column-status .indicator-pill {
+.aki-order-register-table .aki-order-column-status .indicator-pill {
 	white-space: nowrap;
 }
 
-.aki-order-register-table tbody + tbody tr:first-child > td {
-	border-top: 1px solid var(--border-color);
+.aki-order-register-table .aki-order-column-status .indicator-pill + .indicator-pill {
+	margin-inline-start: var(--margin-xs);
+}
+
+.aki-delivery-progress-value {
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
 }
 
 .aki-order-register-secondary {
@@ -230,6 +250,15 @@
 	overflow-wrap: anywhere;
 }
 
+.aki-order-register-table :is(
+	.aki-order-column-po,
+	.aki-order-column-system-order,
+	.aki-order-column-system-delivery,
+	.aki-order-column-original-delivery
+) .aki-order-register-link {
+	white-space: nowrap;
+}
+
 .aki-order-register-related {
 	display: block;
 	margin-top: .25rem;
@@ -244,8 +273,8 @@
 
 .aki-history-footer.aki-order-register-footer {
 	justify-content: flex-start;
-	gap: .75rem;
-	padding-top: .75rem;
+	gap: var(--margin-sm);
+	padding-top: var(--padding-sm);
 }
 
 @media (max-width: 600px) {
