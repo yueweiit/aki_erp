@@ -69,43 +69,183 @@
 
 .aki-order-register-tools {
 	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: .75rem;
+	padding: .75rem var(--padding-md);
+	border-bottom: 1px solid var(--border-color);
+}
+
+.aki-order-register-tools.aki-order-register-native {
 	justify-content: flex-end;
-	padding: .5rem var(--padding-md);
+}
+
+.aki-order-register-modes,
+.aki-order-register-actions {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: .5rem;
+}
+
+.aki-order-register-modes {
+	gap: .125rem;
+	padding: .1875rem;
+	border-radius: var(--border-radius-md);
+	background: var(--control-bg);
+}
+
+.aki-order-register-modes .btn {
+	color: var(--text-muted);
+}
+
+.aki-order-register-modes .btn[aria-pressed="true"] {
+	background: var(--fg-color);
+	box-shadow: 0 0 0 1px var(--border-color);
+	color: var(--text-color);
+	font-weight: 600;
+}
+
+.aki-order-register-actions .btn {
+	white-space: nowrap;
+}
+
+.aki-order-register-panel {
+	--aki-order-input-height: 2rem;
 }
 
 .aki-order-register-filters {
 	display: flex;
 	align-items: flex-end;
 	flex-wrap: wrap;
-	gap: .65rem;
-	margin-bottom: 1rem;
+	gap: .625rem;
+	margin-bottom: .875rem;
 }
 
-.aki-order-register-filters label,
-.aki-order-register-filters .frappe-control {
+.aki-order-register-field {
+	display: grid;
+	flex: 0 1 8rem;
+	min-width: 0;
+	gap: .25rem;
+	margin: 0;
+	font-size: var(--text-sm);
+	color: var(--text-muted);
+}
+
+.aki-order-register-keyword {
+	flex: 1 1 13rem;
+}
+
+.aki-order-register-company {
+	flex-basis: 11rem;
+}
+
+.aki-order-register-company > .form-group.frappe-control:last-child {
+	height: var(--aki-order-input-height);
 	margin: 0;
 }
 
-.aki-order-register-filters label > span {
-	display: block;
-	margin-bottom: .25rem;
+.aki-order-register-filters .form-control {
+	width: 100%;
+	min-width: 0;
+	height: var(--aki-order-input-height);
 }
 
-.aki-order-register-filters input[type="search"] {
-	width: min(18rem, 75vw);
+.aki-order-register-filters .btn {
+	min-height: var(--aki-order-input-height);
 }
 
-.aki-order-register-table td {
+.aki-order-register-filters select.form-control {
+	appearance: auto;
+}
+
+.aki-history-grid.aki-order-register-grid {
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius-md);
+}
+
+.aki-order-register-table {
+	min-width: 45rem;
+}
+
+.aki-order-register-table .aki-order-column-order,
+.aki-order-register-table .aki-order-column-customer {
+	width: 23%;
+	min-width: 9rem;
 	overflow-wrap: anywhere;
 }
 
-.aki-order-register-table td .indicator-pill {
-	margin-top: .25rem;
+.aki-order-register-table .aki-order-column-company {
+	width: 15%;
+	min-width: 7rem;
+	overflow-wrap: anywhere;
 }
 
-.aki-order-register-history-link {
-	margin: .125rem .25rem;
-	white-space: normal;
+.aki-order-register-table .aki-order-column-date,
+.aki-order-register-table .aki-order-column-amount {
+	white-space: nowrap;
+	font-variant-numeric: tabular-nums;
+}
+
+.aki-order-register-table .aki-order-column-amount {
+	text-align: end;
+}
+
+.aki-order-register-table .aki-order-column-status {
+	min-width: 7rem;
+}
+
+.aki-order-column-status .indicator-pill {
+	margin-inline-start: .25rem;
+}
+
+.aki-order-column-source .indicator-pill {
+	white-space: nowrap;
+}
+
+.aki-order-register-secondary {
+	margin-top: .125rem;
+	font-size: var(--text-xs);
+	color: var(--text-muted);
+}
+
+.aki-order-register-link {
+	max-width: 100%;
+	border: 0;
+	padding: 0;
+	background: transparent;
+	color: var(--text-color);
+	font: inherit;
+	font-weight: 600;
+	text-align: start;
+	text-decoration: underline;
+	text-underline-offset: .15em;
+	overflow-wrap: anywhere;
+}
+
+.aki-order-register-related {
+	display: block;
+	margin-top: .25rem;
+	font-weight: 400;
+}
+
+.aki-order-register-link:focus-visible,
+.aki-order-register-modes .btn:focus-visible {
+	outline: 2px solid var(--primary);
+	outline-offset: 2px;
+}
+
+.aki-history-footer.aki-order-register-footer {
+	justify-content: flex-start;
+	gap: .75rem;
+	padding-top: .75rem;
+}
+
+@media (max-width: 600px) {
+	.aki-order-register-keyword {
+		flex-basis: 100%;
+	}
 }
 
 .aki-history-meta,

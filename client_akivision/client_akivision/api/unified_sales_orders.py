@@ -16,8 +16,12 @@ from client_akivision.utils import sales_dashboard_history as history
 
 DOCTYPE = "Sales Order"
 PAGE_SIZE = 20
+TERMINAL_ORDER_STATUSES = ("Completed", "Closed", "Cancelled")
 SEARCH_FIELDS = ("name", "po_no", "customer", "customer_name", "custom_excel_customer_code")
-FORMAL_FIELDS = (*SEARCH_FIELDS, "company", "transaction_date", "status", "currency", "grand_total")
+INDICATOR_FIELDS = (
+	"docstatus", "advance_payment_status", "skip_delivery_note", "per_delivered", "per_billed", "delivery_date",
+)
+FORMAL_FIELDS = (*SEARCH_FIELDS, "company", "transaction_date", "status", "currency", "grand_total", *INDICATOR_FIELDS)
 AMOUNT_FIELDS = {"base_grand_total", "grand_total", "currency"}
 ORIGINAL_ORDER_HEADERS = {
 	"original_order_no": ("name", "编号", "ID", "销售订单编号", "原订单编号", "Original Sales Order No", "Sales Order ID"),
@@ -48,8 +52,7 @@ def _dates(from_date, to_date):
 	return start, end
 
 
-def _archive_task():
-	source = archive.get_list_history_source(DOCTYPE)
+def _archive_task(source):
 	if source and source["archived"]:
 		task = archive._task(source["data_import"])
 		state = archive.state_of(task)
@@ -218,6 +221,7 @@ def _formal_summary(row, confirmed, customers, read_amounts):
 		"customer_code": row.get("custom_excel_customer_code") or customer.get("custom_customer_code") or "",
 		"date": row.get("transaction_date"),
 		"status": row.get("status") or "",
+		"indicator": {field: row[field] for field in INDICATOR_FIELDS if field in row},
 		"amount": row.get("grand_total") if read_amounts else None,
 		"currency": (row.get("currency") or "") if read_amounts else "",
 		"history": [ref for order in confirmed.get(row.name, ()) for ref in order.summary["history"]],
@@ -233,19 +237,29 @@ def _sort_key(row):
 
 @frappe.whitelist(methods=["GET"])
 def get_orders(keyword: str = "", source: str = "all", company: str = "",
-	from_date: str = "", to_date: str = "", start: int = 0):
+	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0):
 	_check_read()
 	if source not in ("all", "formal", "archive"):
 		frappe.throw(_("Invalid sales data source."))
+	pending_only = cint(pending_only)
+	if pending_only:
+		source = "formal"
 	term, start = history._identity(keyword), max(0, cint(start))
 	first_date, last_date = _dates(from_date, to_date)
 	fields = set(get_permitted_fields(DOCTYPE))
 	read_amounts = AMOUNT_FIELDS <= fields
 	filters, search = _formal_filters(fields, term, company, first_date, last_date) if source != "archive" else ([], [])
+	if pending_only:
+		if {"docstatus", "status"} <= fields:
+			filters.extend([["docstatus", "in", [0, 1]], ["status", "not in", TERMINAL_ORDER_STATUSES]])
+		else:
+			filters.append(["name", "=", ""])
 	historical, confirmed, unavailable = [], {}, False
+	history_source = None
 	if source != "formal":
 		try:
-			task, state = _archive_task()
+			history_source = archive.get_list_history_source(DOCTYPE)
+			task, state = _archive_task(history_source)
 			if state:
 				_, content = archive._workbook(task, state)
 				book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=DOCTYPE)
@@ -255,7 +269,7 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 					collapse=source == "all")
 		except frappe.PermissionError:
 			frappe.clear_last_message()
-			historical = []
+			historical, history_source = [], None
 		except (frappe.ValidationError, frappe.DoesNotExistError, OSError):
 			frappe.clear_last_message()
 			historical, unavailable = [], True
@@ -280,13 +294,14 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 	rows.sort(key=_sort_key, reverse=True)
 	offset = start - skipped
 	return {"rows": rows[offset:offset + PAGE_SIZE], "total": len(historical) + official_count,
-		"page_size": PAGE_SIZE, "history_unavailable": unavailable, "read_amounts": read_amounts}
+		"page_size": PAGE_SIZE, "history_source": history_source, "history_unavailable": unavailable,
+		"read_amounts": read_amounts}
 
 
 @frappe.whitelist(methods=["GET"])
 def get_archived_order(row: int, source_hash: str):
 	_check_read()
-	task, state = _archive_task()
+	task, state = _archive_task(archive.get_list_history_source(DOCTYPE))
 	if not state:
 		frappe.throw(_("Historical records are unavailable for this import task."), frappe.PermissionError)
 	if state["source_hash"] != source_hash:

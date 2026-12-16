@@ -4,9 +4,15 @@
 	function setup(listview) {
 		if (listview.view_name !== "List" || listview._aki_sales_history_scope) return;
 		const {wrapper} = listview.page;
-		const linked_filters = Boolean(window.location.search || Object.keys(frappe.route_options || {}).length);
-		const eligibility = {retry: check_source};
+		const eligibility = {};
 		listview._aki_sales_history_scope = eligibility;
+		if (listview.doctype === "Sales Order" && client_akivision.unified_sales_orders) {
+			client_akivision.unified_sales_orders.mount(
+				listview, Boolean(window.location.search || frappe.has_route_options()), list_shortcut_guard(listview.page),
+			);
+			return;
+		}
+		eligibility.retry = check_source;
 		let checking = false;
 
 		async function check_source() {
@@ -23,11 +29,7 @@
 			}
 			eligibility.retry = null;
 			wrapper.off("show.akiSalesHistoryLookup", check_on_show);
-			if (source?.archived && listview.doctype === "Sales Order" && client_akivision.unified_sales_orders) {
-				client_akivision.unified_sales_orders.mount(listview, linked_filters, list_shortcut_guard(listview.page));
-			} else if (source) {
-				mount_scope(listview);
-			}
+			if (source) mount_scope(listview);
 		}
 
 		function check_on_show(event) {

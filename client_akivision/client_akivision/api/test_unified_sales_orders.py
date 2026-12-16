@@ -1,3 +1,4 @@
+import json
 from collections import defaultdict
 from datetime import date, timedelta
 from decimal import Decimal
@@ -9,6 +10,9 @@ import frappe
 from openpyxl import Workbook
 
 from client_akivision.client_akivision.api import unified_sales_orders as orders
+
+
+ARCHIVE_SOURCE = {"data_import": "Sales Order Archive", "archived": True, "can_archive": False}
 
 
 def workbook_data(*, same_customer=False, rows=None):
@@ -197,6 +201,7 @@ class TestUnifiedSalesOrders(TestCase):
 		with (
 			patch.object(frappe, "has_permission", return_value=True),
 			patch.object(orders, "get_permitted_fields", return_value=["name", "company", "customer", "po_no"]),
+			patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE),
 			patch.object(orders, "_archive_task", return_value=(object(), {"source_hash": "saved"})),
 			patch.object(orders.archive, "_workbook", return_value=("Fixture.xlsx", b"")),
 			patch.object(orders.archive, "_read_rows"),
@@ -236,6 +241,7 @@ class TestUnifiedSalesOrders(TestCase):
 		with (
 			patch.object(frappe, "has_permission", return_value=True),
 			patch.object(orders, "get_permitted_fields", return_value=["name", "transaction_date"]),
+			patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE),
 			patch.object(orders, "_archive_task", return_value=(object(), {"source_hash": "saved"})),
 			patch.object(orders.archive, "_workbook", return_value=("Fixture.xlsx", b"")),
 			patch.object(orders.archive, "_read_rows"),
@@ -246,34 +252,155 @@ class TestUnifiedSalesOrders(TestCase):
 			for start in (0, 20, 40, 60):
 				page = orders.get_orders(start=start)
 				self.assertEqual(page["total"], 49)
+				self.assertEqual(page["history_source"], ARCHIVE_SOURCE)
 				self.assertFalse(page["read_amounts"])
 				actual.extend((row["source"], row["number"] or row["history"][0]["row"], row["date"])
 					for row in page["rows"])
 		self.assertEqual(actual, expected)
 
-	def test_unavailable_workbook_preserves_formal_results(self):
+	def test_pending_orders_apply_status_filters_before_count_and_pagination(self):
+		rows = [frappe._dict(name="SO-OPEN", status="To Deliver and Bill")]
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", return_value=["name", "docstatus", "status"]),
+			patch.object(orders.archive, "get_list_history_source") as archive_lookup,
+			patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=21)], rows]) as get_list,
+		):
+			page = orders.get_orders(source="all", pending_only=1, start=20)
+
+		archive_lookup.assert_not_called()
+		self.assertIsNone(page["history_source"])
+		expected = [["docstatus", "in", [0, 1]], ["status", "not in", ("Completed", "Closed", "Cancelled")]]
+		count_query, page_query = get_list.call_args_list
+		self.assertEqual(count_query.kwargs["filters"], expected)
+		self.assertEqual(page_query.kwargs["filters"], expected)
+		self.assertEqual(page_query.kwargs["start"], 20)
+		self.assertEqual(page["total"], 21)
+		self.assertEqual([row["source"] for row in page["rows"]], ["formal"])
+
+	def test_pending_order_count_respects_field_permissions(self):
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", return_value=["name", "docstatus"]),
+			patch.object(frappe, "get_list", return_value=[frappe._dict(total=0)]) as get_list,
+		):
+			page = orders.get_orders(pending_only=1)
+
+		self.assertEqual(get_list.call_args.kwargs["filters"], [["name", "=", ""]])
+		self.assertEqual(page["total"], 0)
+
+	def test_formal_status_inputs_respect_field_and_amount_permissions(self):
+		record = frappe._dict(
+			name="SO-OPEN", docstatus=1, status="To Deliver and Bill", grand_total=100, base_grand_total=100,
+			currency="CNY", advance_payment_status="Requested", skip_delivery_note=0, per_delivered=0,
+			per_billed=0, delivery_date=date(2026, 12, 31),
+		)
+		allowed_status_fields = {"docstatus", "advance_payment_status", "per_delivered"}
+
+		def get_list(doctype, *, fields, **kwargs):
+			self.assertEqual(doctype, "Sales Order")
+			if fields == [{"COUNT": "name", "as": "total"}]:
+				return [frappe._dict(total=1)]
+			return [frappe._dict({field: record[field] for field in fields})]
+
+		for permitted, status_fields, can_read_amount in (
+			(set(record), set(orders.INDICATOR_FIELDS), True),
+			({"name", "status", "grand_total", "currency", *allowed_status_fields}, allowed_status_fields, False),
+		):
+			with (
+				self.subTest(can_read_amount=can_read_amount),
+				patch.object(frappe, "has_permission", return_value=True),
+				patch.object(orders, "get_permitted_fields", return_value=permitted),
+				patch.object(frappe, "get_list", side_effect=get_list) as query,
+			):
+				page = orders.get_orders(pending_only=1)
+				row, = page["rows"]
+				queried = set(query.call_args.kwargs["fields"])
+				self.assertEqual(queried.intersection(orders.INDICATOR_FIELDS), status_fields)
+				self.assertEqual(row["indicator"], {field: record[field] for field in status_fields})
+				self.assertEqual(row["status"], record.status)
+				self.assertEqual(page["read_amounts"], can_read_amount)
+				self.assertEqual(row["amount"], record.grand_total if can_read_amount else None)
+				if not can_read_amount:
+					self.assertFalse(queried & orders.AMOUNT_FIELDS)
+					self.assertEqual(row["currency"], "")
+
+	def test_unarchived_workbook_keeps_formal_results_and_exposes_import_task(self):
+		source = {"data_import": "Sales Order Archive", "archived": False, "can_archive": True}
 		with (
 			patch.object(frappe, "has_permission", return_value=True),
 			patch.object(orders, "get_permitted_fields", return_value=["name"]),
-			patch.object(orders, "_archive_task", return_value=(object(), {"source_hash": "saved"})),
-			patch.object(orders.archive, "_workbook", side_effect=OSError),
+			patch.object(orders.archive, "get_list_history_source", return_value=source),
+			patch.object(orders.archive, "_workbook") as read_book,
 			patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=1)], [frappe._dict(name="SO-1")]]),
 		):
 			page = orders.get_orders()
-		self.assertTrue(page["history_unavailable"])
-		self.assertEqual(page["total"], 1)
+		read_book.assert_not_called()
+		self.assertEqual(page["history_source"], source)
+		self.assertFalse(page["history_unavailable"])
 		self.assertEqual(page["rows"][0]["number"], "SO-1")
+
+	def test_unavailable_workbook_preserves_formal_results(self):
+		for lookup_error, workbook_error, expected_source, unavailable in (
+			(OSError, None, None, True),
+			(None, OSError, ARCHIVE_SOURCE, True),
+			(None, frappe.PermissionError, None, False),
+		):
+			with (
+				self.subTest(lookup_error=lookup_error, workbook_error=workbook_error),
+				patch.object(frappe, "has_permission", return_value=True),
+				patch.object(orders, "get_permitted_fields", return_value=["name"]),
+				patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE, side_effect=lookup_error),
+				patch.object(orders, "_archive_task", return_value=(object(), {"source_hash": "saved"})),
+				patch.object(orders.archive, "_workbook", side_effect=workbook_error),
+				patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=1)], [frappe._dict(name="SO-1")]]),
+			):
+				page = orders.get_orders()
+				self.assertEqual(page["history_unavailable"], unavailable)
+				self.assertEqual(page["history_source"], expected_source)
+				self.assertEqual(page["total"], 1)
+				self.assertEqual(page["rows"][0]["number"], "SO-1")
+
+	def test_invalid_archive_metadata_preserves_formal_results(self):
+		task = frappe._dict(
+			name=ARCHIVE_SOURCE["data_import"], reference_doctype=orders.DOCTYPE, import_type="Insert New Records",
+			google_sheets_url=None, has_permission=lambda permission: permission == "read",
+		)
+		for template_options in (
+			'{"broken":',
+			"[]",
+			json.dumps({orders.archive.KEY: "invalid"}),
+			json.dumps({orders.archive.KEY: {"source_hash": "saved", "snapshot": "saved"}}),
+			json.dumps({orders.archive.KEY: {"attachment": "Legacy File"}}),
+		):
+			task.template_options = template_options
+			with (
+				self.subTest(template_options=template_options),
+				patch.dict(orders.archive.staging.TASKS, {(frappe.local.site, task.name): orders.DOCTYPE}, clear=True),
+				patch.object(frappe, "has_permission", return_value=True),
+				patch.object(orders, "get_permitted_fields", return_value=["name"]),
+				patch.object(frappe, "get_doc", return_value=task),
+				patch.object(orders.archive, "_workbook") as read_book,
+				patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=1)], [frappe._dict(name="SO-1")]]),
+			):
+				page = orders.get_orders()
+				read_book.assert_not_called()
+				self.assertTrue(page["history_unavailable"])
+				self.assertIsNone(page["history_source"])
+				self.assertEqual(page["total"], 1)
+				self.assertEqual(page["rows"][0]["number"], "SO-1")
 
 	def test_detail_checks_permission_and_archive_hash_before_loading_rows(self):
 		with (
 			patch.object(frappe, "has_permission", return_value=False),
-			patch.object(orders, "_archive_task") as task,
+			patch.object(orders.archive, "get_list_history_source") as archive_lookup,
 		):
 			with self.assertRaises(frappe.PermissionError):
 				orders.get_archived_order(2, "saved")
-			task.assert_not_called()
+		archive_lookup.assert_not_called()
 		with (
 			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE),
 			patch.object(orders, "_archive_task", return_value=(frappe._dict(name="Archive"), {"source_hash": "saved"})),
 			patch.object(orders.archive, "_workbook") as read_book,
 		):
@@ -284,6 +411,7 @@ class TestUnifiedSalesOrders(TestCase):
 	def test_detail_returns_only_the_selected_original_rows(self):
 		with (
 			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE),
 			patch.object(orders, "_archive_task", return_value=(frappe._dict(name="Archive"), {"source_hash": "saved"})),
 			patch.object(orders.archive, "_workbook", return_value=("Fixture.xlsx", workbook_data())),
 			patch.object(orders.history, "_customers", return_value=defaultdict(set)),

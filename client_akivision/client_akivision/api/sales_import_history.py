@@ -103,8 +103,24 @@ def source_columns(doctype, headers, *, extra_headers=None):
 
 
 def state_of(doc):
-	if staging.in_scope(doc):
-		return frappe.parse_json(doc.template_options or "{}").get(KEY)
+	if not staging.in_scope(doc):
+		return
+	try:
+		options = frappe.parse_json(doc.template_options or "{}")
+	except ValueError:
+		options = None
+	if not isinstance(options, dict):
+		frappe.throw(_("The archived workbook could not be read."))
+
+	state = options.get(KEY)
+	if state is None:
+		return
+	if isinstance(state, dict):
+		file_key = "file_name" if state.get("snapshot") else "attachment"
+		required = (state.get("source_hash"), state.get(file_key))
+		if all(isinstance(value, str) and value for value in required):
+			return state
+	frappe.throw(_("The archived workbook could not be read."))
 
 
 def require_unarchived(doc):
