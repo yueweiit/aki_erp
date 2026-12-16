@@ -9,6 +9,8 @@ from frappe.utils import cint, now_datetime
 from pypika import Order
 from pypika.terms import Criterion, ExistsCriterion
 
+from client_akivision.utils.finance_auto_draft_settings import get_enabled_at
+
 MANUAL_ENTRY = "custom_aki_manual_order_entry"
 SAVEDOCS = "frappe.desk.form.save.savedocs"
 READ_RECORD = "Auto Draft Read Record"
@@ -152,7 +154,7 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 		return None
 	filters = {"docstatus": 0, source: 1}
 	if source == "auto_reconciliation_statement":
-		start = frappe.db.get_single_value("System Settings", "auto_draft_finance_enabled_at")
+		start = get_enabled_at()
 		if not start:
 			return None
 		filters.update({source: ["is", "set"], "creation": [">=", start]})

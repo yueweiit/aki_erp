@@ -870,6 +870,10 @@ def _aki_add_event(doctype, event, handler):
 	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
 
 after_install.append("client_akivision.patches.enable_manual_order_reminders.execute")
+after_install.append("client_akivision.utils.finance_auto_draft_settings.ensure_schema")
+after_migrate.append("client_akivision.utils.finance_auto_draft_settings.ensure_schema")
+after_app_install = "client_akivision.utils.finance_auto_draft_settings.after_app_install"
+setup_wizard_complete = "client_akivision.utils.finance_auto_draft_settings.initialize_on_setup"
 for _event in ("validate", "before_update_after_submit", "before_cancel"):
 	_aki_add_event("Stock Entry", _event, "client_akivision.utils.stock_movement.set_classification")
 _aki_add_event("Sales Order", "before_validate", "client_akivision.utils.auto_draft_read.stamp_sales_order")

@@ -5,27 +5,110 @@ from unittest.mock import call, patch
 
 import frappe
 from frappe.desk.form.save import savedocs
-from frappe.utils import now_datetime
+from frappe.utils import get_datetime_in_timezone, now_datetime
 from werkzeug.wrappers import Request
 
 from client_akivision.utils import auto_draft_read as service
+from client_akivision.utils import finance_auto_draft_settings as finance_settings
 
 
 def finance_enabled_since(start):
-	get_single = frappe.db.get_single_value
+	get_setting = frappe.get_system_settings
 
-	def single_value(doctype, fieldname, *args, **kwargs):
-		if (doctype, fieldname) == ("System Settings", "auto_draft_finance_enabled_at"):
+	def setting_value(fieldname):
+		if fieldname == finance_settings.FINANCE_ENABLED_AT:
 			return start
-		return get_single(doctype, fieldname, *args, **kwargs)
+		return get_setting(fieldname)
 
-	return patch.object(frappe.db, "get_single_value", side_effect=single_value)
+	return patch.object(frappe, "get_system_settings", side_effect=setting_value)
 
 
 class TestAutoDraftRead(unittest.TestCase):
+	def test_finance_settings_lifecycle_hooks(self):
+		hooks = {
+			"after_install": finance_settings.ensure_schema,
+			"after_app_install": finance_settings.after_app_install,
+			"after_migrate": finance_settings.ensure_schema,
+			"setup_wizard_complete": finance_settings.initialize_on_setup,
+		}
+		for hook, handler in hooks.items():
+			with self.subTest(hook=hook):
+				path = f"{handler.__module__}.{handler.__name__}"
+				self.assertIn(path, frappe.get_hooks(hook, app_name="client_akivision"))
+
+	def test_finance_schema_handles_both_installation_orders(self):
+		settings_meta = frappe.get_meta("System Settings")
+		purchase_meta = frappe.get_meta("Purchase Follow Up")
+		with (
+			patch.object(settings_meta, "has_field", return_value=False) as has_enabled_at,
+			patch.object(purchase_meta, "has_field", return_value=False),
+			patch.object(frappe.db, "exists", return_value=False) as has_purchase_follow_up,
+			patch.object(frappe, "is_setup_complete", return_value=False),
+			patch.object(finance_settings, "create_custom_fields") as create_fields,
+			patch.object(frappe.db, "set_single_value") as set_single_value,
+		):
+			finance_settings.ensure_schema()
+			self.assertEqual(set(create_fields.call_args.args[0]), {"System Settings"})
+
+			has_enabled_at.return_value = True
+			has_purchase_follow_up.return_value = True
+			finance_settings.after_app_install("china_finance")
+			self.assertEqual(set(create_fields.call_args.args[0]), {"Purchase Follow Up"})
+
+			has_enabled_at.return_value = False
+			finance_settings.ensure_schema()
+			self.assertEqual(set(create_fields.call_args.args[0]), {"System Settings", "Purchase Follow Up"})
+			self.assertEqual(create_fields.call_count, 3)
+			set_single_value.assert_not_called()
+
+	def test_finance_schema_preserves_existing_activation(self):
+		fieldname = finance_settings.FINANCE_ENABLED_AT
+		self.assertTrue(frappe.get_meta("System Settings").has_field(fieldname))
+		with (
+			patch.object(frappe, "is_setup_complete", return_value=True),
+			patch.object(finance_settings, "create_custom_fields"),
+			patch.object(frappe.db, "set_single_value") as set_single_value,
+		):
+			for enabled_at in (None, now_datetime()):
+				with self.subTest(enabled_at=enabled_at), finance_enabled_since(enabled_at):
+					finance_settings.ensure_schema()
+					set_single_value.assert_not_called()
+
+	def test_finance_setup_replaces_pre_wizard_time_in_the_saved_timezone(self):
+		previous_time = get_datetime_in_timezone("Asia/Kolkata").replace(tzinfo=None)
+		with (
+			patch("frappe.utils.data.get_system_timezone", return_value="UTC"),
+			finance_enabled_since(previous_time),
+			patch.object(frappe.db, "set_single_value") as set_single_value,
+		):
+			before = now_datetime()
+			finance_settings.initialize_on_setup(frappe._dict(timezone="UTC"))
+			after = now_datetime()
+
+		set_single_value.assert_called_once()
+		doctype, fieldname, enabled_at = set_single_value.call_args.args
+		self.assertEqual((doctype, fieldname), ("System Settings", finance_settings.FINANCE_ENABLED_AT))
+		self.assertLessEqual(before, enabled_at)
+		self.assertLessEqual(enabled_at, after)
+
+	def test_finance_badges_wait_for_settings_field(self):
+		fieldname = finance_settings.FINANCE_ENABLED_AT
+		doctype = "China Sales Settlement"
+		self.assertTrue(frappe.get_meta(doctype).has_field(service.SOURCE_FIELDS[doctype]))
+		settings_meta = frappe.get_meta("System Settings")
+		has_field = settings_meta.has_field
+		with (
+			patch.object(settings_meta, "has_field", side_effect=lambda name: name != fieldname and has_field(name)),
+			patch.object(frappe, "get_system_settings", wraps=frappe.get_system_settings) as read_setting,
+		):
+			self.assertIsNone(service._draft_query(doctype, ["name"]))
+			self.assertNotIn(call(fieldname), read_setting.call_args_list)
+
 	def test_finance_requires_activation(self):
-		with patch.object(frappe.db, "get_single_value", return_value=None):
-			self.assertIsNone(service._draft_query("China Sales Settlement", ["name"]))
+		for blank in (None, ""):
+			with self.subTest(blank=blank), finance_enabled_since(blank):
+				self.assertIsNone(finance_settings.get_enabled_at())
+				self.assertIsNone(service._draft_query("China Sales Settlement", ["name"]))
 
 	def test_automatic_delivery_query_keeps_permissions_and_source_filter(self):
 		with patch.object(frappe.qb, "get_query", wraps=frappe.qb.get_query) as build:
