@@ -79,11 +79,11 @@ def correction_mapping(properties, doctype, headers):
 	}
 
 
-def _item_matches(inputs, doctype, *, lock=False, stock_units=None):
+def _item_matches(inputs, doctype, *, lock=False, stock_units=None, match_models=True):
 	"""Count candidates before permissions and use the same resolver under the save lock."""
 	model_values = sorted({key.model or key.code for key in inputs if key.model or key.code})
 	models = {}
-	if frappe.get_meta("Item").has_field("custom_internal_model"):
+	if match_models and frappe.get_meta("Item").has_field("custom_internal_model"):
 		models = api._find_sales_import_items(
 			model_values, "custom_internal_model", for_update=lock, finished_model=True
 		)

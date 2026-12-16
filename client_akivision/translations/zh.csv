@@ -1753,6 +1753,31 @@ Return to sales order search,返回订单查询
 Historical order details,历史订单明细
 System Order No,系统订单号
 Original Order No {0},原单号 {0}
+Delivery Note Search,送货单查询
+Current deliveries,现有送货
+All deliveries,所有送货
+"Delivery, order or customer",送货单、订单或客户
+"Search delivery numbers, orders or customers",搜索送货单号、订单号或客户
+Work with current delivery notes,办理现有送货单
+Return to delivery note search,返回送货单查询
+System Delivery Note No,系统送货单号
+Original Delivery Note No,原送货单号
+System Sales Order No,系统销售订单号
+Delivery Progress,送货进度
+System delivered {0}%,系统已出货 {0}%
+Matched Historical Qty,历史已匹配送货量
+{0} / {1} matched,已匹配 {0} / {1}
+Linked Delivery Notes,关联送货单
+No delivery progress details,暂无送货进度明细
+Historical delivery details,历史送货明细
+The details could not be loaded. Refresh the list and try again.,暂时无法读取明细，请刷新列表后重试。
+Historical deliveries are temporarily unavailable.,历史送货暂时无法读取。
+The archived workbook has changed. Refresh the list.,归档工作簿已变更，请刷新列表。
+This historical delivery was not found.,未找到该历史送货单。
+Choose a valid delivery date range.,请选择有效的送货日期范围。
+No matching deliveries,未找到匹配的送货单
+Deliveries {0}–{1} of {2},第 {0}–{1} 张送货单 · 共 {2} 张
+The delivery list could not be loaded.,暂时无法读取送货单列表。
 Internal Model,内部型号,Sales order list
 Goods Name,货物名称
 Order Total Amount,订单总金额

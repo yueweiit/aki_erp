@@ -1,34 +1,111 @@
 frappe.provide("client_akivision.unified_sales_orders");
 
 client_akivision.unified_sales_orders = (function () {
-	const api = "/api/method/client_akivision.client_akivision.api.unified_sales_orders.";
+	const api = "/api/method/client_akivision.client_akivision.api.";
 	const delivery_fields = ["advance_payment_status", "skip_delivery_note", "per_delivered", "delivery_date"];
 
-	async function query(method, args, signal) {
-		const response = await fetch(api + method + "?" + new URLSearchParams(args), {
+	async function query(method, args, signal, delivery = false) {
+		const module = delivery ? "unified_delivery_notes." : "unified_sales_orders.";
+		const response = await fetch(api + module + method + "?" + new URLSearchParams(args), {
 			headers: {Accept: "application/json"}, cache: "no-store", signal,
 		});
 		if (!response.ok) throw new Error("Order query failed");
 		return (await response.json()).message;
 	}
 
-	function open_archive(reference) {
+	function open_detail(title, method, args, delivery, render) {
 		const dialog = new frappe.ui.Dialog({
-			title: __("Historical order details"), size: "extra-large",
-			fields: [{fieldtype: "HTML", fieldname: "history"}],
+			title, size: "extra-large", fields: [{fieldtype: "HTML", fieldname: "detail"}],
 		});
 		const request = new AbortController();
 		dialog.$wrapper.one("hidden.bs.modal", () => request.abort());
-		const body = dialog.fields_dict.history.$wrapper;
-		body.text(__("Loading historical records..."));
+		const body = dialog.fields_dict.detail.$wrapper;
+		body.text(__("Loading..."));
 		dialog.show();
-		query("get_archived_order", reference, request.signal).then(data => {
+		query(method, args, request.signal, delivery).then(data => {
 			if (request.signal.aborted) return;
 			body.empty();
-			client_akivision.sales_history.render_order_detail(body, data);
+			render(body, data, dialog);
 		}).catch(() => {
-			if (!request.signal.aborted) body.text(__("The historical order could not be loaded. Refresh the list and try again."));
+			if (!request.signal.aborted) body.text(__("The details could not be loaded. Refresh the list and try again."));
 		});
+	}
+
+	function open_archive({row, source_hash}, doctype = "Sales Order") {
+		const delivery = doctype === "Delivery Note";
+		open_detail(
+			delivery ? __("Historical delivery details") : __("Historical order details"),
+			delivery ? "get_archived_delivery" : "get_archived_order", {row, source_hash}, delivery,
+			(body, data) => client_akivision.sales_history.render_order_detail(body, data, doctype),
+		);
+	}
+
+	function document_link(cell, reference, doctype, label, dialog) {
+		if (reference.source === "formal") {
+			$("<a>", {
+				class: "aki-order-register-link", href: frappe.utils.get_form_link(doctype, reference.number),
+				text: label || reference.number,
+			}).on("click", () => dialog?.hide()).appendTo(cell);
+			return;
+		}
+		$("<button>", {
+			type: "button", class: "aki-order-register-link",
+			text: label || reference.number || `${__("Excel row")} ${reference.row}`,
+		}).on("click", () => {
+			dialog?.hide();
+			open_archive(reference, doctype);
+		}).appendTo(cell);
+	}
+
+	function quantity(value, uom) {
+		if (value == null) return "—";
+		return [format_number(value, null, Number.isInteger(value) ? 0 : undefined), uom ? __(uom) : ""]
+			.filter(Boolean).join(" ");
+	}
+
+	function open_progress(row) {
+		const args = row.source === "formal" ? {sales_order: row.number} : row.history[0];
+		open_detail(__("Delivery Progress"), "get_order_delivery_progress", args, true, render_progress);
+	}
+
+	function render_progress(root, data, dialog) {
+		const formal = data.source === "formal";
+		if (formal && data.percent != null) {
+			$("<p>", {text: __("System delivered {0}%", [quantity(data.percent)])}).appendTo(root);
+		}
+		if (!data.items.length) {
+			$("<p>", {text: __("No delivery progress details")}).appendTo(root);
+			return;
+		}
+		const grid = $("<div>", {
+			class: "aki-history-grid", role: "region", tabindex: 0, "aria-label": __("Delivery Progress"),
+		}).appendTo(root);
+		const table = $("<table>", {class: "aki-history-table"}).appendTo(grid);
+		const header = $("<tr>").appendTo($("<thead>").appendTo(table));
+		const headings = [__("Goods Name"), __("Order Quantity")];
+		if (formal) headings.push(__("System Delivered Qty"));
+		headings.push(__("Matched Historical Qty"), __("Linked Delivery Notes"));
+		for (const text of headings) $("<th>", {text, scope: "col"}).appendTo(header);
+		const body = $("<tbody>").appendTo(table);
+		for (const item of data.items) {
+			const tr = $("<tr>").appendTo(body);
+			const cell = text => $("<td>", {text}).appendTo(tr);
+			cell(item.item_name || item.item_code || "—");
+			cell(quantity(item.qty, item.uom));
+			if (formal) cell(quantity(item.delivered_qty, item.uom));
+			const matched = cell(quantity(item.matched_qty, item.uom));
+			if (item.review) $("<div>", {text: __("Archive needs review")}).appendTo(matched);
+			const references = cell("");
+			for (const note of [...item.deliveries, ...(item.historical_deliveries || [])]) {
+				const line = $("<div>").appendTo(references);
+				document_link(line, note.reference, "Delivery Note", null, dialog);
+				$("<span>", {text: " · " + [
+					note.date ? frappe.datetime.str_to_user(note.date) : "",
+					quantity(note.qty, note.uom), note.status ? __(note.status) : "",
+				].filter(Boolean).join(" · ")}).appendTo(line);
+			}
+			if (!references.children().length) references.text("—");
+		}
 	}
 
 	function formal_indicator(row) {
@@ -49,21 +126,25 @@ client_akivision.unified_sales_orders = (function () {
 
 	function mount(listview, linked_filters, suppress_shortcut) {
 		const {page} = listview;
+		const delivery = listview.doctype === "Delivery Note";
 		const wrapper = page.wrapper[0];
 		let use_register = true;
 		let active;
 		let start = 0;
 		let request;
-		let mode = "pending";
+		let mode = delivery ? "current" : "pending";
 		let history_source;
-		let filters = {keyword: "", from_date: "", to_date: "", source: "formal", pending_only: 1};
+		let filters = {keyword: "", from_date: "", to_date: "", source: "formal"};
+		if (!delivery) filters.pending_only = 1;
 
 		const tools = $("<div>", {class: "aki-order-register-tools"}).insertBefore(page.page_form);
 		const modes = $("<div>", {
 			class: "aki-order-register-modes", role: "group", "aria-label": __("Sales data scope"),
 		}).appendTo(tools);
 		const mode_buttons = new Map();
-		for (const [value, label] of [["pending", __("Pending orders")], ["all", __("All orders")]]) {
+		const tabs = delivery ? [["current", __("Current deliveries")], ["all", __("All deliveries")]]
+			: [["pending", __("Pending orders")], ["all", __("All orders")]];
+		for (const [value, label] of tabs) {
 			const button = $("<button>", {
 				type: "button", class: "btn btn-sm", text: label, "aria-pressed": String(value === mode),
 			}).on("click", () => { if (value !== mode) search(value); }).appendTo(modes);
@@ -71,21 +152,23 @@ client_akivision.unified_sales_orders = (function () {
 		}
 		const actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(tools);
 		const view_button = $("<button>", {type: "button", class: "btn btn-default btn-sm"}).appendTo(actions);
-		const create_button = listview.can_create && !frappe.boot.read_only ? $("<button>", {
+		const create_button = !delivery && listview.can_create && !frappe.boot.read_only ? $("<button>", {
 			type: "button", class: "btn btn-primary btn-sm", text: __("Sales Order Entry"),
 		}).on("click", () => {
 			if (frappe.boot.page_info?.["sales-order-entry"]) frappe.set_route("sales-order-entry");
 			else frappe.new_doc(listview.doctype);
 		}).appendTo(actions) : null;
 
-		const panel = $("<section>", {class: "aki-sales-history-panel aki-order-register-panel", "aria-label": __("Sales Order Search")})
+		const panel = $("<section>", {class: "aki-sales-history-panel aki-order-register-panel",
+			"aria-label": delivery ? __("Delivery Note Search") : __("Sales Order Search")})
 			.hide().insertAfter(listview.$frappe_list);
 		const form = $("<form>", {class: "aki-order-register-filters", role: "search"}).appendTo(panel);
 		const search_label = $("<label>", {class: "aki-order-register-field aki-order-register-keyword"}).appendTo(form);
-		$("<span>", {text: __("Order or customer")}).appendTo(search_label);
+		$("<span>", {text: delivery ? __("Delivery, order or customer") : __("Order or customer")}).appendTo(search_label);
 		const keyword = $("<input>", {
 			type: "search", class: "form-control input-sm", maxlength: 140,
-			placeholder: __("Search orders, customers or archived items"),
+			placeholder: delivery ? __("Search delivery numbers, orders or customers")
+				: __("Search orders, customers or archived items"),
 		}).appendTo(search_label);
 		function date_control(label) {
 			const container = $("<label>", {class: "aki-order-register-field"}).appendTo(form);
@@ -119,7 +202,7 @@ client_akivision.unified_sales_orders = (function () {
 				if (history_source?.can_archive) frappe.set_route("Form", "Data Import", history_source.data_import);
 			}).appendTo(archive_notice);
 		const grid = $("<div>", {
-			class: "aki-history-grid aki-order-register-grid", role: "region", tabindex: 0, "aria-label": __("Sales Order"),
+			class: "aki-history-grid aki-order-register-grid", role: "region", tabindex: 0, "aria-label": __(listview.doctype),
 		}).hide().appendTo(panel);
 		const footer = $("<div>", {class: "aki-history-footer aki-order-register-footer"}).hide().appendTo(panel);
 		const count = $("<span>", {role: "status"}).appendTo(footer);
@@ -138,20 +221,85 @@ client_akivision.unified_sales_orders = (function () {
 			grid.empty().scrollTop(0).toggle(Boolean(data.rows.length));
 			if (!data.rows.length) return;
 			const table = $("<table>", {class: "aki-history-table aki-order-register-table"}).appendTo(grid);
-			const headings = [
+			const headings = delivery ? [
+				["system-delivery", __("System Delivery Note No")], ["original-delivery", __("Original Delivery Note No")],
+				["po", __("Customer PO No")], ["system-order", __("System Sales Order No")],
+				["date", __("Delivery Note Date", null, "Sales history")], ["customer", __("Customer")],
+				["internal-model", __("Internal Model", null, "Sales order list")],
+				["external-model", __("External Model")], ["goods", __("Goods Name")],
+				["qty", __("Quantity")], ["uom", __("UOM")], ["status", __("Status")],
+			] : [
 				["po", __("Customer PO No")], ["system-order", __("System Order No")],
 				["date", __("Order Date", null, "Sales history")], ["customer", __("Customer")],
 				["internal-model", __("Internal Model", null, "Sales order list")],
 				["external-model", __("External Model")], ["goods", __("Goods Name")], ["qty", __("Quantity")],
 			];
-			if (data.read_prices) headings.push(["unit-price", __("Tax Inclusive Price")]);
-			if (data.read_amounts) headings.push(["amount", __("Order Total Amount")]);
-			headings.push(["status", __("Status")], ["sales-person", __("Sales Person")]);
+			if (!delivery) {
+				if (data.read_prices) headings.push(["unit-price", __("Tax Inclusive Price")]);
+				if (data.read_amounts) headings.push(["amount", __("Order Total Amount")]);
+				headings.push(["delivery-progress", __("Delivery Progress")], ["status", __("Status")],
+					["sales-person", __("Sales Person")]);
+			}
 			const header = $("<tr>").appendTo($("<thead>").appendTo(table));
 			for (const [column, label] of headings) {
 				$("<th>", {class: "aki-order-column-" + column, text: label, scope: "col"}).appendTo(header);
 			}
-			for (const row of data.rows) render_order(table, row, data);
+			for (const row of data.rows) {
+				if (delivery) render_delivery(table, row);
+				else render_order(table, row, data);
+			}
+		}
+
+		function render_delivery(table, row) {
+			const body = $("<tbody>").appendTo(table);
+			const items = row.items?.length ? row.items : [{}];
+			for (const [index, item] of items.entries()) {
+				const tr = $("<tr>").appendTo(body);
+				const cell = (column, text, rowspan = 1) =>
+					$("<td>", {class: "aki-order-column-" + column, text, rowspan}).appendTo(tr);
+				const group = (column, text) => cell(column, text, items.length);
+				if (!index) {
+					const system = group("system-delivery", row.number ? "" : "—");
+					if (row.number) document_link(system, row, "Delivery Note");
+					const original = group("original-delivery", row.history?.length ? "" : row.original_number || "—");
+					for (const ref of row.history || []) {
+						document_link(original, {...ref, source: "archive"}, "Delivery Note", row.original_number);
+					}
+				}
+				const po = cell("po", (item.po_no ?? row.po_no) || "—");
+				const formal = item.order?.source === "formal";
+				const order = cell("system-order", formal ? "" : "—");
+				if (formal) document_link(order, item.order, "Sales Order");
+				if (item.order?.source === "archive") {
+					const related = $("<div>", {class: "aki-order-register-secondary"}).appendTo(po);
+					const label = item.order.number
+						? __("Original Order No {0}", [item.order.number]) : null;
+					document_link(related, item.order, "Sales Order", label);
+				}
+				if (item.review) $("<div>", {class: "aki-order-register-secondary", text: __("Archive needs review")}).appendTo(order);
+				if (!index) {
+					group("date", row.date ? frappe.datetime.str_to_user(row.date) : "—");
+					group("customer", row.customer_name || "—");
+				}
+				cell("internal-model", item.internal_model || "—");
+				cell("external-model", item.external_model || "—");
+				cell("goods", item.goods_name || "—");
+				cell("qty", quantity(item.qty));
+				cell("uom", item.uom ? __(item.uom) : "—");
+				if (!index) {
+					const text = row.status ? __(row.status) : (row.source === "archive" ? __("Archived sales records") : "—");
+					const status = group("status", text);
+					if (row.review) $("<div>", {text: __("Archive needs review")}).appendTo(status);
+				}
+			}
+		}
+
+		function progress_button(cell, row, label, review) {
+			$("<button>", {type: "button", class: "aki-order-register-link", text: label})
+				.on("click", () => open_progress(row)).appendTo(cell);
+			if (review) {
+				$("<div>", {class: "aki-order-register-secondary", text: __("Archive needs review")}).appendTo(cell);
+			}
 		}
 
 		function render_order(table, row, data) {
@@ -200,10 +348,25 @@ client_akivision.unified_sales_orders = (function () {
 						? format_currency(item.unit_price, price_currency) : format_number(item.unit_price));
 				}
 
-				if (index) continue;
-				if (data.read_amounts) {
+				if (!index && data.read_amounts) {
 					order_cell("amount", row.amount_review ? __("Archive needs review")
 						: row.amount != null && row.currency ? format_currency(row.amount, row.currency) : "—");
+				}
+				if (!formal) {
+					const progress = item.delivery_progress;
+					const progress_cell = cell("delivery-progress", "");
+					const known = progress?.matched_qty != null;
+					const text = known ? __("{0} / {1} matched", [
+						quantity(progress.matched_qty), quantity(progress.qty, progress.uom),
+					]) : __("Archive needs review");
+					if (progress) progress_button(progress_cell, row, text, known && progress.review);
+					else progress_cell.text(text);
+				}
+				if (index) continue;
+				if (formal) {
+					const percent = row.indicator?.docstatus === 1 ? row.indicator.per_delivered : null;
+					const progress = order_cell("delivery-progress", percent == null ? "—" : "");
+					if (percent != null) progress_button(progress, row, quantity(percent) + "%");
 				}
 				const indicator = formal ? formal_indicator(row) : null;
 				const label = formal && row.status ? __(row.status) : row.status;
@@ -229,7 +392,7 @@ client_akivision.unified_sales_orders = (function () {
 			previous.prop("disabled", true);
 			next.prop("disabled", true);
 			try {
-				const data = await query("get_orders", {...filters, start: offset}, signal);
+				const data = await query(delivery ? "get_deliveries" : "get_orders", {...filters, start: offset}, signal, delivery);
 				if (signal.aborted) return;
 				if (filters.source !== "formal" && !data.history_unavailable) {
 					history_source = data.history_source;
@@ -239,19 +402,24 @@ client_akivision.unified_sales_orders = (function () {
 					return load(Math.floor((data.total - 1) / data.page_size) * data.page_size);
 				}
 				render(data);
-				status.text(data.history_unavailable ? __("Historical orders are temporarily unavailable.") : "");
+				status.text(data.history_unavailable
+					? (delivery ? __("Historical deliveries are temporarily unavailable.") : __("Historical orders are temporarily unavailable."))
+					: "");
 				retry.toggle(Boolean(data.history_unavailable));
-				if (!data.total && !data.history_unavailable) status.text(__("No matching sales orders"));
+				if (!data.total && !data.history_unavailable) {
+					status.text(delivery ? __("No matching deliveries") : __("No matching sales orders"));
+				}
 				footer.toggle(Boolean(data.total));
 				paging.toggle(data.total > data.page_size);
-				count.text(__("Orders {0}–{1} of {2}", [offset + 1, offset + data.rows.length, data.total]));
+				const counts = [offset + 1, offset + data.rows.length, data.total];
+				count.text(delivery ? __("Deliveries {0}–{1} of {2}", counts) : __("Orders {0}–{1} of {2}", counts));
 				previous.prop("disabled", offset === 0).off("click").on("click", () => load(offset - data.page_size));
 				next.prop("disabled", offset + data.page_size >= data.total).off("click").on("click", () => load(offset + data.page_size));
 			} catch {
 				if (signal.aborted) return;
 				grid.empty().hide();
 				footer.hide();
-				status.text(__("The order list could not be loaded."));
+				status.text(delivery ? __("The delivery list could not be loaded.") : __("The order list could not be loaded."));
 				retry.show();
 			} finally {
 				if (!signal.aborted) grid.removeAttr("aria-busy");
@@ -262,7 +430,8 @@ client_akivision.unified_sales_orders = (function () {
 			const from_date = first_date.val();
 			const to_date = last_date.val();
 			const invalid = from_date && to_date && from_date > to_date;
-			date_warning.text(invalid ? __("Choose a valid order date range.") : "");
+			date_warning.text(invalid
+				? (delivery ? __("Choose a valid delivery date range.") : __("Choose a valid order date range.")) : "");
 			last_date.attr("aria-invalid", invalid ? "true" : null);
 			return invalid ? null : {from_date, to_date};
 		}
@@ -271,12 +440,12 @@ client_akivision.unified_sales_orders = (function () {
 			const dates = validate_dates();
 			if (!dates) return;
 			mode = next_mode;
-			const pending = mode === "pending";
 			for (const [value, button] of mode_buttons) button.attr("aria-pressed", String(value === mode));
 			show_archive_controls();
 			filters = {
-				keyword: keyword.val().trim(), ...dates, source: pending ? "formal" : "all", pending_only: Number(pending),
+				keyword: keyword.val().trim(), ...dates, source: mode === "all" ? "all" : "formal",
 			};
+			if (!delivery) filters.pending_only = Number(mode === "pending");
 			load(0);
 		}
 		form.on("submit", event => {
@@ -288,7 +457,8 @@ client_akivision.unified_sales_orders = (function () {
 
 		function show_view(with_native_filters = false) {
 			active = use_register && !with_native_filters;
-			view_button.text(active ? __("Work with current orders") : __("Return to sales order search"));
+			const delivery_view = active ? __("Work with current delivery notes") : __("Return to delivery note search");
+			view_button.text(delivery ? delivery_view : (active ? __("Work with current orders") : __("Return to sales order search")));
 			tools.toggleClass("aki-order-register-native", !active);
 			modes.toggle(active);
 			create_button?.toggle(active);

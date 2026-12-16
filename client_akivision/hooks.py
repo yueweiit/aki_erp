@@ -74,7 +74,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
-	"/assets/client_akivision/css/desk_layout.css?v=2026121601",
+	"/assets/client_akivision/css/desk_layout.css?v=2026121602",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
@@ -176,7 +176,7 @@ doctype_list_js = {
 	"Purchase Order": "public/js/purchase_order_list.js",
 	"Delivery Note": [
 		"public/js/delivery_note_list.js", "public/js/auto_draft_read_badge.js",
-		"public/js/sales_import_history.js", "public/js/sales_history_list.js",
+		"public/js/sales_import_history.js", "public/js/unified_sales_order_list.js", "public/js/sales_history_list.js",
 	],
 	"Supplier": ["public/js/party_list_codes.js", "public/js/supplier_list.js"],
 	"Customer": ["public/js/party_list_codes.js", "public/js/customer_list.js"],

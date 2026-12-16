@@ -6,7 +6,7 @@
 		const {wrapper} = listview.page;
 		const eligibility = {};
 		listview._aki_sales_history_scope = eligibility;
-		if (listview.doctype === "Sales Order" && client_akivision.unified_sales_orders) {
+		if (client_akivision.unified_sales_orders) {
 			client_akivision.unified_sales_orders.mount(
 				listview, Boolean(window.location.search || frappe.has_route_options()), list_shortcut_guard(listview.page),
 			);

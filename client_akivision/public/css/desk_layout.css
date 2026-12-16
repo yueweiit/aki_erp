@@ -157,7 +157,9 @@
 }
 
 .aki-order-register-table .aki-order-column-po,
-.aki-order-register-table .aki-order-column-system-order {
+.aki-order-register-table .aki-order-column-system-order,
+.aki-order-register-table .aki-order-column-system-delivery,
+.aki-order-register-table .aki-order-column-original-delivery {
 	min-width: 8.5rem;
 }
 
@@ -194,6 +196,10 @@
 
 .aki-order-register-table .aki-order-column-status {
 	min-width: 5rem;
+}
+
+.aki-order-register-table .aki-order-column-delivery-progress {
+	min-width: 7rem;
 }
 
 .aki-order-column-status .indicator-pill {

@@ -10,6 +10,7 @@ from frappe.model import get_permitted_fields
 from frappe.utils import cint, getdate
 
 from client_akivision.client_akivision.api import sales_import_history as archive
+from client_akivision.client_akivision.api.sales_delivery_history import ITEM_HEADERS, ORDER_LINE_HEADERS
 from client_akivision.client_akivision.api.sales_import_staging import completed_documents
 from client_akivision.utils import sales_dashboard_history as history
 
@@ -33,6 +34,8 @@ ORIGINAL_ORDER_HEADERS = {
 	"original_order_no": ("name", "编号", "ID", "销售订单编号", "原订单编号", "Original Sales Order No", "Sales Order ID"),
 }
 ARCHIVE_DISPLAY_HEADERS = {
+	**ITEM_HEADERS,
+	**ORDER_LINE_HEADERS,
 	"internal_model": ("内部机种", "内部型号", "内部机号", "items.custom_internal_model"),
 	"external_model": ("外部型号", "items.custom_external_model", "custom_external_model"),
 	"source_model": ("型号", "Model", "items.custom_excel_model"),
@@ -48,6 +51,8 @@ class ArchivedOrder:
 	origins: tuple[int, ...]
 	customer: str
 	search_values: tuple[str, ...]
+	rows: tuple = ()
+	source_review: bool = False
 
 
 def _check_read():
@@ -109,14 +114,18 @@ def _readable_customers(ids):
 	)}
 
 
+def _archive_item_rows(rows):
+	for index, row in rows:
+		if any(row[key] for key in (
+			"detail", "internal_model", "external_model", "source_model", "goods_name", "item_name",
+			"item_code", "items.qty", "items.rate", "net_rate", "unclassified_rate",
+		)):
+			yield index, row
+
+
 def _archived_items(rows, read_prices, zero_rates):
 	items = []
-	for index, row in rows:
-		if not any(row[key] for key in (
-			"detail", "internal_model", "external_model", "source_model", "goods_name", "item_name",
-			"items.qty", "items.rate", "net_rate", "unclassified_rate",
-		)):
-			continue
+	for index, row in _archive_item_rows(rows):
 		item = {
 			"internal_model": history._collapse(row["internal_model"])[0],
 			"external_model": history._collapse(row["external_model"] or row["source_model"])[0],
@@ -179,7 +188,10 @@ def _archived_orders(book, state, read_amounts, *, read_prices):
 			"history": [{"row": origins[0], "source_hash": state["source_hash"]}],
 		}
 		search = tuple(value for index in origins for value in raw_values[index] if value)
-		yield ArchivedOrder(summary, origins, party, (*search, *(str(v) for v in customer.values() if v)))
+		yield ArchivedOrder(
+			summary, origins, party, (*search, *(str(v) for v in customer.values() if v)),
+			tuple(rows), source_review=summary["review"],
+		)
 
 
 def _select_archive(orders, term, company, first_date, last_date):
@@ -277,22 +289,22 @@ def _formal_summary(row, confirmed, customers, read_amounts):
 	}
 
 
-def _readable_child_fields(doctype, parentfield):
-	meta = frappe.get_meta(DOCTYPE)
+def _readable_child_fields(doctype, parentfield, parenttype=DOCTYPE):
+	meta = frappe.get_meta(parenttype)
 	table = meta.get_field(parentfield)
 	if not table or table.options != doctype:
 		return set()
 	if table.permlevel and table.permlevel not in meta.get_permlevel_access("read"):
 		return set()
-	if not frappe.has_permission(doctype, "read", parent_doctype=DOCTYPE):
+	if not frappe.has_permission(doctype, "read", parent_doctype=parenttype):
 		return set()
-	return set(get_permitted_fields(doctype, parenttype=DOCTYPE))
+	return set(get_permitted_fields(doctype, parenttype=parenttype))
 
 
-def _order_children(doctype, parentfield, orders, fields):
+def _order_children(doctype, parentfield, orders, fields, parenttype=DOCTYPE):
 	# Only query children of orders already selected with the caller's list permissions.
-	return frappe.get_list(doctype, parent_doctype=DOCTYPE,
-		filters={"parent": ["in", orders], "parenttype": DOCTYPE, "parentfield": parentfield},
+	return frappe.get_list(doctype, parent_doctype=parenttype,
+		filters={"parent": ["in", orders], "parenttype": parenttype, "parentfield": parentfield},
 		fields=["parent", *fields], page_length=0, order_by="idx asc")
 
 
@@ -386,16 +398,17 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 		else:
 			filters.append(["name", "=", ""])
 	historical, confirmed, unavailable = [], {}, False
+	all_historical, task = [], None
 	history_source = None
 	if source != "formal":
 		try:
 			history_source = archive.get_list_history_source(DOCTYPE)
 			task, state = _archive_task(history_source)
 			if state:
-				_, content = archive._workbook(task, state)
+				_file_name, content = archive._workbook(task, state)
 				book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=DOCTYPE)
-				historical = list(_select_archive(_archived_orders(book, state, read_amounts, read_prices=read_prices),
-					term, company, first_date, last_date))
+				all_historical = list(_archived_orders(book, state, read_amounts, read_prices=read_prices))
+				historical = list(_select_archive(all_historical, term, company, first_date, last_date))
 				historical, confirmed = _link_archive_orders(historical, task, fields, filters, search,
 					collapse=source == "all")
 		except frappe.PermissionError:
@@ -426,6 +439,10 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 	offset = start - skipped
 	page = rows[offset:offset + PAGE_SIZE]
 	_add_formal_details(page, item_fields, read_prices)
+	if task and any(row["source"] == "archive" for row in page):
+		from client_akivision.client_akivision.api.unified_delivery_notes import add_archive_progress
+
+		add_archive_progress(page, all_historical, task)
 	return {"rows": page, "total": len(historical) + official_count,
 		"page_size": PAGE_SIZE, "history_source": history_source, "history_unavailable": unavailable,
 		"read_amounts": read_amounts, "read_prices": read_prices}

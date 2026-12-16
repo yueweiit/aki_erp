@@ -365,7 +365,7 @@ client_akivision.sales_history = (function () {
 		}
 	}
 
-	function render_order_detail(root, data) {
+	function render_order_detail(root, data, doctype = "Sales Order") {
 		const meta = $("<div>", {class: "aki-history-meta"}).appendTo(root);
 		$("<strong>", {text: data.file_name}).appendTo(meta);
 		$("<span>", {text: __("Worksheet {0}", [data.sheet])}).appendTo(meta);
@@ -379,7 +379,7 @@ client_akivision.sales_history = (function () {
 		const grid = $("<div>", {
 			class: "aki-history-grid", role: "region", tabindex: 0, "aria-label": __("Historical sales records"),
 		}).appendTo(root);
-		const columns = common_columns("Sales Order", data.columns);
+		const columns = common_columns(doctype, data.columns);
 		let original = !columns.length;
 		function display() {
 			toggle.toggle(Boolean(columns.length)).text(original ? __("Show common columns") : __("Show all original columns"));
