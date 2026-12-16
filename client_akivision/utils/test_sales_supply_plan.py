@@ -5,6 +5,7 @@ import unittest
 import frappe
 from frappe.utils import add_days, getdate, today
 
+from client_akivision.utils import auto_draft_read
 from client_akivision.utils import automatic_delivery as auto
 from client_akivision.utils import supply_buying, supply_events, supply_stock, supply_view
 from client_akivision.utils import test_rollout_workflow as rollout
@@ -210,6 +211,33 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.assertEqual(d.reload().status, "Released")
 		auto.process(second.name)
 		self.assertEqual(self.demand(second).incoming_qty, 3)
+
+	def test_copy_shortage_request_creates_a_regular_purchase_draft(self):
+		order, original = self.purchase_request(3)
+		self.assertEqual(original.custom_shortage_source_sales_order, order.name)
+		self.assertTrue(original.custom_shortage_source_allocations)
+		for field in (
+			"custom_production_shortage_request",
+			"custom_shortage_source_work_order",
+			"custom_shortage_source_stock_entry",
+			"custom_shortage_source_item_row",
+			"custom_shortage_source_sales_order",
+			"custom_shortage_source_allocations",
+			"custom_layered_work_order",
+		):
+			with self.subTest(field=field):
+				self.assertTrue(original.meta.get_field(field).no_copy)
+
+		duplicate = frappe.copy_doc(original, ignore_no_copy=False).insert()
+		self.assertEqual((duplicate.items[0].item_code, duplicate.items[0].qty), (self.item, 3))
+		self.assertFalse(duplicate.custom_production_shortage_request)
+		self.assertFalse(duplicate.custom_shortage_source_sales_order)
+		self.assertFalse(duplicate.custom_shortage_source_allocations)
+		self.assertFalse(duplicate.custom_aki_supply_demand)
+		self.assertEqual(
+			auto_draft_read.get_unread_auto_draft_names("Material Request", [original.name, duplicate.name]),
+			[original.name],
+		)
 
 	def test_traded_item_request_price_and_native_purchase_links(self):
 		self.set_mode(self.item, "外购")

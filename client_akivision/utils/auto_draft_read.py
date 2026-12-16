@@ -18,6 +18,7 @@ CHANGED_EVENT = "aki_unread_drafts_changed"
 SOURCE_FIELDS = {
 	"Sales Order": MANUAL_ENTRY,
 	"Work Order": "custom_auto_fulfilment",
+	"Material Request": "custom_production_shortage_request",
 	"Delivery Note": "custom_auto_fulfilment",
 	"China Sales Settlement": "auto_reconciliation_statement",
 	"Purchase Follow Up": "auto_reconciliation_statement",
@@ -153,6 +154,8 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 	):
 		return None
 	filters = {"docstatus": 0, source: 1}
+	if doctype == "Material Request":
+		filters["material_request_type"] = "Purchase"
 	if source == "auto_reconciliation_statement":
 		start = get_enabled_at()
 		if not start:
@@ -269,6 +272,6 @@ def draft_changed(doc, method=None):
 		for user in _sales_order_readers(order, doc.flags.pop("aki_previous_draft_readers", ())):
 			_notify(get_user_room(user))
 	else:
-		# These four draft types are visible by ordinary document permissions.
+		# Automatic drafts are visible by ordinary document permissions.
 		# A single empty invalidation also works for users outside the native list room.
 		_notify(get_site_room())

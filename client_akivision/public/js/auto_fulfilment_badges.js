@@ -1,6 +1,7 @@
 (() => {
 	const types = {
 		"sales-order": "Sales Order", "delivery-note": "Delivery Note", "work-order": "Work Order",
+		"material-request": "Material Request",
 		"china-sales-settlement": "China Sales Settlement", "purchase-follow-up": "Purchase Follow Up",
 	};
 	const desk = (window.client_akivision ||= {});

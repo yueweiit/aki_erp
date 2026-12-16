@@ -58,7 +58,7 @@ app_include_js = [
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
 	"/assets/client_akivision/js/desktop_icon_logo.js?v=2026110402",
 	"/assets/client_akivision/js/sidebar_icons.js?v=2026121402",
-	"/assets/client_akivision/js/auto_fulfilment_badges.js?v=2026121103",
+	"/assets/client_akivision/js/auto_fulfilment_badges.js?v=2026121601",
 	"/assets/client_akivision/js/project_progress_click_fix.js?v=2026091501",
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
@@ -172,7 +172,7 @@ doctype_js["Sales Order"].append("public/js/sales_product_stock.js")
 doctype_js["Sales Order"].append("public/js/sales_order_export.js")
 doctype_list_js = {
 	"UOM": "public/js/uom_list.js",
-	"Material Request": "public/js/material_request_list.js",
+	"Material Request": ["public/js/material_request_list.js"],
 	"Purchase Order": "public/js/purchase_order_list.js",
 	"Delivery Note": [
 		"public/js/delivery_note_list.js", "public/js/auto_draft_read_badge.js",
@@ -201,7 +201,10 @@ doctype_css = {
 	"Sales Order": "public/css/sales_order_products.css",
 }
 
-for _auto_draft_doctype in ("Sales Order", "Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"):
+_auto_draft_doctypes = (
+	"Sales Order", "Delivery Note", "Work Order", "Material Request", "China Sales Settlement", "Purchase Follow Up",
+)
+for _auto_draft_doctype in _auto_draft_doctypes:
 	_scripts = doctype_js.get(_auto_draft_doctype, [])
 	_scripts = [_scripts] if isinstance(_scripts, str) else list(_scripts)
 	doctype_js[_auto_draft_doctype] = _scripts + ["public/js/auto_draft_form_read.js"]
@@ -877,7 +880,7 @@ setup_wizard_complete = "client_akivision.utils.finance_auto_draft_settings.init
 for _event in ("validate", "before_update_after_submit", "before_cancel"):
 	_aki_add_event("Stock Entry", _event, "client_akivision.utils.stock_movement.set_classification")
 _aki_add_event("Sales Order", "before_validate", "client_akivision.utils.auto_draft_read.stamp_sales_order")
-for _dt in ("Sales Order", "Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"):
+for _dt in _auto_draft_doctypes:
 	for _event in ("on_update", "on_cancel", "on_discard", "on_trash"):
 		_aki_add_event(_dt, _event, "client_akivision.utils.auto_draft_read.draft_changed")
 

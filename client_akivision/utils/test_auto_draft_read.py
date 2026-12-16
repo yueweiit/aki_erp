@@ -139,6 +139,38 @@ class TestAutoDraftRead(unittest.TestCase):
 			get_auto_draft_badge_counts(), {key: counts[key] for key in ("delivery_note", "work_order")}
 		)
 
+	def test_only_draft_purchase_shortages_count_as_unread(self):
+		doctype = "Material Request"
+		frappe.db.savepoint("unread_purchase_requests")
+		self.addCleanup(frappe.db.rollback, save_point="unread_purchase_requests")
+		baseline = service.unread_count(doctype)
+		prefix = frappe.generate_hash(length=12)
+		created = now_datetime()
+		shortage, manual, transfer, submitted = (
+			f"{prefix}-{label}" for label in ("shortage", "manual", "transfer", "submitted")
+		)
+		cases = [
+			(shortage, created, "Purchase", 1, 0),
+			(manual, created, "Purchase", 0, 0),
+			(transfer, created, "Material Transfer", 1, 0),
+			(submitted, created, "Purchase", 1, 1),
+		]
+		names = [shortage, manual, transfer, submitted]
+		frappe.db.bulk_insert(
+			doctype,
+			["name", "creation", "material_request_type", "custom_production_shortage_request", "docstatus"],
+			cases,
+		)
+
+		self.assertEqual(service.get_unread_auto_draft_counts()["material_request"], baseline + 1)
+		self.assertEqual(service.get_unread_draft_page(doctype)["total"], baseline + 1)
+		self.assertEqual(service.get_unread_auto_draft_names(doctype, names), [shortage])
+		for name in names[1:]:
+			self.assertFalse(service.mark_auto_draft_read(doctype, name)["read"])
+		self.assertTrue(service.mark_auto_draft_read(doctype, shortage)["read"])
+		self.assertEqual(service.get_unread_auto_draft_names(doctype, names), [])
+		self.assertEqual(service.unread_count(doctype), baseline)
+
 	def test_four_automatic_sources_and_finance_activation_boundary(self):
 		from frappe.utils import add_days
 

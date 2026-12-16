@@ -23,7 +23,10 @@ def ensure_schema():
             dict(fieldname="custom_root_work_order", label="根生产工单", fieldtype="Link", options="Work Order", read_only=1, insert_after="custom_layered_mode"),
             dict(fieldname="custom_parent_work_order", label="上层生产工单", fieldtype="Link", options="Work Order", read_only=1, insert_after="custom_root_work_order"),
         ],
-        "Material Request": [dict(fieldname="custom_layered_work_order", label="分层补料来源工单", fieldtype="Link", options="Work Order", read_only=1, insert_after="material_request_type")],
+        "Material Request": [dict(
+            fieldname="custom_layered_work_order", label="分层补料来源工单", fieldtype="Link",
+            options="Work Order", read_only=1, no_copy=1, insert_after="material_request_type",
+        )],
     }, update=True)
     if not frappe.db.exists("DocType", "Layered Supply Allocation"):
         frappe.get_doc(dict(doctype="DocType", name="Layered Supply Allocation", module="Client Akivision", custom=1,

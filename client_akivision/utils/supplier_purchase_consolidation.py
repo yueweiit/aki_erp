@@ -11,12 +11,34 @@ from client_akivision.utils.purchase_order_draft import _make_item
 def ensure_schema():
 	create_custom_fields({
 		"Material Request": [
-			{"fieldname": "custom_production_shortage_request", "label": "生产缺料采购申请", "fieldtype": "Check", "default": "0", "read_only": 1, "insert_after": "material_request_type"},
-			{"fieldname": "custom_shortage_source_work_order", "label": "来源生产工单", "fieldtype": "Link", "options": "Work Order", "read_only": 1, "insert_after": "custom_production_shortage_request"},
-			{"fieldname": "custom_shortage_source_stock_entry", "label": "来源库存移动", "fieldtype": "Link", "options": "Stock Entry", "read_only": 1, "insert_after": "custom_shortage_source_work_order"},
-			{"fieldname": "custom_shortage_source_item_row", "label": "来源库存移动明细", "fieldtype": "Data", "read_only": 1, "insert_after": "custom_shortage_source_stock_entry"},
-			{"fieldname": "custom_shortage_source_sales_order", "label": "来源销售订单", "fieldtype": "Link", "options": "Sales Order", "read_only": 1, "insert_after": "custom_shortage_source_item_row"},
-			{"fieldname": "custom_shortage_source_allocations", "label": "缺料来源明细", "fieldtype": "Table", "options": "Material Request Source Detail", "insert_after": "custom_shortage_source_sales_order"},
+			{
+				"fieldname": "custom_production_shortage_request", "label": "生产缺料采购申请", "fieldtype": "Check",
+				"default": "0", "read_only": 1, "no_copy": 1, "insert_after": "material_request_type",
+			},
+			{
+				"fieldname": "custom_shortage_source_work_order", "label": "来源生产工单", "fieldtype": "Link",
+				"options": "Work Order", "read_only": 1, "no_copy": 1,
+				"insert_after": "custom_production_shortage_request",
+			},
+			{
+				"fieldname": "custom_shortage_source_stock_entry", "label": "来源库存移动", "fieldtype": "Link",
+				"options": "Stock Entry", "read_only": 1, "no_copy": 1,
+				"insert_after": "custom_shortage_source_work_order",
+			},
+			{
+				"fieldname": "custom_shortage_source_item_row", "label": "来源库存移动明细", "fieldtype": "Data",
+				"read_only": 1, "no_copy": 1, "insert_after": "custom_shortage_source_stock_entry",
+			},
+			{
+				"fieldname": "custom_shortage_source_sales_order", "label": "来源销售订单", "fieldtype": "Link",
+				"options": "Sales Order", "read_only": 1, "no_copy": 1,
+				"insert_after": "custom_shortage_source_item_row",
+			},
+			{
+				"fieldname": "custom_shortage_source_allocations", "label": "缺料来源明细", "fieldtype": "Table",
+				"options": "Material Request Source Detail", "no_copy": 1,
+				"insert_after": "custom_shortage_source_sales_order",
+			},
 		],
 		"Purchase Order": [
 			{"fieldname": "custom_supplier_consolidation", "label": "供应商汇总采购单", "fieldtype": "Check", "default": "0", "read_only": 1, "insert_after": "custom_material_request"},
