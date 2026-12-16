@@ -36,6 +36,28 @@ def service_user(company):
 		frappe.flags.aki_fulfilment_running = previous_flag
 
 
+SERVICE_PERMISSIONS = (
+	("Sales Order", "read"),
+	("Delivery Note", "submit"),
+	("Delivery Note", "create"),
+	("Stock Reservation Entry", "submit"),
+	("Work Order", "create"),
+)
+
+
+def site_requirements():
+	return frappe._dict(
+		split_orders=bool(frappe.db.get_single_value("Selling Settings", "allow_against_multiple_purchase_orders")),
+		stock_reservation=bool(frappe.db.get_single_value("Stock Settings", "enable_stock_reservation")),
+		partial_reservation=bool(frappe.db.get_single_value("Stock Settings", "allow_partial_reservation")),
+		negative_stock_disabled=not frappe.db.get_single_value("Stock Settings", "allow_negative_stock"),
+	)
+
+
+def is_active_service_user(user):
+	return bool(user and frappe.db.get_value("User", {"name": user, "enabled": 1, "user_type": "System User"}, "name"))
+
+
 def validate_company(doc, method=None):
 	previous = doc.get_doc_before_save()
 	fields = ("custom_aki_auto_delivery", "custom_aki_quality_hold", "custom_aki_fulfilment_user",
@@ -46,18 +68,19 @@ def validate_company(doc, method=None):
 		warehouse_allowed(doc.custom_aki_quarantine_warehouse, doc.name, "Quarantine")
 		warehouse_allowed(doc.custom_aki_rejected_warehouse, doc.name, "Rejected")
 	if doc.get("custom_aki_auto_delivery"):
-		if not frappe.db.get_single_value("Selling Settings", "allow_against_multiple_purchase_orders"):
+		requirements = site_requirements()
+		if not requirements.split_orders:
 			frappe.throw(_("Enable multiple sales orders against a customer's purchase order before automatic delivery."))
 		if not doc.get("custom_aki_quality_hold"):
 			frappe.throw(_("Enable quarantine receipt processing before automatic delivery."))
-		if not frappe.db.get_single_value("Stock Settings", "enable_stock_reservation") or not frappe.db.get_single_value("Stock Settings", "allow_partial_reservation"):
+		if not requirements.stock_reservation or not requirements.partial_reservation:
 			frappe.throw(_("Enable stock reservation and partial reservation first."))
-		if frappe.db.get_single_value("Stock Settings", "allow_negative_stock"):
+		if not requirements.negative_stock_disabled:
 			frappe.throw(_("Automatic delivery requires negative stock to be disabled."))
 		user = doc.get("custom_aki_fulfilment_user")
-		if not user or not frappe.db.get_value("User", {"name": user, "enabled": 1, "user_type": "System User"}, "name"):
+		if not is_active_service_user(user):
 			frappe.throw(_("Configure an enabled fulfilment service user."))
-		for doctype, ptype in (("Delivery Note", "submit"), ("Delivery Note", "create"), ("Stock Reservation Entry", "submit"), ("Work Order", "create")):
+		for doctype, ptype in SERVICE_PERMISSIONS:
 			frappe.has_permission(doctype, ptype, user=user, throw=True)
 
 

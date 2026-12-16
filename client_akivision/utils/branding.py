@@ -1,5 +1,8 @@
 """Company branding overrides for the initial website and Desk render."""
 
+import frappe
+from frappe import _
+
 SPLASH_IMAGE = "/assets/client_akivision/images/aki_vision_logo.png?v=2026110201"
 ICON_URL = "/assets/client_akivision/images/aki_sidebar_icon.svg?v=2026110402"
 
@@ -22,10 +25,22 @@ def apply_boot_branding(bootinfo):
 			icon["logo_url"] = ICON_URL
 			icon["app"] = "client_akivision"
 
+	sidebar = bootinfo.get("workspace_sidebar_item", {}).get("deeplinkerp settings")
+	page = "aki-fulfilment-settings"
+	if sidebar and page in bootinfo.get("page_info", {}) and "System Manager" in frappe.get_roles():
+		items = sidebar.setdefault("items", [])
+		if not any(item.get("link_type") == "Page" and item.get("link_to") == page for item in items):
+			items.insert(0, {
+				"type": "Link",
+				"link_type": "Page",
+				"link_to": page,
+				"label": _("Automatic Fulfilment Settings"),
+				"icon": "setting",
+				"child": 0,
+			})
+
 
 def sync_login_logo():
     """Use the company logo for login, signup and password recovery screens."""
-    import frappe
-
     frappe.db.set_single_value("Website Settings", "app_logo", SPLASH_IMAGE)
     frappe.clear_cache()

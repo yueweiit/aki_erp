@@ -1281,6 +1281,35 @@ A quality release must originate in quarantine.,质检放行必须从待检仓�
 A reason is required to correct a purchase association.,更正采购关联时必须填写原因。
 A rejection reason is required.,必须填写不合格原因。
 AKI Fulfilment,AKI 自动履约
+Automatic Fulfilment Settings,自动履约设置
+Company settings have changed. Refresh the page before saving.,公司设置已更新，请刷新页面后再保存。
+Some fulfilment settings cannot be edited for this company.,当前公司有部分履约设置不可编辑。
+Invalid value for {0}.,{0}的值无效。
+Fulfilment service user is enabled,履约服务用户已启用
+Service user has automatic delivery permissions,履约服务用户具备自动送货基础权限
+Service user has sales supply planning permissions,履约服务用户具备销售备料基础权限
+Quarantine receipt processing is enabled,待检收货已启用
+Stock reservation is enabled,库存预留已开启
+Partial reservation is enabled,部分预留已开启
+Negative stock is disabled,负库存已关闭
+Sales orders can share a customer order number,允许同一客户订单号拆单
+Sales Delivery,销售送货
+Production and Supply Planning,生产与备料
+Quality and Execution,质检与执行
+Discard unsaved fulfilment settings?,放弃尚未保存的履约设置吗？
+Select a company to view fulfilment settings.,请选择公司以查看履约设置。
+Could not load fulfilment settings. Refresh to retry.,无法加载履约设置，请刷新重试。
+Sales supply planning is awaiting site synchronization.,按销售订单自动备料待同步。
+Requires automatic delivery and layered manufacturing for new sales orders.,需先启用自动送货和分层组装，销售备料适用于新提交的订单。
+Some fulfilment settings are awaiting site synchronization.,部分履约设置待同步。
+Activation Requirements,启用条件
+These checks use the saved company settings.,此处显示已保存配置的检查结果。
+Open Settings,打开设置
+Met,已满足
+Needs Configuration,待配置
+Stock is issued when the delivery note is submitted. Warehouse staff confirm dispatch.,提交送货单即出库，由仓库人员确认实际发运。
+Draft delivery notes and work orders may still be created.,系统仍可生成送货单和生产工单草稿。
+Settings saved,设置已保存
 Accepted Qty,合格数量
 Accepted Warehouse,合格品仓库
 Another order uses this customer purchase order number. Split orders are allowed.,其他订单已使用此客户订单号；允许拆单，请核对。

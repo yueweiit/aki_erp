@@ -1,0 +1,10 @@
+{
+ "doctype": "Page",
+ "name": "aki-fulfilment-settings",
+ "page_name": "aki-fulfilment-settings",
+ "module": "Client Akivision",
+ "title": "Automatic Fulfilment Settings",
+ "standard": "Yes",
+ "roles": [{"role": "System Manager"}],
+ "system_page": 0
+}

@@ -1,0 +1,60 @@
+.aki-fulfilment-settings {
+	padding: var(--padding-md);
+}
+
+.aki-fulfilment-page .page-form .frappe-control[data-fieldname="company"] {
+	flex: 0 1 20rem;
+	max-width: min(100%, 20rem);
+}
+
+.aki-fulfilment-layout {
+	display: grid;
+	grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+	align-items: start;
+	gap: var(--margin-md);
+	max-width: 1140px;
+}
+
+.aki-fulfilment-panel {
+	padding: var(--padding-md);
+	margin-bottom: var(--margin-md);
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius-md);
+	background: var(--card-bg);
+}
+
+.aki-fulfilment-panel h4 {
+	margin-bottom: var(--margin-md);
+}
+
+.aki-fulfilment-check-heading,
+.aki-fulfilment-checks li {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: var(--margin-sm);
+}
+
+.aki-fulfilment-check-heading h5 {
+	margin-bottom: 0;
+}
+
+.aki-fulfilment-checks {
+	list-style: none;
+	padding-left: 0;
+	margin: var(--margin-sm) 0 var(--margin-md);
+}
+
+.aki-fulfilment-checks li {
+	padding: 0.35rem 0;
+}
+
+.aki-fulfilment-checks .indicator-pill {
+	flex-shrink: 0;
+}
+
+@media (max-width: 767px) {
+	.aki-fulfilment-layout {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}

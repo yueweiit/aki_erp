@@ -5,11 +5,17 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 
+SERVICE_CREATE_DOCTYPES = ("Work Order", "Material Request", "Purchase Order", "Purchase Comparison")
+PLAN_SUPPLY_FIELD = "custom_aki_plan_supply"
+SUPPLY_DEMAND_FIELD = "custom_aki_supply_demand"
+DEMAND_SOURCE_DOCTYPES = ("Work Order", "Material Request", "ToDo")
+
+
 def ensure_schema():
 	fields = {
 		"Company": [
 			dict(
-				fieldname="custom_aki_plan_supply",
+				fieldname=PLAN_SUPPLY_FIELD,
 				label="Plan Supply from Sales Orders",
 				fieldtype="Check",
 				insert_after="custom_aki_auto_delivery",
@@ -18,7 +24,7 @@ def ensure_schema():
 		],
 		"Sales Order": [
 			dict(
-				fieldname="custom_aki_plan_supply",
+				fieldname=PLAN_SUPPLY_FIELD,
 				label="Sales Supply Planning",
 				fieldtype="Check",
 				read_only=1,
@@ -28,10 +34,10 @@ def ensure_schema():
 			)
 		],
 	}
-	for doctype in ("Work Order", "Material Request", "ToDo"):
+	for doctype in DEMAND_SOURCE_DOCTYPES:
 		fields[doctype] = [
 			dict(
-				fieldname="custom_aki_supply_demand",
+				fieldname=SUPPLY_DEMAND_FIELD,
 				label="Sales Supply Demand",
 				fieldtype="Data",
 				read_only=1,
@@ -47,6 +53,23 @@ def ensure_schema():
 	)
 
 
+def schema_ready():
+	required_fields = {
+		"Company": PLAN_SUPPLY_FIELD,
+		"Sales Order": PLAN_SUPPLY_FIELD,
+		**dict.fromkeys(DEMAND_SOURCE_DOCTYPES, SUPPLY_DEMAND_FIELD),
+	}
+	return all(
+		frappe.db.exists("DocType", doctype) and frappe.db.table_exists(doctype)
+		for doctype in ("AKI Supply Demand", "AKI Supply Allocation")
+	) and all(
+		frappe.get_meta(doctype).has_field(fieldname)
+		and frappe.db.table_exists(doctype)
+		and frappe.db.has_column(doctype, fieldname)
+		for doctype, fieldname in required_fields.items()
+	)
+
+
 def enabled(company):
 	return bool(
 		company
@@ -57,15 +80,18 @@ def enabled(company):
 
 def validate_company(doc, method=None):
 	previous = doc.get_doc_before_save()
-	if bool(doc.get("custom_aki_plan_supply")) != bool(previous and previous.get("custom_aki_plan_supply")):
+	plan_supply = bool(doc.get(PLAN_SUPPLY_FIELD))
+	if plan_supply != bool(previous and previous.get(PLAN_SUPPLY_FIELD)):
 		frappe.only_for("System Manager")
-	if not doc.get("custom_aki_plan_supply"):
+		if plan_supply and not schema_ready():
+			frappe.throw(_("Sales supply planning is awaiting site synchronization."))
+	if not plan_supply:
 		return
 	if not doc.get("custom_aki_auto_delivery") or not doc.get("custom_enable_layered_manufacturing"):
 		frappe.throw(
 			_("Enable automatic delivery and layered manufacturing before enabling sales supply planning.")
 		)
-	for doctype in ("Work Order", "Material Request", "Purchase Order", "Purchase Comparison"):
+	for doctype in SERVICE_CREATE_DOCTYPES:
 		frappe.has_permission(doctype, "create", user=doc.custom_aki_fulfilment_user, throw=True)
 
 
