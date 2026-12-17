@@ -37,10 +37,7 @@ frappe.ui.form.on("Purchase Order", {
 			&& !frappe.user_roles.includes("System Manager")) {
 			frm.set_df_property("custom_procurement_specialist", "read_only", 1);
 		}
-		if (frm.doc.custom_procurement_flow_status) {
-			frm.set_intro(__("采购流程状态：{0}", [frm.doc.custom_procurement_flow_status]),
-				frm.doc.custom_procurement_flow_status === "已完成" ? "green" : "blue");
-		}
+		show_purchase_order_flow_status(frm);
 		const grid = frm.fields_dict.custom_delivery_plans?.grid;
 		if (!grid) return;
 		const field = grid.get_field("purchase_order_item");
@@ -54,6 +51,18 @@ frappe.ui.form.on("Purchase Order", {
 		}
 	},
 });
+
+function show_purchase_order_flow_status(frm) {
+	frm.layout.message.find("[data-aki-procurement-flow-status]").closest(".form-message").remove();
+	const status = frm.doc.custom_procurement_flow_status;
+	if (frm.doc.docstatus !== 1 || !status) return;
+
+	const message = frappe.utils.escape_html(__("采购流程状态：{0}", [__(status)]));
+	frm.set_intro(
+		`<span data-aki-procurement-flow-status>${message}</span>`,
+		status === "已完成" ? "green" : "blue"
+	);
+}
 
 function mount_purchase_order_reference(frm, row) {
 	const field = row?.grid_form?.fields_dict.sales_order;

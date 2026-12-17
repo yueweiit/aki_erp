@@ -661,6 +661,225 @@ class TestNativeRollout(unittest.TestCase):
 		return frappe.get_doc({"doctype": "Supplier", "supplier_name": "Rollout Procurement", "supplier_group": group,
 			"custom_supplier_code": "AKS057", "supplier_type": "Company"}).insert()
 
+	def test_merge_purchase_requests_saves_allocations(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		from client_akivision.utils.material_request_workflow import make_merged_purchase_order
+
+		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)
+		requests = []
+		date = getdate(add_days(today(), 7))
+		for qty in (6, 4):
+			requests.append(frappe.get_doc({
+				"doctype": "Material Request",
+				"material_request_type": "Purchase",
+				"company": self.company.name,
+				"schedule_date": date,
+				"items": [{
+					"item_code": self.item.name,
+					"qty": qty,
+					"warehouse": self.warehouses["Available"],
+					"schedule_date": date,
+				}],
+			}).insert().submit())
+
+		po = make_merged_purchase_order([request.name for request in requests], self.supplier().name)
+		self.assertTrue(po.is_new())
+		self.assertFalse(po.get("custom_procurement_flow_status"))
+		self.assertEqual(
+			[(row.material_request, row.material_request_item, row.qty) for row in po.custom_source_allocations],
+			[(request.name, request.items[0].name, request.items[0].qty) for request in requests],
+		)
+
+		# A stale form can still send the old Select default.
+		po.custom_procurement_flow_status = "待收货"
+		po.insert().reload()
+		self.assertFalse(po.get("custom_procurement_flow_status"))
+		self.assertEqual(
+			[row.purchase_order_item for row in po.custom_source_allocations], [item.name for item in po.items],
+		)
+		allocation_names = [row.name for row in po.custom_source_allocations]
+		po.items[0].qty = 5
+		po.append("items", {
+			"item_code": self.item.name,
+			"qty": 2,
+			"rate": 20,
+			"warehouse": self.warehouses["Available"],
+			"schedule_date": date,
+		})
+		po.save().reload()
+		self.assertEqual([row.name for row in po.custom_source_allocations], allocation_names)
+		self.assertEqual([row.qty for row in po.custom_source_allocations], [5, 4])
+		po.submit()
+		self.assertEqual(po.custom_procurement_flow_status, "待收货")
+		self.assertEqual(
+			[(row.material_request, row.qty, row.docstatus) for row in po.reload().custom_source_allocations],
+			[(requests[0].name, 5, 1), (requests[1].name, 4, 1)],
+		)
+		self.assertEqual([request.reload().items[0].ordered_qty for request in requests], [5, 4])
+
+		updated_items = [dict(row.as_dict(), docname=row.name) for row in po.items]
+		updated_items[0]["qty"] = 4
+		update_child_qty_rate("Purchase Order", frappe.as_json(updated_items), po.name)
+		self.assertEqual([row.qty for row in po.reload().custom_source_allocations], [4, 4])
+		self.assertEqual(requests[0].reload().items[0].ordered_qty, 4)
+
+	def shortage_request(self, qty, *, uom="Nos", conversion_factor=1):
+		date = getdate(add_days(today(), 7))
+		return frappe.get_doc({
+			"doctype": "Material Request",
+			"material_request_type": "Purchase",
+			"company": self.company.name,
+			"custom_production_shortage_request": 1,
+			"schedule_date": date,
+			"items": [{
+				"item_code": self.item.name, "qty": qty, "uom": uom, "conversion_factor": conversion_factor,
+				"warehouse": self.warehouses["Available"], "schedule_date": date,
+			}],
+		}).insert().submit()
+
+	def shortage_comparison(self, request, supplier, *, qty=None):
+		source = request.items[0]
+		qty = source.qty if qty is None else qty
+		return frappe.get_doc({
+			"doctype": "Purchase Comparison",
+			"company": self.company.name,
+			"material_request": request.name,
+			"status": "Compared",
+			"items": [{
+				"item_code": source.item_code, "material_request_item": source.name,
+				"qty": qty, "uom": source.uom, "warehouse": source.warehouse,
+			}],
+			"rows": [{
+				"item_code": source.item_code, "material_request_item": source.name, "supplier": supplier,
+				"selected": 1, "order_qty": qty, "recommended_qty": qty, "recommended_rate": 20,
+			}],
+		}).insert()
+
+	def purchase_box(self):
+		unit = "Rollout QA Box"
+		if not frappe.db.exists("UOM", unit):
+			frappe.get_doc({"doctype": "UOM", "uom_name": unit, "must_be_whole_number": 1}).insert()
+		item = frappe.get_doc("Item", self.item.name)
+		item.append("uoms", {"uom": unit, "conversion_factor": 5})
+		item.save()
+		return unit
+
+	def receive_purchase_order(self, po, qty=None):
+		from client_akivision.utils.purchase_quality_flow import create_receiving_notice
+
+		name = create_receiving_notice(po.name)["receiving_notice"]
+		notice = frappe.get_doc("Purchase Receiving Notice", name)
+		if qty is not None:
+			notice.items[0].received_qty = qty
+		notice.submit()
+		frappe.get_doc(quality.make_quarantine_receipt(receiving_notice=name)).insert().submit()
+
+	def test_closed_shortage_order_releases_unreceived_stock_for_repurchase(self):
+		from client_akivision.utils.material_request_workflow import make_merged_purchase_order
+		from client_akivision.utils.supplier_purchase_consolidation import (
+			create_supplier_purchase_order,
+			get_pending_sources,
+		)
+
+		unit = self.purchase_box()
+		request = self.shortage_request(10)
+		supplier = self.supplier().name
+		self.shortage_comparison(request, supplier)
+		po = make_merged_purchase_order([request.name], supplier)
+		po.items[0].update(dict(qty=1, uom=unit, conversion_factor=5, rate=100))
+		po.insert()
+		self.assertEqual(get_pending_sources(self.company.name, supplier)[0].available_qty, 5)
+		po.items[0].qty = 2
+		po.save().submit()
+		self.assertEqual(get_pending_sources(self.company.name, supplier), [])
+
+		self.receive_purchase_order(po, qty=1)
+		po.reload().update_status("Closed")
+		self.assertEqual(request.reload().items[0].ordered_qty, 5)
+		self.assertEqual(get_pending_sources(self.company.name, supplier)[0].available_qty, 5)
+		comparison = self.shortage_comparison(request, supplier, qty=5)
+		self.assertEqual(get_pending_sources(self.company.name, supplier)[0].available_qty, 5)
+		(replacement,) = create_supplier_purchase_order(
+			supplier, [{"comparison_row": comparison.rows[0].name, "qty": 5}],
+		)
+		new_po = frappe.get_doc("Purchase Order", replacement["purchase_order"]).submit()
+		self.assertEqual(new_po.items[0].stock_qty, 5)
+		self.assertEqual(request.reload().items[0].ordered_qty, 10)
+		self.assertEqual(get_pending_sources(self.company.name, supplier), [])
+
+		frappe.db.set_single_value("Buying Settings", "over_order_allowance", 0)
+		frappe.db.set_single_value("Stock Settings", "role_allowed_to_over_deliver_receive", "")
+		frappe.db.savepoint("reopen_closed_shortage_po")
+		with self.assertRaises(frappe.ValidationError):
+			po.reload().update_status("Submitted")
+		frappe.db.rollback(save_point="reopen_closed_shortage_po")
+		self.assertEqual(po.reload().status, "Closed")
+		self.assertEqual(request.reload().items[0].ordered_qty, 10)
+
+	def test_supplier_consolidation_preserves_the_request_purchase_unit(self):
+		from client_akivision.utils.material_request_workflow import make_merged_purchase_order
+		from client_akivision.utils.supplier_purchase_consolidation import (
+			create_supplier_purchase_order,
+			get_pending_sources,
+		)
+
+		unit = self.purchase_box()
+		request = self.shortage_request(2, uom=unit, conversion_factor=5)
+		supplier = self.supplier().name
+		comparison = self.shortage_comparison(request, supplier)
+		po = make_merged_purchase_order([request.name], supplier)
+		po.items[0].update(dict(qty=5, uom="Nos", stock_uom="Nos", conversion_factor=1, rate=4))
+		po.insert()
+		self.assertEqual(get_pending_sources(self.company.name, supplier)[0].available_qty, 1)
+
+		(result,) = create_supplier_purchase_order(
+			supplier, [{"comparison_row": comparison.rows[0].name, "qty": 1}],
+		)
+		batch = frappe.get_doc("Purchase Order", result["purchase_order"])
+		item = batch.items[0]
+		source = batch.custom_source_allocations[0]
+		self.assertEqual((item.uom, item.qty, item.stock_qty), (unit, 1, 5))
+		self.assertEqual((source.purchase_order_item, source.purchase_comparison), (item.name, comparison.name))
+		self.assertEqual(get_pending_sources(self.company.name, supplier), [])
+
+	def test_purchase_allocations_use_the_explicit_comparison(self):
+		from client_akivision.utils.material_request_workflow import make_merged_purchase_order
+		from client_akivision.utils.purchase_comparison import create_po_drafts
+
+		request = self.shortage_request(10)
+		supplier = self.supplier().name
+		first = self.shortage_comparison(request, supplier)
+		second = self.shortage_comparison(request, supplier)
+		preview = make_merged_purchase_order([request.name], supplier)
+		self.assertFalse(preview.custom_source_allocations[0].purchase_comparison)
+
+		(name,) = create_po_drafts(first.name)
+		po = frappe.get_doc("Purchase Order", name)
+		self.assertEqual(po.custom_source_allocations[0].purchase_comparison, first.name)
+		po.custom_source_allocations[0].purchase_comparison = second.name
+		po.save().reload()
+		self.assertEqual(po.custom_source_allocations[0].purchase_comparison, first.name)
+
+	def test_increasing_submitted_purchase_quantity_refreshes_receiving_status(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		from client_akivision.utils.material_request_workflow import make_merged_purchase_order
+
+		request = self.shortage_request(20)
+		po = make_merged_purchase_order([request.name], self.supplier().name)
+		po.items[0].update(dict(qty=10, rate=20))
+		po.insert().submit()
+		self.receive_purchase_order(po)
+		po.reload()
+		self.assertEqual((po.per_received, po.custom_procurement_flow_status), (100, "待对账"))
+
+		item = dict(po.items[0].as_dict(), docname=po.items[0].name, qty=20)
+		update_child_qty_rate("Purchase Order", frappe.as_json([item]), po.name)
+		po.reload()
+		self.assertEqual((po.per_received, po.custom_procurement_flow_status), (50, "待收货"))
+		self.assertEqual(po.custom_source_allocations[0].qty, 20)
+
 	def test_purchase_receipt_before_inspection_and_project_history(self):
 		from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
 		from client_akivision.utils import project_purchasing
@@ -994,6 +1213,82 @@ class TestNativeRollout(unittest.TestCase):
 		ledger = frappe.get_all("Stock Ledger Entry", filters={"voucher_no": transfer.name, "voucher_type": "Stock Entry",
 			"is_cancelled": 0, "item_code": bom.items[0].item_code}, fields=["warehouse", "actual_qty"])
 		self.assertCountEqual([(r.warehouse, r.actual_qty) for r in ledger], [(source, -2), (wip, 2)])
+
+	def test_legacy_shortage_comparison_respects_existing_purchase_drafts(self):
+		from client_akivision.utils import purchase_comparison, supplier_purchase_consolidation
+		from client_akivision.utils.purchase_order_draft import add_item_to_supplier_po_draft
+
+		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 0)
+		bom = self.production_bom()
+		item = bom.items[0].item_code
+		warehouse = self.warehouses["Available"]
+		supplier = self.supplier().name
+		date = today()
+		frappe.get_doc({
+			"doctype": "Supplier Quotation",
+			"company": self.company.name,
+			"supplier": supplier,
+			"transaction_date": date,
+			"valid_till": add_days(date, 7),
+			"currency": "CNY",
+			"items": [dict(item_code=item, qty=1, rate=19, warehouse=warehouse)],
+		}).insert().submit()
+
+		for first_order in ("none", "manual", "partial_consolidation", "full_consolidation"):
+			frappe.db.savepoint("legacy_shortage_order_case")
+			with self.subTest(first_order=first_order):
+				work = frappe.get_doc({
+					"doctype": "Work Order",
+					"company": self.company.name,
+					"production_item": self.item.name,
+					"qty": 4,
+					"bom_no": bom.name,
+					"planned_start_date": date,
+					"source_warehouse": warehouse,
+					"wip_warehouse": warehouse,
+					"fg_warehouse": warehouse,
+				}).insert()
+				result = supplier_purchase_consolidation.create_purchase_requests_for_shortages(
+					work.doctype, work.name, [dict(item_code=item, warehouse=warehouse, shortage_qty=2)]
+				)
+				self.assertFalse(result["failures"])
+				request = frappe.get_doc("Material Request", result["created"][0]["material_request"])
+				request.submit()
+				comparison = purchase_comparison.create_from_material_request(request.name)
+				purchase_comparison.run_comparison_for(comparison)
+
+				seed = None
+				if first_order == "manual":
+					seed = add_item_to_supplier_po_draft(
+						supplier, item, 1, 19, self.company.name,
+						material_request=request.name,
+						material_request_item=request.items[0].name,
+						purchase_comparison=comparison,
+						warehouse=warehouse,
+					)["purchase_order"]
+				elif first_order.endswith("consolidation"):
+					(pending,) = supplier_purchase_consolidation.get_pending_sources(self.company.name, supplier)
+					qty = pending.available_qty if first_order == "full_consolidation" else 1
+					(merged,) = supplier_purchase_consolidation.create_supplier_purchase_order(
+						supplier, [dict(comparison_row=pending.comparison_row, qty=qty)]
+					)
+					seed = merged["purchase_order"]
+
+				(name,) = purchase_comparison.create_po_drafts(comparison)
+				if first_order in ("manual", "full_consolidation"):
+					self.assertEqual(name, seed)
+				elif seed:
+					self.assertNotEqual(name, seed)
+				po = frappe.get_doc("Purchase Order", name)
+				self.assertEqual(po.items[0].qty, 1 if first_order == "partial_consolidation" else 2)
+				allocated = frappe.get_all(
+					"Purchase Order Item", filters={"material_request_item": request.items[0].name}, pluck="stock_qty"
+				)
+				self.assertEqual(sum(allocated), 2)
+				self.assertFalse(supplier_purchase_consolidation.get_pending_sources(self.company.name, supplier))
+				self.assertEqual(purchase_comparison.create_po_drafts(comparison), [name])
+				self.assertEqual(po.reload().items[0].qty, 1 if first_order == "partial_consolidation" else 2)
+			frappe.db.rollback(save_point="legacy_shortage_order_case")
 
 	def test_operation_source_fallback_and_semi_finished_backflush(self):
 		available, held = self.warehouses["Available"], self.warehouses["Rejected"]

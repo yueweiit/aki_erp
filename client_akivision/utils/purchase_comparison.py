@@ -6,7 +6,7 @@ report and document stay consistent; the report file itself is not modified.
 
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate, today
+from frappe.utils import cint, flt, getdate, today
 
 from custom_filters.pricing_formula import evaluate_supplier_rule, get_active_rule
 
@@ -16,7 +16,7 @@ from client_akivision.client_akivision.doctype.supplier_quote_import.supplier_qu
 from client_akivision.client_akivision.report.purchase_recommendation import (
 	purchase_recommendation as engine,
 )
-from client_akivision.utils.purchase_order_draft import add_item_to_supplier_po_draft
+from client_akivision.utils.purchase_order_draft import _add_item_to_supplier_po_draft, run_purchase_draft_transaction
 
 COMPARISON_DOCTYPE = "Purchase Comparison"
 
@@ -454,6 +454,10 @@ def create_po_drafts(comparison_name):
 	Rows are merged into each supplier's open draft PO (see purchase_order_draft);
 	MR line references are carried over so the Material Request tracks ordering.
 	"""
+	return run_purchase_draft_transaction(_create_po_drafts, comparison_name)
+
+
+def _create_po_drafts(comparison_name):
 	doc = frappe.get_doc(COMPARISON_DOCTYPE, comparison_name)
 	doc.check_permission("write")
 	if (doc.material_request and frappe.get_meta("Material Request").has_field("custom_aki_supply_demand")
@@ -464,6 +468,17 @@ def create_po_drafts(comparison_name):
 		if not supplier:
 			frappe.throw(_("Confirm a supplier on the request or supplier comparison."))
 		return handle_request(doc.material_request, selected_supplier=supplier, comparison_name=doc.name)
+
+	# The consolidation page locks requests before comparisons and purchase allocations.
+	request_name = doc.material_request
+	if request_name:
+		frappe.db.get_value("Material Request", request_name, "name", for_update=True)
+	doc = frappe.get_doc(COMPARISON_DOCTYPE, comparison_name, for_update=True)
+	doc.check_permission("write")
+	if doc.material_request != request_name:
+		frappe.throw(_("Refresh the supply plan before selecting a source."))
+	if doc.status == "PO Created" and doc.purchase_orders:
+		return [name.strip() for name in doc.purchase_orders.split(",") if name.strip()]
 
 	rows = [row for row in doc.get("rows", []) if row.selected]
 	preferred_supplier = doc.get("custom_preferred_supplier")
@@ -476,8 +491,17 @@ def create_po_drafts(comparison_name):
 	if not rows:
 		frappe.throw(_("Please select at least one comparison row."))
 
-	mr_item_map = {row.item_code: row.material_request_item for row in doc.get("items", [])}
-	warehouse_map = {row.item_code: row.get("warehouse") for row in doc.get("items", [])}
+	from client_akivision.utils.supplier_purchase_consolidation import (
+		remaining_shortage_order_qty,
+		shortage_order_quantities,
+	)
+	from client_akivision.utils.supply_stock import EPSILON
+
+	demand_by_item = {row.item_code: row for row in doc.items}
+	demand_by_request_item = {row.material_request_item: row for row in doc.items if row.material_request_item}
+	shortage_items = _production_shortage_items(doc)
+	existing_orders, ordered, batches = shortage_order_quantities(shortage_items, shortage_items, lock=True)
+	covered_rows = set()
 	purchase_orders = []
 	skipped = []
 	for row in rows:
@@ -485,8 +509,28 @@ def create_po_drafts(comparison_name):
 		if qty <= 0 or row.recommended_rate is None:
 			skipped.append(f"{row.item_code} / {row.supplier}")
 			continue
+		demand = demand_by_item.get(row.item_code)
+		mr_item = row.get("material_request_item") or (demand and demand.material_request_item)
+		demand = demand_by_request_item.get(mr_item) or demand
+		unit = {}
+		if shortage_items:
+			request_item = shortage_items.get(mr_item)
+			if not request_item or request_item.item_code != row.item_code:
+				frappe.throw(_("Refresh the supply plan before selecting a source."))
+			if demand and demand.uom and demand.uom != request_item.uom:
+				frappe.throw(_("The comparison unit does not match the purchase request."))
+			conversion = flt(request_item.conversion_factor) or 1
+			batch = (mr_item, doc.name, row.supplier)
+			qty = remaining_shortage_order_qty(
+				flt(request_item.stock_qty), conversion, qty, ordered[mr_item], batches[batch]
+			)
+			if qty <= EPSILON:
+				covered_rows.add(mr_item)
+				continue
+			unit = {"uom": request_item.uom, "conversion_factor": conversion}
+
 		verified_rate = _verify_formula_row(row, qty, doc.company)
-		result = add_item_to_supplier_po_draft(
+		result = _add_item_to_supplier_po_draft(
 			supplier=row.supplier,
 			item_code=row.item_code,
 			qty=qty,
@@ -494,24 +538,47 @@ def create_po_drafts(comparison_name):
 			company=doc.company,
 			payment_terms=row.payment_terms,
 			material_request=doc.material_request,
-			material_request_item=mr_item_map.get(row.item_code),
+			material_request_item=mr_item,
 			purchase_comparison=doc.name,
-			warehouse=warehouse_map.get(row.item_code),
+			warehouse=demand.get("warehouse") if demand else None,
 			supplier_quotation=row.get("supplier_quotation"),
 			preferred_supplier=preferred_supplier,
 			material_request_source=doc.material_request,
+			**unit,
 		)
+		if shortage_items:
+			ordered[mr_item] += qty * conversion
+			batches[batch] += qty * conversion
 		if result["purchase_order"] not in purchase_orders:
 			purchase_orders.append(result["purchase_order"])
 
 	if skipped:
 		frappe.msgprint(_("Rows without a recommended price were skipped: {0}").format(", ".join(skipped)))
 	if not purchase_orders:
+		if covered_rows:
+			existing_names = sorted({
+				order.name for order in existing_orders if order.request_row in covered_rows and flt(order.stock_qty) > 0
+			})
+			if readable := [name for name in existing_names if frappe.has_permission("Purchase Order", "read", doc=name)]:
+				return readable
+			frappe.throw(_("Existing purchase orders already cover this request quantity."))
 		frappe.throw(_("No Purchase Order could be created from the selected rows."))
 
 	doc.db_set("purchase_orders", ", ".join(purchase_orders))
 	doc.db_set("status", "PO Created")
 	return purchase_orders
+
+
+def _production_shortage_items(comparison):
+	if not comparison.material_request:
+		return {}
+	request = frappe.get_doc("Material Request", comparison.material_request, for_update=True)
+	if not cint(request.get("custom_production_shortage_request")):
+		return {}
+	request.check_permission("read")
+	if request.docstatus != 1 or request.company != comparison.company or request.material_request_type != "Purchase":
+		frappe.throw(_("Refresh the supply plan before selecting a source."))
+	return {row.name: row for row in request.items if row.item_code}
 
 
 @frappe.whitelist()

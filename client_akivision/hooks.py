@@ -483,14 +483,12 @@ doc_events = {
 			"client_akivision.utils.customer_order_reference.validate_selection",
 			"client_akivision.utils.purchase_order_drawing.sync_drawings",
 			"client_akivision.utils.purchase_order_fields.set_and_validate_procurement_specialist",
+			"client_akivision.utils.purchase_order_payment_flow.clear_draft_flow_status",
+			"client_akivision.utils.supplier_purchase_consolidation.sync_purchase_order_sources",
 		],
 		"validate": "client_akivision.utils.purchase_order_tracking.validate_delivery_plans",
-		"on_submit": [
-			"client_akivision.utils.supplier_purchase_consolidation.sync_purchase_order_sources",
-			"client_akivision.utils.purchase_order_payment_flow.sync_purchase_order_flow",
-		],
-		"on_cancel": "client_akivision.utils.supplier_purchase_consolidation.sync_purchase_order_sources",
-		"on_trash": "client_akivision.utils.supplier_purchase_consolidation.sync_purchase_order_sources",
+		"before_update_after_submit": "client_akivision.utils.supplier_purchase_consolidation.sync_purchase_order_sources",
+		"on_submit": "client_akivision.utils.purchase_order_payment_flow.sync_purchase_order_flow",
 	},
 	"Supplier Scorecard": {
 		"on_update": "client_akivision.utils.supplier_scorecard.update_supplier_rating",

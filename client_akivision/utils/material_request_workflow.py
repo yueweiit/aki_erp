@@ -20,6 +20,9 @@ def make_merged_purchase_order(material_requests=None, supplier=None, selected_i
 		make_purchase_order as erpnext_make_purchase_order,
 	)
 
+	from client_akivision.utils.purchase_order_payment_flow import clear_draft_flow_status
+	from client_akivision.utils.supplier_purchase_consolidation import sync_purchase_order_sources
+
 	names = _parse_unique_names(material_requests, "采购申请")
 	if len(names) > 50:
 		frappe.throw(_("单次最多合并 50 张采购申请。"))
@@ -79,6 +82,8 @@ def make_merged_purchase_order(material_requests=None, supplier=None, selected_i
 
 	target_doc.company = company
 	target_doc.supplier = supplier
+	clear_draft_flow_status(target_doc)
+	sync_purchase_order_sources(target_doc)
 	target_doc.set_onload("load_after_mapping", False)
 	return target_doc
 

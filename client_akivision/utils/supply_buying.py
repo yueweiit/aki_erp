@@ -8,6 +8,7 @@ from frappe.utils import flt, getdate, nowdate
 
 from client_akivision.utils import purchase_comparison as comparison
 from client_akivision.utils import supply_setup
+from client_akivision.utils.purchase_order_payment_flow import sync_purchase_order_flow
 from client_akivision.utils.supply_stock import EPSILON, excess_supply, lock_company
 
 
@@ -35,21 +36,26 @@ def ordered_rows(request_row, exclude="", comparison_name=None):
 	return orders_by_request([request_row], exclude, comparison_name, lock=True)
 
 
-def orders_by_request(request_rows, exclude="", comparison_name=None, *, lock=False):
+def orders_by_request(request_rows, exclude="", comparison_name=None, *, lock=False, split_by_comparison=False):
 	"""Native links and source allocations can describe the same row. Count that row once."""
 	if not request_rows:
 		return []
 	lock_sql = "FOR UPDATE" if lock else ""
+	batch_column = ", a.purchase_comparison" if split_by_comparison else ""
+	other_batch = (
+		"OR COALESCE(other.purchase_comparison,'')!=COALESCE(a.purchase_comparison,'')"
+		if split_by_comparison else ""
+	)
 	return frappe.db.sql(
 		f"""SELECT src.request_row, p.name, p.supplier, p.status, p.docstatus, i.name AS item_row, CASE
 		WHEN i.material_request_item=src.request_row AND NOT EXISTS (
 			SELECT 1 FROM `tabPurchase Order Source Allocation` other
 			WHERE other.parent=p.name AND other.purchase_order_item=i.name
-			AND (other.material_request_item!=src.request_row OR (%(comparison)s IS NOT NULL
-				AND COALESCE(other.purchase_comparison,'')!=%(comparison)s))) THEN i.stock_qty
+		AND (other.material_request_item!=src.request_row OR (%(comparison)s IS NOT NULL
+			AND COALESCE(other.purchase_comparison,'')!=%(comparison)s) {other_batch})) THEN i.stock_qty
 		ELSE SUM(COALESCE(a.qty,0))*i.conversion_factor END *
 		CASE WHEN p.status='Closed' THEN LEAST(GREATEST(COALESCE(i.received_qty,0),0),i.qty)
-		ELSE i.qty END / NULLIF(i.qty,0) AS stock_qty
+		ELSE i.qty END / NULLIF(i.qty,0) AS stock_qty {batch_column}
 		FROM (
 			(SELECT name item_row,material_request_item request_row FROM `tabPurchase Order Item`
 				WHERE material_request_item IN %(rows)s {lock_sql})
@@ -62,14 +68,15 @@ def orders_by_request(request_rows, exclude="", comparison_name=None, *, lock=Fa
 			AND (%(comparison)s IS NULL OR a.purchase_comparison=%(comparison)s)
 		WHERE p.docstatus<2 AND p.name!=%(exclude)s
 		AND (%(comparison)s IS NULL OR a.name IS NOT NULL)
-		GROUP BY src.request_row,p.name,i.name ORDER BY src.request_row,p.name,i.name {lock_sql}""",
+		GROUP BY src.request_row,p.name,i.name {batch_column}
+		ORDER BY src.request_row,p.name,i.name {batch_column} {lock_sql}""",
 		{"rows": tuple(request_rows), "exclude": exclude or "", "comparison": comparison_name},
 		as_dict=True,
 	)
 
 
 def sync_submitted_qty(item, orders):
-	"""Keep the request's native ordered quantity in sync with receipts on closed managed orders."""
+	"""Keep the request's ordered quantity aligned with effective stock coverage."""
 	qty = sum(flt(r.stock_qty) for r in orders if r.docstatus == 1)
 	if abs(flt(item.ordered_qty) - qty) <= EPSILON:
 		return False
@@ -78,6 +85,11 @@ def sync_submitted_qty(item, orders):
 
 
 class SupplyPurchaseOrderMixin:
+	def update_billing_percentage(self, update_modified=True):
+		super().update_billing_percentage(update_modified=update_modified)
+		# Update Items recalculates the received percentage before updating billing.
+		sync_purchase_order_flow(self)
+
 	def _sync_supply_requests(self):
 		links = {
 			r.material_request_item
@@ -89,7 +101,8 @@ class SupplyPurchaseOrderMixin:
 		rows = frappe.db.sql(
 			"""SELECT i.name,i.parent,i.ordered_qty FROM `tabMaterial Request Item` i
 			JOIN `tabMaterial Request` m ON m.name=i.parent WHERE i.name IN %s
-			AND COALESCE(m.custom_aki_supply_demand,'')!='' ORDER BY i.parent,i.name FOR UPDATE""",
+			AND (COALESCE(m.custom_aki_supply_demand,'')!='' OR m.custom_production_shortage_request=1)
+			ORDER BY i.parent,i.name FOR UPDATE""",
 			(tuple(links),),
 			as_dict=True,
 		)
@@ -142,7 +155,10 @@ class SupplyPurchaseOrderMixin:
 		super().update_status(status)
 		if was_closed != (self.status == "Closed"):
 			self._sync_supply_sales_rows()
-			for request in self._sync_supply_requests():
+			requests = self._sync_supply_requests()
+			if was_closed and requests:
+				self.validate_qty()
+			for request in requests:
 				update_request_progress(request)
 
 

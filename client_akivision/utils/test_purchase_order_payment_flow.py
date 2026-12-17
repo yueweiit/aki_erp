@@ -5,6 +5,12 @@ from client_akivision.utils.purchase_order_payment_flow import _recalculate, val
 
 
 class TestPurchaseOrderPaymentFlow(unittest.TestCase):
+	def test_draft_does_not_advance_to_receiving(self):
+		with patch("client_akivision.utils.purchase_order_payment_flow.frappe") as mock:
+			mock.get_doc.return_value = frappe._dict(docstatus=0)
+			_recalculate("PO")
+			mock.db.set_value.assert_not_called()
+
 	def test_completion_requires_all_stages(self):
 		cases = [
 			(50, 0, [1], [], "待收货"),

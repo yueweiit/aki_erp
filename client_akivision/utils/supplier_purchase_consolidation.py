@@ -1,11 +1,14 @@
 """Production-shortage Material Request splitting and supplier-batched PO drafts."""
 
+from collections import defaultdict
+
 import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import flt, getdate, nowdate
 
-from client_akivision.utils.purchase_order_draft import _make_item
+from client_akivision.utils.purchase_order_draft import _make_item, run_purchase_draft_transaction
+from client_akivision.utils.supply_stock import EPSILON
 
 
 def ensure_schema():
@@ -147,6 +150,29 @@ def _find_open_shortage_request(source_name, item_code, warehouse, source_row):
 @frappe.whitelist()
 def get_pending_sources(company=None, supplier=None):
 	"""List selected, priced and not-yet-ordered shortage comparison rows."""
+	return _get_pending_sources(company=company, supplier=supplier)
+
+
+def shortage_order_quantities(request_rows, legacy_rows, *, lock=False):
+	from client_akivision.utils.supply_buying import orders_by_request
+
+	orders = orders_by_request(request_rows, lock=lock)
+	ordered = defaultdict(float)
+	for row in orders:
+		ordered[row.request_row] += flt(row.stock_qty)
+	batches = defaultdict(float)
+	for row in orders_by_request(legacy_rows, lock=lock, split_by_comparison=True):
+		batches[row.request_row, row.purchase_comparison, row.supplier] += flt(row.stock_qty)
+	return orders, ordered, batches
+
+
+def remaining_shortage_order_qty(stock_qty, conversion, confirmed_qty, ordered_stock, batch_stock):
+	"""Cap the purchase quantity by both the uncovered request and the unused comparison quantity."""
+	conversion = flt(conversion) or 1
+	return max(min(stock_qty - ordered_stock, confirmed_qty * conversion - batch_stock), 0) / conversion
+
+
+def _get_pending_sources(company=None, supplier=None, *, locked_requests=(), comparison_rows=()):
 	if not frappe.has_permission("Purchase Order", "create"):
 		frappe.throw(_("没有创建采购订单的权限。"), frappe.PermissionError)
 	filters = ["mr.docstatus=1", "mr.custom_production_shortage_request=1", "mri.item_code is not null",
@@ -156,41 +182,54 @@ def get_pending_sources(company=None, supplier=None):
 	for key in ("company",):
 		if locals()[key]: filters.append(f"mr.{key}=%({key})s"); values[key] = locals()[key]
 	if supplier: filters.append("pcr.supplier=%(supplier)s"); values["supplier"] = supplier
+	if locked_requests:
+		filters.append("mr.name in %(requests)s")
+		values["requests"] = tuple(locked_requests)
+	if comparison_rows:
+		filters.append("pcr.name in %(comparison_rows)s")
+		values["comparison_rows"] = tuple(comparison_rows)
+	lock_sql = "FOR UPDATE" if locked_requests else ""
 	rows = frappe.db.sql(f"""select mr.company, mr.name material_request, mri.name material_request_item,
 		pc.name purchase_comparison, pc.status comparison_status, {managed} supply_demand,
 		pcr.name comparison_row, pcr.supplier, pcr.supplier_name,
-		mri.item_code, mri.item_name, mri.warehouse, mri.schedule_date, mri.stock_qty, mri.conversion_factor,
-		coalesce(pcr.order_qty,pcr.recommended_qty,mri.qty) ordered_qty,
+		mri.item_code, mri.item_name, mri.warehouse, mri.schedule_date, mri.stock_qty, mri.uom, mri.conversion_factor,
+		coalesce(nullif(pcr.order_qty,0),pcr.recommended_qty,mri.qty) ordered_qty,
 		pcr.recommended_rate rate, pcr.supplier_quotation, pcr.quote_valid_till, pcr.item_supplier_pricing_rule,
 		mr.custom_shortage_source_work_order work_order,
-		mr.custom_shortage_source_stock_entry source_stock_entry,
-		coalesce((select sum(a.qty) from `tabPurchase Order Source Allocation` a
-			join `tabPurchase Order` po on po.name=a.parent
-			where a.material_request_item=mri.name and po.docstatus<2),0) ordered_source_qty
+		mr.custom_shortage_source_stock_entry source_stock_entry
 		from `tabMaterial Request` mr join `tabMaterial Request Item` mri on mri.parent=mr.name
-		join `tabPurchase Comparison` pc on pc.material_request=mr.name and pc.docstatus<2
+		join `tabPurchase Comparison` pc on pc.material_request=mr.name and pc.company=mr.company and pc.docstatus<2
 		join `tabPurchase Comparison Row` pcr on pcr.parent=pc.name and pcr.item_code=mri.item_code
 		and (pcr.material_request_item=mri.name or (pcr.material_request_item is null and not exists (select 1 from `tabPurchase Comparison Row` pr2 where pr2.parent=pc.name and pr2.material_request_item is not null)))
 		and not exists (select 1 from `tabPurchase Comparison` newer where newer.material_request=mr.name
 			and newer.docstatus<2 and (newer.creation>pc.creation or (newer.creation=pc.creation and newer.name>pc.name)))
-		where {' and '.join(filters)} order by pcr.supplier, mr.name""", values, as_dict=True)
-	from client_akivision.utils.supply_buying import orders_by_request
+		where {' and '.join(filters)} order by pcr.supplier, mr.name {lock_sql}""", values, as_dict=True)
 	readable = {mr for mr in {r.material_request for r in rows} if frappe.has_permission("Material Request", "read", mr)}
-	rows = [r for r in rows if r.material_request in readable]
-	ordered_by_row = {}
-	for r in orders_by_request({row.material_request_item for row in rows if row.supply_demand and row.comparison_status != "PO Created"}):
-		ordered_by_row[r.request_row] = ordered_by_row.get(r.request_row, 0) + flt(r.stock_qty)
+	rows = [
+		row for row in rows
+		if row.material_request in readable and (not row.supply_demand or row.comparison_status != "PO Created")
+	]
+	_, ordered_by_row, batches = shortage_order_quantities(
+		{row.material_request_item for row in rows},
+		{row.material_request_item for row in rows if not row.supply_demand},
+		lock=bool(locked_requests),
+	)
 	result = []
 	for row in rows:
-		status = row.pop("comparison_status")
+		row.pop("comparison_status")
+		factor = flt(row.conversion_factor) or 1
+		requested = flt(row.stock_qty)
+		ordered = ordered_by_row[row.material_request_item]
+		row.ordered_source_qty = ordered / factor
+		approved = flt(row.ordered_qty) * factor
 		if row.pop("supply_demand"):
-			if status == "PO Created":
-				continue
-			ordered = ordered_by_row.get(row.material_request_item, 0)
-			remaining = min(flt(row.ordered_qty), max(flt(row.stock_qty) - ordered, 0) / (flt(row.conversion_factor) or 1))
+			remaining = min(approved, max(requested - ordered, 0)) / factor
 		else:
-			remaining = max(min(flt(row.ordered_qty), flt(row.stock_qty) / flt(row.conversion_factor or 1)) - flt(row.ordered_source_qty), 0)
-		if remaining:
+			remaining = remaining_shortage_order_qty(
+				requested, factor, flt(row.ordered_qty), ordered,
+				batches[row.material_request_item, row.purchase_comparison, row.supplier],
+			)
+		if remaining > EPSILON:
 			row.available_qty = remaining
 			result.append(row)
 	return result
@@ -199,6 +238,10 @@ def get_pending_sources(company=None, supplier=None):
 @frappe.whitelist()
 def create_supplier_purchase_order(supplier, allocations):
 	"""Create one draft PO per supplier/company/compatible currency and link source allocations."""
+	return run_purchase_draft_transaction(_create_supplier_purchase_order, supplier, allocations)
+
+
+def _create_supplier_purchase_order(supplier, allocations):
 	if isinstance(allocations, str): allocations = frappe.parse_json(allocations)
 	if not allocations: frappe.throw(_("请至少选择一条待下单需求。"))
 	if not frappe.has_permission("Purchase Order", "create"):
@@ -209,27 +252,38 @@ def create_supplier_purchase_order(supplier, allocations):
 	if any(not name for name in comparison_rows) or len(set(comparison_rows)) != len(comparison_rows):
 		frappe.throw(_("同一采购需求不能重复选择。"))
 	# Serialize orders for all affected requests before calculating the available quantities.
-	requests = frappe.db.sql("""select distinct pc.material_request,pc.company from `tabPurchase Comparison Row` pcr
+	requests = frappe.db.sql("""select pc.material_request,pc.company,pcr.name as comparison_row from `tabPurchase Comparison Row` pcr
 		join `tabPurchase Comparison` pc on pc.name=pcr.parent where pcr.name in %(names)s""",
 		{"names": tuple(comparison_rows)}, as_dict=True)
-	if len(requests) != len(comparison_rows):
+	if len(requests) != len(comparison_rows) or any(not row.material_request for row in requests):
 		frappe.throw(_("采购需求已变化，请刷新列表。"))
 	from client_akivision.utils import supply_buying, supply_setup
 	from client_akivision.utils.supply_stock import lock_company
 	managed_companies = {r.company for r in requests if supply_setup.enabled(r.company)}
 	for company in sorted(managed_companies):
 		lock_company(company)
-	for request_name in sorted(row.material_request for row in requests):
+	request_names = sorted({row.material_request for row in requests})
+	for request_name in request_names:
 		frappe.db.sql("select name from `tabMaterial Request` where name=%s for update", request_name)
-	all_rows = {row.comparison_row: row for row in get_pending_sources(supplier=supplier)}
+	all_rows = {
+		row.comparison_row: row
+		for row in _get_pending_sources(
+			supplier=supplier, locked_requests=request_names, comparison_rows=comparison_rows
+		)
+	}
+	locked_requests = {row.comparison_row: row.material_request for row in requests}
 	selected = []
+	requested_by_row = defaultdict(float)
 	for allocation in allocations:
 		row = all_rows.get(allocation.get("comparison_row"))
-		if not row: frappe.throw(_("采购需求已变化或不属于所选供应商，请刷新列表。"))
+		if not row or row.material_request != locked_requests[row.comparison_row]:
+			frappe.throw(_("采购需求已变化或不属于所选供应商，请刷新列表。"))
 		if not frappe.has_permission("Material Request", "read", row.material_request):
 			frappe.throw(_("没有读取采购申请的权限。"), frappe.PermissionError)
 		qty = flt(allocation.get("qty"))
-		if qty <= 0 or qty > flt(row.available_qty): frappe.throw(_("{0} 下单数量无效或超过可下单数量。" ).format(row.item_code))
+		requested_by_row[row.material_request_item] += qty
+		if qty <= 0 or requested_by_row[row.material_request_item] > flt(row.available_qty) + EPSILON:
+			frappe.throw(_("{0} 下单数量无效或超过可下单数量。" ).format(row.item_code))
 		if row.quote_valid_till and getdate(row.quote_valid_till) < getdate(nowdate()):
 			frappe.throw(_("{0} 的供应商报价已过期，请重新比价。" ).format(row.item_code))
 		if row.item_supplier_pricing_rule:
@@ -241,7 +295,8 @@ def create_supplier_purchase_order(supplier, allocations):
 			if abs(flt(verified["rate"]) - flt(row.rate)) > 0.000001 or abs(flt(verified["calculation_qty"]) - qty) > 0.000001:
 				frappe.throw(_("{0} 当前公式价格或起订数量发生变化，请重新比价。" ).format(row.item_code))
 		selected.append((row, qty))
-	po_by_company = {}
+	drafts_by_company = {}
+	allow_multiple_items = frappe.db.get_single_value("Buying Settings", "allow_multiple_items")
 	planned_orders = {}
 	for row, qty in selected:
 		company = row.company
@@ -252,33 +307,58 @@ def create_supplier_purchase_order(supplier, allocations):
 				planned_orders[name] = {"supplier": supplier, "company": company, "purchase_order": name}
 			continue
 		key = (company, row.supplier)
-		if key not in po_by_company:
-			existing = frappe.db.get_value("Purchase Order", {"supplier": supplier, "company": company, "docstatus": 0, "custom_supplier_consolidation": 1}, "name", order_by="creation desc")
+		if key not in drafts_by_company:
+			drafts_by_company[key] = []
+			existing = frappe.db.get_value(
+				"Purchase Order",
+				{"supplier": supplier, "company": company, "docstatus": 0, "custom_supplier_consolidation": 1},
+				"name", order_by="creation desc", for_update=True,
+			)
 			if existing:
-				po_by_company[key] = frappe.get_doc("Purchase Order", existing)
-				if not po_by_company[key].has_permission("write"):
+				draft = frappe.get_doc("Purchase Order", existing, for_update=True)
+				if not draft.has_permission("write"):
 					frappe.throw(_("没有修改采购订单 {0} 的权限。").format(existing), frappe.PermissionError)
-			else:
-				po = frappe.get_doc({"doctype":"Purchase Order", "supplier":supplier, "company":company, "transaction_date":nowdate(),
-				"custom_preferred_supplier":supplier, "custom_supplier_consolidation":1})
-				po_by_company[key] = po
-		po = po_by_company[key]
-		item = _make_item(row.item_code, qty, row.rate, company, row.material_request, row.material_request_item, row.warehouse, row.supplier_quotation)
+				drafts_by_company[key].append(draft)
+		drafts = drafts_by_company[key]
+		po = next((
+			draft for draft in drafts
+			if allow_multiple_items or all(item.item_code != row.item_code for item in draft.items)
+		), None)
+		if po is None:
+			po = frappe.get_doc({
+				"doctype": "Purchase Order", "supplier": supplier, "company": company, "transaction_date": nowdate(),
+				"custom_preferred_supplier": supplier, "custom_supplier_consolidation": 1,
+			})
+			drafts.append(po)
+		item = _make_item(
+			row.item_code, qty, row.rate, company, row.material_request, row.material_request_item,
+			row.warehouse, row.supplier_quotation, uom=row.uom, conversion_factor=flt(row.conversion_factor) or 1,
+		)
 		po_item = po.append("items", item)
-		po_item.name = frappe.generate_hash(length=10)
-		po.append("custom_source_allocations", {"material_request": row.material_request, "material_request_item": row.material_request_item,
-			"purchase_order_item": po_item.name, "purchase_comparison": row.purchase_comparison, "work_order": row.work_order, "source_stock_entry": row.source_stock_entry, "qty": qty})
+		source = po.append("custom_source_allocations", {
+			"material_request": row.material_request, "material_request_item": row.material_request_item,
+			"purchase_comparison": row.purchase_comparison, "work_order": row.work_order,
+			"source_stock_entry": row.source_stock_entry, "qty": qty,
+		})
+		po.flags.setdefault("source_allocation_items", []).append((po_item, source))
 		# Save once after all chosen source rows have been appended.
-	for po in po_by_company.values():
-		if po.is_new(): po.insert()
-		else: po.save()
-	for key, po in po_by_company.items():
-		planned_orders[po.name] = {"supplier": supplier, "company": key[0], "purchase_order": po.name}
+	for drafts in drafts_by_company.values():
+		for po in drafts:
+			if not po.flags.get("source_allocation_items"):
+				continue
+			if po.is_new():
+				po.insert()
+			else:
+				po.save()
+			planned_orders[po.name] = {"supplier": supplier, "company": po.company, "purchase_order": po.name}
 	return list(planned_orders.values())
 
 
 def sync_purchase_order_sources(doc, method=None):
-	"""Populate the source allocation ledger for every PO creation path."""
+	"""Derive one allocation per linked item on ordinary purchase orders."""
+	# The native Update Items operation has already validated changes to the items.
+	if method == "before_update_after_submit" and not doc.flags.ignore_validate_update_after_submit:
+		return
 	# Carry the request category to the PO header for list/reporting purposes.
 	if doc.meta.has_field("custom_excel_category") and not doc.get("custom_excel_category"):
 		request_name = doc.get("custom_material_request") or next(
@@ -286,48 +366,78 @@ def sync_purchase_order_sources(doc, method=None):
 		)
 		if request_name and frappe.get_meta("Material Request").has_field("custom_excel_category"):
 			doc.custom_excel_category = frappe.db.get_value("Material Request", request_name, "custom_excel_category")
-	if not doc.meta.has_field("custom_source_allocations"):
+	# Bind explicit allocations after Frappe has named the purchase items.
+	for item, source in doc.flags.pop("source_allocation_items", ()):
+		source.purchase_order_item = item.name
+	# Supplier consolidation writes its own allocations, including split quantities.
+	if not doc.meta.has_field("custom_source_allocations") or doc.get("custom_supplier_consolidation"):
 		return
-	# The custom consolidation flow already writes complete allocation rows.
-	if doc.get("custom_source_allocations"):
-		return
+
+	table = "custom_source_allocations"
+	existing = {
+		(row.get("purchase_order_item"), row.get("material_request"), row.get("material_request_item")): row
+		for row in doc.get(table) or []
+	}
+	doc.set(table, [])
+	source_details = {}
+	comparison = doc.get("custom_purchase_comparison")
+	comparison_request = None
+	if comparison:
+		comparison_request = frappe.db.get_value(
+			"Purchase Comparison",
+			{"name": comparison, "company": doc.company, "docstatus": ("<", 2)},
+			"material_request",
+		)
 	for item in doc.items:
-		material_request = item.get("material_request") or doc.get("custom_material_request")
+		material_request = item.get("material_request")
 		if not material_request:
 			continue
 		material_request_item = item.get("material_request_item")
 		if not material_request_item:
-			material_request_item = frappe.db.get_value(
+			matches = frappe.get_all(
 				"Material Request Item",
-				{"parent": material_request, "item_code": item.item_code},
-				"name",
+				filters={"parent": material_request, "item_code": item.item_code},
+				pluck="name",
+				limit=2,
 			)
-		if not material_request_item:
-			continue
-		row = doc.append("custom_source_allocations", {
-			"material_request": material_request,
-			"material_request_item": material_request_item,
-			"purchase_order_item": item.name,
-			"qty": item.qty,
-		})
-		row.purchase_comparison = frappe.db.get_value(
-			"Purchase Comparison", {"material_request": material_request, "docstatus": ("<", 2)}, "name"
-		)
-		row.work_order = frappe.db.get_value("Material Request", material_request, "custom_shortage_source_work_order")
-		row.source_stock_entry = frappe.db.get_value("Material Request", material_request, "custom_shortage_source_stock_entry")
+			if len(matches) != 1:
+				continue
+			material_request_item = matches[0]
+		item_name = item.get("name")
+		key = (item_name, material_request, material_request_item)
+		row = existing.get(key) if item_name else None
+		if row is None:
+			if material_request not in source_details:
+				work_order, stock_entry = frappe.db.get_value(
+					"Material Request", material_request,
+					["custom_shortage_source_work_order", "custom_shortage_source_stock_entry"],
+				) or (None, None)
+				source_details[material_request] = {
+					"work_order": work_order,
+					"source_stock_entry": stock_entry,
+				}
+			row = {
+				"material_request": material_request,
+				"material_request_item": material_request_item,
+				"purchase_order_item": item_name,
+				**source_details[material_request],
+			}
+		row = doc.append(table, row)
+		row.idx = len(doc.get(table))
+		row.qty = item.qty
+		row.purchase_comparison = comparison if material_request == comparison_request else None
 
 
-def backfill_purchase_order_source_allocations():
+def backfill_purchase_order_source_allocations(purchase_order=None):
 	"""Backfill allocation rows for existing purchase orders created from requests."""
-	for name in frappe.get_all("Purchase Order", filters={"docstatus": ["<", 2]}, pluck="name"):
-		po = frappe.get_doc("Purchase Order", name)
-		if po.get("custom_source_allocations"):
+	names = [purchase_order] if purchase_order else frappe.get_all(
+		"Purchase Order", filters={"docstatus": ["<", 2]}, pluck="name",
+	)
+	for name in names:
+		po = frappe.get_doc("Purchase Order", name, for_update=True)
+		if po.docstatus == 2 or po.get("custom_source_allocations"):
 			continue
-		before = len(po.get("custom_source_allocations") or [])
 		sync_purchase_order_sources(po)
-		if len(po.get("custom_source_allocations") or []) > before:
-			for row in po.custom_source_allocations[before:]:
-				row.parent = po.name
-				row.parenttype = "Purchase Order"
-				row.parentfield = "custom_source_allocations"
-				row.insert(ignore_permissions=True)
+		for row in po.get("custom_source_allocations") or []:
+			row.docstatus = po.docstatus
+			row.insert(ignore_permissions=True)

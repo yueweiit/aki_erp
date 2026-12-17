@@ -5,6 +5,8 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import flt
 
+FLOW_STATUS_OPTIONS = "\n待收货\n待对账\n待开票\n待付款\n已完成"
+
 
 def ensure_schema():
 	create_custom_fields({
@@ -12,11 +14,16 @@ def ensure_schema():
 			{"fieldname": "custom_reconciliation_status", "label": "对账状态", "fieldtype": "Select", "options": "未对账\n对账中\n已对账\n对账差异", "read_only": 1, "allow_on_submit": 1, "insert_after": "custom_excel_reconciliation_status"},
 			{"fieldname": "custom_invoice_status", "label": "开票状态", "fieldtype": "Select", "options": "未开票\n部分开票\n已开票", "read_only": 1, "allow_on_submit": 1, "insert_after": "custom_reconciliation_status"},
 			{"fieldname": "custom_payment_status", "label": "付款状态", "fieldtype": "Select", "options": "未付款\n部分付款\n已付款", "read_only": 1, "allow_on_submit": 1, "insert_after": "custom_invoice_status"},
-			{"fieldname": "custom_procurement_flow_status", "label": "采购流程状态", "fieldtype": "Select", "options": "待收货\n待对账\n待开票\n待付款\n已完成", "read_only": 1, "allow_on_submit": 1, "in_list_view": 1, "insert_after": "custom_payment_status"},
+			{"fieldname": "custom_procurement_flow_status", "label": "采购流程状态", "fieldtype": "Select", "options": FLOW_STATUS_OPTIONS, "read_only": 1, "allow_on_submit": 1, "in_list_view": 1, "insert_after": "custom_payment_status"},
 		],
 	}, update=True)
 	frappe.db.updatedb("Purchase Order")
 	frappe.clear_cache(doctype="Purchase Order")
+
+
+def clear_draft_flow_status(doc, method=None):
+	if doc.docstatus == 0 and doc.get("custom_procurement_flow_status"):
+		doc.custom_procurement_flow_status = ""
 
 
 def sync_purchase_order_flow(doc=None, method=None, purchase_order=None):
@@ -37,7 +44,9 @@ def sync_purchase_order_flow(doc=None, method=None, purchase_order=None):
 				for po in frappe.db.sql("select distinct purchase_order from `tabPurchase Invoice Item` where parent=%s and purchase_order is not null", reference.reference_name, pluck=True):
 					orders.add(po)
 	for name in filter(None, orders):
-		_recalculate(name)
+		values = _recalculate(name)
+		if values and doc and doc.doctype == "Purchase Order" and doc.name == name:
+			doc.update(values)
 
 
 def reconciliation_available():
@@ -68,7 +77,7 @@ def _reconciliation_status(name):
 
 def _recalculate(name):
 	po = frappe.get_doc("Purchase Order", name)
-	if po.docstatus == 2:
+	if po.docstatus != 1:
 		return
 	received = flt(po.per_received)
 	recon_status = _reconciliation_status(name)
@@ -82,7 +91,14 @@ def _recalculate(name):
 	payment_status = "已付款" if invoices and all(abs(flt(r.outstanding_amount)) <= 0.01 for r in invoices) else (
 		"部分付款" if any(flt(r.outstanding_amount) < flt(r.grand_total) - 0.01 for r in invoices) else "未付款")
 	flow = "待收货" if received < 99.999 else ("待对账" if recon_status != "已对账" else ("待开票" if invoice_status != "已开票" else ("待付款" if payment_status != "已付款" else "已完成")))
-	frappe.db.set_value("Purchase Order", name, {"custom_reconciliation_status": recon_status, "custom_invoice_status": invoice_status, "custom_payment_status": payment_status, "custom_procurement_flow_status": flow}, update_modified=False)
+	values = {
+		"custom_reconciliation_status": recon_status,
+		"custom_invoice_status": invoice_status,
+		"custom_payment_status": payment_status,
+		"custom_procurement_flow_status": flow,
+	}
+	frappe.db.set_value("Purchase Order", name, values, update_modified=False)
+	return values
 
 
 def validate_invoice_reconciliation(doc, method=None):
@@ -118,7 +134,7 @@ def validate_invoice_reconciliation(doc, method=None):
 
 
 def backfill_purchase_order_flow_status():
-	for name in frappe.get_all("Purchase Order", filters={"docstatus": ["<", 2]}, pluck="name"):
+	for name in frappe.get_all("Purchase Order", filters={"docstatus": 1}, pluck="name"):
 		_recalculate(name)
 
 

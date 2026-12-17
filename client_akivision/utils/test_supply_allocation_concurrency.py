@@ -2,7 +2,7 @@
 
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from threading import Barrier
+from threading import Barrier, Event
 
 import frappe
 from frappe.utils import today
@@ -11,6 +11,60 @@ from client_akivision.utils import supply_stock
 
 
 class TestSupplyAllocationConcurrency(unittest.TestCase):
+	def test_comparison_retry_returns_the_completed_purchase_draft(self):
+		from client_akivision.utils.purchase_comparison import create_po_drafts
+
+		site, sites_path = frappe.local.site, frappe.local.sites_path
+		comparison = "SUPPLY-QA-COMP-" + frappe.generate_hash(length=12)
+		purchase_order = comparison + "-PO"
+		read_snapshot, winner_committed = Event(), Event()
+
+		def connect():
+			frappe.init(site=site, sites_path=sites_path, force=True)
+			frappe.connect()
+			frappe.set_user("Administrator")
+
+		def fixture(action):
+			connect()
+			try:
+				if action == "create":
+					frappe.get_doc(dict(
+						doctype="Purchase Comparison", name=comparison,
+						company=frappe.db.get_value("Company", {}, "name"), status="Compared",
+					)).db_insert()
+				elif action == "confirm":
+					frappe.db.set_value(
+						"Purchase Comparison", comparison, {"status": "PO Created", "purchase_orders": purchase_order}
+					)
+				else:
+					frappe.db.delete("Purchase Comparison", {"name": comparison})
+				frappe.db.commit()
+			finally:
+				frappe.destroy()
+
+		def retry():
+			connect()
+			try:
+				self.assertEqual(frappe.get_doc("Purchase Comparison", comparison).status, "Compared")
+				read_snapshot.set()
+				self.assertTrue(winner_committed.wait(15))
+				return create_po_drafts(comparison)
+			finally:
+				frappe.db.rollback()
+				frappe.destroy()
+
+		with ThreadPoolExecutor(max_workers=2) as pool:
+			try:
+				pool.submit(fixture, "create").result(timeout=15)
+				result = pool.submit(retry)
+				self.assertTrue(read_snapshot.wait(15))
+				pool.submit(fixture, "confirm").result(timeout=15)
+				winner_committed.set()
+				self.assertEqual(result.result(timeout=15), [purchase_order])
+			finally:
+				winner_committed.set()
+				pool.submit(fixture, "delete").result(timeout=15)
+
 	def test_incoming_batch_can_only_be_claimed_once(self):
 		site, sites_path = frappe.local.site, frappe.local.sites_path
 		key = "SUPPLY-QA-" + frappe.generate_hash(length=12)
