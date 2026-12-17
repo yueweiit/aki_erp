@@ -11,6 +11,7 @@ from client_akivision.utils.quality_release import warehouse_allowed
 PLAN_SUPPLY = supply_setup.PLAN_SUPPLY_FIELD
 DEFAULTS_PENDING = supply_setup.DEFAULTS_PENDING
 AUTO_RECEIVING = purchase_receiving_automation.AUTO_RECEIVING
+AUTO_PRODUCTION_QUALITY = purchase_receiving_automation.AUTO_PRODUCTION_QUALITY
 SERVICE_USER = "custom_aki_fulfilment_user"
 AUTO_DELIVERY = "custom_aki_auto_delivery"
 LAYERED_MANUFACTURING = "custom_enable_layered_manufacturing"
@@ -28,6 +29,7 @@ COMPANY_SWITCHES = (
 )
 COMPANY_FIELDS = (
 	*COMPANY_SWITCHES,
+	AUTO_PRODUCTION_QUALITY,
 	*WAREHOUSE_STATES,
 	SERVICE_USER,
 )
@@ -167,6 +169,8 @@ def _available_fields(doc):
 		fields.pop(PLAN_SUPPLY)
 	if AUTO_RECEIVING in fields and not purchase_receiving_automation.schema_ready():
 		fields.pop(AUTO_RECEIVING)
+	if AUTO_PRODUCTION_QUALITY in fields and not purchase_receiving_automation.production_schema_ready():
+		fields.pop(AUTO_PRODUCTION_QUALITY)
 	return fields
 
 
@@ -229,6 +233,11 @@ def _settings_snapshot(doc):
 			company_checks.append((
 				_("Service user has purchase receiving draft permissions"),
 				purchase_receiving_automation.service_ready(user, doc),
+			))
+		if AUTO_PRODUCTION_QUALITY in fields:
+			company_checks.append((
+				_("Service user has finished goods quality draft permissions"),
+				purchase_receiving_automation.service_ready(user, doc, production=True),
 			))
 
 	pending = _pending_defaults(doc)

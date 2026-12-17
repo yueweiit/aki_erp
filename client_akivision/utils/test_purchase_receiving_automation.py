@@ -7,7 +7,7 @@ import frappe
 from frappe.utils import add_days, today
 
 from client_akivision.utils import purchase_receiving_automation as receiving
-from client_akivision.utils import access_policy
+from client_akivision.utils import access_policy, fulfilment_tasks
 from client_akivision.utils import quality_release as quality
 from client_akivision.utils import test_rollout_workflow as rollout
 from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
@@ -153,6 +153,37 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 			{doc.custom_aki_source_row: doc.custom_inspection_qty for doc in inspections},
 			{row.name: row.stock_qty for row in receipt.items},
 		)
+
+	def test_receipt_with_a_missing_inspection_stays_in_quality_waiting_list(self):
+		self.enable()
+		order = self.order((5, 3))
+		notice = self.confirm_notice(self.drafts(order)[0], (5, 3))
+		receipt = self.submit_receipt(self.drafts(notice)[0])
+
+		def waiting():
+			return fulfilment_tasks.get_fulfilment_tasks(self.company, "quality", "waiting", receipt.name)["tasks"]
+
+		self.assertEqual([task["name"] for task in waiting()], [receipt.name])
+		first, second = self.drafts(receipt, expected=2)
+		self.assertFalse(waiting())
+		second.delete()
+		self.assertEqual(receiving.get_next_step(receipt.doctype, receipt.name)["drafts"], [first.name])
+		self.assertEqual([task["name"] for task in waiting()], [receipt.name])
+
+		settings = get_settings(self.company)
+		save_settings(self.company, settings["modified"], {receiving.AUTO_RECEIVING: 0})
+		self.assertIsNone(receiving.get_next_step(receipt.doctype, receipt.name))
+		(task,) = waiting()
+		self.assertEqual((task["name"], task["action"]), (receipt.name, "open"))
+
+		inspector = self.make_user("Quality Manager", "AKI Quality Operator", "AKI Stock Reader")
+		frappe.get_doc({
+			"doctype": "User Permission", "user": inspector, "allow": "Warehouse", "for_value": self.available,
+			"apply_to_all_doctypes": 0, "applicable_for": "Warehouse",
+		}).insert()
+		frappe.set_user(inspector)
+		self.assertTrue(receipt.has_permission("read"))
+		self.assertFalse(waiting())
 
 	def test_disabled_company_and_cancelled_source_do_not_generate(self):
 		order = self.order()

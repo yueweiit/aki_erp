@@ -219,6 +219,7 @@ boot_session = ["client_akivision.utils.workspace_sidebar.hide_selling_pos_and_n
 	"client_akivision.utils.branding.apply_boot_branding",
 	"client_akivision.utils.product_cost_navigation.configure_entries",
 	"client_akivision.utils.custom_module_navigation.configure_entries",
+	"client_akivision.utils.fulfilment_tasks.configure_sidebar",
 	"client_akivision.utils.workspace_sidebar.configure_user_role_sidebar"]
 extend_bootinfo = [
 	"client_akivision.utils.list_quick_entry.extend_bootinfo",
@@ -982,7 +983,7 @@ after_migrate.append(_purchase_receiving + ".ensure_schema")
 _aki_add_event("Company", "validate", _purchase_receiving + ".validate_company")
 _aki_add_event("Purchase Receipt", "before_submit", _purchase_receiving + ".validate_receipt_batch")
 _aki_add_event("Stock Entry", "on_submit", _purchase_receiving + ".enqueue_remaining_release")
-for _dt in ("Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection"):
+for _dt in ("Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"):
 	_aki_add_event(_dt, "on_submit", _purchase_receiving + ".enqueue_next")
 	_aki_add_event(_dt, "on_cancel", _purchase_receiving + ".invalidate_downstream_drafts")
 	_previous_js = doctype_js.get(_dt, [])

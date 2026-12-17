@@ -172,6 +172,10 @@ def delivery(doc, quantities, existing=None, use_reserved=False):
 		frappe.throw(_("The delivery mapping did not cover all planned quantities; review the order."))
 	if not items: return None
 	dn = frappe.get_doc("Delivery Note", existing, for_update=True) if existing else mapped
+	if use_reserved:
+		# A reused shortage draft may predate the stock that has just been released.
+		posting = now_datetime()
+		dn.update({"posting_date": posting.date(), "posting_time": posting.time(), "set_posting_time": 0})
 	dn.set("items", items)
 	set_delivery_discount(doc, dn, mapped)
 	legacy._set_auto_fulfilment_source(dn, doc.name)

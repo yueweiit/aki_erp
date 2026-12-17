@@ -6,7 +6,7 @@
 	const issueField = "custom_aki_purchase_receiving_issue";
 	const generatedField = "custom_aki_purchase_receiving_draft";
 
-	for (const doctype of ["Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection"]) {
+	for (const doctype of ["Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"]) {
 		frappe.ui.form.on(doctype, {
 			async refresh(frm) {
 				if (doctype === "Purchase Receiving Notice") {
@@ -15,7 +15,8 @@
 				if (doctype === "Quality Inspection") {
 					frm.toggle_reqd("inspected_by", true);
 					if (frm.doc.docstatus === 0 && frm.doc[generatedField] && frappe.model.can_write(doctype)) {
-						frm.add_custom_button(__("Claim Incoming Inspection"), async () => {
+						const label = frm.doc.reference_type === "Stock Entry" ? __("Claim Finished Goods Inspection") : __("Claim Incoming Inspection");
+						frm.add_custom_button(label, async () => {
 							await frappe.call({
 								method: api + "claim_inspection", type: "POST", args: { name: frm.doc.name }, freeze: true,
 							});
@@ -24,6 +25,7 @@
 					}
 				}
 				if (frm.doc.docstatus !== 1 || !frm.fields_dict[issueField]) return;
+				if (doctype === "Stock Entry" && (frm.doc.purpose !== "Manufacture" || !frm.doc.work_order || !frm.doc.custom_aki_quarantine_receipt)) return;
 				const name = frm.doc.name;
 				const args = { doctype, name };
 				const { message } = await frappe.call({ method: api + "get_next_step", type: "GET", args });
@@ -36,7 +38,7 @@
 				if (canRetry && (!drafts.length || issue)) {
 					frm.add_custom_button(__("Prepare Next Draft Again"), async () => {
 						await frappe.call({ method: api + "retry_next_step", type: "POST", args, freeze: true });
-						frappe.show_alert(__("Purchase receiving draft preparation queued."));
+						frappe.show_alert(__("Next fulfilment draft preparation queued."));
 					}, __("Create"));
 				}
 			},

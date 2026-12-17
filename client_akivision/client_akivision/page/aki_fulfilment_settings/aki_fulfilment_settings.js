@@ -10,12 +10,14 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 	const autoDelivery = "custom_aki_auto_delivery";
 	const supplyPlanning = "custom_aki_plan_supply";
 	const autoReceiving = "custom_aki_auto_purchase_receiving";
+	const autoProductionQuality = "custom_aki_auto_production_quality";
 	const sections = [
 		[__("Sales Delivery"), [autoDelivery]],
 		[__("Production and Supply Planning"), ["custom_enable_layered_manufacturing", supplyPlanning]],
 		[__("Quality and Execution"), [
 			"custom_aki_quality_hold",
 			autoReceiving,
+			autoProductionQuality,
 			"custom_aki_quarantine_warehouse",
 			"custom_aki_rejected_warehouse",
 			"custom_aki_fulfilment_user",
@@ -134,6 +136,9 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 					if (key === autoReceiving && data.missing_fields.includes(key)) {
 						appendHint(section, __("Purchase receiving automation is awaiting site synchronization."));
 					}
+					if (key === autoProductionQuality && data.missing_fields.includes(key)) {
+						appendHint(section, __("Finished goods quality automation is awaiting site synchronization."));
+					}
 					continue;
 				}
 				draft[key] = field.value;
@@ -160,9 +165,12 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 				if (key === autoReceiving) {
 					appendHint(section, __("After each confirmation the system prepares the next purchase receiving draft."));
 				}
+				if (key === autoProductionQuality) {
+					appendHint(section, __("Prepare inspection and release drafts after production is received into quarantine."));
+				}
 			}
 		}
-		if (data.missing_fields.some(key => key !== supplyPlanning && key !== autoReceiving)) {
+		if (data.missing_fields.some(key => ![supplyPlanning, autoReceiving, autoProductionQuality].includes(key))) {
 			appendHint(form, __("Some fulfilment settings are awaiting site synchronization."));
 		}
 		if (data.defaults_pending) {

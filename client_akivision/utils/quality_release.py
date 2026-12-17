@@ -330,7 +330,7 @@ def before_cancel(doc, method=None):
 def make_inspection(source_type, source_name, source_row):
 	from client_akivision.utils.purchase_receiving_automation import existing_draft
 
-	if source_type == "Purchase Receipt":
+	if source_type in ("Purchase Receipt", "Stock Entry"):
 		receipt = frappe.get_doc(source_type, source_name)
 		receipt.check_permission("read")
 		frappe.has_permission("Quality Inspection", "create", throw=True)

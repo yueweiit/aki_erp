@@ -1,0 +1,49 @@
+.aki-fulfilment-tasks {
+	padding: var(--padding-md);
+}
+
+.aki-task-tabs {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--margin-xs);
+	margin-bottom: var(--margin-sm);
+}
+
+.aki-task-list {
+	overflow-x: auto;
+	margin-top: var(--margin-sm);
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius-md);
+}
+
+.aki-task-list > p {
+	padding: var(--padding-md);
+	margin: 0;
+}
+
+.aki-task-table {
+	margin: 0;
+}
+
+.aki-task-table td,
+.aki-task-table th {
+	padding: var(--padding-sm) var(--padding-md);
+	vertical-align: top;
+}
+
+.aki-task-table th {
+	background: var(--subtle-fg);
+}
+
+.aki-task-table td:first-child,
+.aki-task-table td:last-child {
+	white-space: nowrap;
+}
+
+.aki-task-pagination {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	gap: var(--margin-sm);
+	margin-top: var(--margin-sm);
+}

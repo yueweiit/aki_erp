@@ -226,9 +226,9 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertEqual(order.reload().items[0].delivered_qty, 3)
 
 	def test_partial_delivery_replenishment_and_idempotency(self):
-		receipt = self.receive(10)
+		receipt = self.receive(10, posting_time="00:00:01")
 		qi = self.inspect(receipt, 10, 10)
-		self.release(qi, 6)
+		self.release(qi, 6, posting_time="00:00:02")
 		order = self.order(10)
 		result = auto.process(order.name)
 		self.assertTrue(result["delivery_note"])
@@ -237,7 +237,7 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertEqual(frappe.get_doc("Delivery Note", result["draft"]).items[0].qty, 4)
 		again = auto.process(order.name)
 		self.assertFalse(again["delivery_note"])
-		self.release(qi, 4)
+		self.release(qi, 4, posting_time="00:00:03")
 		final = auto.process(order.name)
 		self.assertEqual(final["delivery_note"], result["draft"])
 		order.reload(); self.assertEqual(order.items[0].delivered_qty, 10)

@@ -113,29 +113,54 @@ def operational_purchase_condition(doctype, alias, user, ptype):
 	return None
 
 
-def _incoming_inspection_drafts(alias, user):
+def _inspection_receipt_scope(alias, user, *, require_receipt_read):
 	from client_akivision.utils.auto_draft_read import _apply_document_read
+
+	if not frappe.has_permission("Warehouse", "read", user=user):
+		return "1=0"
+	warehouses = frappe.qb.get_query("Warehouse", fields=["name", "company"], user=user, ignore_permissions=False)
+	sources = []
+	for doctype, child, warehouse, filters in (
+		("Purchase Receipt", "Purchase Receipt Item", "warehouse", {"is_return": 0}),
+		("Stock Entry", "Stock Entry Detail", "t_warehouse", {}),
+	):
+		if require_receipt_read and not frappe.has_permission(doctype, "read", user=user):
+			continue
+		receipts = frappe.qb.get_query(
+			doctype, fields=["name", "company"],
+			filters={**filters, "docstatus": 1, "custom_aki_quarantine_receipt": 1},
+			user=user, ignore_permissions=not require_receipt_read,
+		)
+		if require_receipt_read:
+			receipts = _apply_document_read(receipts, doctype, user)
+		sources.append(f"""({alias}.reference_type={frappe.db.escape(doctype)}
+			AND EXISTS (SELECT 1 FROM ({receipts.get_sql()}) permitted
+			JOIN `tab{child}` ri ON ri.parent=permitted.name AND ri.parenttype={frappe.db.escape(doctype)}
+			JOIN ({warehouses.get_sql()}) wh ON wh.name=ri.{warehouse} AND wh.company=permitted.company
+			WHERE permitted.name={alias}.reference_name AND permitted.company={alias}.company
+			  AND ri.name={alias}.custom_aki_source_row AND ri.item_code={alias}.item_code))""")
+	return "(" + (" OR ".join(sources) or "1=0") + ")"
+
+
+def _unclaimed_inspection_drafts(alias):
 	from client_akivision.utils.purchase_receiving_automation import GENERATED
 
-	if not frappe.db.has_column("Quality Inspection", GENERATED) or not frappe.has_permission(
-		"Purchase Receipt", "read", user=user
-	):
+	if not frappe.db.has_column("Quality Inspection", GENERATED):
 		return "1=0"
-	# Keep native company, supplier, and warehouse restrictions on the actual receipt.
-	receipts = frappe.qb.get_query(
-		"Purchase Receipt", fields=["name", "company"],
-		filters={"docstatus": 1, "is_return": 0, "custom_aki_quarantine_receipt": 1},
-		user=user, ignore_permissions=False,
-	)
-	receipts = _apply_document_read(receipts, "Purchase Receipt", user)
-	return f"""({alias}.docstatus=0 AND {alias}.{GENERATED}=1 AND {alias}.reference_type='Purchase Receipt'
-		AND EXISTS (SELECT 1 FROM ({receipts.get_sql()}) permitted
-			JOIN `tabPurchase Receipt Item` ri ON ri.parent=permitted.name
-			WHERE permitted.name={alias}.reference_name AND permitted.company={alias}.company
-			  AND ri.name={alias}.custom_aki_source_row AND ri.item_code={alias}.item_code
-			  AND ({warehouse_condition('ri', user, 'warehouse')}))
+	return f"""({alias}.docstatus=0 AND {alias}.{GENERATED}=1
 		AND NOT EXISTS (SELECT 1 FROM `tabToDo` todo WHERE todo.reference_type='Quality Inspection'
 			AND todo.reference_name={alias}.name AND todo.status='Open'))"""
+
+
+def _quality_stock_receipts(alias, user):
+	quarantine = f"{alias}.docstatus=1 AND {alias}.custom_aki_quarantine_receipt=1"
+	if WAREHOUSE_SCOPE not in roles(user):
+		return quarantine
+	return f"""({quarantine} AND EXISTS (
+		SELECT 1 FROM `tabStock Entry Detail` receipt_row JOIN `tabWarehouse` wh ON wh.name=receipt_row.t_warehouse
+		WHERE receipt_row.parent={alias}.name AND receipt_row.parenttype='Stock Entry'
+		AND wh.company={alias}.company AND wh.custom_aki_stock_state='Quarantine'
+		AND ({warehouse_condition('receipt_row', user, 't_warehouse')})))"""
 
 
 def condition(doctype, user=None, alias=None, ptype="read"):
@@ -215,19 +240,16 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 	if doctype in {"Task", "Project Progress Reference"}:
 		pc = condition("Project", user, "p", ptype)
 		return f"EXISTS (SELECT 1 FROM `tabProject` p WHERE p.name={a}.project AND ({pc}))"
-	if doctype == "Stock Entry" and "AKI Quality Operator" in roles(user) and ptype in READ:
-		return f"{a}.docstatus=1 AND {a}.custom_aki_quarantine_receipt=1"
-	if doctype == "Quality Inspection" and is_warehouse_operator(user) and ptype in READ:
-		return f"""({a}.docstatus=1 AND (
-			({a}.reference_type='Purchase Receipt' AND EXISTS (SELECT 1 FROM `tabPurchase Receipt Item` wi
-			WHERE wi.parent={a}.reference_name AND wi.name={a}.custom_aki_source_row AND ({warehouse_condition('wi', user, 'warehouse')})))
-			OR ({a}.reference_type='Stock Entry' AND EXISTS (SELECT 1 FROM `tabStock Entry Detail` wi
-			WHERE wi.parent={a}.reference_name AND wi.name={a}.custom_aki_source_row AND ({warehouse_condition('wi', user, 't_warehouse')})))
-		))"""
+	quality_stock_reader = doctype == "Stock Entry" and "AKI Quality Operator" in roles(user) and ptype in READ
+	if quality_stock_reader and not roles(user) & {"Stock User", "Stock Manager", "Manufacturing User", "Manufacturing Manager"}:
+		return _quality_stock_receipts(a, user)
 	if doctype in STOCK and WAREHOUSE_SCOPE in roles(user):
 		child, columns = STOCK[doctype]
 		checks = [f"(IFNULL(st.{field},'')='' OR ({warehouse_condition('st', user, field)}))" for field in columns]
-		return f"NOT EXISTS (SELECT 1 FROM `tab{child}` st WHERE st.parent={a}.name AND NOT ({' AND '.join(checks)}))"
+		stock_scope = f"NOT EXISTS (SELECT 1 FROM `tab{child}` st WHERE st.parent={a}.name AND NOT ({' AND '.join(checks)}))"
+		if quality_stock_reader:
+			return f"({stock_scope} OR ({_quality_stock_receipts(a, user)}))"
+		return stock_scope
 	if doctype in {"Warehouse", "Bin", "Stock Ledger Entry"}:
 		wc = warehouse_condition(a, user, "name" if doctype == "Warehouse" else "warehouse")
 		if doctype != "Warehouse" and FINISHED_STOCK in roles(user):
@@ -242,9 +264,18 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		if doctype in {"Work Order", "Job Card"}:
 			pc = condition("Project", user, "p", ptype)
 			return f"({assignment} OR EXISTS (SELECT 1 FROM `tabProject` p WHERE p.name={a}.project AND ({pc})))"
+		if not frappe.db.has_column(doctype, "custom_aki_source_row"):
+			return assignment
+		source_scope = _inspection_receipt_scope(a, user, require_receipt_read=True)
+		linked = f"(COALESCE({a}.custom_aki_source_row,'')!='' AND {a}.reference_type IN ('Purchase Receipt','Stock Entry'))"
+		unclaimed = "1=0"
 		if ptype in {None, "read", "select"} and "AKI Quality Operator" in roles(user):
-			return f"({assignment} OR {_incoming_inspection_drafts(a, user)})"
-		return assignment
+			unclaimed = _unclaimed_inspection_drafts(a)
+		quality = f"(({assignment} AND NOT {linked}) OR ({source_scope} AND ({assignment} OR {unclaimed})))"
+		if is_warehouse_operator(user) and ptype in READ:
+			warehouse_scope = _inspection_receipt_scope(a, user, require_receipt_read=False)
+			return f"({quality} OR ({a}.docstatus=1 AND {warehouse_scope}))"
+		return quality
 	return ""
 
 

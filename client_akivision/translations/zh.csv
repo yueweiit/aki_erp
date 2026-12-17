@@ -2427,3 +2427,80 @@ The quantity on workbook row {0} exceeds the original receipt's returnable quant
 All Active Finished Goods,全部启用成品
 Sellable Finished Goods,可销售成品
 Invalid product scope.,产品范围无效。
+Loading,加载中
+Configure a Stock Entry Type for {0} first.,请先配置{0}对应的出入库类型。
+Fulfilment Tasks,履约待办
+Sales,销售
+Quality,品质
+Review Sales Order,核对销售订单
+Confirm Purchase Terms,确认采购条件
+Review Purchase Order,核对采购订单
+Confirm Arrival Notice,确认收料通知
+Review Work Order,核对生产工单
+Review Material Request,核对物料需求
+Review Production Stock Entry,核对生产出入库单
+Production Batch,本批生产
+Record Inspection Results,填写质检结果
+Confirm Receipt into Quarantine,确认待检收货
+Confirm Quality Release,确认质检放行
+Sales Fulfilment Progress,销售履约进度
+Awaiting Arrival,等待到货
+Awaiting Materials,等待备料
+Awaiting Inspection Draft,等待质检草稿
+Awaiting Receipt Draft,等待收货草稿
+Awaiting Release Draft,等待放行草稿
+Review Sales Fulfilment,检查销售履约
+Review Production Supply,检查生产备料
+Review Stock Issue,检查出库异常
+Draft Preparation Needs Attention,草稿生成异常
+Document Number or Item,单号或物料
+Role,岗位
+Could not load fulfilment tasks. Refresh to retry.,履约待办加载失败，请刷新后重试。
+My Pending Tasks,待我处理
+Waiting for Previous Step,等待上游
+Needs Attention,异常
+Document,单据
+Stage,环节
+Item and Quantity,物料与数量
+Action,操作
+No fulfilment tasks on this page.,本页没有履约待办。
+Select a company to view fulfilment tasks.,请选择公司以查看履约待办。
+Page {0},第 {0} 页
+Previous,上一页
+Next,下一页
+Unknown,未知
+Issued {0} · Dispatched {1},系统出库 {0} · 实物发运 {1}
+Confirm Batch Production,填写本批完工数量
+Confirm Batch Material Issue,填写本批领料数量
+Claim and Open,领取并打开
+Open Document,打开单据
+Actual Batch Quantity,本批实际数量
+Max: {0},最大值：{0}
+Prepare Stock Entry Draft,生成出入库草稿
+You do not have permission to access this company.,你没有查看该公司的权限。
+Open the source document for the draft preparation error.,打开来源单据可查看草稿生成失败的原因。
+You do not have access to this fulfilment role.,你没有该履约岗位的访问权限。
+Invalid fulfilment task filters.,履约待办的筛选条件无效。
+You do not have access to this production action.,你没有执行此生产操作的权限。
+The production batch has changed. Refresh and confirm the quantity again.,工单的可处理数量已变化，请刷新后重新确认。
+Automatically Prepare Finished Goods Inspection and Release Drafts,自动准备成品质检与放行草稿
+Finished goods quality automation is awaiting site synchronization.,成品质检自动准备功能等待站点同步。
+Prepare inspection and release drafts after production is received into quarantine.,生产入待检仓后准备质检草稿，质检提交后准备放行草稿。
+Service user has finished goods quality draft permissions,服务账号具备成品质检和放行草稿权限
+The fulfilment service user needs permission to prepare finished goods quality drafts.,履约服务账号需要成品质检和放行草稿的相关权限。
+The fulfilment service user needs company-wide production access under AKI responsibility rules.,启用岗位负责范围后，履约服务账号须具有本公司的生产单据访问权限。
+Enable quarantine receiving before preparing finished goods quality drafts.,请先启用待检收货，再自动准备成品质检草稿。
+Configure the quarantine and rejected warehouses for finished goods quality.,请先配置成品质检使用的待检仓和不合格仓。
+The source of an automatically prepared draft cannot be changed.,系统准备的草稿不能修改来源。
+Unable to prepare the next fulfilment draft,后续履约草稿生成失败
+The next fulfilment draft could not be prepared. Review the error log and retry.,后续履约草稿生成失败，请查看错误日志后重试。
+This document is not ready to prepare the next fulfilment draft.,当前单据尚未满足后续草稿的生成条件。
+Only a generated receiving or finished goods inspection draft can be claimed.,仅可领取系统准备的来料或成品质检草稿。
+Claim Finished Goods Inspection,领取成品质检
+Next fulfilment draft preparation queued.,已安排生成后续履约草稿。
+Inspection to Create,待创建质检单
+Take Over Purchase Draft,接续采购草稿
+Assign a buyer who can access the supplier and submit purchase orders for this request.,请为该申请指定有权查看供应商并提交采购订单的采购员。
+The buyer cannot access or submit this purchase draft.,该采购员没有查看或提交此采购草稿的权限。
+No generated purchase draft is available for this buyer. Refresh the fulfilment tasks.,当前没有可由此采购员接续的自动采购草稿，请刷新履约待办。
+The responsible buyer took ownership of the generated purchase draft.,负责采购人员已接续此系统生成的采购草稿。

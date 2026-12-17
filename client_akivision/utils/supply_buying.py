@@ -6,9 +6,10 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate, nowdate
 
+from client_akivision.utils import access_policy, supply_setup
 from client_akivision.utils import purchase_comparison as comparison
-from client_akivision.utils import supply_setup
 from client_akivision.utils.auto_draft_origin import register_generated_draft
+from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 from client_akivision.utils.purchase_order_payment_flow import sync_purchase_order_flow
 from client_akivision.utils.supply_stock import EPSILON, excess_supply, lock_company
 
@@ -255,25 +256,126 @@ def process_request(material_request, confirmed_by=None, comparison_name=None):
 		return []
 	try:
 		with service_user(company):
-			# Creator-scoped purchasing teams must be able to open and submit the resulting draft.
 			buyer = confirmed_by or frappe.db.get_value("Material Request", material_request, "modified_by")
+			creator_scope = _creator_scope()
 			if (
 				buyer
 				and buyer not in (frappe.session.user, "Guest")
-				and frappe.db.get_value(
-					"User", {"name": buyer, "enabled": 1, "user_type": "System User"}, "name"
-				)
+				and _active_user(buyer)
 				and frappe.has_permission("Purchase Order", "create", user=buyer)
 				and frappe.has_permission("Material Request", "read", doc=material_request, user=buyer)
+				and (not creator_scope or (
+					access_policy.can_view_costs(buyer) and frappe.has_permission("Purchase Order", "submit", user=buyer)
+				))
 			):
 				frappe.set_user(buyer)
+				return handle_request(material_request, comparison_name=comparison_name)
+			if creator_scope:
+				return handle_request(material_request, comparison_name=comparison_name, creator_confirmation=buyer or "")
 			return handle_request(material_request, comparison_name=comparison_name)
 	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as exc:
 		frappe.db.rollback()
 		raise frappe.RetryBackgroundJobError from exc
 
 
-def handle_request(name, selected_supplier=None, requested_stock_qty=None, comparison_name=None):
+def _creator_scope():
+	return access_policy.enabled() and access_policy.settings().procurement_scope == "Creator"
+
+
+def _active_user(user):
+	return user and frappe.db.exists("User", {"name": user, "enabled": 1, "user_type": "System User"})
+
+
+def _can_receive_draft(user, request, supplier):
+	return (
+		_active_user(user) and frappe.has_permission("Purchase Order", "create", user=user)
+		and frappe.has_permission("Purchase Order", "submit", user=user)
+		and request.has_permission("read", user=user)
+		and frappe.has_permission("Supplier", "read", doc=supplier, user=user)
+		and access_policy.matches("Supplier", supplier, user, "write")
+	)
+
+
+def _draft_owner(request, supplier, confirmer):
+	responsible = frappe.db.get_value("Supplier", supplier, "custom_responsible_buyer")
+	# Prefer a supplier's buyer when the service account was itself the confirmer.
+	buyers = (responsible, confirmer) if confirmer == frappe.session.user else (confirmer, responsible)
+	for user in buyers:
+		if _can_receive_draft(user, request, supplier):
+			return user
+	frappe.throw(_("Assign a buyer who can access the supplier and submit purchase orders for this request."))
+
+
+def _set_draft_owner(order, buyer):
+	if order.owner != buyer:
+		order.owner = buyer
+		frappe.db.set_value("Purchase Order", order.name, "owner", buyer)
+	if not all(order.has_permission(action, user=buyer) for action in ("read", "write", "submit")):
+		frappe.throw(_("The buyer cannot access or submit this purchase draft."), frappe.PermissionError)
+
+
+def _claimable_purchase_draft(request, *, lock=False):
+	if not (
+		_creator_scope() and request.docstatus == 1 and request.material_request_type == "Purchase"
+		and request.status not in ("Stopped", "Cancelled") and request.get(supply_setup.SUPPLY_DEMAND_FIELD)
+		and request.has_permission("read")
+	):
+		return None
+	user = frappe.session.user
+	service = frappe.get_cached_value("Company", request.company, "custom_aki_fulfilment_user")
+	if not service or service == user:
+		return None
+	candidates = orders_by_request([row.name for row in request.items], lock=lock)
+	drafts = {row.name for row in candidates if row.docstatus == 0 and row.status not in ("Closed", "On Hold")}
+	for name in sorted(drafts):
+		order = frappe.get_doc("Purchase Order", name, for_update=lock)
+		if not (
+			order.docstatus == 0 and order.status not in ("Closed", "On Hold")
+			and order.company == request.company and order.owner == service
+			and order.get(DRAFT_REVISION) and order.get("custom_supplier_consolidation")
+			and frappe.db.get_value("Supplier", order.supplier, "custom_responsible_buyer", for_update=lock) == user
+			and _can_receive_draft(user, request, order.supplier)
+		):
+			continue
+		allocations = order.get("custom_source_allocations") or []
+		if not allocations or {row.purchase_order_item for row in allocations} != {row.name for row in order.items}:
+			continue
+		source_rows = {(row.material_request, row.material_request_item) for row in allocations}
+		source_names = {row.material_request for row in allocations}
+		if not all(source_names) or not any((request.name, row.name) in source_rows for row in request.items):
+			continue
+		requests = [frappe.get_doc("Material Request", source) for source in sorted(source_names)]
+		allowed_rows = {
+			(source.name, row.name)
+			for source in requests if source.company == order.company and source.has_permission("read")
+			for row in source.items
+		}
+		if source_rows <= allowed_rows:
+			return order
+
+
+def can_claim_purchase_draft(request):
+	return bool(_claimable_purchase_draft(request))
+
+
+@frappe.whitelist(methods=["POST"])
+def claim_purchase_draft(material_request: str):
+	from client_akivision.utils.auto_draft_read import draft_changed
+
+	request = frappe.get_doc("Material Request", material_request)
+	request.check_permission("read")
+	lock_company(request.company)
+	request = frappe.get_doc("Material Request", material_request, for_update=True)
+	order = _claimable_purchase_draft(request, lock=True)
+	if not order:
+		frappe.throw(_("No generated purchase draft is available for this buyer. Refresh the fulfilment tasks."))
+	_set_draft_owner(order, frappe.session.user)
+	order.add_comment("Comment", _("The responsible buyer took ownership of the generated purchase draft."))
+	draft_changed(order)
+	return order.name
+
+
+def handle_request(name, selected_supplier=None, requested_stock_qty=None, comparison_name=None, *, creator_confirmation=None):
 	frappe.has_permission("Purchase Order", "create", throw=True)
 	company = frappe.db.get_value("Material Request", name, "company")
 	lock_company(company)
@@ -331,7 +433,8 @@ def handle_request(name, selected_supplier=None, requested_stock_qty=None, compa
 			batch = purchase_batch_qty(comp, source, supplier, remaining, requested_stock_qty, batch_orders)
 			if batch <= EPSILON:
 				return names
-			po = priced_draft(mr, source, batch, supplier, comp)
+			owner = _draft_owner(mr, supplier, creator_confirmation) if creator_confirmation is not None else None
+			po = priced_draft(mr, source, batch, supplier, comp, owner=owner)
 		except (frappe.ValidationError, frappe.PermissionError) as exc:
 			frappe.db.rollback(save_point="aki_supply_buying")
 			if selected_supplier:
@@ -417,7 +520,7 @@ def purchase_confirmation(mr, name):
 	return comp
 
 
-def priced_draft(mr, source, remaining, supplier, confirmation):
+def priced_draft(mr, source, remaining, supplier, confirmation, *, owner=None):
 	from erpnext.stock.doctype.material_request.material_request import make_purchase_order
 
 	frappe.get_doc("Supplier", supplier).check_permission("read")
@@ -496,7 +599,7 @@ def priced_draft(mr, source, remaining, supplier, confirmation):
 	row.supplier_quotation = price.supplier_quotation
 	po.calculate_taxes_and_totals()
 	po.set_payment_schedule()
-	target = compatible_draft(po)
+	target = compatible_draft(po, owner=owner)
 	if target:
 		row = target.append("items", row.as_dict(no_default_fields=True))
 		po = target
@@ -515,6 +618,8 @@ def priced_draft(mr, source, remaining, supplier, confirmation):
 	)
 	register_generated_draft(po)
 	po.save()
+	if owner:
+		_set_draft_owner(po, owner)
 	order_names = [n.strip() for n in (confirmation.purchase_orders or "").split(",") if n.strip()]
 	confirmation.db_set(
 		{"status": "PO Created", "purchase_orders": ", ".join(dict.fromkeys([*order_names, po.name]))}
@@ -522,7 +627,7 @@ def priced_draft(mr, source, remaining, supplier, confirmation):
 	return po
 
 
-def compatible_draft(po):
+def compatible_draft(po, *, owner=None):
 	filters = dict(
 		company=po.company,
 		supplier=po.supplier,
@@ -531,6 +636,8 @@ def compatible_draft(po):
 		custom_supplier_consolidation=1,
 		is_subcontracted=0,
 	)
+	if owner:
+		filters["owner"] = owner
 	for field in (
 		"payment_terms_template",
 		"taxes_and_charges",
