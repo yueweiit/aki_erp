@@ -58,6 +58,10 @@ This action is only available for Production Plans created from Sales Orders.,Es
 No complete set of raw materials is currently available for production.,No hay materias primas suficientes para producir un conjunto completo.
 Inventory Details,Detalles de inventario
 Stock Location,Ubicación de almacén
+In-transit Qty,Cantidad en tránsito
+"Pending receipts from submitted purchase and subcontracting orders, including quantities awaiting supplier shipment.","Cantidad pendiente de recibir de pedidos de compra y de subcontratación confirmados, incluidas las cantidades pendientes de envío por el proveedor."
+Total Stock Qty,Cantidad total de existencias
+Actual stock plus the quantity in transit.,Existencias reales más la cantidad en tránsito.
 Item Code Prefix,Prefijo del código de artículo
 View Stock,Ver existencias
 Select at least one item to view stock.,Seleccione al menos un artículo para ver sus existencias.

@@ -2,6 +2,8 @@
 	const filter_fieldname = "warehouse";
 	const filter_wrapper_class = "custom-filters-warehouse";
 	const stock_location_fieldname = "inventory_stock_location";
+	const in_transit_qty_fieldname = "ordered_qty";
+	const total_stock_qty_fieldname = "inventory_total_qty";
 	const empty_cell = '<span class="text-muted">—</span>';
 	let current_settings = wrap_bin_list_settings(frappe.listview_settings["Bin"] || {});
 
@@ -14,6 +16,8 @@
 			current_settings = wrap_bin_list_settings(settings || {});
 		},
 	});
+
+	install_in_transit_filter_label();
 
 	function wrap_bin_list_settings(settings) {
 		if (settings.__custom_filters_warehouse_scope) {
@@ -144,16 +148,30 @@
 			this.meta = {...this.meta, title_field: "item_code"};
 			this._inventory_setup_columns();
 			const fields = ["warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value"];
-			const extra = this.columns.filter(column => column.type === "Field"
-				&& !["name", "item_code", "company", ...fields].includes(column.df?.fieldname));
-			const stock_columns = fields.map(name => frappe.meta.get_docfield("Bin", name))
-				.filter(df => df && frappe.perm.has_perm("Bin", df.permlevel || 0, "read"))
+			const extra = this.columns
+				.filter(column => column.type === "Field"
+					&& !["name", "item_code", "company", ...fields].includes(column.df?.fieldname))
+				.map(column => ({...column, df: label_inventory_field(column.df)}));
+			const stock_columns = fields.map(readable_inventory_field)
+				.filter(Boolean)
 				.map(df => ({type: "Field", df}));
 			const warehouse_column = stock_columns.findIndex(column => column.df.fieldname === "warehouse");
 			if (warehouse_column !== -1) {
 				stock_columns.splice(warehouse_column + 1, 0, {
 					type: "Field",
 					df: {fieldname: stock_location_fieldname, label: __("Stock Location"), fieldtype: "Data"},
+				});
+			}
+			const actual_stock_column = stock_columns.findIndex(column => column.df.fieldname === "actual_qty");
+			if (actual_stock_column !== -1 && readable_inventory_field(in_transit_qty_fieldname)) {
+				stock_columns.splice(actual_stock_column + 1, 0, {
+					type: "Field",
+					df: {
+						fieldname: total_stock_qty_fieldname,
+						label: __("Total Stock Qty"),
+						fieldtype: "Float",
+						precision: stock_columns[actual_stock_column].df.precision,
+					},
 				});
 			}
 			this.columns = [
@@ -165,8 +183,57 @@
 		};
 		install_stock_location_display(listview);
 		install_inventory_list_settings(listview);
+		update_in_transit_sort_label(listview.sort_selector);
 		listview.setup_columns();
 		listview.render_header(true);
+	}
+
+	function readable_inventory_field(fieldname) {
+		const field = frappe.meta.get_docfield("Bin", fieldname);
+		if (field && frappe.perm.has_perm("Bin", field.permlevel || 0, "read")) return field;
+	}
+
+	function label_inventory_field(field) {
+		if (field?.fieldname === in_transit_qty_fieldname) {
+			return {...field, label: __("In-transit Qty")};
+		}
+		return field;
+	}
+
+	function install_in_transit_filter_label() {
+		const filter = frappe.ui?.Filter?.prototype;
+		if (!filter?.make_select || filter._inventory_in_transit_label) return;
+		const make_select = filter.make_select;
+		filter.make_select = function (...args) {
+			const result = make_select.apply(this, args);
+			if (this.filter_list?.doctype !== "Bin" || this.filter_list.view !== "List") return result;
+
+			const select = this.fieldselect;
+			const option = select.options.find(field =>
+				field.doctype === "Bin" && field.fieldname === in_transit_qty_fieldname);
+			if (!option) return result;
+
+			const fields = select.fields_by_name.Bin;
+			const field = label_inventory_field(fields[in_transit_qty_fieldname]);
+			fields[in_transit_qty_fieldname] = field;
+			option.label = field.label;
+			select.awesomplete.list = select.options;
+			if (select.selected_doctype === "Bin" && select.selected_fieldname === in_transit_qty_fieldname) {
+				select.set_value("Bin", in_transit_qty_fieldname);
+			}
+			return result;
+		};
+		filter._inventory_in_transit_label = true;
+	}
+
+	function update_in_transit_sort_label(sort_selector) {
+		if (!sort_selector) return;
+		const label = __("In-transit Qty");
+		sort_selector.labels[in_transit_qty_fieldname] = label;
+		sort_selector.wrapper.find(`.option[data-value="${in_transit_qty_fieldname}"]`).text(label);
+		if (sort_selector.sort_by === in_transit_qty_fieldname) {
+			sort_selector.wrapper.find(".dropdown-text").text(label);
+		}
 	}
 
 	function install_stock_location_display(listview) {
@@ -175,6 +242,14 @@
 			const call = get_call_args();
 			if (call.method === "frappe.desk.reportview.get") {
 				call.method = "custom_filters.custom_filters.warehouse.get_inventory_detail_rows";
+				const fields = call.args.fields;
+				if (Array.isArray(fields) && readable_inventory_field("actual_qty")
+					&& readable_inventory_field(in_transit_qty_fieldname)) {
+					const transit = frappe.model.get_full_column_name(in_transit_qty_fieldname, "Bin");
+					if (!fields.includes(transit) && !fields.includes(in_transit_qty_fieldname)) {
+						call.args.fields = [...fields, transit];
+					}
+				}
 			}
 			return call;
 		};
@@ -184,6 +259,12 @@
 			render_header(...args);
 			// The location is derived from the warehouse tree and has no Bin sort field.
 			this.$result.find(`[data-sort-by="${stock_location_fieldname}"]`).removeAttr("data-sort-by title");
+			this.$result.find(`[data-sort-by="${in_transit_qty_fieldname}"]`).attr("title", __(
+				"Pending receipts from submitted purchase and subcontracting orders, including quantities awaiting supplier shipment."
+			));
+			this.$result.find(`[data-sort-by="${total_stock_qty_fieldname}"]`)
+				.removeAttr("data-sort-by")
+				.attr("title", __("Actual stock plus the quantity in transit."));
 		};
 
 		const formatters = listview.settings.formatters;
@@ -199,6 +280,10 @@
 				},
 				[stock_location_fieldname](value, df, row) {
 					return value ? warehouse_link(row.warehouse, value) : empty_cell;
+				},
+				[total_stock_qty_fieldname](_value, df, row) {
+					const total = Number(row.actual_qty) + Number(row[in_transit_qty_fieldname]);
+					return Number.isFinite(total) ? frappe.format(total, df, null, row) : empty_cell;
 				},
 			},
 		};
@@ -219,8 +304,9 @@
 				const without_company = field => field.fieldname !== "company";
 				const get_meta = frappe.get_meta;
 				const settings = this.list_view_settings;
-				const fields = (JSON.parse(settings?.fields || "null") || []).filter(without_company);
-				const list_meta = {...this.meta, fields: this.meta.fields.filter(without_company)};
+				const fields = (JSON.parse(settings?.fields || "null") || [])
+					.filter(without_company).map(label_inventory_field);
+				const list_meta = {...this.meta, fields: this.meta.fields.filter(without_company).map(label_inventory_field)};
 
 				// The native dialog reads the shared metadata when it is constructed.
 				frappe.get_meta = function (doctype, ...args) {

@@ -8,21 +8,56 @@ const source = fs.readFileSync(path.join(__dirname, "..", "bin_list.js"), "utf8"
 const company = ["Bin", "company", "=", "AKI"];
 const warehouse = ["Bin", "warehouse", "in", ["FG - AKI", "FG2 - AKI"]];
 const legacy_id = ["Bin", "name", "like", "%136820%"];
+const full_column = (name, doctype = "Bin") => `\`tab${doctype}\`.\`${name}\``;
 
-function make_bin_list({exact = "", saved = [], advanced = [], configured_columns = []} = {}) {
+function make_bin_list({
+	exact = "", saved = [], advanced = [], configured_columns = [], sort_by = "name", view = "List",
+	hidden_field = "",
+} = {}) {
 	const listview_settings = {};
-	const meta = {fields: ["item_code", "warehouse", "actual_qty", "company", "ordered_qty"]
-		.map(fieldname => ({fieldname}))};
+	const meta = {fields: [...new Set(["item_code", "warehouse", "actual_qty", "company", "ordered_qty", ...configured_columns])]
+		.map(fieldname => fieldname === "ordered_qty" ? {fieldname, label: "Ordered Qty"} : {fieldname})};
+	const header_titles = new Map();
+	const unsortable_headers = new Set();
+	const sort_labels = new Map();
 	let settings_dialog;
+	class Filter {
+		constructor(filter_list, fieldname) {
+			this.filter_list = filter_list;
+			this.fieldname = fieldname;
+			this.make_select();
+		}
+		make_select() {
+			const fields = Object.fromEntries(meta.fields.map(field => [field.fieldname, field]));
+			this.fieldselect = {
+				fields_by_name: {Bin: fields},
+				options: [
+					{doctype: "Bin", fieldname: "ordered_qty", label: fields.ordered_qty.label},
+					{doctype: "Sales Order Item", fieldname: "ordered_qty", label: "Ordered Qty"},
+				],
+				awesomplete: {},
+				set_value(doctype, fieldname) {
+					this.selected_doctype = doctype;
+					this.selected_fieldname = fieldname;
+					this.input_label = this.options.find(field =>
+						field.doctype === doctype && field.fieldname === fieldname)?.label;
+				},
+			};
+			this.fieldselect.set_value("Bin", this.fieldname);
+		}
+	}
 	const frappe = {
 		listview_settings,
 		utils: {escape_html: value => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;")},
+		format: value => String(value),
 		get_meta: () => meta,
 		model: {
 			with_doctype: (_doctype, callback) => callback(),
+			get_full_column_name: full_column,
 		},
-		meta: {get_docfield: (_doctype, fieldname) => ({fieldname})},
-		perm: {has_perm: () => true},
+		meta: {get_docfield: (_doctype, fieldname) => ({fieldname, permlevel: Number(fieldname === hidden_field)})},
+		perm: {has_perm: (_doctype, permlevel) => permlevel === 0},
+		ui: {Filter},
 	};
 	vm.runInNewContext(source, {frappe, __: value => value});
 	const settings = listview_settings.Bin;
@@ -85,25 +120,51 @@ function make_bin_list({exact = "", saved = [], advanced = [], configured_column
 		},
 	};
 	const listview = {
-		view: "List",
+		view,
+		doctype: "Bin",
 		page,
 		filter_area,
 		meta,
 		settings,
+		sort_selector: {
+			sort_by,
+			labels: {},
+			wrapper: {find: selector => ({text: value => sort_labels.set(selector, value)})},
+		},
 		list_view_settings: {
 			disable_auto_refresh: 1,
-			fields: JSON.stringify(configured_columns.map(fieldname => ({fieldname}))),
+			fields: JSON.stringify(configured_columns.map(fieldname => meta.fields.find(field => field.fieldname === fieldname))),
 		},
 		view_user_settings: {filters: saved},
-		$result: {css() {}, find: () => ({removeAttr() {}})},
+		$result: {
+			css() {},
+			find: selector => ({
+				removeAttr(attributes) {
+					if (attributes.split(" ").includes("data-sort-by")) unsortable_headers.add(selector);
+					return this;
+				},
+				attr(name, value) {
+					if (name === "title") header_titles.set(selector, value);
+					return this;
+				},
+			}),
+		},
 		get_call_args() {
 			return {
 				method: "frappe.desk.reportview.get",
-				args: {doctype: "Bin", filters: filter_area.get()},
+				args: {
+					doctype: "Bin",
+					filters: filter_area.get(),
+					fields: [...new Set(["name", "warehouse", "actual_qty", ...configured_columns])]
+						.filter(fieldname => fieldname !== hidden_field).map(fieldname => full_column(fieldname)),
+				},
 			};
 		},
 		setup_columns() {
-			this.columns = configured_columns.map(fieldname => ({type: "Field", df: {fieldname}}));
+			this.columns = configured_columns.map(fieldname => ({
+				type: "Field",
+				df: meta.fields.find(field => field.fieldname === fieldname),
+			}));
 		},
 		show_list_settings() {
 			frappe.model.with_doctype("Bin", () => {
@@ -116,6 +177,7 @@ function make_bin_list({exact = "", saved = [], advanced = [], configured_column
 
 	return {
 		settings, filter_area, fields_dict, filter_list, listview, frappe,
+		header_titles, sort_labels, unsortable_headers,
 		get settings_dialog() {return settings_dialog;},
 		type(term) {value = term; input();},
 	};
@@ -178,14 +240,16 @@ test("Bin decodes prefix patterns while keeping explicitly routed conditions", (
 	assert.deepEqual(filter_area.set_standard_filter([exact, item_subset, warehouse]), [exact, item_subset, warehouse]);
 });
 
-test("Bin drops the configured company column and keeps warehouse and actual stock separate", () => {
-	const {listview, filter_area} = make_bin_list({configured_columns: ["company", "ordered_qty", "actual_qty"]});
+test("Bin hides the company column and retains the saved position of in-transit among additional columns", () => {
+	const {listview, filter_area} = make_bin_list({
+		configured_columns: ["company", "projected_qty", "ordered_qty", "planned_qty", "actual_qty"],
+	});
 
 	listview.setup_columns();
 	const fields = Array.from(listview.columns, column => column.df?.fieldname).filter(Boolean);
 	assert.deepEqual(fields, [
-		"item_code", "warehouse", "inventory_stock_location", "actual_qty",
-		"reserved_qty", "stock_uom", "stock_value", "ordered_qty",
+		"item_code", "warehouse", "inventory_stock_location", "actual_qty", "inventory_total_qty",
+		"reserved_qty", "stock_uom", "stock_value", "projected_qty", "ordered_qty", "planned_qty",
 	]);
 	assert.deepEqual(filter_area.get(), [company]);
 });
@@ -201,13 +265,80 @@ test("Bin list settings exclude company from options and previously selected fie
 	assert.deepEqual(fixture.settings_dialog.meta.fields.map(field => field.fieldname), [
 		"item_code", "warehouse", "actual_qty", "ordered_qty",
 	]);
+	assert.equal(fixture.settings_dialog.meta.fields.find(field => field.fieldname === "ordered_qty").label, "In-transit Qty");
 	assert.deepEqual(JSON.parse(fixture.settings_dialog.settings.fields), [
-		{fieldname: "warehouse"}, {fieldname: "ordered_qty"},
+		{fieldname: "warehouse"}, {fieldname: "ordered_qty", label: "In-transit Qty"},
 	]);
 	assert.equal(fixture.settings_dialog.settings.disable_auto_refresh, 1);
 	assert.equal(frappe.get_meta, original_get_meta);
 	assert(frappe.get_meta("Bin").fields.some(field => field.fieldname === "company"));
 	assert.equal(listview.list_view_settings, original_settings);
+});
+
+test("Bin uses the in-transit label and explains the quantity while keeping the original field", () => {
+	const {listview, frappe, header_titles, sort_labels} = make_bin_list({
+		configured_columns: ["ordered_qty"], sort_by: "ordered_qty",
+	});
+	const ordered_qty = listview.columns.find(column => column.df?.fieldname === "ordered_qty").df;
+
+	assert.equal(ordered_qty.label, "In-transit Qty");
+	assert.match(header_titles.get('[data-sort-by="ordered_qty"]'), /awaiting supplier shipment/);
+	assert.equal(listview.sort_selector.labels.ordered_qty, ordered_qty.label);
+	assert.equal(sort_labels.get('.option[data-value="ordered_qty"]'), ordered_qty.label);
+	assert.equal(sort_labels.get(".dropdown-text"), ordered_qty.label);
+	assert.equal(frappe.get_meta("Bin").fields.find(field => field.fieldname === "ordered_qty").label, "Ordered Qty");
+});
+
+test("Bin totals actual and in-transit quantities even when the in-transit column is hidden", () => {
+	const {listview, settings, header_titles, unsortable_headers} = make_bin_list({
+		configured_columns: ["actual_qty"],
+	});
+	const total_stock = listview.columns.find(column => column.df?.fieldname === "inventory_total_qty").df;
+	const format_total = listview.settings.formatters.inventory_total_qty;
+	const selector = '[data-sort-by="inventory_total_qty"]';
+
+	assert.equal(total_stock.label, "Total Stock Qty");
+	assert.equal(listview.columns.some(column => column.df?.fieldname === "ordered_qty"), false);
+	assert(!settings.add_fields.includes("ordered_qty"));
+	assert(listview.get_call_args().args.fields.includes(full_column("ordered_qty")));
+	assert.equal(format_total("", total_stock, {actual_qty: 60, ordered_qty: 40}), "100");
+	assert.equal(format_total("", total_stock, {actual_qty: -2, ordered_qty: "3.5"}), "1.5");
+	assert.equal(format_total("", total_stock, {actual_qty: 12, ordered_qty: null}), "12");
+	assert.match(format_total("", total_stock, {actual_qty: 60}), /—/);
+	assert.match(format_total("", total_stock, {actual_qty: "XXXXXXXX", ordered_qty: 40}), /—/);
+	assert.equal(header_titles.get(selector), "Actual stock plus the quantity in transit.");
+	assert(unsortable_headers.has(selector));
+});
+
+test("Bin only requests the in-transit operand for permitted inventory rows", () => {
+	const transit = full_column("ordered_qty");
+	const report = make_bin_list({view: "Report"});
+	assert(!report.settings.add_fields.includes("ordered_qty"));
+	assert(!report.listview.get_call_args().args.fields.includes(transit));
+
+	const denied = make_bin_list({hidden_field: "ordered_qty"}).listview;
+	assert(!denied.get_call_args().args.fields.includes(transit));
+	assert(!denied.columns.some(column => column.df?.fieldname === "inventory_total_qty"));
+
+	const {listview} = make_bin_list({configured_columns: ["ordered_qty"]});
+	assert.equal(listview.get_call_args().args.fields.filter(field => field === transit).length, 1);
+});
+
+test("Bin relabels an advanced filter on creation and reopening within Inventory Details", () => {
+	const {listview, frappe} = make_bin_list();
+	const filter = new frappe.ui.Filter(listview, "ordered_qty");
+	const option_label = instance => instance.fieldselect.options[0].label;
+
+	assert.equal(option_label(filter), "In-transit Qty");
+	assert.equal(filter.fieldselect.input_label, "In-transit Qty");
+	assert.equal(filter.fieldselect.fields_by_name.Bin.ordered_qty.label, "In-transit Qty");
+	assert.equal(filter.fieldselect.awesomplete.list, filter.fieldselect.options);
+	assert.equal(filter.fieldselect.options[1].label, "Ordered Qty");
+
+	filter.make_select();
+	assert.equal(filter.fieldselect.input_label, "In-transit Qty");
+	assert.equal(option_label(new frappe.ui.Filter({doctype: "Bin", view: "Report"}, "ordered_qty")), "Ordered Qty");
+	assert.equal(frappe.get_meta("Bin").fields.find(field => field.fieldname === "ordered_qty").label, "Ordered Qty");
 });
 
 test("Bin displays location beneath its actual warehouse and keeps the stored location filter", () => {
@@ -223,9 +354,13 @@ test("Bin displays location beneath its actual warehouse and keeps the stored lo
 	assert.match(inventory_stock_location("AC-01-07", {}, row), /data-filter="warehouse,=,AC-01-07 - AKI">AC-01-07/);
 	assert.match(warehouse("成品 - AKI", {}, {}), /data-filter="warehouse,=,成品 - AKI"/);
 	assert.match(inventory_stock_location(null, {}, {}), /—/);
-	assert.deepEqual(listview.get_call_args(), {
+	assert.deepEqual(structuredClone(listview.get_call_args()), {
 		method: "custom_filters.custom_filters.warehouse.get_inventory_detail_rows",
-		args: {doctype: "Bin", filters: [company]},
+		args: {
+			doctype: "Bin",
+			filters: [company],
+			fields: ["name", "warehouse", "actual_qty", "ordered_qty"].map(fieldname => full_column(fieldname)),
+		},
 	});
 });
 
