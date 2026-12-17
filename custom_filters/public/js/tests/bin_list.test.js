@@ -16,6 +16,7 @@ function make_bin_list({exact = "", saved = [], advanced = [], configured_column
 	let settings_dialog;
 	const frappe = {
 		listview_settings,
+		utils: {escape_html: value => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;")},
 		get_meta: () => meta,
 		model: {
 			with_doctype: (_doctype, callback) => callback(),
@@ -88,12 +89,19 @@ function make_bin_list({exact = "", saved = [], advanced = [], configured_column
 		page,
 		filter_area,
 		meta,
+		settings,
 		list_view_settings: {
 			disable_auto_refresh: 1,
 			fields: JSON.stringify(configured_columns.map(fieldname => ({fieldname}))),
 		},
 		view_user_settings: {filters: saved},
-		$result: {css() {}},
+		$result: {css() {}, find: () => ({removeAttr() {}})},
+		get_call_args() {
+			return {
+				method: "frappe.desk.reportview.get",
+				args: {doctype: "Bin", filters: filter_area.get()},
+			};
+		},
 		setup_columns() {
 			this.columns = configured_columns.map(fieldname => ({type: "Field", df: {fieldname}}));
 		},
@@ -176,7 +184,8 @@ test("Bin drops the configured company column and keeps warehouse and actual sto
 	listview.setup_columns();
 	const fields = Array.from(listview.columns, column => column.df?.fieldname).filter(Boolean);
 	assert.deepEqual(fields, [
-		"item_code", "warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value", "ordered_qty",
+		"item_code", "warehouse", "inventory_stock_location", "actual_qty",
+		"reserved_qty", "stock_uom", "stock_value", "ordered_qty",
 	]);
 	assert.deepEqual(filter_area.get(), [company]);
 });
@@ -199,4 +208,36 @@ test("Bin list settings exclude company from options and previously selected fie
 	assert.equal(frappe.get_meta, original_get_meta);
 	assert(frappe.get_meta("Bin").fields.some(field => field.fieldname === "company"));
 	assert.equal(listview.list_view_settings, original_settings);
+});
+
+test("Bin displays location beneath its actual warehouse and keeps the stored location filter", () => {
+	const {listview} = make_bin_list();
+	const {warehouse, inventory_stock_location} = listview.settings.formatters;
+	const row = {
+		warehouse: "AC-01-07 - AKI",
+		inventory_warehouse_group: "成品仓 - AKI",
+		inventory_stock_location: "AC-01-07",
+	};
+
+	assert.match(warehouse(row.warehouse, {}, row), /成品仓 - AKI/);
+	assert.match(inventory_stock_location("AC-01-07", {}, row), /data-filter="warehouse,=,AC-01-07 - AKI">AC-01-07/);
+	assert.match(warehouse("成品 - AKI", {}, {}), /data-filter="warehouse,=,成品 - AKI"/);
+	assert.match(inventory_stock_location(null, {}, {}), /—/);
+	assert.deepEqual(listview.get_call_args(), {
+		method: "custom_filters.custom_filters.warehouse.get_inventory_detail_rows",
+		args: {doctype: "Bin", filters: [company]},
+	});
+});
+
+test("Bin leaves an inaccessible warehouse blank and still shows its authorized location", () => {
+	const {listview} = make_bin_list();
+	const {warehouse, inventory_stock_location} = listview.settings.formatters;
+	const row = {
+		warehouse: "AC-01-07 - AKI",
+		inventory_warehouse_group: null,
+		inventory_stock_location: "AC-01-07",
+	};
+
+	assert.equal(warehouse(row.warehouse, {}, row), '<span class="text-muted">—</span>');
+	assert.match(inventory_stock_location(row.inventory_stock_location, {}, row), />AC-01-07<\/a>/);
 });

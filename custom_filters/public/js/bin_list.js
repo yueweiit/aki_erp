@@ -1,6 +1,8 @@
 (function () {
 	const filter_fieldname = "warehouse";
 	const filter_wrapper_class = "custom-filters-warehouse";
+	const stock_location_fieldname = "inventory_stock_location";
+	const empty_cell = '<span class="text-muted">—</span>';
 	let current_settings = wrap_bin_list_settings(frappe.listview_settings["Bin"] || {});
 
 	Object.defineProperty(frappe.listview_settings, "Bin", {
@@ -144,18 +146,68 @@
 			const fields = ["warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value"];
 			const extra = this.columns.filter(column => column.type === "Field"
 				&& !["name", "item_code", "company", ...fields].includes(column.df?.fieldname));
+			const stock_columns = fields.map(name => frappe.meta.get_docfield("Bin", name))
+				.filter(df => df && frappe.perm.has_perm("Bin", df.permlevel || 0, "read"))
+				.map(df => ({type: "Field", df}));
+			const warehouse_column = stock_columns.findIndex(column => column.df.fieldname === "warehouse");
+			if (warehouse_column !== -1) {
+				stock_columns.splice(warehouse_column + 1, 0, {
+					type: "Field",
+					df: {fieldname: stock_location_fieldname, label: __("Stock Location"), fieldtype: "Data"},
+				});
+			}
 			this.columns = [
 				{type: "Subject", df: frappe.meta.get_docfield("Bin", "item_code")},
 				{type: "Tag"},
-				...fields.map(name => frappe.meta.get_docfield("Bin", name))
-					.filter(df => df && frappe.perm.has_perm("Bin", df.permlevel || 0, "read"))
-					.map(df => ({type: "Field", df})),
+				...stock_columns,
 				...extra,
 			];
 		};
+		install_stock_location_display(listview);
 		install_inventory_list_settings(listview);
 		listview.setup_columns();
 		listview.render_header(true);
+	}
+
+	function install_stock_location_display(listview) {
+		const get_call_args = listview.get_call_args.bind(listview);
+		listview.get_call_args = function () {
+			const call = get_call_args();
+			if (call.method === "frappe.desk.reportview.get") {
+				call.method = "custom_filters.custom_filters.warehouse.get_inventory_detail_rows";
+			}
+			return call;
+		};
+
+		const render_header = listview.render_header.bind(listview);
+		listview.render_header = function (...args) {
+			render_header(...args);
+			// The location is derived from the warehouse tree and has no Bin sort field.
+			this.$result.find(`[data-sort-by="${stock_location_fieldname}"]`).removeAttr("data-sort-by title");
+		};
+
+		const formatters = listview.settings.formatters;
+		listview.settings = {
+			...listview.settings,
+			formatters: {
+				...formatters,
+				warehouse(value, df, row) {
+					const group = row.inventory_warehouse_group;
+					if (group) return `<span class="ellipsis">${frappe.utils.escape_html(group)}</span>`;
+					if (row.inventory_stock_location) return empty_cell;
+					return formatters?.warehouse ? formatters.warehouse(value, df, row) : warehouse_link(value);
+				},
+				[stock_location_fieldname](value, df, row) {
+					return value ? warehouse_link(row.warehouse, value) : empty_cell;
+				},
+			},
+		};
+	}
+
+	function warehouse_link(warehouse, label = warehouse) {
+		if (!warehouse) return empty_cell;
+		const escape = frappe.utils.escape_html;
+		return `<a class="filterable ellipsis" data-filter="${escape(`warehouse,=,${warehouse}`)}">${escape(label)}</a>`;
 	}
 
 	function install_inventory_list_settings(listview) {
