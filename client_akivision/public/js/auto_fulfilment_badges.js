@@ -9,21 +9,78 @@
 	let lastStartedRequest = 0;
 	let lastAppliedRequest = 0;
 	let timer;
+	let moduleNavContainer;
+
+	function hasBusinessFilters(query) {
+		const options = new URLSearchParams(query);
+		options.delete("sidebar");
+		return options.size > 0;
+	}
 
 	function listSlug(link) {
-		if (link.origin !== window.location.origin) return;
-		const options = new URLSearchParams(link.search);
-		options.delete("sidebar");
-		if (options.size) return;
+		if (link.origin !== window.location.origin) return null;
+		// Frappe can append route options after the tab fragment.
+		const fragmentQuery = link.hash.indexOf("?");
+		if (hasBusinessFilters(link.search) ||
+			(fragmentQuery !== -1 && hasBusinessFilters(link.hash.slice(fragmentQuery)))) return null;
 		const slug = link.pathname.match(/^\/(?:desk|app)\/([^/]+)(?:\/view\/list)?\/?$/)?.[1];
 		return Object.hasOwn(types, slug) ? slug : null;
+	}
+
+	function sidebarListSlug(item) {
+		if (item.type !== "Link") return null;
+		try {
+			if (item.link_type === "URL") {
+				return item.url ? listSlug(new URL(item.url, document.baseURI)) : null;
+			}
+			if (item.link_type !== "DocType" || !item.link_to) return null;
+			const slug = frappe.router.slug(item.link_to);
+			if (!Object.hasOwn(types, slug)) return null;
+
+			const filters = JSON.parse(item.filters || "[]");
+			const options = JSON.parse(item.route_options || "{}");
+			if (Object.keys(filters || {}).length || hasBusinessFilters(options || {})) {
+				return null;
+			}
+			return slug;
+		} catch (error) {
+			if (error instanceof SyntaxError || error instanceof TypeError) return null;
+			throw error;
+		}
+	}
+
+	function unreadCount(slug) {
+		return slug ? unreadCounts[slug.replaceAll("-", "_")] || 0 : 0;
+	}
+
+	function renderModuleBadges() {
+		if (!moduleNavContainer) return;
+		const sidebars = frappe.boot.workspace_sidebar_item || {};
+		const visibleIcons = (frappe.boot.desktop_icons || []).filter(icon => icon?.label && Number(icon.hidden) !== 1);
+		const parentLabels = new Set(visibleIcons.map(icon => icon.parent_icon).filter(Boolean));
+		const unreadModules = new Set();
+		for (const icon of visibleIcons) {
+			const opensFolder = !icon.parent_icon && (icon.icon_type === "Folder" || parentLabels.has(icon.label));
+			if (icon.link_type !== "Workspace Sidebar" || opensFolder) continue;
+			const items = sidebars[icon.label.toLowerCase()]?.items || [];
+			if (items.some(item => unreadCount(sidebarListSlug(item)) > 0)) {
+				unreadModules.add(icon.parent_icon || icon.label);
+			}
+		}
+		for (const button of moduleNavContainer.querySelectorAll("#custom-filters-right-sidebar button[data-icon-label]")) {
+			const hasUnread = unreadModules.has(button.dataset.iconLabel);
+			if (button.hasAttribute("data-aki-module-unread") === hasUnread) continue;
+			button.toggleAttribute("data-aki-module-unread", hasUnread);
+			const label = __(button.dataset.iconLabel);
+			button.setAttribute("aria-label", hasUnread ? __("{0} has unread drafts", [label]) : label);
+		}
 	}
 
 	function renderBadges() {
 		for (const link of document.querySelectorAll(".body-sidebar .sidebar-items a.item-anchor[href]")) {
 			const row = link.parentElement;
 			const slug = listSlug(link);
-			const count = slug && unreadCounts[slug.replaceAll("-", "_")];
+			const count = unreadCount(slug);
 			let badge = row.querySelector(":scope > .auto-fulfilment-badge");
 			if (!(count > 0) || !link.querySelector(".sidebar-item-label")) {
 				badge?.remove();
@@ -40,6 +97,7 @@
 			badge.title = label;
 			badge.setAttribute("aria-label", label);
 		}
+		renderModuleBadges();
 	}
 
 	function refresh() {
@@ -88,6 +146,20 @@
 	}
 	$(document).on("sidebar_setup.akiAutoDraftBadges", (_event, data) => observeMenu(data?.sidebar));
 	observeMenu(window.frappe?.app?.sidebar);
+
+	const moduleObserver = new MutationObserver(renderModuleBadges);
+	function observeModuleNav() {
+		const container = document.querySelector(".custom-filters-right-sidebar-container");
+		if (container === moduleNavContainer) return;
+		moduleObserver.disconnect();
+		moduleNavContainer = container;
+		if (container) moduleObserver.observe(container, { childList: true, subtree: true });
+		renderModuleBadges();
+	}
+	// Custom Filters mounts the module navigation directly under the body.
+	new MutationObserver(observeModuleNav).observe(document.body, { childList: true });
+	observeModuleNav();
+
 	window.clientAkivisionRefreshAutoFulfilmentBadges = refresh;
 	function bindRealtime() {
 		frappe.realtime.on("aki_unread_drafts_changed", invalidate);

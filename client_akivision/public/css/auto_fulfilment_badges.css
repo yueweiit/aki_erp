@@ -33,6 +33,23 @@
 	outline-offset: 1px;
 }
 
+#custom-filters-right-sidebar [data-aki-module-unread] .custom-filters-right-sidebar-item-icon {
+	position: relative;
+}
+
+#custom-filters-right-sidebar [data-aki-module-unread] .custom-filters-right-sidebar-item-icon::after {
+	content: "";
+	position: absolute;
+	inset-block-start: -2px;
+	inset-inline-end: -3px;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--red-500, #ef4444);
+	box-shadow: 0 0 0 1px var(--fg-color, #fff);
+	pointer-events: none;
+}
+
 .aki-unread-drafts .table th {
 	white-space: nowrap;
 }

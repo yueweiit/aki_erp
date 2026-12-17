@@ -8,6 +8,7 @@ const executablePath = process.env.CHROMIUM_EXECUTABLE_PATH || process.env.PLAYW
 const browser = await chromium.launch({ headless: true, executablePath, args: ["--no-sandbox"] });
 const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
 const result = { base_url: baseUrl, lists: [], console_errors: [], page_errors: [], http_errors: [] };
+const moduleButton = label => page.locator(`#custom-filters-right-sidebar button[data-icon-label="${label}"]`);
 
 page.on("console", (message) => {
 	if (message.type() === "error") result.console_errors.push(message.text());
@@ -38,10 +39,14 @@ function isBesideLabel(dot) {
 async function checkFilteredShortcuts() {
 	const shortcuts = await page.evaluate(async () => {
 		const sidebar = frappe.app.sidebar;
+		const submitted = JSON.stringify([["Delivery Note", "docstatus", "=", 1]]);
+		const selling = JSON.stringify({ sidebar: "Selling" });
 		const entries = [
-			{ label: "Submitted", filters: JSON.stringify([["Delivery Note", "docstatus", "=", 1]]) },
-			{ label: "Selling", route_options: JSON.stringify({ sidebar: "Selling" }) },
+			{ label: "Submitted", filters: submitted },
+			{ label: "Selling", route_options: selling },
 			{ label: "Submitted in Selling", route_options: JSON.stringify({ sidebar: "Selling", docstatus: 1 }) },
+			{ label: "Submitted with tab", tab: "items", filters: submitted },
+			{ label: "Selling with tab", tab: "items", route_options: selling },
 		].map(options => sidebar.make_sidebar_item({
 			container: sidebar.$items_container,
 			item: { type: "Link", link_type: "DocType", link_to: "Delivery Note", ...options },
@@ -50,7 +55,8 @@ async function checkFilteredShortcuts() {
 			await window.clientAkivisionRefreshAutoFulfilmentBadges();
 			return entries.map(({ wrapper }) => {
 				const link = wrapper[0].querySelector("a.item-anchor");
-				const options = Object.fromEntries(new URLSearchParams(link.search));
+				const query = link.search || link.hash.split("?")[1];
+				const options = Object.fromEntries(new URLSearchParams(query));
 				return [options, link.parentElement.querySelectorAll(":scope > .auto-fulfilment-badge").length];
 			});
 		} finally {
@@ -61,6 +67,8 @@ async function checkFilteredShortcuts() {
 		[{ docstatus: "1" }, 0],
 		[{ sidebar: "Selling" }, 1],
 		[{ sidebar: "Selling", docstatus: "1" }, 0],
+		[{ docstatus: "1" }, 0],
+		[{ sidebar: "Selling" }, 1],
 	]);
 }
 
@@ -94,7 +102,10 @@ async function checkMenuTypes() {
 
 async function checkConcurrentRefreshes(link) {
 	const counts = await link.evaluate(async (anchor) => {
-		const countBadges = () => anchor.parentElement.querySelectorAll(":scope > .auto-fulfilment-badge").length;
+		const countBadges = () => [
+			anchor.parentElement.querySelectorAll(":scope > .auto-fulfilment-badge").length,
+			document.querySelectorAll("#custom-filters-right-sidebar [data-icon-label='Selling'][data-aki-module-unread]").length,
+		];
 		function refreshWith(reply) {
 			const call = frappe.call;
 			try {
@@ -119,7 +130,126 @@ async function checkConcurrentRefreshes(link) {
 		await older;
 		return [afterFailure, countBadges()];
 	});
-	assert.deepEqual(counts, [1, 0], "Keep the newest successful count across failures and out-of-order replies");
+	assert.deepEqual(counts, [[1, 1], [0, 0]], "Keep both navigation levels in sync across failures and out-of-order replies");
+}
+
+async function checkFolderBadges(selling) {
+	const visible = await selling.evaluate(async button => {
+		const previous = frappe.boot.desktop_icons;
+		const root = previous.find(icon => icon.label === button.dataset.iconLabel);
+		const folder = {...root, icon_type: "Folder"};
+		const stockChild = {...previous.find(icon => icon.label === "Stock"), parent_icon: root.label};
+		const buyingChild = {label: "Buying", parent_icon: root.label, link_type: "Workspace Sidebar"};
+		const hiddenChild = {...stockChild, hidden: 1};
+		const cases = [
+			[folder, buyingChild],
+			[root, buyingChild],
+			[folder, stockChild],
+			[folder, hiddenChild],
+			[root, hiddenChild],
+		];
+		const states = [];
+		try {
+			for (const icons of cases) {
+				frappe.boot.desktop_icons = icons;
+				await window.clientAkivisionRefreshAutoFulfilmentBadges();
+				states.push(button.hasAttribute("data-aki-module-unread"));
+			}
+			return states;
+		} finally {
+			frappe.boot.desktop_icons = previous;
+			await window.clientAkivisionRefreshAutoFulfilmentBadges();
+		}
+	});
+	assert.deepEqual(visible, [false, false, true, false, true]);
+}
+
+async function checkModuleBadges(setUnread) {
+	const selling = moduleButton("Selling");
+	const stock = moduleButton("Stock");
+	const marked = button => button.getAttribute("data-aki-module-unread");
+	const refresh = () => page.evaluate(() => window.clientAkivisionRefreshAutoFulfilmentBadges());
+	setUnread({delivery_note: 2});
+	await refresh();
+	assert.equal(await marked(selling), "");
+	assert.equal(await marked(stock), "");
+	assert.equal(await marked(moduleButton("Buying")), null);
+	const names = await selling.evaluate(button => {
+		const label = __(button.dataset.iconLabel);
+		return {label, unread: __("{0} has unread drafts", [label])};
+	});
+	await page.evaluate(() => window.CustomFiltersRightSidebar.setup_tooltips());
+	await selling.hover();
+	await page.waitForFunction(() =>
+		document.querySelector('#custom-filters-right-sidebar button[data-icon-label="Selling"]')?.hasAttribute("aria-describedby"));
+	assert.equal(await page.getByRole("button", {name: names.unread, exact: true}).and(selling).count(), 1);
+	await selling.evaluate(button => $(button).tooltip("hide"));
+	const withDot = await selling.boundingBox();
+	assert.equal(await selling.locator(".custom-filters-right-sidebar-item-icon").evaluate(icon =>
+		getComputedStyle(icon, "::after").width), "8px");
+
+	await stock.press("Enter");
+	await page.waitForFunction(() => frappe.app.sidebar.workspace_title?.toLowerCase() === "stock");
+	assert.equal(await marked(selling), "");
+	assert.equal(await marked(stock), "");
+	await page.evaluate(() => frappe.app.sidebar.setup("Selling"));
+
+	const restored = await selling.evaluate(async button => {
+		const replacement = button.cloneNode(true);
+		replacement.removeAttribute("data-aki-module-unread");
+		replacement.setAttribute("aria-label", __(button.dataset.iconLabel));
+		button.replaceWith(replacement);
+		await new Promise(requestAnimationFrame);
+		const marked = replacement.hasAttribute("data-aki-module-unread");
+		replacement.replaceWith(button);
+		return marked;
+	});
+	assert(restored, "A rebuilt module button must regain its unread dot");
+
+	const stockShortcuts = await stock.evaluate(async button => {
+		const sidebar = frappe.boot.workspace_sidebar_item.stock;
+		const previous = sidebar.items;
+		const link = {type: "Link", link_type: "DocType", link_to: "Delivery Note"};
+		const cases = [
+			[{...link, filters: '[["Delivery Note","docstatus","=",1]]'}],
+			[{...link, tab: "items", filters: '[["Delivery Note","docstatus","=",1]]'}],
+			[{...link, route_options: '{"docstatus":1}'}],
+			[{...link, route_options: '{"sidebar":"Stock"}'}],
+			[{type: "Link", link_type: "URL", url: "/app/delivery-note/view/list?sidebar=Stock"}],
+			[{type: "Link", link_type: "URL", url: "/app/delivery-note/view/list#items?docstatus=1"}],
+			[],
+		];
+		const visible = [];
+		try {
+			for (const items of cases) {
+				sidebar.items = items;
+				await window.clientAkivisionRefreshAutoFulfilmentBadges();
+				visible.push(button.hasAttribute("data-aki-module-unread"));
+			}
+			return visible;
+		} finally {
+			sidebar.items = previous;
+			await window.clientAkivisionRefreshAutoFulfilmentBadges();
+		}
+	});
+	assert.deepEqual(stockShortcuts, [false, false, false, true, true, false, false]);
+	await checkFolderBadges(selling);
+
+	await page.setViewportSize({width: 390, height: 844});
+	assert(!(await selling.isVisible()), "The module bar follows its existing mobile visibility");
+	await page.setViewportSize({width: 1440, height: 1000});
+	setUnread({delivery_note: 1});
+	await refresh();
+	assert.equal(await marked(selling), "");
+	assert.equal(await marked(stock), "");
+	setUnread({delivery_note: 0});
+	await refresh();
+	assert.equal(await marked(selling), null);
+	assert.equal(await marked(stock), null);
+	assert.equal(await selling.getAttribute("aria-label"), names.label);
+	const withoutDot = await selling.boundingBox();
+	assert.equal(withoutDot.width, withDot.width);
+	assert.equal(withoutDot.height, withDot.height);
 }
 
 // Exercise the actual sidebar without opening documents or changing anyone's read receipts.
@@ -128,9 +258,10 @@ async function checkSidebarBadges() {
 	const settings = "**/api/method/frappe.model.utils.user_settings.save";
 	const pages = "**/api/method/client_akivision.utils.auto_draft_read.get_unread_draft_page";
 	let unread = 1;
+	let moduleCounts;
 	const doctypes = ["Delivery Note", "Sales Order", "Work Order", "Material Request", "China Sales Settlement",
 		"Purchase Follow Up", "Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"];
-	await page.route(endpoint, (route) => route.fulfill({json: {message: Object.fromEntries(
+	await page.route(endpoint, (route) => route.fulfill({json: {message: moduleCounts || Object.fromEntries(
 		doctypes.map(doctype => [doctype.toLowerCase().replaceAll(" ", "_"), unread])
 	)}}));
 	await page.route(pages, route => {
@@ -219,6 +350,8 @@ async function checkSidebarBadges() {
 		const withoutDot = await row.boundingBox();
 		assert.equal(withoutDot.height, withDot.height, "Unread status must not create another menu row");
 		await checkConcurrentRefreshes(link);
+		await checkModuleBadges(counts => { moduleCounts = counts; });
+		result.module_badges_checked = true;
 	} finally {
 		await page.unroute(endpoint);
 		await page.unroute(settings);
