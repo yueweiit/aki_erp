@@ -19,6 +19,21 @@ REPORT_LABELS = {"Reports", "报表", "Other Reports", "其他报表"}
 SETTINGS_LABELS = {"Settings", "设置"}
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "config" / "other_forms_sidebar.json"
 
+
+def sync_sales_receivables_label():
+    selling = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["Selling"]
+    link = next(link for link in selling["common_links"] if link["link_to"] == "Sales Invoice")
+    route = _sidebar_link_route_key(link)
+    names = [
+        item.name for item in _get_items("Selling")
+        if item.type == "Link" and _sidebar_link_route_key(item) == route and item.label != link["label"]
+    ]
+    if names:
+        for name in names:
+            frappe.db.set_value("Workspace Sidebar Item", name, "label", link["label"], update_modified=False)
+        frappe.clear_cache()
+
+
 def sync_other_forms_sidebar_entries():
 	"""Synchronize configured common and low-frequency form links."""
 	config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))

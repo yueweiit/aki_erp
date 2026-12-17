@@ -804,6 +804,7 @@ after_install = [
 	"client_akivision.utils.selling_dashboard_metrics.ensure_selling_dashboard_cards",
 	"client_akivision.utils.buying_dashboard_metrics.ensure_buying_dashboard_chart",
 	"client_akivision.utils.order_numbering.sync_order_naming_series",
+	"client_akivision.utils.other_forms_sidebar.sync_sales_receivables_label",
 ]
 
 # Procurement and stock helpers belong to this App, independent of MES.

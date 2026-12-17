@@ -6,7 +6,7 @@
       {"link_type": "DocType", "link_to": "Quotation", "label": "报价单"},
       {"link_type": "DocType", "link_to": "Sales Order", "label": "销售订单"},
       {"link_type": "DocType", "link_to": "Delivery Note", "label": "送货单"},
-      {"link_type": "DocType", "link_to": "Sales Invoice", "label": "销售发票"},
+      {"link_type": "DocType", "link_to": "Sales Invoice", "label": "Sales Receivables Overview"},
       {"link_type": "DocType", "link_to": "Item Price", "label": "物料价格"},
       {"link_type": "DocType", "link_to": "Item", "label": "物料表"}
     ],
