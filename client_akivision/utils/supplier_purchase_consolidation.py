@@ -7,6 +7,7 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import flt, getdate, nowdate
 
+from client_akivision.utils.auto_draft_origin import register_generated_draft
 from client_akivision.utils.purchase_order_draft import _make_item, run_purchase_draft_transaction
 from client_akivision.utils.supply_stock import EPSILON
 
@@ -346,6 +347,7 @@ def _create_supplier_purchase_order(supplier, allocations):
 		for po in drafts:
 			if not po.flags.get("source_allocation_items"):
 				continue
+			register_generated_draft(po)
 			if po.is_new():
 				po.insert()
 			else:

@@ -8,6 +8,7 @@ from frappe.utils import flt, getdate, nowdate
 
 from client_akivision.utils import purchase_comparison as comparison
 from client_akivision.utils import supply_setup
+from client_akivision.utils.auto_draft_origin import register_generated_draft
 from client_akivision.utils.purchase_order_payment_flow import sync_purchase_order_flow
 from client_akivision.utils.supply_stock import EPSILON, excess_supply, lock_company
 
@@ -512,6 +513,7 @@ def priced_draft(mr, source, remaining, supplier, confirmation):
 			qty=row.qty,
 		),
 	)
+	register_generated_draft(po)
 	po.save()
 	order_names = [n.strip() for n in (confirmation.purchase_orders or "").split(",") if n.strip()]
 	confirmation.db_set(

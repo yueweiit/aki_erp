@@ -65,7 +65,10 @@ async function checkFilteredShortcuts() {
 }
 
 async function checkMenuTypes() {
-	const types = ["Sales Order", "Delivery Note", "Work Order", "China Sales Settlement", "Purchase Follow Up"];
+	const types = await page.evaluate(() => Object.values(window.client_akivision.unreadDraftTypes));
+	for (const doctype of ["Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"]) {
+		assert(types.includes(doctype), `${doctype} must use the shared badge rules`);
+	}
 	const badges = await page.evaluate(async types => {
 		const sidebar = frappe.app.sidebar;
 		const entries = types.map(doctype => sidebar.make_sidebar_item({
@@ -125,10 +128,11 @@ async function checkSidebarBadges() {
 	const settings = "**/api/method/frappe.model.utils.user_settings.save";
 	const pages = "**/api/method/client_akivision.utils.auto_draft_read.get_unread_draft_page";
 	let unread = 1;
-	await page.route(endpoint, (route) => route.fulfill({ json: { message: {
-		delivery_note: unread, sales_order: unread, work_order: unread,
-		china_sales_settlement: unread, purchase_follow_up: unread,
-	} } }));
+	const doctypes = ["Delivery Note", "Sales Order", "Work Order", "Material Request", "China Sales Settlement",
+		"Purchase Follow Up", "Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"];
+	await page.route(endpoint, (route) => route.fulfill({json: {message: Object.fromEntries(
+		doctypes.map(doctype => [doctype.toLowerCase().replaceAll(" ", "_"), unread])
+	)}}));
 	await page.route(pages, route => {
 		const args = new URLSearchParams(route.request().postData());
 		const size = Number(args.get("page_size")), start = (Number(args.get("page")) - 1) * size;
@@ -143,7 +147,7 @@ async function checkSidebarBadges() {
 		return route.fulfill({ json: { message: JSON.parse(args.get("user_settings")) } });
 	});
 	try {
-		await page.goto(`${baseUrl}/desk/selling`);
+		await page.goto(`${baseUrl}/desk/selling`, {waitUntil: "domcontentloaded"});
 		const link = page.locator('.body-sidebar .sidebar-items a.item-anchor[href="/desk/delivery-note"]').first();
 		await link.waitFor();
 		const dot = link.locator("xpath=following-sibling::a[contains(@class,'auto-fulfilment-badge')]");
@@ -230,7 +234,7 @@ try {
 		await page.locator("#login_email").fill(process.env.FRAPPE_USER || "Administrator");
 		await page.locator("#login_password").fill(process.env.FRAPPE_PASSWORD || "admin");
 		await page.locator("button.btn-login").click();
-		await page.waitForURL(/\/app|\/desk/, { timeout: 20000 });
+		await page.waitForURL(/\/app|\/desk/, {timeout: 20000, waitUntil: "domcontentloaded"});
 	}
 
 	await checkSidebarBadges();

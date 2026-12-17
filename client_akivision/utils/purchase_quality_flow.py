@@ -4,6 +4,8 @@ from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.utils import flt
 
+from client_akivision.utils.auto_draft_origin import register_generated_draft
+
 
 def ensure_schema():
 	create_custom_fields(
@@ -165,6 +167,7 @@ def create_receiving_notice(purchase_order):
 		})
 	if not notice.items:
 		frappe.throw(_("采购订单没有可通知的待收物料"))
+	register_generated_draft(notice)
 	notice.insert()
 	return {"receiving_notice": notice.name}
 
@@ -199,6 +202,7 @@ def create_quality_inspections_from_notice(receiving_notice):
 				"item_name": row.item_name, "item_code": row.item_code, "inspection_qty": row.received_qty,
 				"accepted_qty": 0, "rejected_qty": 0, "purchase_order_item": row.purchase_order_item,
 			})
+		register_generated_draft(qi)
 		qi.insert()
 		created.append(qi.name)
 	return {"created": created, "existing": existing, "quality_inspections": created + existing}
@@ -249,6 +253,7 @@ def create_quality_inspections(purchase_order):
 				"purchase_order_item": row.name,
 			},
 		)
+		register_generated_draft(qi)
 		qi.insert()
 		created.append(qi.name)
 
@@ -345,6 +350,7 @@ def create_purchase_receipt_from_quality(purchase_order=None, receiving_notice=N
 		if row.rejected_qty:
 			row.rejected_warehouse = receipt.rejected_warehouse
 	receipt.flags.ignore_mandatory = False
+	register_generated_draft(receipt)
 	receipt.insert()
 
 	for receipt_row in receipt.items:

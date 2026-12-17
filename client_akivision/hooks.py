@@ -1,4 +1,7 @@
 from client_akivision.utils import branding as _branding
+from client_akivision.utils.auto_draft_rules import REVISION_DOCTYPES as _unread_revision_doctypes
+from client_akivision.utils.auto_draft_rules import SOURCE_FIELDS as _unread_draft_sources
+from client_akivision.utils.auto_draft_rules import TEMPLATE_SOURCE_FIELDS as _unread_draft_template_origins
 
 app_name = "client_akivision"
 app_title = "Client Akivision"
@@ -58,7 +61,7 @@ app_include_js = [
 	"/assets/client_akivision/js/company_desktop_icons.js?v=2026110201",
 	"/assets/client_akivision/js/desktop_icon_logo.js?v=2026110402",
 	"/assets/client_akivision/js/sidebar_icons.js?v=2026121402",
-	"/assets/client_akivision/js/auto_fulfilment_badges.js?v=2026121601",
+	"/assets/client_akivision/js/auto_fulfilment_badges.js?v=2026121602",
 	"/assets/client_akivision/js/project_progress_click_fix.js?v=2026091501",
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
@@ -183,7 +186,7 @@ doctype_list_js = {
 	"Finished Goods Status": "public/js/finished_goods_status_list.js",
 	"Stock Entry": "public/js/document_export_list.js",
 	"Material Stocktake Summary": "public/js/document_export_list.js",
-	"Work Order": ["public/js/document_export_list.js", "public/js/auto_draft_read_badge.js"],
+	"Work Order": ["public/js/document_export_list.js"],
 	"Purchase Receipt": "public/js/document_export_list.js",
 	"Item": ["public/js/document_export_list.js", "public/js/sales_product_item_list.js"],
 	"Project": "public/js/document_export_list.js",
@@ -201,15 +204,14 @@ doctype_css = {
 	"Sales Order": "public/css/sales_order_products.css",
 }
 
-_auto_draft_doctypes = (
-	"Sales Order", "Delivery Note", "Work Order", "Material Request", "China Sales Settlement", "Purchase Follow Up",
-)
-for _auto_draft_doctype in _auto_draft_doctypes:
+for _auto_draft_doctype in _unread_draft_sources:
 	_scripts = doctype_js.get(_auto_draft_doctype, [])
 	_scripts = [_scripts] if isinstance(_scripts, str) else list(_scripts)
 	doctype_js[_auto_draft_doctype] = _scripts + ["public/js/auto_draft_form_read.js"]
-	if _auto_draft_doctype not in ("Delivery Note", "Work Order"):
-		doctype_list_js.setdefault(_auto_draft_doctype, []).append("public/js/auto_draft_read_badge.js")
+	_scripts = doctype_list_js.get(_auto_draft_doctype, [])
+	_scripts = [_scripts] if isinstance(_scripts, str) else list(_scripts)
+	if "public/js/auto_draft_read_badge.js" not in _scripts:
+		doctype_list_js[_auto_draft_doctype] = _scripts + ["public/js/auto_draft_read_badge.js"]
 
 # Keep the Selling workspace configuration in the database, but limit what is
 # returned in the sidebar payload sent to desk users.
@@ -218,7 +220,10 @@ boot_session = ["client_akivision.utils.workspace_sidebar.hide_selling_pos_and_n
 	"client_akivision.utils.product_cost_navigation.configure_entries",
 	"client_akivision.utils.custom_module_navigation.configure_entries",
 	"client_akivision.utils.workspace_sidebar.configure_user_role_sidebar"]
-extend_bootinfo = ["client_akivision.utils.list_quick_entry.extend_bootinfo"]
+extend_bootinfo = [
+	"client_akivision.utils.list_quick_entry.extend_bootinfo",
+	"client_akivision.utils.auto_draft_read.extend_bootinfo",
+]
 
 # Separate costing branches; preserve every existing form script and API.
 for _pcq_doctype in ("Item", "Project", "Work Order"):
@@ -629,6 +634,7 @@ scheduler_events = {
 		"client_akivision.utils.temporary_customer.clear_retired_search_entries",
 		"client_akivision.utils.project_progress.scheduled_recalculate_project_progress",
 		"client_akivision.utils.purchase_order_payment_flow.backfill_purchase_order_flow_status",
+		"client_akivision.utils.auto_draft_origin.clear_expired_templates",
 	],
 }
 
@@ -669,6 +675,7 @@ extend_doctype_class = {
 	"Bulk Transaction Log": ["client_akivision.overrides.bulk_transaction_log.PagedBulkTransactionLogMixin"],
 	"Purchase Order": ["client_akivision.utils.supply_buying.SupplyPurchaseOrderMixin"],
 	"Work Order": ["client_akivision.utils.customer_order_reference.WorkOrderSalesLineMixin"],
+	"Job Card": ["client_akivision.utils.auto_draft_origin.JobCardDraftOriginMixin"],
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
 	"Data Import": ["client_akivision.client_akivision.api.data_import.AKIDataImportMixin"],
 	"File": ["client_akivision.client_akivision.api.sales_import_history.SalesHistoryFileMixin"],
@@ -873,14 +880,35 @@ def _aki_add_event(doctype, event, handler):
 after_install.append("client_akivision.patches.enable_manual_order_reminders.execute")
 after_install.append("client_akivision.utils.finance_auto_draft_settings.ensure_schema")
 after_migrate.append("client_akivision.utils.finance_auto_draft_settings.ensure_schema")
+after_install.append("client_akivision.utils.auto_draft_origin.ensure_schema")
+after_migrate.append("client_akivision.utils.auto_draft_origin.ensure_schema")
 after_app_install = "client_akivision.utils.finance_auto_draft_settings.after_app_install"
 setup_wizard_complete = "client_akivision.utils.finance_auto_draft_settings.initialize_on_setup"
 for _event in ("validate", "before_update_after_submit", "before_cancel"):
 	_aki_add_event("Stock Entry", _event, "client_akivision.utils.stock_movement.set_classification")
 _aki_add_event("Sales Order", "before_validate", "client_akivision.utils.auto_draft_read.stamp_sales_order")
-for _dt in _auto_draft_doctypes:
+for _dt in _unread_draft_sources:
 	for _event in ("on_update", "on_cancel", "on_discard", "on_trash"):
 		_aki_add_event(_dt, _event, "client_akivision.utils.auto_draft_read.draft_changed")
+for _dt in _unread_revision_doctypes:
+	_aki_add_event(_dt, "before_validate", "client_akivision.utils.auto_draft_origin.retain_generated_draft_revision")
+for _dt in _unread_draft_template_origins:
+	_aki_add_event(_dt, "before_insert", "client_akivision.utils.auto_draft_origin.lock_generated_draft_template")
+
+override_whitelisted_methods.update({
+	"erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry":
+		"client_akivision.utils.auto_draft_origin.make_work_order_stock_entry",
+	"erpnext.buying.doctype.purchase_order.purchase_order.make_purchase_receipt":
+		"client_akivision.utils.auto_draft_origin.make_purchase_receipt",
+	"erpnext.stock.doctype.pick_list.pick_list.create_stock_entry":
+		"client_akivision.utils.auto_draft_origin.make_pick_list_stock_entry",
+	"erpnext.manufacturing.doctype.job_card.job_card.make_stock_entry":
+		"client_akivision.utils.auto_draft_origin.make_job_card_stock_entry",
+	"erpnext.controllers.stock_controller.make_quality_inspections":
+		"client_akivision.utils.auto_draft_origin.make_quality_inspections",
+	"erpnext.stock.doctype.quality_inspection.quality_inspection.make_quality_inspection":
+		"client_akivision.utils.auto_draft_origin.make_bom_quality_inspection",
+})
 
 for _dt in ("Purchase Receipt", "Stock Entry"):
 	_aki_add_event(_dt, "before_validate", "client_akivision.utils.quality_release.prepare_receipt")

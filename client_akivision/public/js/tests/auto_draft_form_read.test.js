@@ -6,9 +6,9 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(path.join(__dirname, "../auto_draft_form_read.js"), "utf8");
 
-function setup(embedded = false) {
+function setup(embedded = false, doctype = "Sales Order") {
 	const calls = [], handlers = {};
-	let route = ["Form", "Sales Order", "new-sales-order-local"], onChange;
+	let route = ["Form", doctype, "new-local"], onChange;
 	const api = {
 		get_route: () => route,
 		model: {new_names: {}},
@@ -20,12 +20,17 @@ function setup(embedded = false) {
 		},
 	};
 	const window = {
-		client_akivision: {unreadDraftTypes: {sales_order: "Sales Order"}, unreadDraftsChanged() {}},
+		client_akivision: {
+			unreadDraftTypes: {sales_order: "Sales Order", purchase_order: "Purchase Order"},
+			unreadDraftRevisionField: "draft_revision",
+			unreadDraftRevisionDoctypes: new Set(["Purchase Order"]),
+			unreadDraftsChanged() {},
+		},
 		frameElement: embedded ? {closest: selector => selector === ".aki-order-entry"} : null,
 	};
 	vm.runInNewContext(script, {frappe: api, window});
 	const frm = {doc: {name: route[2], docstatus: 0}, is_new: () => frm.doc.name.startsWith("new-")};
-	return {frm, calls, events: handlers["Sales Order"], api, visit(next) { route = next; onChange(); }};
+	return {frm, calls, events: handlers[doctype], api, visit(next) { route = next; onChange(); }};
 }
 
 test("a first save stays unread until opening the saved order on another visit", async () => {
@@ -82,4 +87,30 @@ test("historical orders and submitted orders do not write read receipts", () => 
 		events.refresh(frm);
 		assert.equal(calls.length, 0);
 	}
+});
+
+test("a generated purchase draft stays unread on save and a new revision can be read", async () => {
+	const {frm, calls, events, api, visit} = setup(false, "Purchase Order");
+	frm.doc.draft_revision = "first";
+	events.before_save(frm);
+	api.model.new_names[frm.doc.name] = "PO-1";
+	frm.doc.name = "PO-1";
+	visit(["Form", "Purchase Order", "PO-1"]);
+	events.after_save(frm);
+	events.refresh(frm);
+	assert.equal(calls.length, 0);
+
+	visit(["List", "Purchase Order", "List"]);
+	visit(["Form", "Purchase Order", "PO-1"]);
+	events.refresh(frm);
+	frm.doc.draft_revision = "second";
+	events.refresh(frm);
+	await new Promise(resolve => setImmediate(resolve));
+	events.refresh(frm);
+	assert.deepEqual(calls.map(call => call.revision), ["first", "second"]);
+
+	Object.assign(frm.doc, {name: "PO-2", draft_revision: null});
+	visit(["Form", "Purchase Order", "PO-2"]);
+	events.refresh(frm);
+	assert.equal(calls.length, 2);
 });

@@ -5,6 +5,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
+from client_akivision.utils.auto_draft_origin import prepare_generated_draft
 from client_akivision.utils.stock_movement import set_classification
 
 EPSILON = 0.000001
@@ -339,7 +340,7 @@ def make_inspection(source_type, source_name, source_row):
 	if qi.custom_inspection_qty <= EPSILON:
 		frappe.throw(_("This receipt item has no uninspected quantity remaining."))
 	qi.sample_size = qi.custom_inspection_qty
-	return qi.as_dict()
+	return prepare_generated_draft(qi.as_dict())
 
 
 def sample_release_origin(source, row):
@@ -407,7 +408,7 @@ def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=
 	finally:
 		frappe.flags.aki_building_quality_release = previous
 	set_classification(entry)
-	return entry.as_dict()
+	return prepare_generated_draft(entry.as_dict())
 
 
 def validate_warehouse(doc, method=None):
@@ -493,7 +494,7 @@ def make_quarantine_receipt(purchase_order=None, receiving_notice=None):
 			if row.qty <= 0: doc.remove(row)
 	if not doc.items: frappe.throw(_("No unreceived notice quantities remain."))
 	prepare_receipt(doc)
-	return doc.as_dict()
+	return prepare_generated_draft(doc.as_dict())
 
 
 def validate_notice_receipt(doc, method=None):

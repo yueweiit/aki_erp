@@ -409,6 +409,7 @@ class TestOrderReminders(unittest.TestCase):
 	def test_customer_reassignment_refreshes_previous_and_current_readers(self):
 		source = frappe.get_doc("Sales Order", frappe.db.get_value("Sales Order", {}, "name"))
 		order = frappe.copy_doc(source)
+		order.docstatus = 0
 		order.naming_series = self.prefix + "-"
 		order.po_no = self.prefix + "-REASSIGN"
 		order.customer = self.customer
@@ -448,23 +449,56 @@ class TestOrderReminders(unittest.TestCase):
 			self.assertEqual(service.get_unread_auto_draft_names(doctype, [shared, other]), [shared])
 			self.assertEqual(service.get_unread_draft_page(doctype)["total"], 1)
 
+	def test_purchase_draft_permissions_and_personal_read_revision(self):
+		doctype = "Purchase Order"
+		viewer = self.users["viewer"]
+		frappe.get_doc("User", viewer).add_roles("Purchase Manager")
+		frappe.db.set_single_value("AKI Permission Settings", {"enabled": 1, "procurement_scope": "Creator"})
+		company, other_company = frappe.get_all("Company", pluck="name", limit=2)
+		frappe.get_doc(dict(
+			doctype="User Permission", user=viewer, allow="Company", for_value=company,
+			apply_to_all_doctypes=0, applicable_for=doctype, hide_descendants=1,
+		)).insert()
+		self.addCleanup(frappe.cache.hdel, "user_permissions", viewer)
+		allowed, denied, other_buyer = (
+			self.prefix + suffix for suffix in ("-PO-ALLOWED", "-PO-DENIED", "-PO-OTHER-BUYER")
+		)
+		revision = frappe.generate_hash(length=32)
+		for name, company_name, owner in (
+			(allowed, company, viewer), (denied, other_company, viewer), (other_buyer, company, "Administrator"),
+		):
+			frappe.get_doc(dict(
+				doctype=doctype, name=name, company=company_name, owner=owner, creation=now_datetime(),
+				**{service.DRAFT_REVISION: revision},
+			)).db_insert()
+		frappe.set_user(viewer)
+		unread = service.get_unread_auto_draft_names
+		names = [allowed, denied, other_buyer]
+		self.assertEqual(unread(doctype, names), [allowed])
+		for denied_name in (denied, other_buyer):
+			with self.assertRaises(frappe.PermissionError):
+				service.mark_auto_draft_read(doctype, denied_name, revision)
+		self.assertTrue(service.mark_auto_draft_read(doctype, allowed, revision)["read"])
+		self.assertEqual(unread(doctype, names), [])
+		frappe.set_user("Administrator")
+		self.assertCountEqual(unread(doctype, names), names)
+
 	def test_only_native_first_save_sets_origin(self):
 		initial = service.unread_count("Sales Order")
 		source = frappe.get_doc("Sales Order", frappe.db.get_value("Sales Order", {}, "name"))
-		previous_response = frappe.local.response
-		self.addCleanup(setattr, frappe.local, "response", previous_response)
 		for mode in ("desk", "import", "api"):
 			doc = frappe.copy_doc(source)
+			doc.docstatus = 0
 			doc.naming_series = self.prefix + "-"
 			doc.name = "new-sales-order-" + frappe.generate_hash(length=8)
 			doc.po_no = self.prefix + "-" + mode
 			doc.set(service.MANUAL_ENTRY, int(mode != "desk"))
-			frappe.local.response = frappe._dict(docs=[])
 			path = "/api/method/" + service.SAVEDOCS if mode != "api" else "/api/resource/Sales Order"
 			request = Request.from_values(path=path, method="POST")
 			frappe.form_dict.update(cmd=service.SAVEDOCS, action="Save")
 			with (
 				patch.object(frappe.local, "request", request, create=True),
+				patch.object(frappe.local, "response", frappe._dict(docs=[]), create=True),
 				patch.dict(frappe.flags, in_import=mode == "import"),
 				patch("frappe.enqueue"),
 			):

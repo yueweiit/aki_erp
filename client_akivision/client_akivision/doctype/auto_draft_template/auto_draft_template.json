@@ -1,0 +1,16 @@
+{
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "field_order": ["origin_digest", "expires_at", "saved_document"],
+ "fields": [
+  {"fieldname": "origin_digest", "fieldtype": "Data", "label": "Draft Origin Digest", "reqd": 1, "read_only": 1},
+  {"fieldname": "expires_at", "fieldtype": "Datetime", "label": "Expires At", "reqd": 1, "read_only": 1, "search_index": 1},
+  {"fieldname": "saved_document", "fieldtype": "Data", "label": "Saved Document", "read_only": 1}
+ ],
+ "index_web_pages_for_search": 0,
+ "module": "Client Akivision",
+ "name": "Auto Draft Template",
+ "permissions": [],
+ "sort_field": "creation",
+ "sort_order": "DESC"
+}

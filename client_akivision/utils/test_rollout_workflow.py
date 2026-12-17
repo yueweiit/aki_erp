@@ -1168,7 +1168,10 @@ class TestNativeRollout(unittest.TestCase):
 			self.assertEqual([(row.warehouse, row.qty) for row in bundle.entries], [(alternate, 1)])
 
 	def test_job_card_uses_operation_then_header_then_material_source(self):
-		from erpnext.manufacturing.doctype.job_card.job_card import make_stock_entry
+		from frappe.model.mapper import make_mapped_doc
+
+		from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
+		from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 
 		source, held = self.warehouses["Available"], self.warehouses["Quarantine"]
 		bom = self.production_bom()
@@ -1205,17 +1208,116 @@ class TestNativeRollout(unittest.TestCase):
 		work.submit()
 		card = frappe.get_doc("Job Card", {"work_order": work.name, "operation": operation})
 		self.assertEqual([row.source_warehouse for row in card.items], [source])
-		transfer = make_stock_entry(card.name)
+		transfer = make_mapped_doc("erpnext.manufacturing.doctype.job_card.job_card.make_stock_entry", card.name)
 		transfer.stock_entry_type = "Material Transfer for Manufacture"
 		self.assertEqual([(r.s_warehouse, r.t_warehouse) for r in transfer.items], [(source, wip)])
+		self.assertTrue(transfer.get(DRAFT_REVISION))
 		transfer.insert()
+		self.assertEqual(get_unread_auto_draft_names("Stock Entry", [transfer.name]), [transfer.name])
 		transfer.submit()
 		ledger = frappe.get_all("Stock Ledger Entry", filters={"voucher_no": transfer.name, "voucher_type": "Stock Entry",
 			"is_cancelled": 0, "item_code": bom.items[0].item_code}, fields=["warehouse", "actual_qty"])
 		self.assertCountEqual([(r.warehouse, r.actual_qty) for r in ledger], [(source, -2), (wip, 2)])
 
-	def test_legacy_shortage_comparison_respects_existing_purchase_drafts(self):
-		from client_akivision.utils import purchase_comparison, supplier_purchase_consolidation
+	def test_native_quality_inspection_draft_is_unread(self):
+		from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
+
+		receipt = self.receive(2)
+		row = receipt.items[0]
+		make_inspections = frappe.get_attr(
+			frappe.override_whitelisted_method("erpnext.controllers.stock_controller.make_quality_inspections")
+		)
+		names = make_inspections(
+			self.company.name,
+			"Stock Entry",
+			receipt.name,
+			[dict(item_code=row.item_code, qty=row.qty, sample_size=1, child_row_reference=row.name)],
+			"Outgoing",
+		)
+		self.assertEqual(len(names), 1)
+		inspection = frappe.get_doc("Quality Inspection", names[0])
+		self.assertEqual(inspection.child_row_reference, row.name)
+		self.assertEqual(get_unread_auto_draft_names("Quality Inspection", names), names)
+
+	def test_job_card_saves_unread_semi_finished_manufacture(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_work_order
+		from frappe.handler import run_doc_method
+		from werkzeug.wrappers import Request
+
+		from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
+
+		source = self.warehouses["Available"]
+		raw, semi = [
+			frappe.get_doc({
+				"doctype": "Item",
+				"item_code": f"ROLLOUT-QA-{stage}-{self.company.abbr}",
+				"item_group": self.item.item_group,
+				"stock_uom": "Nos",
+				"is_stock_item": 1,
+			}).insert().name
+			for stage in ("RAW", "SEMI")
+		]
+		bom = frappe.get_doc({
+			"doctype": "BOM",
+			"item": self.item.name,
+			"company": self.company.name,
+			"quantity": 1,
+			"with_operations": 1,
+			"track_semi_finished_goods": 1,
+		})
+		station = frappe.get_doc({
+			"doctype": "Workstation", "workstation_name": "Rollout Semi-Finished Bench", "production_capacity": 1,
+		}).insert().name
+		for idx, (component, product, label) in enumerate(
+			((raw, semi, "Prepare"), (semi, self.item.name, "Finish")), 1
+		):
+			operation = frappe.get_doc({"doctype": "Operation", "name": f"Rollout Semi-Finished {label}"}).insert().name
+			bom.append("operations", {
+				"operation": operation,
+				"workstation": station,
+				"time_in_mins": 10,
+				"sequence_id": idx,
+				"finished_good": product,
+				"finished_good_qty": 1,
+				"is_final_finished_good": idx == 2,
+				"skip_material_transfer": 1,
+				"source_warehouse": source,
+				"fg_warehouse": self.warehouses["Quarantine"],
+			})
+			bom.append("items", {"item_code": component, "qty": 1, "uom": "Nos", "operation_row_id": idx})
+		bom.insert().submit()
+
+		frappe.db.set_single_value("Manufacturing Settings", "disable_capacity_planning", 1)
+		receipt = self.receive(2, item_code=raw)
+		self.release(self.inspect(receipt, 2, 2), 2)
+		work = make_work_order(bom.name, self.item.name, qty=2, company=self.company.name)
+		work.update({
+			"planned_start_date": today(),
+			"skip_transfer": 1,
+			"source_warehouse": source,
+			"wip_warehouse": source,
+			"fg_warehouse": self.warehouses["Quarantine"],
+		})
+		work.insert().submit()
+		card = frappe.get_doc("Job Card", {"work_order": work.name, "operation": bom.operations[0].operation})
+		card.append("time_logs", {
+			"from_time": f"{today()} 08:00:00", "to_time": f"{today()} 08:10:00", "completed_qty": card.for_quantity,
+		})
+		card.submit()
+		response = frappe._dict(docs=[])
+		with (
+			patch.object(frappe.local, "request", Request.from_values(method="POST"), create=True),
+			patch.object(frappe.local, "response", response, create=True),
+		):
+			run_doc_method("make_stock_entry_for_semi_fg_item", dt=card.doctype, dn=card.name, args={"auto_submit": 0})
+		entry = frappe.get_doc("Stock Entry", response.message["name"])
+		self.assertEqual((entry.docstatus, entry.job_card, entry.purpose), (0, card.name, "Manufacture"))
+		self.assertEqual([row.item_code for row in entry.items if row.is_finished_item], [semi])
+		self.assertEqual(get_unread_auto_draft_names(entry.doctype, [entry.name]), [entry.name])
+
+	def test_legacy_shortage_comparison_creates_and_updates_unread_purchase_drafts(self):
+		from client_akivision.utils import auto_draft_read, purchase_comparison, supplier_purchase_consolidation
+		from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 		from client_akivision.utils.purchase_order_draft import add_item_to_supplier_po_draft
 
 		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 0)
@@ -1266,6 +1368,7 @@ class TestNativeRollout(unittest.TestCase):
 						purchase_comparison=comparison,
 						warehouse=warehouse,
 					)["purchase_order"]
+					self.assertFalse(frappe.db.get_value("Purchase Order", seed, DRAFT_REVISION))
 				elif first_order.endswith("consolidation"):
 					(pending,) = supplier_purchase_consolidation.get_pending_sources(self.company.name, supplier)
 					qty = pending.available_qty if first_order == "full_consolidation" else 1
@@ -1280,15 +1383,86 @@ class TestNativeRollout(unittest.TestCase):
 				elif seed:
 					self.assertNotEqual(name, seed)
 				po = frappe.get_doc("Purchase Order", name)
+				revision = po.get(DRAFT_REVISION)
+				self.assertTrue(revision)
 				self.assertEqual(po.items[0].qty, 1 if first_order == "partial_consolidation" else 2)
 				allocated = frappe.get_all(
 					"Purchase Order Item", filters={"material_request_item": request.items[0].name}, pluck="stock_qty"
 				)
 				self.assertEqual(sum(allocated), 2)
 				self.assertFalse(supplier_purchase_consolidation.get_pending_sources(self.company.name, supplier))
+				self.assertEqual(auto_draft_read.get_unread_auto_draft_names(po.doctype, [name]), [name])
+				self.assertTrue(auto_draft_read.mark_auto_draft_read(po.doctype, name, revision)["read"])
 				self.assertEqual(purchase_comparison.create_po_drafts(comparison), [name])
 				self.assertEqual(po.reload().items[0].qty, 1 if first_order == "partial_consolidation" else 2)
+				self.assertEqual(po.get(DRAFT_REVISION), revision)
+				self.assertEqual(auto_draft_read.get_unread_auto_draft_names(po.doctype, [name]), [])
 			frappe.db.rollback(save_point="legacy_shortage_order_case")
+
+	def test_receipt_mapping_keeps_one_unread_draft_when_adding_purchase_orders(self):
+		from frappe.model.mapper import map_docs
+
+		from client_akivision.utils.auto_draft_origin import TEMPLATE_DOCTYPE
+		from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
+		from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
+
+		supplier = self.supplier().name
+		date = add_days(today(), 5)
+		second_item = frappe.get_doc({
+			"doctype": "Item",
+			"item_code": "ROLLOUT-RECEIPT-OTHER-" + self.company.abbr,
+			"item_group": self.item.item_group,
+			"stock_uom": self.item.stock_uom,
+		}).insert()
+		orders = [
+			frappe.get_doc({
+				"doctype": "Purchase Order",
+				"supplier": supplier,
+				"company": self.company.name,
+				"currency": "CNY",
+				"schedule_date": date,
+				"items": [dict(
+					item_code=item.name, qty=2, rate=15, schedule_date=date, warehouse=self.warehouses["Available"],
+				)],
+			}).insert().submit()
+			for item in (self.item, second_item)
+		]
+		target = frappe.new_doc("Purchase Receipt")
+		target.update({"supplier": supplier, "company": self.company.name})
+		method = "erpnext.buying.doctype.purchase_order.purchase_order.make_purchase_receipt"
+		first = map_docs(method, frappe.as_json([orders[0].name]), target.as_json())
+		reference = first.get(DRAFT_REVISION)
+		self.assertTrue(reference)
+		mapped = map_docs(method, frappe.as_json([orders[1].name]), first.as_json())
+		self.assertEqual(mapped.get(DRAFT_REVISION), reference)
+
+		payload = mapped.as_dict()
+		receipt = frappe.get_doc(payload).insert()
+		self.assertCountEqual([row.purchase_order for row in receipt.items], [order.name for order in orders])
+		self.assertEqual(get_unread_auto_draft_names(receipt.doctype, [receipt.name]), [receipt.name])
+		self.assertEqual(frappe.db.get_value(TEMPLATE_DOCTYPE, reference, "saved_document"), receipt.name)
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc(payload).insert()
+
+	def test_bom_quality_inspection_is_unread_after_entering_the_reference(self):
+		from frappe.model.mapper import make_mapped_doc
+
+		from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
+		from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
+
+		bom = self.production_bom()
+		bom.db_set("inspection_required", 1, update_modified=False)
+		receipt = self.receive(2)
+		inspection = make_mapped_doc(
+			"erpnext.stock.doctype.quality_inspection.quality_inspection.make_quality_inspection", bom.name
+		)
+		self.assertTrue(inspection.get(DRAFT_REVISION))
+		inspection.update({
+			"inspection_type": "In Process", "reference_type": receipt.doctype,
+			"reference_name": receipt.name, "sample_size": 1,
+		})
+		inspection.insert()
+		self.assertEqual(get_unread_auto_draft_names(inspection.doctype, [inspection.name]), [inspection.name])
 
 	def test_operation_source_fallback_and_semi_finished_backflush(self):
 		available, held = self.warehouses["Available"], self.warehouses["Rejected"]

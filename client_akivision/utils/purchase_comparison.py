@@ -544,6 +544,7 @@ def _create_po_drafts(comparison_name):
 			supplier_quotation=row.get("supplier_quotation"),
 			preferred_supplier=preferred_supplier,
 			material_request_source=doc.material_request,
+			generated_shortage=bool(shortage_items),
 			**unit,
 		)
 		if shortage_items:

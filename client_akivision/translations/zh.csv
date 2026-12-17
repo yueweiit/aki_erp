@@ -1986,6 +1986,14 @@ My Unread Drafts,我的未读草稿
 {0} · My Unread Drafts,{0} · 我的未读草稿
 {0}: {1} unread drafts,{0}有 {1} 张未读草稿
 Unread draft,未读草稿
+Unread Draft Revision,未读草稿版本
+Auto Draft Template,自动草稿来源凭证
+Draft Origin Digest,草稿来源摘要
+Expires At,过期时间
+Saved Document,已保存的单据
+This generated draft has expired or is unavailable. Open it again from its source document.,此预填草稿已过期或不可用，请从来源单据重新打开。
+This generated draft has already been saved. Open the saved document from the list.,此预填草稿已保存，请在列表中打开已保存的单据。
+This generated draft changed during saving. Check the list before retrying.,保存期间预填草稿已发生变化，请先在列表中核对，再重试。
 No unread drafts,没有未读草稿
 Manually Entered Order,手工录入订单
 Invalid unread draft page.,未读草稿的分页参数无效。

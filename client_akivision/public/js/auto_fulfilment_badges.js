@@ -1,11 +1,10 @@
 (() => {
-	const types = {
-		"sales-order": "Sales Order", "delivery-note": "Delivery Note", "work-order": "Work Order",
-		"material-request": "Material Request",
-		"china-sales-settlement": "China Sales Settlement", "purchase-follow-up": "Purchase Follow Up",
-	};
+	const configuration = window.frappe?.boot?.aki_unread_drafts || {};
+	const types = Object.freeze(configuration.types || {});
 	const desk = (window.client_akivision ||= {});
-	desk.unreadDraftTypes = Object.freeze(types);
+	desk.unreadDraftTypes = types;
+	desk.unreadDraftRevisionField = configuration.revision_field;
+	desk.unreadDraftRevisionDoctypes = new Set(configuration.revision_doctypes || []);
 	let unreadCounts = {};
 	let lastStartedRequest = 0;
 	let lastAppliedRequest = 0;

@@ -9,21 +9,32 @@ from frappe.utils import cint, now_datetime
 from pypika import Order
 from pypika.terms import Criterion, ExistsCriterion
 
+from client_akivision.utils.auto_draft_rules import (
+	DRAFT_REVISION,
+	FINANCE_SOURCE,
+	MANUAL_ENTRY,
+	READ_REVISION,
+	REVISION_DOCTYPES,
+	SOURCE_FIELDS,
+)
 from client_akivision.utils.finance_auto_draft_settings import get_enabled_at
 
-MANUAL_ENTRY = "custom_aki_manual_order_entry"
 SAVEDOCS = "frappe.desk.form.save.savedocs"
 READ_RECORD = "Auto Draft Read Record"
 CHANGED_EVENT = "aki_unread_drafts_changed"
-SOURCE_FIELDS = {
-	"Sales Order": MANUAL_ENTRY,
-	"Work Order": "custom_auto_fulfilment",
-	"Material Request": "custom_production_shortage_request",
-	"Delivery Note": "custom_auto_fulfilment",
-	"China Sales Settlement": "auto_reconciliation_statement",
-	"Purchase Follow Up": "auto_reconciliation_statement",
-}
 COUNT_KEYS = {doctype: frappe.scrub(doctype) for doctype in SOURCE_FIELDS}
+
+
+def extend_bootinfo(bootinfo):
+	bootinfo.aki_unread_drafts = {
+		"types": {
+			key.replace("_", "-"): doctype
+			for doctype, key in COUNT_KEYS.items()
+			if frappe.db.exists("DocType", doctype, cache=True)
+		},
+		"revision_field": DRAFT_REVISION,
+		"revision_doctypes": REVISION_DOCTYPES,
+	}
 
 
 def stamp_sales_order(doc, method=None):
@@ -156,11 +167,15 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 	filters = {"docstatus": 0, source: 1}
 	if doctype == "Material Request":
 		filters["material_request_type"] = "Purchase"
-	if source == "auto_reconciliation_statement":
+	if source == FINANCE_SOURCE:
 		start = get_enabled_at()
 		if not start:
 			return None
 		filters.update({source: ["is", "set"], "creation": [">=", start]})
+	elif source == DRAFT_REVISION:
+		if not frappe.get_meta(READ_RECORD).has_field(READ_REVISION):
+			return None
+		filters[source] = ["is", "set"]
 	if doctype == "Sales Order" and not _sales_managers(user):
 		filters["owner"] = user
 	if names is not None:
@@ -184,6 +199,8 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 				& (receipt.reference_name == table.name)
 			)
 		)
+		if source == DRAFT_REVISION:
+			seen = seen.where(receipt[READ_REVISION] == table[DRAFT_REVISION])
 		query = query.where(~ExistsCriterion(seen))
 	return query
 
@@ -234,7 +251,7 @@ def get_unread_draft_page(doctype: str, page: int = 1, page_size: int = 20):
 
 
 @frappe.whitelist()
-def mark_auto_draft_read(doctype: str, name: str):
+def mark_auto_draft_read(doctype: str, name: str, revision: str | None = None):
 	if doctype not in SOURCE_FIELDS:
 		frappe.throw(_("Unsupported unread draft type."))
 	doc = frappe.get_doc(doctype, name)
@@ -244,11 +261,40 @@ def mark_auto_draft_read(doctype: str, name: str):
 		return {"read": False}
 	user = frappe.session.user
 	identity = {"user": user, "reference_doctype": doctype, "reference_name": name}
-	if not frappe.db.exists(READ_RECORD, identity):
+	revision_managed = doctype in REVISION_DOCTYPES
+	if revision_managed:
+		# A form may still display the previous contents of a merged purchase draft.
+		# Compare the displayed revision with the locked row before acknowledging it.
+		current = frappe.db.get_value(
+			doctype, name, ["docstatus", DRAFT_REVISION], as_dict=True, for_update=True
+		)
+		if not current or current.docstatus != 0 or not revision or revision != current.get(DRAFT_REVISION):
+			return {"read": False}
+		record = frappe.db.get_value(READ_RECORD, identity, ["name", READ_REVISION], as_dict=True)
+		if record:
+			if record.get(READ_REVISION) != revision:
+				frappe.db.set_value(
+					READ_RECORD, record.name, {"last_read_at": now_datetime(), READ_REVISION: revision}
+				)
+				_notify(get_user_room(user))
+			return {"read": True, "doctype": doctype, "name": name}
+		identity[READ_REVISION] = revision
+
+	# Legacy reminders have one read per document. Revision-aware reads use the
+	# document lock above and have one acknowledgement of the current revision.
+	if revision_managed or not frappe.db.exists(READ_RECORD, identity):
 		now = now_datetime()
-		frappe.get_doc(
+		record = frappe.get_doc(
 			{"doctype": READ_RECORD, **identity, "first_read_at": now, "last_read_at": now}
 		).insert(ignore_permissions=True, ignore_if_duplicate=True)
+		if revision_managed:
+			# The snapshot may predate another read of this document. Resolve an
+			# insert conflict without taking a gap lock on missing receipts.
+			frappe.db.set_value(
+				READ_RECORD,
+				{"name": record.name, READ_REVISION: ["!=", revision]},
+				{"last_read_at": now, READ_REVISION: revision},
+			)
 		_notify(get_user_room(user))
 	return {"read": True, "doctype": doctype, "name": name}
 

@@ -7,6 +7,7 @@ from frappe.utils import flt, getdate
 from client_akivision.client_akivision.doctype.supplier_quote_import.supplier_quote_import import (
 	_default_warehouse,
 )
+from client_akivision.utils.auto_draft_origin import register_generated_draft
 
 
 def run_purchase_draft_transaction(action, *args):
@@ -70,6 +71,7 @@ def _add_item_to_supplier_po_draft(
 	preferred_supplier=None,
 	material_request_source=None,
 	*,
+	generated_shortage=False,
 	uom=None,
 	conversion_factor=None,
 ):
@@ -115,6 +117,8 @@ def _add_item_to_supplier_po_draft(
 			po, item_code, qty, rate, material_request, material_request_item, warehouse, supplier_quotation,
 			uom=uom, conversion_factor=conversion_factor,
 		)
+		if generated_shortage:
+			register_generated_draft(po)
 		po.save()
 		return {"purchase_order": po.name, "action": action}
 
@@ -134,6 +138,8 @@ def _add_item_to_supplier_po_draft(
 			)],
 		}
 	)
+	if generated_shortage:
+		register_generated_draft(po)
 	po.insert()
 	return {"purchase_order": po.name, "action": "created"}
 

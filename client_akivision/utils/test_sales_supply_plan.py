@@ -9,6 +9,7 @@ from client_akivision.utils import auto_draft_read
 from client_akivision.utils import automatic_delivery as auto
 from client_akivision.utils import supply_buying, supply_events, supply_stock, supply_view
 from client_akivision.utils import test_rollout_workflow as rollout
+from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 
 
 class TestSalesSupplyPlan(unittest.TestCase):
@@ -88,7 +89,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		mr.custom_preferred_supplier = self.supplier
 		return order, mr
 
-	def quote(self):
+	def quote(self, item=None):
 		return (
 			frappe.get_doc(
 				dict(
@@ -98,7 +99,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 					transaction_date=today(),
 					valid_till=add_days(today(), 14),
 					currency="CNY",
-					items=[dict(item_code=self.item, qty=1, rate=19, warehouse=self.wh)],
+					items=[dict(item_code=item or self.item, qty=1, rate=19, warehouse=self.wh)],
 				)
 			)
 			.insert()
@@ -759,6 +760,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 
 	def test_shared_supplier_consolidation_and_sales_order_view(self):
 		from client_akivision.utils import purchase_comparison, supplier_purchase_consolidation
+		from client_akivision.utils.auto_draft_origin import backfill_generated_purchase_orders
 
 		self.set_mode(self.item, "外购")
 		frappe.db.set_single_value("Buying Settings", "allow_multiple_items", 1)
@@ -775,6 +777,8 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		).insert()
 		quote.submit()
 		orders = []
+		read = auto_draft_read.mark_auto_draft_read
+		unread = auto_draft_read.get_unread_auto_draft_names
 		for qty in (2, 4):
 			order = self.fixture.order(qty)
 			orders.append(order)
@@ -795,7 +799,26 @@ class TestSalesSupplyPlan(unittest.TestCase):
 				self.assertEqual(len(manual), 1)
 			names = supply_buying.process_request(mr.name)
 			self.assertEqual(len(names), 1, self.demand(order).buying_note)
+			if qty == 2:
+				(first_po,) = names
+				original_revision = frappe.db.get_value("Purchase Order", first_po, DRAFT_REVISION)
+				self.assertTrue(original_revision)
+				self.assertEqual(unread("Purchase Order", names), names)
+				self.assertTrue(read("Purchase Order", first_po, original_revision)["read"])
+				self.assertEqual(unread("Purchase Order", names), [])
+		self.assertEqual(names, [first_po])
 		po = frappe.get_doc("Purchase Order", names[0])
+		revision = po.get(DRAFT_REVISION)
+		self.assertNotEqual(revision, original_revision)
+		self.assertFalse(read(po.doctype, po.name, original_revision)["read"])
+		self.assertEqual(unread(po.doctype, names), names)
+		self.assertTrue(read(po.doctype, po.name, revision)["read"])
+		po.remarks = "Administrative note"
+		po.save()
+		self.assertEqual(po.get(DRAFT_REVISION), revision)
+		self.assertEqual(supply_buying.process_request(mr.name), names)
+		self.assertEqual(po.reload().get(DRAFT_REVISION), revision)
+		self.assertEqual(unread(po.doctype, names), [])
 		self.assertEqual([r.qty for r in po.items], [2, 4])
 		self.assertEqual({r.sales_order_item for r in po.items}, {o.items[0].name for o in orders})
 		self.assertTrue(
@@ -806,6 +829,106 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.assertEqual(view.customer_order_no, orders[0].po_no)
 		self.assertIn("Purchasing to submit order", view.next_actions)
 		self.assertIn(po.name, [r["name"] for r in view.references])
+		frappe.db.set_value(po.doctype, po.name, DRAFT_REVISION, None)
+		backfill_generated_purchase_orders()
+		historical_revision = po.reload().get(DRAFT_REVISION)
+		self.assertTrue(historical_revision)
+		backfill_generated_purchase_orders()
+		self.assertEqual(po.reload().get(DRAFT_REVISION), historical_revision)
+
+	def test_unread_drafts_follow_shortage_purchase_to_production(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import create_pick_list
+		from frappe.model.mapper import make_mapped_doc
+
+		from client_akivision.utils import quality_release
+		from client_akivision.utils.auto_draft_origin import TEMPLATE_DOCTYPE
+		from client_akivision.utils.purchase_quality_flow import create_receiving_notice
+
+		def assert_unread(doc, expected=True):
+			names = auto_draft_read.get_unread_auto_draft_names(doc.doctype, [doc.name])
+			self.assertEqual(names, [doc.name] if expected else [], doc.doctype)
+
+		def save_template(values):
+			doc = frappe.get_doc(values)
+			reference = doc.get(DRAFT_REVISION)
+			self.assertTrue(frappe.db.exists(TEMPLATE_DOCTYPE, reference), doc.doctype)
+			self.assertFalse(frappe.db.exists(doc.doctype, {DRAFT_REVISION: reference}))
+			doc.insert()
+			self.assertNotEqual(doc.get(DRAFT_REVISION), reference)
+			self.assertEqual(frappe.db.get_value(TEMPLATE_DOCTYPE, reference, "saved_document"), doc.name)
+			assert_unread(doc)
+			return doc
+
+		wip = frappe.get_doc(dict(
+			doctype="Warehouse", warehouse_name="Unread Draft WIP", company=self.company.name,
+			custom_aki_stock_state="Available",
+		)).insert()
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "外购")
+		self.quote(raw.name)
+		order = self.fixture.order(2)
+		(work,) = auto.process(order.name)["work_orders"]
+		demand = self.demand(order, raw.name)
+		request = next(row.reference_name for row in demand.supplies if row.kind == "Request")
+		mr = frappe.get_doc("Material Request", request)
+		assert_unread(mr)
+		mr.custom_preferred_supplier = self.supplier
+		mr.submit()
+		(po_name,) = supply_buying.process_request(mr.name)
+		po = frappe.get_doc("Purchase Order", po_name)
+		assert_unread(po)
+		po.submit()
+		assert_unread(po, False)
+		native_receipt = make_mapped_doc(
+			"erpnext.buying.doctype.purchase_order.purchase_order.make_purchase_receipt", po.name
+		)
+		self.assertTrue(native_receipt.get(DRAFT_REVISION))
+		self.assertFalse(frappe.db.exists(native_receipt.doctype, {DRAFT_REVISION: native_receipt.get(DRAFT_REVISION)}))
+		notice = frappe.get_doc("Purchase Receiving Notice", create_receiving_notice(po.name)["receiving_notice"])
+		assert_unread(notice)
+		copy = frappe.copy_doc(notice, ignore_no_copy=False)
+		self.assertFalse(copy.get(DRAFT_REVISION))
+		copy.set(DRAFT_REVISION, notice.get(DRAFT_REVISION))
+		copy.insert()
+		assert_unread(copy, False)
+		notice.submit()
+		receipt = save_template(quality_release.make_quarantine_receipt(receiving_notice=notice.name))
+		receipt.submit()
+		inspection_values = quality_release.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name)
+		frappe.clear_cache()
+		frappe.db.savepoint("unread_draft_failed_save")
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc({**inspection_values, "custom_accepted_qty": 5}).insert()
+		frappe.db.rollback(save_point="unread_draft_failed_save")
+		inspection_values["custom_accepted_qty"] = 4
+		inspection = save_template(inspection_values)
+		with self.assertRaisesRegex(frappe.ValidationError, "has already been saved"):
+			frappe.get_doc(inspection_values).insert()
+		inspection.submit()
+		release = save_template(quality_release.make_release(inspection.name, 4, accepted_warehouse=self.wh))
+		release.submit()
+
+		wo = frappe.get_doc("Work Order", work)
+		wo.update(dict(source_warehouse=self.wh, wip_warehouse=wip.name, skip_transfer=0))
+		wo.save()
+		wo.submit()
+		map_stock_entry = frappe.get_attr(frappe.override_whitelisted_method(
+			"erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry"
+		))
+		transfer_values = map_stock_entry(wo.name, "Material Transfer for Manufacture", 2)
+		self.assertTrue(frappe.db.exists(TEMPLATE_DOCTYPE, transfer_values[DRAFT_REVISION]))
+		pick_list = create_pick_list(wo.name, for_qty=2).insert().submit()
+		make_stock_entry = frappe.get_attr(frappe.override_whitelisted_method(
+			"erpnext.stock.doctype.pick_list.pick_list.create_stock_entry"
+		))
+		transfer = save_template(make_stock_entry(pick_list.as_json()))
+		self.assertEqual(transfer.pick_list, pick_list.name)
+		transfer.submit()
+		manufacture = map_stock_entry(wo.name, "Manufacture", 2)
+		manufacture["stock_entry_type"] = manufacture.get("stock_entry_type") or "Manufacture"
+		save_template(manufacture)
 
 	def test_full_stock_shows_shipped_sales_line_without_a_planning_record(self):
 		self.stock(self.item, 2)
