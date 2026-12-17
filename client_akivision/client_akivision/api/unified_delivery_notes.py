@@ -12,6 +12,7 @@ from client_akivision.client_akivision.api import sales_delivery_history as reco
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import unified_sales_orders as orders
 from client_akivision.utils import sales_dashboard_history as history
+from client_akivision.utils.delivery_note_number import visible_delivery_number
 
 
 DOCTYPE = "Delivery Note"
@@ -130,9 +131,10 @@ def _formal_deliveries(rows, child_fields, traced):
 		status = {0: "Draft", 2: "Cancelled"}.get(row.get("docstatus"))
 		archive_record = traced.get(row.name)
 		original = archive_record.summary if archive_record else {}
+		original_number = original.get("original_number") or row.get("custom_excel_delivery_no")
 		yield {
 			"source": "formal", "number": row.name,
-			"original_number": original.get("original_number") or row.get("custom_excel_delivery_no"),
+			"original_number": original_number, "display_number": visible_delivery_number(row, original_number),
 			"date": row.get("posting_date"), "customer_name": row.get("customer_name") or row.get("customer"),
 			"po_no": row.get("po_no"), "status": status or ("Return" if row.get("is_return") else row.get("status")),
 			"items": grouped[row.name], "history": original.get("history", []),

@@ -77,7 +77,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
-	"/assets/client_akivision/css/desk_layout.css?v=2026121603",
+	"/assets/client_akivision/css/desk_layout.css?v=2026121701",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
@@ -937,6 +937,10 @@ _aki_add_event("Selling Settings", "validate", "client_akivision.utils.customer_
 _aki_add_event("Customer", "before_naming", "client_akivision.utils.customer_numbering.prepare_customer_name")
 _aki_add_event("Customer", "validate", "client_akivision.utils.customer_numbering.validate_customer_number")
 _aki_add_event("Sales Order", "before_submit", "client_akivision.utils.automatic_delivery.validate_order")
+_aki_add_event("Delivery Note", "before_submit", "client_akivision.utils.delivery_note_number.assign_delivery_number")
+_aki_add_event("Delivery Note", "before_print", "client_akivision.utils.delivery_note_number.before_print")
+after_install.append("client_akivision.utils.delivery_note_number.sync_print_formats")
+after_migrate.append("client_akivision.utils.delivery_note_number.sync_print_formats")
 _aki_add_event("Delivery Note", "on_cancel", "client_akivision.utils.automatic_delivery.delivery_cancelled")
 for _dt in ("Stock Entry", "Purchase Receipt", "Stock Reconciliation"):
 	_aki_add_event(_dt, "on_submit", "client_akivision.utils.automatic_delivery.stock_changed")

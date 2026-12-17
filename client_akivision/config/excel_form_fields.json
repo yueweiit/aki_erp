@@ -317,6 +317,8 @@
         "label": "送货单号",
         "fieldtype": "Data",
         "insert_after": "po_no",
+        "no_copy": 1,
+        "search_index": 1,
         "in_list_view": 1,
         "in_standard_filter": 1
       },

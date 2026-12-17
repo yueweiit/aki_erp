@@ -273,8 +273,7 @@ client_akivision.unified_sales_orders = (function () {
 			if (!data.rows.length) return;
 			const table = $("<table>", {class: "aki-history-table aki-order-register-table"}).appendTo(grid);
 			const headings = delivery ? [
-				["system-delivery", __("System Delivery Note No")], ["original-delivery", __("Original Delivery Note No")],
-				["po", __("Customer PO No")], ["system-order", __("System Sales Order No")],
+				["delivery-number", __("Delivery Note No")], ["po", __("Customer PO No")],
 				["date", __("Delivery Note Date", null, "Sales history")], ["customer", __("Customer")],
 				["internal-model", __("Internal Model", null, "Sales order list")],
 				["external-model", __("External Model")], ["goods", __("Goods Name")],
@@ -310,22 +309,23 @@ client_akivision.unified_sales_orders = (function () {
 					$("<td>", {class: "aki-order-column-" + column, text, rowspan}).appendTo(tr);
 				const group = (column, text) => cell(column, text, items.length);
 				if (!index) {
-					const system = group("system-delivery", row.number ? "" : "—");
-					if (row.number) document_link(system, row, "Delivery Note");
-					const original = group("original-delivery", row.history?.length ? "" : row.original_number || "—");
-					for (const ref of row.history || []) {
-						document_link(original, {...ref, source: "archive"}, "Delivery Note", row.original_number);
+					const number = row.display_number || row.original_number || row.number;
+					const formal = row.source === "formal" && row.number;
+					const history = row.history || [];
+					const delivery_number = group("delivery-number", formal || history.length ? "" : number || "—");
+					if (formal) document_link(delivery_number, row, "Delivery Note", number);
+					for (const [history_index, ref] of history.entries()) {
+						const primary = !formal && history_index === 0;
+						const target = primary ? delivery_number
+							: $("<div>", {class: "aki-order-register-secondary"}).appendTo(delivery_number);
+						document_link(target, {...ref, source: "archive"}, "Delivery Note",
+							primary ? number : __("Historical delivery details"));
 					}
 				}
-				const po = cell("po", (item.po_no ?? row.po_no) || "—");
-				const formal = item.order?.source === "formal";
-				const order = cell("system-order", formal ? "" : "—");
-				if (formal) document_link(order, item.order, "Sales Order");
-				if (item.order?.source === "archive") {
-					const related = $("<div>", {class: "aki-order-register-secondary"}).appendTo(po);
-					const label = item.order.number
-						? __("Original Order No {0}", [item.order.number]) : null;
-					document_link(related, item.order, "Sales Order", label);
+				const po_no = item.po_no ?? row.po_no;
+				const order = cell("po", item.order ? "" : po_no || "—");
+				if (item.order) {
+					document_link(order, item.order, "Sales Order", po_no || __("Open Sales Order"));
 				}
 				if (item.review) $("<div>", {class: "aki-order-register-secondary", text: __("Archive needs review")}).appendTo(order);
 				if (!index) {

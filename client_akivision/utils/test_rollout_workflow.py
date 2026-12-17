@@ -390,6 +390,49 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertTrue(auto.process(order.name)["skipped"])
 		self.assertEqual(order.items[0].delivered_qty, 0)
 
+	def test_automatic_and_manual_submissions_share_the_delivery_number_sequence(self):
+		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+
+		receipt = self.receive(4, posting_time="00:00:01")
+		inspection = self.inspect(receipt, 4, 4)
+		self.release(inspection, 4, posting_time="00:00:02")
+		automatic_order, manual_order = self.order(2), self.order(2)
+
+		result = auto.process(automatic_order.name)
+		self.assertTrue(result["delivery_note"], result)
+		automatic = frappe.get_doc("Delivery Note", result["delivery_note"])
+		prefix = f"AKI{getdate(automatic.posting_date):%Y%m%d}"
+		self.assertRegex(automatic.custom_excel_delivery_no, f"^{prefix}[0-9]{{3}}$")
+
+		manual = make_delivery_note(manual_order.name)
+		manual.insert()
+		self.assertFalse(manual.custom_excel_delivery_no)
+		manual.submit()
+		manual.reload()
+		next_sequence = int(automatic.custom_excel_delivery_no[-3:]) + 1
+		self.assertEqual(manual.custom_excel_delivery_no, f"{prefix}{next_sequence:03d}")
+
+	def test_imported_notes_take_numbers_at_submit_in_either_entry(self):
+		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+
+		receipt = self.receive(4, posting_time="00:00:01")
+		inspection = self.inspect(receipt, 4, 4)
+		self.release(inspection, 4, posting_time="00:00:02")
+		direct, draft = (make_delivery_note(self.order(2).name) for _ in range(2))
+		for delivery, posting_time in ((direct, "00:00:03"), (draft, "00:00:04")):
+			delivery.set_posting_time = 1
+			delivery.posting_time = posting_time
+		with patch.dict(frappe.flags, in_import=True):
+			direct.insert()
+			direct.submit()
+			draft.insert()
+		self.assertFalse(draft.custom_excel_delivery_no)
+		draft.submit()
+		prefix = f"AKI{getdate(direct.posting_date):%Y%m%d}"
+		self.assertRegex(direct.custom_excel_delivery_no, f"^{prefix}[0-9]{{3}}$")
+		following = int(direct.custom_excel_delivery_no[-3:]) + 1
+		self.assertEqual(draft.custom_excel_delivery_no, f"{prefix}{following:03d}")
+
 	def test_manual_delivery_cancellation_requires_explicit_resume(self):
 		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 		receipt = self.receive(2); qi = self.inspect(receipt, 2, 2); self.release(qi, 2)
@@ -415,11 +458,23 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertFalse(order.custom_aki_fulfilment_paused)
 
 	def test_native_return_does_not_copy_dispatch_confirmation(self):
+		import json
+
 		from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_return
 		receipt = self.receive(2); qi = self.inspect(receipt, 2, 2); self.release(qi, 2)
 		order = self.order(2); result = auto.process(order.name)
 		auto.confirm_dispatch(result["delivery_note"])
-		returned = make_sales_return(result["delivery_note"])
+		issued = frappe.get_doc("Delivery Note", result["delivery_note"])
+		self.assertTrue(issued.custom_excel_delivery_no)
+		with open(frappe.get_app_path("client_akivision", "config", "excel_form_fields.json"), encoding="utf-8") as file:
+			fields = json.load(file)["custom_fields"]["Delivery Note"]
+		number_field = next(field for field in fields if field["fieldname"] == "custom_excel_delivery_no")
+		# Apply the installed metadata in memory when the QA site has not been migrated yet.
+		with patch.object(issued.meta.get_field("custom_excel_delivery_no"), "no_copy", number_field["no_copy"]):
+			duplicate = frappe.copy_doc(issued, ignore_no_copy=False)
+			returned = make_sales_return(issued.name)
+		self.assertFalse(duplicate.custom_excel_delivery_no)
+		self.assertFalse(returned.custom_excel_delivery_no)
 		self.assertFalse(returned.custom_auto_fulfilment)
 		self.assertFalse(returned.custom_aki_dispatch_status)
 		returned.insert(); returned.submit()

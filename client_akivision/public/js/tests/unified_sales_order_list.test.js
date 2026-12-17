@@ -5,9 +5,10 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(require.resolve("../unified_sales_order_list.js"), "utf8");
 
-function mount_list(doctype, number_format = "#,###", progress) {
-	const client_akivision = {};
+function mount_list(doctype, {number_format = "#,###", progress, deliveries} = {}) {
+	const client_akivision = {sales_history: {render_order_detail() {}}};
 	const elements = [];
+	const requests = [];
 	function make_element(tag, props = {}) {
 		const element = {tag, props, events: {}};
 		for (const method of ["add", "appendTo", "empty", "hide", "insertAfter", "insertBefore", "off",
@@ -38,15 +39,20 @@ function mount_list(doctype, number_format = "#,###", progress) {
 		$: make_element,
 		__: (text, values) => text.replace(/\{(\d+)\}/g, (match, index) => values?.[index] ?? match),
 		document: {addEventListener() {}, removeEventListener() {}},
-		fetch: async url => ({ok: true, json: async () => ({
-			message: url.includes(".get_order_delivery_progress?") ? progress : {
-				rows: [{source: "formal", number: "SO-TEST", indicator: {docstatus: 1, per_delivered: progress.percent}}],
-				total: 1, page_size: 20,
-			},
-		})}),
+		fetch: async url => {
+			requests.push(url);
+			const rows = deliveries ?? [{
+				source: "formal", number: "SO-TEST", indicator: {docstatus: 1, per_delivered: progress?.percent},
+			}];
+			const message = url.includes(".get_order_delivery_progress?") ? progress : {rows, total: rows.length, page_size: 20};
+			return {ok: true, json: async () => ({message})};
+		},
 		frappe: {
 			provide() {}, boot: {}, dom: {get_unique_id: () => "test"},
-			utils: {escape_html: text => text.replaceAll("<", "&lt;"), get_form_link: () => "/desk/sales-order/SO-TEST"},
+			utils: {
+				escape_html: text => text.replaceAll("<", "&lt;"),
+				get_form_link: (doctype, name) => "/desk/" + doctype.toLowerCase().replaceAll(" ", "-") + "/" + name,
+			},
 			ui: {Dialog: class {
 				$wrapper = element;
 				fields_dict = {detail: {$wrapper: element}};
@@ -60,8 +66,8 @@ function mount_list(doctype, number_format = "#,###", progress) {
 			return format === "#.###,##" ? text.replace(".", ",") : text;
 		},
 	});
-	client_akivision.unified_sales_orders.mount(list, !progress, () => {});
-	return {list, settings, elements};
+	client_akivision.unified_sales_orders.mount(list, !progress && !deliveries, () => {});
+	return {list, settings, elements, requests};
 }
 
 test("the native sales order formatter preserves zero and handles missing or unsubmitted progress", () => {
@@ -76,7 +82,7 @@ test("the native sales order formatter preserves zero and handles missing or uns
 });
 
 test("the native sales order formatter shows partial quantities using the local decimal separator", () => {
-	const {list} = mount_list("Sales Order", "#.###");
+	const {list} = mount_list("Sales Order", {number_format: "#.###"});
 	const {per_delivered} = list.settings.formatters;
 	assert.match(per_delivered("0.5", {}, {docstatus: 1, per_delivered: "0.5"}), />0,50%<\/span>$/);
 	assert.match(per_delivered(0.002, {}, {docstatus: 1, per_delivered: 0.002}), />&lt;0,01%<\/span>$/);
@@ -85,7 +91,9 @@ test("the native sales order formatter shows partial quantities using the local 
 
 test("the formal delivery progress dialog uses the same percent label as the list", async () => {
 	for (const [percent, label] of [[0.5, "0,50%"], [0.002, "<0,01%"]]) {
-		const {elements} = mount_list("Sales Order", "#.###", {source: "formal", percent, items: []});
+		const {elements} = mount_list("Sales Order", {
+			number_format: "#.###", progress: {source: "formal", percent, items: []},
+		});
 		await new Promise(setImmediate);
 		const button = elements.find(node => node.tag === "<button>" && node.props.text === label);
 		assert.ok(button, "The list shows the formatted delivery progress");
@@ -98,4 +106,49 @@ test("the formal delivery progress dialog uses the same percent label as the lis
 test("the delivery note keeps its native field formatters", () => {
 	const {list, settings} = mount_list("Delivery Note");
 	assert.equal(list.settings, settings);
+});
+
+test("the delivery register shows business numbers and opens the formal documents they refer to", async () => {
+	const {elements, requests} = mount_list("Delivery Note", {deliveries: [{
+		source: "formal", number: "MAT-DN-00001", original_number: "AKI20261217001",
+		history: [{row: 12, source_hash: "delivery-archive"}],
+		items: [
+			{po_no: "CUSTOMER-001", order: {source: "formal", number: "SAL-ORD-001"}},
+			{po_no: "", order: {source: "formal", number: "SAL-ORD-002"}},
+			{po_no: "", review: true},
+		],
+	}, {
+		source: "formal", number: "MAT-DN-00002", po_no: "HEADER-PO",
+	}, {
+		source: "formal", number: "MAT-DN-RET-0001", display_number: "MAT-DN-RET-0001",
+		original_number: "AKI20261217001",
+	}]});
+	await new Promise(setImmediate);
+	const columns = elements.filter(element => element.tag === "<th>").map(element => element.props.text);
+	assert.deepEqual(columns.slice(0, 2), ["Delivery Note No", "Customer PO No"]);
+	assert.equal(columns.length, 10);
+	assert.deepEqual(elements.filter(element => element.tag === "<a>").map(({props}) => [props.text, props.href]), [
+		["AKI20261217001", "/desk/delivery-note/MAT-DN-00001"],
+		["CUSTOMER-001", "/desk/sales-order/SAL-ORD-001"],
+		["Open Sales Order", "/desk/sales-order/SAL-ORD-002"],
+		["MAT-DN-00002", "/desk/delivery-note/MAT-DN-00002"],
+		["MAT-DN-RET-0001", "/desk/delivery-note/MAT-DN-RET-0001"],
+	]);
+	assert.ok(elements.some(({tag, props}) => tag === "<td>" && props.text === "HEADER-PO"));
+	assert.ok(elements.some(({props}) => props.text === "Archive needs review"));
+	elements.find(({props}) => props.text === "Historical delivery details").events.click();
+	assert.ok(requests.some(url => url.includes(".get_archived_delivery?row=12&source_hash=delivery-archive")));
+});
+
+test("the delivery register opens historical delivery and order details from the same two columns", async () => {
+	const {elements, requests} = mount_list("Delivery Note", {deliveries: [{
+		source: "archive", original_number: "LEGACY-DN", history: [{row: 7, source_hash: "delivery-archive"}],
+		items: [{po_no: "CUSTOMER-002",
+			order: {source: "archive", number: "OLD-ORDER", row: 21, source_hash: "order-archive"}}],
+	}]});
+	await new Promise(setImmediate);
+	elements.find(({props}) => props.text === "LEGACY-DN").events.click();
+	elements.find(({props}) => props.text === "CUSTOMER-002").events.click();
+	assert.ok(requests.some(url => url.includes(".get_archived_delivery?row=7&source_hash=delivery-archive")));
+	assert.ok(requests.some(url => url.includes(".get_archived_order?row=21&source_hash=order-archive")));
 });

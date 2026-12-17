@@ -74,6 +74,12 @@ class TestUnifiedDeliveryNotes(TestCase):
 			with self.assertRaises(frappe.PermissionError):
 				deliveries.get_order_delivery_progress(sales_order="OTHER-COMPANY-SO")
 
+	def test_formal_return_uses_its_own_display_number(self):
+		returned = frappe._dict(name="MAT-DN-RET-0001", is_return=1, custom_excel_delivery_no="AKI20261217001")
+		result, = deliveries._formal_deliveries([returned], set(), {})
+		self.assertEqual(result["display_number"], returned.name)
+		self.assertEqual(result["original_number"], returned.custom_excel_delivery_no)
+
 	def test_archive_deliveries_count_split_shipments_and_returns(self):
 		records = archived_delivery_rows([
 			source_delivery("SHIP-01", 3), source_delivery("SHIP-02", 4),

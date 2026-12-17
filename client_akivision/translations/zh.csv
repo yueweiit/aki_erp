@@ -1802,6 +1802,7 @@ Return to delivery note search,返回送货单查询
 System Delivery Note No,系统送货单号
 Original Delivery Note No,原送货单号
 System Sales Order No,系统销售订单号
+The delivery note sequence for {0} has reached 999.,{0} 的送货单流水已到 999。
 Delivery Progress,送货进度
 System delivered {0},系统已出货 {0}
 Matched Historical Qty,历史已匹配送货量

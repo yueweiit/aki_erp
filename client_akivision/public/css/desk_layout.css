@@ -171,8 +171,7 @@
 
 .aki-order-register-table .aki-order-column-po,
 .aki-order-register-table .aki-order-column-system-order,
-.aki-order-register-table .aki-order-column-system-delivery,
-.aki-order-register-table .aki-order-column-original-delivery {
+.aki-order-register-table .aki-order-column-delivery-number {
 	min-width: 8.5rem;
 	white-space: nowrap;
 }
@@ -253,8 +252,7 @@
 .aki-order-register-table :is(
 	.aki-order-column-po,
 	.aki-order-column-system-order,
-	.aki-order-column-system-delivery,
-	.aki-order-column-original-delivery
+	.aki-order-column-delivery-number
 ) .aki-order-register-link {
 	white-space: nowrap;
 }

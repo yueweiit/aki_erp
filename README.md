@@ -52,6 +52,12 @@ akivision
 
 浏览器回归入口为 `docs/playwright_sales_order_header.mjs`，使用 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD` 登录，或通过 `ERP_SESSION_ID` 提供临时测试会话；工具路径选择与 Desk 布局脚本相同，`ERP_HEADER_RESULT_PATH` 可指定结果文件。脚本分别用当前元数据和浏览器内存中的旧元数据初始化新表单，覆盖原生布局归属、正反向 Tab、字段定位、键盘输入、粘贴和重复刷新，不保存单据或修改站点元数据。
 
+### 销售送货单号
+
+销售送货单在提交时按送货日期取 `AKIYYYYMMDDNNN` 格式的流水号。自动创建、手工制单和 Excel 导入共用该规则。草稿阶段不占流水，旧计数按已有已签发单据接续。已有原单号直接沿用，Excel 源表没有原号时在提交环节取号。号码写入「送货单号」字段 `custom_excel_delivery_no`。原生复制与退货映射不带入发货单号，退货使用退货单自身编号。标准打印与两张原生送货打印模板显示同一业务号码，ERP 内部编号用于单据链接。 [送货编号和打印](client_akivision/utils/delivery_note_number.py)
+
+销售送货单列表统一展示「送货单号」和「客户订单号」。可点击送货单号打开对应单据，也可从同一列查看已核对关联的归档明细。客户订单号按每条送货明细链接到对应的销售订单。 [送货列表](client_akivision/public/js/unified_sales_order_list.js)
+
 ### 新增用户
 
 `utils/user_form.py:ensure_schema` 在安装及迁移时通过原生 Property Setter 关闭 User 的快速新增，新增操作直接进入完整表单；不修改 Frappe 核心代码。`public/js/user_form.js` 只为具备 User 权限级别 1 写权限的管理人员，在未保存的新用户上初始化原生 RoleEditor。用户可在「角色与权限」选择具体角色并随首次保存写入，选择角色模板后沿用原生锁定及同步规则；已有账号的编辑流程保持原样。
