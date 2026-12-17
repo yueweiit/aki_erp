@@ -3,10 +3,34 @@
 import frappe
 
 from client_akivision.utils.order_dashboard_metrics import get_order_card_values, sync_order_dashboard
+from client_akivision.utils.workspace_sidebar import SIDEBAR_ROUTE_FIELDS, is_plain_link
+
+
+def sync_sales_order_dashboard_link():
+	"""Use the existing Selling dashboard entry for the AKI order dashboard."""
+	page_name = "sales-order-dashboard"
+	if not frappe.db.exists("Page", page_name):
+		return
+	items = frappe.get_all(
+		"Workspace Sidebar Item", filters={"parent": "Selling"},
+		fields=["name", "type", *SIDEBAR_ROUTE_FIELDS],
+		order_by="idx asc",
+	)
+	if any(is_plain_link(item, "Page", page_name) for item in items):
+		return
+	old_link = next((item for item in items if is_plain_link(item, "Dashboard", "Selling")), None)
+	if old_link:
+		frappe.db.set_value(
+			"Workspace Sidebar Item", old_link.name, {"link_type": "Page", "link_to": page_name},
+			update_modified=False,
+		)
+		frappe.clear_document_cache("Workspace Sidebar", "Selling")
+		frappe.cache.delete_key("bootinfo")
 
 
 def ensure_selling_dashboard_cards():
 	"""Create compatible number cards and attach them to the standard Selling dashboard."""
+	sync_sales_order_dashboard_link()
 	sync_order_dashboard(
 		"Sales Order Trends",
 		{

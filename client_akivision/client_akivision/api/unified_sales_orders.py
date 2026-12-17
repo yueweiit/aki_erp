@@ -30,9 +30,6 @@ FORMAL_FIELDS = (
 AMOUNT_FIELDS = {"base_grand_total", "grand_total", "currency"}
 ITEM_FIELDS = ("item_code", "item_name", "custom_excel_goods_name", "custom_external_model", "qty")
 ITEM_MODEL_FIELDS = ("custom_internal_model", "custom_external_model")
-ORIGINAL_ORDER_HEADERS = {
-	"original_order_no": ("name", "编号", "ID", "销售订单编号", "原订单编号", "Original Sales Order No", "Sales Order ID"),
-}
 ARCHIVE_DISPLAY_HEADERS = {
 	**ITEM_HEADERS,
 	**ORDER_LINE_HEADERS,
@@ -81,18 +78,7 @@ def _archive_task(source):
 
 
 def _archive_groups(book, companies):
-	headers = book["columns"]
-	columns = archive.source_columns(DOCTYPE, headers, extra_headers=ORIGINAL_ORDER_HEADERS)
-	# A line ID in a child table is not the original order number.
-	columns = [(index, key) for index, key in columns if key != "original_order_no"
-		or not archive.TABLE_SUFFIX.search(archive.FIELD_SUFFIX.sub("", headers[index]))]
-	# Keep the original detail markers used for amounts while reading more specific display fields.
-	columns.extend((index, key) for index, key in archive.source_columns(
-		DOCTYPE, headers, extra_headers=ARCHIVE_DISPLAY_HEADERS,
-	) if key in ARCHIVE_DISPLAY_HEADERS)
-	parsed = dict(history._source_rows(DOCTYPE, book, columns=columns))
-	rows = [(row["row"], parsed.get(row["row"], defaultdict(list))) for row in book["rows"]]
-	return history._group_rows(DOCTYPE, rows, companies, history._customers(rows), original_number_field="original_order_no")
+	return history.sales_order_workbook_groups(book, companies, display_headers=ARCHIVE_DISPLAY_HEADERS)
 
 
 def _customer_alias_fields():

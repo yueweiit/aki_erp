@@ -947,6 +947,7 @@ class TestSalesDocumentImport(TestCase):
 
 	def test_history_combines_dashboard_cards_and_trends_with_submitted_sales(self):
 		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.client_akivision.page.sales_order_dashboard import sales_order_dashboard
 		from client_akivision.utils import order_dashboard_metrics as metrics
 
 		company = self.prefix + "-Dashboard"
@@ -1047,6 +1048,70 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual(delivery["datasets"][0]["values"], [13, 0, 0, 0, 0, 60])
 		delivery_usd = metrics.get_order_trend(chart, {**all_years, "sales_document": "Delivery Note", "currency": "USD"})
 		self.assertEqual(delivery_usd["datasets"][0]["values"], [0, 0, 0, 0, 0, 60])
+
+		filters = {"company": company, "fiscal_year": "2021", "month": "2021-12"}
+		board = sales_order_dashboard.get_data(filters)
+		self.assertEqual(board["summary"]["actual"], {"count": 4, "amount": 70, "amount_pending": True})
+		self.assertEqual(board["sources"], {"formal": 1, "archive": 3})
+		self.assertEqual(board["deliveries"]["history_review"], 3)
+		drill = sales_order_dashboard.get_details(board["filters"], measure="amount")
+		self.assertEqual(sum(row.amount for row in drill["rows"]), 70)
+		self.assertEqual({row.number for row in drill["rows"]}, {"HISTORY", "COLLISION"})
+		self.assertEqual(sales_order_dashboard.get_data({**filters, "currency": "USD"})["summary"]["actual"],
+			{"count": 4, "amount": 10, "amount_pending": True})
+
+	def test_sales_dashboard_counts_split_orders_and_drills_into_reconciled_deliveries(self):
+		from client_akivision.client_akivision.api import sales_import_history
+		from client_akivision.client_akivision.page.sales_order_dashboard import sales_order_dashboard
+
+		company = self.prefix + "-Split"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company,
+			"abbr": self.prefix[-5:], "default_currency": "CNY"}).db_insert()
+		customer = self.add_customer("-Split")
+		item = self.add_item(self.prefix, "Split order item")
+		orders = self.make_staging_task("Sales Order", self.workbook([
+			["公司", "客户代码", "客户订单号", "原订单编号", "订单日期", "产品代码", "数量", "单位", "货币", "含税单价"],
+			*[[
+				company, customer.custom_customer_code, "SPLIT-PO", f"OLD-{index}",
+				f"2021-12-0{index}", item, 10, "Nos", "CNY", index,
+			] for index in range(1, 6)],
+		]), "-split-orders")
+		deliveries = self.make_staging_task("Delivery Note", self.workbook([
+			["公司", "客户代码", "客户订单号", "原送货单号", "送货日期", "产品代码", "数量", "单位",
+				"原销售订单号", "是否退货", "退回原送货单号"],
+			[company, customer.custom_customer_code, "SPLIT-PO", "DN-FULL", "2021-12-06", item, 10, "Nos", "OLD-1"],
+			[company, customer.custom_customer_code, "SPLIT-PO", "DN-PART", "2021-12-06", item, 5, "Nos", "OLD-2"],
+			[company, customer.custom_customer_code, "SPLIT-PO", "DN-RETURNED", "2021-12-06", item, 5, "Nos", "OLD-3"],
+			[company, customer.custom_customer_code, "SPLIT-PO", "DN-RETURN", "2021-12-07", item, -5, "Nos",
+				"OLD-3", 1, "DN-RETURNED"],
+		]), "-split-deliveries")
+		posted = frappe.get_doc({
+			"doctype": "Sales Order", "name": self.prefix + "-Posted", "company": company, "customer": customer.name,
+			"customer_name": customer.customer_name, "po_no": "SPLIT-PO", "transaction_date": "2021-12-05",
+			"status": "To Deliver and Bill", "delivery_status": "Not Delivered", "docstatus": 1, "currency": "CNY",
+			"base_grand_total": 50, "grand_total": 50,
+		})
+		posted.db_insert()
+		frappe.get_doc({"doctype": "Data Import Log", "name": posted.name + "-log",
+			"data_import": orders, "row_indexes": "[6]", "docname": posted.name, "success": 1,
+		}).db_insert()
+		for task in (orders, deliveries):
+			sales_import_history.archive_source(task, sales_import_history.get_history(task)["source_hash"])
+
+		board = sales_order_dashboard.get_data({"company": company, "fiscal_year": "2021", "month": "2021-12"})
+		self.assertEqual(board["sources"], {"formal": 1, "archive": 4})
+		self.assertEqual(board["summary"]["actual"], {"count": 5, "amount": 150, "amount_pending": False})
+		self.assertEqual(board["deliveries"], {"fully_delivered": 1, "partly_delivered": 1,
+			"not_delivered": 2, "history_review": 1})
+		for status, number in (
+			("fully_delivered", "OLD-1"), ("partly_delivered", "OLD-2"),
+			("not_delivered", "OLD-3"), ("history_review", "OLD-4"),
+		):
+			with self.subTest(delivery=status):
+				drill = sales_order_dashboard.get_details(board["filters"], delivery=status, source="archive")
+				self.assertEqual([(row.number, row.delivery) for row in drill["rows"]], [(number, status)])
+				combined = sales_order_dashboard.get_details(board["filters"], delivery=status)
+				self.assertEqual(combined["total"], board["deliveries"][status])
 
 	def test_history_conflicting_customers_and_unknown_tax_amounts_are_reviewed_as_whole_orders(self):
 		from client_akivision.client_akivision.api import sales_import_history as history

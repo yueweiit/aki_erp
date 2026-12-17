@@ -262,7 +262,7 @@ def group_selling_sidebar(sidebar):
                     used.add(index)
 
     add_links([
-        "Selling", "Customer", "Sales Order", "sales-order-entry", "Sample Loan Out", "Sample Loan In", "Delivery Note", "Sales Invoice", "sales-commission-orders",
+        "Selling", "sales-order-dashboard", "Customer", "Sales Order", "sales-order-entry", "Sample Loan Out", "Sample Loan In", "Delivery Note", "Sales Invoice", "sales-commission-orders",
         "China Reconciliation Statement",
     ], 0)
     section_types = {"Section Break", "Card Break", "Sidebar Item Group"}

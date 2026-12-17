@@ -1,7 +1,11 @@
+from datetime import date
+
 import frappe
 from frappe import _
 from frappe.model.document import Document
 from frappe.utils import getdate
+
+from erpnext.accounts.utils import get_fiscal_year
 
 
 KPI_TARGET_DEFINITIONS = {
@@ -44,6 +48,27 @@ KPI_TARGET_DEFINITIONS = {
 	"rd_expense_amount": {"name": "研发费用金额", "period_type": "Yearly", "evaluation_direction": "Higher Is Better"},
 	"rd_expense_ratio": {"name": "研发费用占比", "period_type": "Yearly", "evaluation_direction": "Higher Is Better"},
 }
+
+
+def annual_sales_target_periods(fiscal_year, start, end):
+	"""Return the preferred period followed by compatible legacy target periods."""
+	start, end = getdate(start), getdate(end)
+	numeric_name = len(fiscal_year) == 4 and fiscal_year.isdecimal()
+	if start == date(start.year, 1, 1) and end == date(start.year, 12, 31):
+		calendar_year = str(start.year)
+		return (calendar_year,) if numeric_name else (calendar_year, fiscal_year)
+	# A numeric fiscal year name can also identify an existing calendar-year target.
+	return (f"FY:{fiscal_year}" if numeric_name else fiscal_year,)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_default_annual_sales_period(company: str):
+	frappe.has_permission("KPI Target", "read", throw=True)
+	if not company or not frappe.db.exists("Company", company) or not frappe.has_permission("Company", "select", doc=company):
+		frappe.throw(_("Select a company you can access."), frappe.PermissionError)
+	today = getdate()
+	fiscal = get_fiscal_year(date=today, company=company, raise_on_missing=False)
+	return annual_sales_target_periods(*fiscal)[0] if fiscal else str(today.year)
 
 
 class KPITarget(Document):

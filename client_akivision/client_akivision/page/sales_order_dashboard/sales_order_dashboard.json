@@ -1,0 +1,9 @@
+{
+ "doctype": "Page",
+ "module": "Client Akivision",
+ "name": "sales-order-dashboard",
+ "page_name": "sales-order-dashboard",
+ "standard": "Yes",
+ "system_page": 0,
+ "title": "Sales Order Dashboard"
+}

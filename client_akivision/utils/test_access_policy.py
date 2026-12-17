@@ -180,6 +180,38 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertFalse(frappe.has_permission("Sales Order", "read", doc=PREFIX+"SO2"))
 
 
+	def test_sales_dashboard_and_drilldown_respect_sales_scope_and_company_target(self):
+		from client_akivision.client_akivision.page.sales_order_dashboard import sales_order_dashboard
+
+		company, fiscal_year = PREFIX + "COMPANY", PREFIX + "YEAR"
+		filters = {"company": company, "fiscal_year": fiscal_year, "month": "2026-02"}
+		for index in (1, 2, 3):
+			frappe.db.set_value("Sales Order", PREFIX + f"SO{index}", {
+				"company": company, "docstatus": 1, "status": "To Deliver and Bill",
+				"transaction_date": "2026-02-10", "delivery_status": "Not Delivered",
+				"base_grand_total": 111 * index, "currency": "CNY",
+			})
+		frappe.get_doc({
+			"doctype": "KPI Target", "company": company, "kpi_code": "total_sales_amount",
+			"period_type": "Yearly", "period_value": "2026", "target_value": 1000,
+			"evaluation_direction": "Higher Is Better",
+		}).insert()
+		company_view = sales_order_dashboard.get_data(filters)
+		self.assertEqual(company_view["summary"]["actual"], {"count": 3, "amount": 666, "amount_pending": False})
+		self.assertEqual(company_view["target"]["remaining"], 334)
+
+		frappe.db.set_value("Sales Order", PREFIX + "SO2", "transaction_date", "2011-09-01")
+		self.assertIn("2011", sales_order_dashboard.get_data(filters)["years"])
+		frappe.set_user(self.users["sales"])
+		personal_view = sales_order_dashboard.get_data(filters)
+		self.assertEqual(personal_view["summary"]["actual"], {"count": 1, "amount": 111, "amount_pending": False})
+		self.assertNotIn("2011", personal_view["years"])
+		self.assertIsNone(personal_view["target"])
+		self.assertEqual(personal_view["deliveries"], {"not_delivered": 1})
+		details = sales_order_dashboard.get_details(personal_view["filters"], delivery="not_delivered")
+		self.assertEqual([item.name for item in details["rows"]], [PREFIX + "SO1"])
+
+
 	def test_global_sales_read_does_not_grant_write_or_other_customer_project(self):
 		self.assertEqual(len(self.visible("Sales Order", "lead")), 3)
 		self.assertTrue(frappe.has_permission("Sales Order", "read", doc=PREFIX+"SO1"))

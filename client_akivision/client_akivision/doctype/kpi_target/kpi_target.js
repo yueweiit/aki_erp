@@ -48,25 +48,52 @@ frappe.ui.form.on("KPI Target", {
 		if (frm.doc.kpi_code) apply_kpi_definition(frm, false);
 	},
 	kpi_code(frm) {
-		apply_kpi_definition(frm, true);
+		return apply_kpi_definition(frm, true);
 	},
 	period_type(frm) {
-		set_current_period(frm);
+		return set_current_period(frm);
+	},
+	company(frm) {
+		if (is_annual_sales_target(frm.doc)) return set_current_period(frm);
 	},
 });
 
 function apply_kpi_definition(frm, set_defaults) {
 	const definition = KPI_TARGET_DEFINITIONS[frm.doc.kpi_code];
 	if (!definition) return;
-	frm.set_value("kpi_name", definition.name);
-	if (set_defaults) {
-		frm.set_value("period_type", definition.period_type);
-		frm.set_value("evaluation_direction", definition.evaluation_direction);
-		set_current_period(frm);
-	}
+	if (!set_defaults) return frm.set_value("kpi_name", definition.name);
+	const period_unchanged = frm.doc.period_type === definition.period_type;
+	const update = frm.set_value({
+		kpi_name: definition.name,
+		period_type: definition.period_type,
+		evaluation_direction: definition.evaluation_direction,
+	});
+	if (period_unchanged) return update.then(() => set_current_period(frm));
+	return update;
 }
 
-function set_current_period(frm) {
+function is_annual_sales_target(doc) {
+	return doc.kpi_code === "total_sales_amount" && doc.period_type === "Yearly";
+}
+
+async function set_current_period(frm) {
+	const request = {};
+	frm.annual_sales_period_request = request;
+	const doc = frm.doc;
+	const {company} = doc;
+	if (is_annual_sales_target(doc)) {
+		await frm.set_value("period_value", "");
+		if (!company) return;
+		const period = await frappe.xcall(
+			"client_akivision.client_akivision.doctype.kpi_target.kpi_target.get_default_annual_sales_period",
+			{company}, "GET",
+		);
+		if (request === frm.annual_sales_period_request && frm.doc === doc && is_annual_sales_target(doc)
+			&& doc.company === company && !doc.period_value) {
+			return frm.set_value("period_value", period);
+		}
+		return;
+	}
 	const today = frappe.datetime.get_today();
 	const [year, month] = today.split("-").map(Number);
 	const period = {
@@ -74,5 +101,5 @@ function set_current_period(frm) {
 		Quarterly: `${year}-Q${Math.ceil(month / 3)}`,
 		Yearly: String(year),
 	}[frm.doc.period_type];
-	if (period) frm.set_value("period_value", period);
+	if (period) return frm.set_value("period_value", period);
 }

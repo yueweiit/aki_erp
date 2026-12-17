@@ -1875,6 +1875,60 @@ Invalid sales data source.,无效的销售数据来源。
 Sales document number,销售单据号
 Sales statistics filters,销售统计筛选
 Filter,筛选,Sales dashboard
+Sales Order Dashboard,销售订单数据面板
+Through Month,截至月份
+Fiscal Year,财年
+Month (CM),本月
+Year to Date (YTD),年度累计
+Include Closed Orders,包含已关闭订单
+Sales Orders Count,订单数
+Prior Year Order Amount,去年同期订单金额
+Prior Year Order Count,去年同期订单数
+Year-over-year Change,同比变化
+Amount Change,同比差额
+Order amount needs review,订单金额待核对
+Confirmed subtotal,已核对金额小计
+The chart shows only verified period amounts.,图表仅展示已核对完整的期间金额
+Selected Fiscal Year,所选财年
+Prior Year,上年同期
+Monthly Order Comparison,月度订单对比
+Cumulative Order Comparison,年度累计订单对比
+Monthly order details,按月查看订单明细
+View orders through {0},查看截至 {0} 的订单
+Submitted orders {0} · Archived orders {1},正式订单 {0} · 历史订单 {1}
+Order counts include all currencies.,订单数包含全部币种
+Order Delivery Status,订单交付状态
+Delivery Status,交付状态
+Not Delivered,未交付
+Partly Delivered,部分交付
+Fully Delivered,已交付
+Not Applicable,不适用
+Historical delivery needs review,历史交付待核对
+Unverified delivery status,交付状态待核对
+Customer rank,客户排名
+Unspecified Customer,未指定客户
+Prior Year Month,去年当月
+Prior Year YTD,去年累计
+Month YoY,本月同比
+YTD YoY,累计同比
+Annual Sales Target,销售年度目标
+Target Amount,目标金额
+Company-wide submitted orders · Company currency,全公司已提交订单 · 公司本位币
+Year-to-date Achievement,累计完成额
+Target Completion,目标完成率
+Remaining to Target,距目标
+Above Target,超出目标
+Annual sales target awaiting configuration,待配置年度目标
+Annual sales target needs review,年度目标待核对
+The sales dashboard could not be loaded.,暂时无法读取销售订单数据面板。
+Loading...,加载中…
+Invalid sales dashboard filters.,销售订单数据面板的筛选条件无效。
+Invalid sales dashboard period.,请选择有效的统计周期。
+Select a company you can access.,请选择有权查看的公司。
+Select a valid transaction currency.,请选择有效的交易币种。
+Select a valid fiscal year.,请选择有效的财年。
+Select a fiscal year with elapsed months.,请选择已有月份的财年。
+Select a month within the fiscal year.,请选择财年内的统计月份。
 Transaction currency,单据币种
 The customer code and name identify different or ambiguous customers,客户编码和名称的对应关系冲突或不明确
 Confirm sales archive currency,确认归档币种

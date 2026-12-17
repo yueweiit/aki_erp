@@ -1,0 +1,404 @@
+.aki-sales-dashboard {
+	--sales-accent: #d79816;
+	--sales-surface: var(--card-bg, #fff);
+	--sales-rule: var(--border-color, #dce3eb);
+	--sales-muted: var(--text-muted, #586a7d);
+	--sales-gap: 14px;
+	container-type: inline-size;
+	padding: 4px clamp(10px, 1.2vw, 18px) 24px;
+	color: var(--text-color, #213247);
+}
+
+.aki-sales-dashboard .aki-sales-filters,
+.aki-sales-dashboard .aki-sales-panel,
+.aki-sales-dashboard .aki-sales-metric {
+	border: 1px solid var(--sales-rule);
+	border-radius: 10px;
+	background: var(--sales-surface);
+	min-width: 0;
+}
+
+.aki-sales-dashboard .aki-sales-filters {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: end;
+	gap: 10px;
+	padding: 14px 16px;
+	border-top: 3px solid var(--sales-accent);
+}
+
+.aki-sales-dashboard .aki-sales-filter {
+	flex: 1 1 118px;
+	min-width: 0;
+}
+
+.aki-sales-dashboard .aki-sales-filter:first-child,
+.aki-sales-dashboard .aki-sales-filter:nth-child(5) {
+	flex-basis: 160px;
+}
+
+.aki-sales-dashboard .aki-sales-filter > label {
+	font-size: 12px;
+	font-weight: 600;
+	margin-bottom: 4px;
+}
+
+.aki-sales-dashboard .aki-sales-filter .frappe-control {
+	margin: 0;
+}
+
+.aki-sales-dashboard .aki-sales-period-switch {
+	display: inline-flex;
+	flex-wrap: wrap;
+	gap: 3px;
+	padding: 3px;
+	border: 1px solid var(--sales-rule);
+	border-radius: 7px;
+}
+
+.aki-sales-dashboard .aki-sales-period-switch button,
+.aki-sales-dashboard .aki-sales-month {
+	border: 0;
+	border-radius: 5px;
+	background: transparent;
+	color: inherit;
+	padding: 5px 9px;
+	font-size: 12px;
+}
+
+.aki-sales-dashboard .aki-sales-period-switch button[aria-pressed="true"] {
+	background: #273952;
+	color: #fff;
+}
+
+.aki-sales-dashboard .aki-sales-include-closed {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-height: 30px;
+	margin: 0;
+	font-size: 12px;
+}
+
+.aki-sales-dashboard input[type="checkbox"] {
+	accent-color: var(--sales-accent);
+}
+
+.aki-sales-dashboard .aki-sales-context {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px 14px;
+	padding: 10px 2px;
+	font-size: 12px;
+	color: var(--sales-muted);
+}
+
+.aki-sales-dashboard .aki-sales-message {
+	padding: 10px 2px;
+	color: var(--sales-muted);
+}
+
+.aki-sales-dashboard .aki-sales-message button {
+	margin-left: 8px;
+}
+
+.aki-sales-dashboard .aki-sales-metrics {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+	gap: var(--sales-gap);
+	margin-bottom: var(--sales-gap);
+}
+
+.aki-sales-dashboard .aki-sales-metric {
+	text-align: start;
+	color: inherit;
+	padding: 14px 16px;
+	min-height: 102px;
+}
+
+.aki-sales-dashboard .aki-sales-metric:hover,
+.aki-sales-dashboard .aki-sales-month:hover {
+	border-color: var(--sales-accent);
+	background: var(--fg-hover-color, #f2f5f9);
+}
+
+.aki-sales-dashboard .aki-sales-metric.aki-sales-featured {
+	box-shadow: inset 3px 0 var(--sales-accent);
+}
+
+.aki-sales-dashboard .aki-sales-metric-label,
+.aki-sales-dashboard .aki-sales-metric small {
+	display: block;
+	color: var(--sales-muted);
+}
+
+.aki-sales-dashboard .aki-sales-metric strong {
+	display: block;
+	font-size: clamp(19px, 2vw, 25px);
+	font-weight: 700;
+	margin: 4px 0;
+	overflow-wrap: anywhere;
+}
+
+.aki-sales-dashboard .aki-sales-analytics {
+	display: grid;
+	grid-template-columns: minmax(0, 1.9fr) minmax(280px, 1fr);
+	gap: var(--sales-gap);
+	margin-bottom: var(--sales-gap);
+}
+
+.aki-sales-dashboard .aki-sales-progress {
+	display: grid;
+	gap: var(--sales-gap);
+	align-content: start;
+	min-width: 0;
+}
+
+.aki-sales-dashboard .aki-sales-panel {
+	padding: 14px 16px;
+}
+
+.aki-sales-dashboard .aki-sales-panel h2 {
+	font-size: 15px;
+	font-weight: 650;
+	line-height: 1.45;
+	margin: 0 0 10px;
+}
+
+.aki-sales-dashboard .aki-sales-chart-legend {
+	display: flex;
+	gap: 14px;
+	color: var(--sales-muted);
+	font-size: 12px;
+}
+
+.aki-sales-dashboard .aki-sales-chart-legend span,
+.aki-sales-dashboard .aki-sales-status-link {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.aki-sales-dashboard .aki-sales-chart-legend i,
+.aki-sales-dashboard .aki-sales-status-link i {
+	flex: none;
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+}
+
+.aki-sales-dashboard .aki-sales-trend,
+.aki-sales-dashboard .aki-sales-donut {
+	min-width: 0;
+}
+
+.aki-sales-dashboard .aki-sales-months {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(48px, 1fr));
+	gap: 4px;
+	padding-top: 7px;
+	border-top: 1px solid var(--sales-rule);
+}
+
+.aki-sales-dashboard .aki-sales-month {
+	border: 1px solid transparent;
+	text-align: center;
+	white-space: nowrap;
+}
+
+.aki-sales-dashboard .aki-sales-month small {
+	display: block;
+	font-size: 11px;
+}
+
+.aki-sales-dashboard .aki-sales-up {
+	color: #08785c;
+}
+
+.aki-sales-dashboard .aki-sales-down {
+	color: #b53237;
+}
+
+.aki-sales-dashboard .aki-sales-subtitle,
+.aki-sales-dashboard .aki-sales-empty {
+	color: var(--sales-muted);
+	font-size: 12px;
+}
+
+.aki-sales-dashboard .aki-sales-subtitle {
+	margin: -4px 0 10px;
+}
+
+.aki-sales-dashboard .aki-sales-empty {
+	padding: 12px 0;
+}
+
+.aki-sales-dashboard .aki-sales-target-totals {
+	display: grid;
+	grid-template-columns: repeat(3, minmax(0, 1fr));
+	gap: 8px;
+	margin-bottom: 6px;
+}
+
+.aki-sales-dashboard .aki-sales-target-totals dt {
+	color: var(--sales-muted);
+	font-size: 11px;
+}
+
+.aki-sales-dashboard .aki-sales-target-totals dd {
+	margin-bottom: 0;
+	font-weight: 650;
+	overflow-wrap: anywhere;
+}
+
+.aki-sales-dashboard .aki-sales-target-progress {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+}
+
+.aki-sales-dashboard progress {
+	width: 100%;
+	height: 8px;
+	accent-color: var(--sales-accent);
+	border: 0;
+	border-radius: 4px;
+}
+
+.aki-sales-dashboard progress::-webkit-progress-bar {
+	background: var(--control-bg, #e8edf3);
+	border-radius: 4px;
+}
+
+.aki-sales-dashboard progress::-webkit-progress-value {
+	background: var(--sales-accent);
+	border-radius: 4px;
+}
+
+.aki-sales-dashboard .aki-sales-delivery {
+	display: grid;
+	grid-template-columns: minmax(105px, 42%) minmax(0, 1fr);
+	align-items: center;
+	gap: 6px;
+}
+
+.aki-sales-dashboard .aki-sales-status-link {
+	width: 100%;
+	text-align: start;
+	background: transparent;
+	border: 0;
+	color: inherit;
+	padding: 4px 2px;
+	font-size: 12px;
+}
+
+.aki-sales-dashboard .aki-sales-status-link strong {
+	margin-inline-start: auto;
+}
+
+.aki-sales-dashboard .aki-sales-text-link {
+	border: 0;
+	background: transparent;
+	color: var(--text-color, #213247);
+	padding: 0;
+	font-weight: 550;
+	text-align: start;
+}
+
+.aki-sales-dashboard .aki-sales-text-link:hover,
+.aki-sales-dashboard .aki-sales-status-link:hover {
+	text-decoration: underline;
+	text-underline-offset: 3px;
+}
+
+.aki-sales-table-scroll {
+	overflow-x: auto;
+	max-width: 100%;
+}
+
+.aki-sales-table {
+	width: 100%;
+	border-collapse: collapse;
+	font-variant-numeric: tabular-nums;
+}
+
+.aki-sales-table th,
+.aki-sales-table td {
+	padding: 8px 10px;
+	border-bottom: 1px solid var(--border-color, #dce3eb);
+}
+
+.aki-sales-table thead th {
+	font-size: 12px;
+	color: var(--text-muted, #586a7d);
+	background: var(--control-bg, #f4f7fa);
+	white-space: nowrap;
+}
+
+.aki-sales-dashboard .aki-sales-table td,
+.aki-sales-dashboard .aki-sales-table thead th:not(:first-child) {
+	text-align: end;
+	white-space: nowrap;
+}
+
+.aki-sales-dashboard .aki-sales-table td small {
+	display: block;
+}
+
+.aki-sales-dashboard .aki-sales-table tbody th {
+	min-width: 160px;
+	font-weight: 550;
+}
+
+.aki-sales-dashboard .aki-sales-table tbody th progress {
+	display: block;
+	height: 4px;
+	max-width: 130px;
+	margin-top: 4px;
+}
+
+.aki-sales-pager {
+	display: flex;
+	gap: 6px;
+	margin-top: 10px;
+}
+
+@media (max-width: 1050px) {
+	.aki-sales-dashboard .aki-sales-analytics {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.aki-sales-dashboard .aki-sales-progress {
+		grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+	}
+}
+
+@media (max-width: 550px) {
+	.aki-sales-dashboard {
+		--sales-gap: 9px;
+	}
+
+	.aki-sales-dashboard .aki-sales-metrics {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+
+	.aki-sales-dashboard .aki-sales-metric,
+	.aki-sales-dashboard .aki-sales-panel,
+	.aki-sales-dashboard .aki-sales-filters {
+		padding: 11px;
+	}
+
+	.aki-sales-dashboard .aki-sales-filter,
+	.aki-sales-dashboard .aki-sales-filter:first-child,
+	.aki-sales-dashboard .aki-sales-filter:nth-child(5) {
+		flex-basis: 120px;
+	}
+}
+
+@container (max-width: 330px) {
+	.aki-sales-dashboard .aki-sales-metrics,
+	.aki-sales-dashboard .aki-sales-delivery {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}

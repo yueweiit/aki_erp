@@ -1,7 +1,7 @@
 """Read the sales archive for dashboard totals without importing business documents."""
 
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from decimal import Decimal
 from unicodedata import normalize
@@ -20,6 +20,9 @@ DOCUMENT_FIELDS = {
 	"Delivery Note": ("posting_date", "custom_excel_delivery_no"),
 }
 CUSTOMER_FIELDS = ("customer", "customer_code", "customer_name")
+ORIGINAL_ORDER_HEADERS = {
+	"original_order_no": ("name", "编号", "ID", "销售订单编号", "原订单编号", "Original Sales Order No", "Sales Order ID"),
+}
 DECIMAL_TEXT = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?(?:[eE][+-]?\d{1,2})?")
 CANCELLED = {"cancelled", "canceled", "void", "voided", "已取消", "取消", "已作废", "作废", "已撤销", "撤销"}
 CLOSED = {"closed", "已关闭", "关闭"}
@@ -181,6 +184,7 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 			company=company_by_id.get(_identity(company), "") if company else sole_company,
 			unassigned=bool(company and _identity(company) not in company_by_id),
 			customer=party, label=label, rows=[(row_number, fields)],
+			customer_id=party if not customer_conflict and party in customers.get(_identity(party), ()) else "",
 			conflict=original_conflict or number_conflict or company_conflict or date_conflict,
 			customer_conflict=customer_conflict, candidates={_identity(c) for c in candidates if c},
 		))
@@ -218,7 +222,24 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 	return groups.values()
 
 
+def sales_order_workbook_groups(book, companies, *, display_headers=None):
+	headers = book["columns"]
+	columns = archive.source_columns("Sales Order", headers, extra_headers=ORIGINAL_ORDER_HEADERS)
+	# The ID column in a child table identifies the line.
+	columns = [(index, key) for index, key in columns if key != "original_order_no"
+		or not archive.TABLE_SUFFIX.search(archive.FIELD_SUFFIX.sub("", headers[index]))]
+	if display_headers:
+		columns.extend((index, key) for index, key in archive.source_columns(
+			"Sales Order", headers, extra_headers=display_headers,
+		) if key in display_headers)
+	parsed = dict(_source_rows("Sales Order", book, columns=columns))
+	rows = [(row["row"], parsed.get(row["row"], defaultdict(list))) for row in book["rows"]]
+	return _group_rows("Sales Order", rows, companies, _customers(rows), original_number_field="original_order_no")
+
+
 def _workbook_groups(doctype, book, companies):
+	if doctype == "Sales Order":
+		return sales_order_workbook_groups(book, companies)
 	rows = list(_source_rows(doctype, book))
 	return _group_rows(doctype, rows, companies, _customers(rows))
 
@@ -345,7 +366,29 @@ def confirmed_zero_rate_rows(doctype, book, confirmed_currency, page_candidates)
 	return defaulted
 
 
-def get_archive_orders(doctype, company, base_currency, *, include_closed=False, read_amounts=True):
+def _possible_overlaps(doctype, company, number_field, groups, traced):
+	numbers = {block.number for members in groups for block in members if block.number}
+	originals = {block.original for members in groups for block in members if block.original}
+	search = [[number_field, "in", sorted(numbers)]] if numbers else []
+	if originals:
+		search.append(["name", "in", sorted(originals)])
+	by_number, by_original = defaultdict(set), set()
+	if not search:
+		return by_number, by_original
+
+	for match in frappe.get_list(
+		doctype, filters={"docstatus": ["in", [1, 2]] if originals else 1, "company": company},
+		or_filters=search, fields=["name", "docstatus", number_field, "customer", "customer_name"], page_length=0,
+	):
+		by_original.add(_identity(match.name))
+		if match.docstatus == 1 and match.name not in traced:
+			parties = {_identity(match.customer), _identity(match.customer_name)} - {""}
+			by_number[_identity(match.get(number_field))].update(parties or {""})
+	return by_number, by_original
+
+
+def get_archive_orders(doctype, company, base_currency, *, include_closed=False, read_amounts=True,
+	with_customer_key=False, delivery_dates=None):
 	source = archive.get_list_history_source(doctype)
 	if not source or not source["archived"] or not _can_use_archive(doctype, company):
 		return [], False
@@ -366,35 +409,52 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 
 	companies = frappe.get_all("Company", pluck="name")
 	groups = _workbook_groups(doctype, book, companies)
+	readable_customers = set()
+	if with_customer_key and frappe.has_permission("Customer", "select"):
+		customer_ids = {block.customer_id for members in groups for block in members if block.customer_id}
+		if customer_ids:
+			readable_customers = set(frappe.get_list(
+				"Customer", filters={"name": ["in", list(customer_ids)]}, pluck="name", page_length=0,
+			))
 	blank_rate_rows = {row["row"] for row in book["rows"] if row.get("blank_rate_columns")}
 	date_field, number_field = DOCUMENT_FIELDS[doctype]
 	completed = staging.completed_documents(task)
 	finalized = set()
 	if completed:
 		finalized = set(frappe.get_list(
-			doctype, filters={"docstatus": ["in", [1, 2]], "name": ["in", list(set(completed.values()))]},
+			doctype, filters={"docstatus": ["in", [1, 2]], "company": company,
+				"name": ["in", sorted(set(completed.values()))]},
 			pluck="name", page_length=0,
 		))
-	linked_rows = {row for indexes, name in completed.items() if name in finalized for row in indexes}
-	numbers = {block.number for members in groups for block in members if block.number}
-	possible = defaultdict(set)
-	if numbers:
-		fields = [number_field, "customer", "customer_name"]
-		for match in frappe.get_list(
-			doctype, filters={"docstatus": 1, "company": company, number_field: ["in", list(numbers)]},
-			fields=fields, page_length=0,
-		):
-			parties = {_identity(match.customer), _identity(match.customer_name)} - {""}
-			possible[_identity(match[number_field])].update(parties or {""})
+	mapped_rows = defaultdict(set)
+	for indexes, name in completed.items():
+		if name in finalized:
+			mapped_rows[name].update(indexes)
+	links_per_row = Counter(row for rows in mapped_rows.values() for row in rows)
+	whole_traces = {
+		frozenset(rows): name for name, rows in mapped_rows.items()
+		if all(links_per_row[index] == 1 for index in rows)
+	}
+	# A fully traced order with an original ID accounts for its own rows only.
+	# Other historical orders can legitimately share its customer PO.
+	original_groups = {
+		frozenset(index for block in members for index, _ in block.rows)
+		for members in groups if any(block.original for block in members)
+		and all(not (block.conflict or block.unassigned or block.customer_conflict) for block in members)
+	}
+	traced = {whole_traces[rows] for rows in original_groups if rows in whole_traces}
+	possible, possible_originals = _possible_overlaps(doctype, company, number_field, groups, traced)
 
 	currencies = set(frappe.get_all("Currency", pluck="name")) if read_amounts else set()
 	confirmed_currency = archive.currency_confirmation(state)["currency"]
 	result = []
 	for members in groups:
-		first = members[0]
 		group_rows = [row for block in members for row in block.rows]
 		origins = {index for index, _ in group_rows}
-		if origins <= linked_rows:
+		fully_traced = frozenset(origins) in whole_traces if doctype == "Sales Order" else all(
+			index in links_per_row for index in origins
+		)
+		if fully_traced:
 			continue
 		company_name = next((m.company for m in members if m.company), "")
 		if company_name != company and (company_name or frappe.session.user != "Administrator"):
@@ -409,19 +469,23 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		party = next((m.customer for m in members if m.customer), "")
 		label = next((m.label for m in members if m.label), party)
 		parties = {_identity(block.customer) for block in members if block.customer}
+		number, number_conflict = _collapse(block.number for block in members)
+		original, original_conflict = _collapse(block.original for block in members)
+		number_matches = possible[_identity(number)] if number else set()
 		issue = ""
 		if len(parties) > 1 or any(m.customer_conflict for m in members):
 			issue = "customer"
-		elif origins & linked_rows or (
-			possible[_identity(first.number)] and (
+		elif any(index in links_per_row for index in origins) or _identity(original) in possible_originals or (
+			number_matches and (
 				doctype == "Delivery Note"
-				or "" in possible[_identity(first.number)]
-				or bool(({_identity(party), _identity(label)} - {""}) & possible[_identity(first.number)])
+				or "" in number_matches
+				or ({_identity(party), _identity(label)} - {""}) & number_matches
 			)
 		):
 			issue = "overlap"
-		elif any(m.conflict or m.unassigned for m in members) or not (
-			company_name and first.number and party and day
+		elif (
+			number_conflict or original_conflict or any(m.conflict or m.unassigned for m in members)
+			or not (company_name and (number or original) and party and day)
 		):
 			issue = "header"
 
@@ -431,9 +495,23 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 				group_rows, base_currency, currencies, confirmed_currency,
 				blank_rate_rows=origins.intersection(blank_rate_rows),
 			)
-		result.append(frappe._dict(
-			source="archive", task=task.name, row=min(origins), date=day, number=first.number,
+		order = frappe._dict(
+			source="archive", task=task.name, row=min(origins), date=day, number=original or number,
 			customer=label, currency=currency, amount=amount, counted=not issue,
 			issue=issue or ("amount" if read_amounts and amount is None else ""),
-		))
+		)
+		if with_customer_key:
+			customer_id = next((member.customer_id for member in members if member.customer_id in readable_customers), "")
+			order.customer_key = f"customer:{customer_id}" if customer_id else f"archive:{_identity(party or label)}"
+		result.append(order)
+
+	if doctype == "Sales Order" and delivery_dates:
+		selected = {row.row for row in result if row.counted and row.date and delivery_dates[0] <= row.date <= delivery_dates[1]}
+		if selected:
+			from client_akivision.client_akivision.api.unified_delivery_notes import archived_order_delivery_statuses
+
+			statuses = archived_order_delivery_statuses(frappe._dict(book=book, state=state, task=task), selected)
+			for row in result:
+				if row.row in statuses:
+					row.delivery = statuses[row.row]
 	return result, False

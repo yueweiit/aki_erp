@@ -43,7 +43,13 @@ KPI Target、Aging Period Rule、Purchase Delay Risk Rule 提供目标和规则
 - 生产趋势：Work Order 的 planned_start_date、qty、produced_qty 按月份聚合。
 - 高新趋势：Sales Order 的高新标记、金额和交易年度聚合；项目 TOP10 通过 Sales Order.project 关联 Project。
 
-销售与采购的标准首页及数据面板默认按用户默认公司、当前财年与下单日期统计已提交且未关闭的订单。采购汇总沿用普通采购订单范围，委外订单走独立统计。服务端为卡片和趋势图解析公司及财年，并按公司本位币汇总含税订单总额 `base_grand_total`。金额卡片和趋势图受订单金额字段的读取权限控制。趋势图可单独选择公司、财年，以及是否包含已关闭订单，当前范围显示在图表标题下方。查询和卡片配置见 [order_dashboard_metrics.py](../client_akivision/utils/order_dashboard_metrics.py)。
+销售首页和原生趋势沿用销售订单与可计入历史台账的交易币种口径。采购首页及数据面板默认按用户默认公司、当前财年与下单日期统计已提交且未关闭的普通采购订单，委外订单走独立统计。采购金额按公司本位币含税总额 `base_grand_total` 汇总。金额卡片和趋势图受订单金额字段的读取权限控制。标准卡片和趋势查询见 [order_dashboard_metrics.py](../client_akivision/utils/order_dashboard_metrics.py)。
+
+「销售 → 数据面板」进入销售订单数据面板。以财年内选定月份为截点，比较本月和年度累计的订单金额、去年同期、客户排名和交付状态。金额按选中的交易币种汇总，订单数涵盖有权查看的全部币种。历史台账按原订单号识别订单，同客户采购单号下的拆单分别统计，有对应正式单据的导入记录按来源行去重。历史交付状态采用已核对的逐行净交付量，无法核实的订单标记为待核对。
+
+同比区间按上年同期对齐日期，本月以站点当日为上限。任一期间存在影响所选币种的待核对金额时，已核对金额标为小计，该期间不绘制金额柱，同比及差额显示为空。财年筛选包含公司有效财年及有权查看的正式或历史订单年份。点击指标、月份、状态或客户可查看同一范围内的订单来源。
+
+年度目标使用同公司、同财年的 `KPI Target` 年度 `total_sales_amount`。从 1 月 1 日至 12 月 31 日的财年使用 YYYY，也识别该财年的历史名称。其他财年使用配置名称，名称为四位数字时前缀为 `FY:`。目标表单按公司填入当前财年周期，同周期存在多条可用目标时面板提示核对。进度按公司本位币的已提交 ERP 订单含税金额核算。具备公司订单汇总和目标记录权限的账号可查看。接口与期间定义见 [sales_order_dashboard.py](../client_akivision/client_akivision/page/sales_order_dashboard/sales_order_dashboard.py)。
 
 Desk 金额卡片沿用币种、小数位数与千分位设置，图表坐标轴显示完整数字。共用格式见 [desk_amount_format.js](../client_akivision/public/js/desk_amount_format.js)。
 

@@ -338,6 +338,34 @@ def _archived_progress_item(record, index, row, progress, *, with_deliveries=Fal
 	return result
 
 
+def archived_order_delivery_statuses(snapshot, selected):
+	if not selected or not frappe.has_permission(DOCTYPE, "read"):
+		return {}
+	if not {"qty", "uom"} <= orders._readable_child_fields(ITEM_DOCTYPE, "items", DOCTYPE):
+		return {}
+	records = _archive_orders_for_matching(snapshot)
+	# Reconcile against all candidate orders before limiting the result to the selected period.
+	progress = _history_progress(records, snapshot.task)
+	if not progress:
+		return {}
+	statuses = {}
+	for record in records:
+		key = record.origins[0]
+		if key not in selected:
+			continue
+		lines = [_archived_progress_item(record, index, row, progress)
+			for index, row in orders._archive_item_rows(record.rows)]
+		if not lines or any(line["review"] or line["qty"] <= 0 for line in lines):
+			continue
+		if all(line["matched_qty"] == line["qty"] for line in lines):
+			statuses[key] = "fully_delivered"
+		elif all(line["matched_qty"] == 0 for line in lines):
+			statuses[key] = "not_delivered"
+		else:
+			statuses[key] = "partly_delivered"
+	return statuses
+
+
 def add_archive_progress(page, archived_orders, task):
 	selected = {row["history"][0]["row"] for row in page if row["source"] == "archive"}
 	records = [record for record in archived_orders if record.origins[0] in selected and record.rows
