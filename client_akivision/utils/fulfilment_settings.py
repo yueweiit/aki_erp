@@ -5,11 +5,11 @@ from frappe import _
 from frappe.utils import cint, cstr
 
 from client_akivision.utils import automatic_delivery, purchase_receiving_automation, supply_setup
-from client_akivision.utils.erp_rollout import DEFAULTS_PENDING
 from client_akivision.utils.quality_release import warehouse_allowed
 
 
 PLAN_SUPPLY = supply_setup.PLAN_SUPPLY_FIELD
+DEFAULTS_PENDING = supply_setup.DEFAULTS_PENDING
 AUTO_RECEIVING = purchase_receiving_automation.AUTO_RECEIVING
 SERVICE_USER = "custom_aki_fulfilment_user"
 AUTO_DELIVERY = "custom_aki_auto_delivery"
@@ -34,30 +34,39 @@ COMPANY_FIELDS = (
 
 
 def apply_company_defaults(doc, method=None):
-	"""Enable workflow defaults once a new company's prerequisites are configured."""
+	"""Apply eligible defaults during the normal Company validation."""
+	_apply_pending_defaults(doc, doc.get_doc_before_save())
+
+
+def _pending_defaults(doc):
+	return set(COMPANY_SWITCHES).intersection(cstr(doc and doc.get(DEFAULTS_PENDING)).split(","))
+
+
+def _apply_pending_defaults(doc, previous):
 	if not doc.meta.has_field(DEFAULTS_PENDING) or not frappe.db.has_column("Company", DEFAULTS_PENDING):
-		return
-	if doc.is_new():
-		doc.set(DEFAULTS_PENDING, int(not any(cint(doc.get(key)) for key in COMPANY_SWITCHES)))
-		return
-
-	previous = doc.get_doc_before_save()
-	pending = cint(previous and previous.get(DEFAULTS_PENDING))
-	doc.set(DEFAULTS_PENDING, pending)
+		return False
+	previous_value = previous.get(DEFAULTS_PENDING) if previous else None
+	doc.set(DEFAULTS_PENDING, previous_value)
+	pending = set(COMPANY_SWITCHES) if doc.is_new() else _pending_defaults(previous)
 	if not pending:
-		return
-	if doc.flags.explicit_fulfilment_choices or any(
-		cint(doc.get(key)) != cint(previous.get(key)) for key in COMPANY_SWITCHES
-	):
-		doc.set(DEFAULTS_PENDING, 0)
-		return
-	if frappe.session.user != "Administrator" and "System Manager" not in frappe.get_roles():
-		return
-	if not doc.get(SERVICE_USER) or not all(doc.get(key) for key in WAREHOUSE_STATES):
-		return
+		return False
 
+	pending.difference_update(doc.flags.get("explicit_fulfilment_switches", ()))
+	pending.difference_update(
+		key for key in COMPANY_SWITCHES if cint(doc.get(key)) or cint(previous and previous.get(key))
+	)
+	if pending and (frappe.session.user == "Administrator" or "System Manager" in frappe.get_roles()):
+		_enable_available_defaults(doc, pending)
+
+	value = ",".join(key for key in COMPANY_SWITCHES if key in pending) or None
+	doc.set(DEFAULTS_PENDING, value)
+	return value != previous_value
+
+
+def _enable_available_defaults(doc, pending):
 	available = _available_fields(doc)
 	writable = set(doc.meta.get_permitted_fieldnames(permission_type="write"))
+	# Apply prerequisites first so dependent switches can activate on the same save.
 	validators = (
 		(LAYERED_MANUFACTURING, None),
 		(QUALITY_HOLD, automatic_delivery.validate_company),
@@ -69,7 +78,9 @@ def apply_company_defaults(doc, method=None):
 	frappe.flags.mute_messages = True
 	try:
 		for key, validate in validators:
-			if key not in writable or key not in available or available[key].read_only or doc.get(key):
+			if key not in pending or key not in writable or key not in available or available[key].read_only:
+				continue
+			if key == QUALITY_HOLD and not all(doc.get(field) for field in WAREHOUSE_STATES):
 				continue
 			value = doc.get(key)
 			doc.set(key, 1)
@@ -78,10 +89,10 @@ def apply_company_defaults(doc, method=None):
 					validate(doc)
 			except (frappe.PermissionError, frappe.ValidationError, frappe.DoesNotExistError):
 				doc.set(key, value)
+			else:
+				pending.remove(key)
 	finally:
 		frappe.flags.mute_messages = previous_mute
-	if all(doc.get(key) for key in COMPANY_SWITCHES):
-		doc.set(DEFAULTS_PENDING, 0)
 
 
 @frappe.whitelist(methods=["GET"])
@@ -141,9 +152,10 @@ def save_settings(company: str, modified: str, values: dict | str):
 					warehouse_allowed(value, doc.name, WAREHOUSE_STATES[key])
 				changes[key] = value
 
-	if changes:
-		doc.flags.explicit_fulfilment_choices = any(key in COMPANY_SWITCHES for key in values)
-		doc.update(changes)
+	doc.flags.explicit_fulfilment_switches = set(COMPANY_SWITCHES).intersection(values)
+	doc.update(changes)
+	# A retry can apply pending defaults without changing any of the form inputs.
+	if changes or _apply_pending_defaults(doc, doc):
 		doc.save()
 	return _settings_snapshot(doc)
 
@@ -219,13 +231,13 @@ def _settings_snapshot(doc):
 				purchase_receiving_automation.service_ready(user, doc),
 			))
 
+	pending = _pending_defaults(doc)
 	return {
 		"company": doc.name,
 		"modified": cstr(doc.modified),
 		"fields": fields,
-		"defaults_pending": (
-			doc.meta.has_field(DEFAULTS_PENDING) and bool(cint(doc.get(DEFAULTS_PENDING)))
-		),
+		"defaults_pending": bool(pending),
+		"can_retry_defaults": any(key in pending and not field["read_only"] for key, field in fields.items()),
 		"missing_fields": [key for key in COMPANY_FIELDS if key not in available],
 		"checks": [
 			{"label": _("Company"), "items": company_checks},

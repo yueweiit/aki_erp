@@ -6,9 +6,28 @@ from unittest.mock import patch
 
 import frappe
 
-from client_akivision.utils import automatic_delivery, supply_setup
+from client_akivision.utils import (
+	automatic_delivery,
+	fulfilment_settings,
+	purchase_receiving_automation,
+	supply_setup,
+)
 from client_akivision.utils import test_rollout_workflow as rollout
-from client_akivision.utils.fulfilment_settings import get_settings, save_settings
+from client_akivision.utils.fulfilment_settings import (
+	AUTO_DELIVERY,
+	AUTO_RECEIVING,
+	COMPANY_SWITCHES,
+	LAYERED_MANUFACTURING,
+	PLAN_SUPPLY,
+	QUALITY_HOLD,
+	SERVICE_USER,
+	get_settings,
+	save_settings,
+)
+
+
+# Use a text column on the transaction-scoped test company to exercise native saves without modifying the schema.
+PENDING_TEST_FIELD = "registration_details"
 
 
 class TestFulfilmentSettings(unittest.TestCase):
@@ -37,10 +56,82 @@ class TestFulfilmentSettings(unittest.TestCase):
 			"roles": [{"role": role} for role in roles],
 		}).insert().name
 
+	def set_pending_switches(self, **overrides):
+		values = dict.fromkeys(COMPANY_SWITCHES, 0)
+		values.update(overrides)
+		values[PENDING_TEST_FIELD] = ",".join(COMPANY_SWITCHES)
+		frappe.db.set_value("Company", self.company, values)
+
+	@patch.object(fulfilment_settings, "DEFAULTS_PENDING", PENDING_TEST_FIELD)
+	def test_new_company_enables_layered_manufacturing_without_warehouses(self):
+		company, _ = rollout.setup_company()
+		company.reload()
+		self.assertEqual(company.get(LAYERED_MANUFACTURING), 1)
+		self.assertEqual(
+			set(company.get(PENDING_TEST_FIELD).split(",")),
+			set(COMPANY_SWITCHES) - {LAYERED_MANUFACTURING},
+		)
+		self.assertFalse(any(company.get(key) for key in COMPANY_SWITCHES if key != LAYERED_MANUFACTURING))
+
+	@patch.object(fulfilment_settings, "DEFAULTS_PENDING", PENDING_TEST_FIELD)
+	def test_valid_quality_warehouses_enable_quarantine_without_a_service_user(self):
+		self.set_pending_switches(**{SERVICE_USER: None})
+		original = get_settings(self.company)
+		saved = save_settings(self.company, original["modified"], {})
+
+		self.assertTrue(saved["defaults_pending"])
+		self.assertTrue(saved["can_retry_defaults"])
+		self.assertEqual(saved["fields"][QUALITY_HOLD]["value"], 1)
+		self.assertEqual(saved["fields"][AUTO_DELIVERY]["value"], 0)
+		self.assertEqual(saved["fields"][AUTO_RECEIVING]["value"], 0)
+		self.assertEqual(save_settings(self.company, saved["modified"], {})["modified"], saved["modified"])
+
+	@patch.object(fulfilment_settings, "DEFAULTS_PENDING", PENDING_TEST_FIELD)
+	def test_retry_applies_defaults_after_site_requirements_are_met(self):
+		self.set_pending_switches()
+		requirements = automatic_delivery.site_requirements()
+		requirements.partial_reservation = False
+		with (
+			patch.object(automatic_delivery, "site_requirements", return_value=requirements),
+			patch.object(purchase_receiving_automation, "schema_ready", return_value=False),
+		):
+			original = get_settings(self.company)
+			saved = save_settings(self.company, original["modified"], {})
+		self.assertTrue(saved["can_retry_defaults"])
+		self.assertEqual(saved["fields"][AUTO_DELIVERY]["value"], 0)
+		self.assertEqual(saved["fields"][PLAN_SUPPLY]["value"], 0)
+		self.assertIn(AUTO_RECEIVING, saved["missing_fields"])
+
+		retried = save_settings(self.company, saved["modified"], {})
+		self.assertNotEqual(retried["modified"], saved["modified"])
+		self.assertTrue(all(retried["fields"][key]["value"] == 1 for key in COMPANY_SWITCHES))
+		self.assertFalse(retried["defaults_pending"])
+		self.assertFalse(retried["can_retry_defaults"])
+		self.assertFalse(frappe.db.get_value("Company", self.company, PENDING_TEST_FIELD))
+
+	@patch.object(fulfilment_settings, "DEFAULTS_PENDING", PENDING_TEST_FIELD)
+	def test_manual_choices_only_apply_to_the_selected_switches(self):
+		self.set_pending_switches(**{SERVICE_USER: None})
+		company = frappe.get_doc("Company", self.company)
+		company.set(LAYERED_MANUFACTURING, 1)
+		company.save()
+		self.assertEqual(
+			set(company.get(PENDING_TEST_FIELD).split(",")),
+			{AUTO_DELIVERY, PLAN_SUPPLY, AUTO_RECEIVING},
+		)
+
+		saved = save_settings(self.company, str(company.modified), {AUTO_RECEIVING: 0})
+		self.assertTrue(saved["defaults_pending"])
+		resolved = save_settings(self.company, saved["modified"], {SERVICE_USER: "Administrator"})
+		self.assertEqual(resolved["fields"][AUTO_RECEIVING]["value"], 0)
+		self.assertTrue(all(resolved["fields"][key]["value"] for key in COMPANY_SWITCHES if key != AUTO_RECEIVING))
+		self.assertFalse(resolved["defaults_pending"])
+
 	def test_company_save_returns_checks_and_rejects_stale_or_unrelated_updates(self):
 		key = "custom_aki_auto_delivery"
 		original = get_settings(self.company)
 		self.assertEqual(original["fields"][key]["value"], 1)
+		self.assertFalse(original["defaults_pending"])
 		self.assertTrue(all(value for _, value in original["checks"][1]["items"]))
 		saved = save_settings(self.company, original["modified"], json.dumps({key: 0}))
 

@@ -1290,7 +1290,7 @@ Service user has automatic delivery permissions,履约服务用户具备自动�
 Service user has sales supply planning permissions,履约服务用户具备销售备料基础权限
 Quarantine receipt processing is enabled,待检收货已启用
 Default Fulfilment Settings Pending,自动履约默认设置待生效
-Default fulfilment switches activate as their requirements are met.,满足启用条件后自动开启默认的履约功能。
+Save after meeting the requirements to apply the remaining fulfilment defaults.,补齐启用条件后保存，系统将重试其余默认开关。
 Stock reservation is enabled,库存预留已开启
 Partial reservation is enabled,部分预留已开启
 Negative stock is disabled,负库存已关闭

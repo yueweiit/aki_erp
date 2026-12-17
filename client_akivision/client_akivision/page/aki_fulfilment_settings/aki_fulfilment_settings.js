@@ -166,7 +166,7 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 			appendHint(form, __("Some fulfilment settings are awaiting site synchronization."));
 		}
 		if (data.defaults_pending) {
-			appendHint(form, __("Default fulfilment switches activate as their requirements are met."));
+			appendHint(form, __("Save after meeting the requirements to apply the remaining fulfilment defaults."));
 		}
 		renderChecks(layout, data.checks);
 		updateActions();
@@ -207,13 +207,13 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 		}
 	}
 
-	function canSave() {
-		return settings && !saving && company.get_value() === settings.company;
+	function canSave(dirty) {
+		return settings && !saving && company.get_value() === settings.company && (dirty || settings.can_retry_defaults);
 	}
 
 	function updateActions() {
 		const dirty = Object.keys(changes()).length > 0;
-		saveButton.prop("disabled", !canSave() || !dirty);
+		saveButton.prop("disabled", !canSave(dirty));
 		checklistHelp?.toggle(dirty);
 		deliveryHelp?.text(cint(draft[autoDelivery])
 			? __("Stock is issued when the delivery note is submitted. Warehouse staff confirm dispatch.")
@@ -222,18 +222,21 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 
 	async function saveSettings() {
 		const values = changes();
-		if (!canSave() || !Object.keys(values).length) return;
+		if (!canSave(Object.keys(values).length > 0)) return;
+		const modified = settings.modified;
 		saving = true;
 		company.$input.prop("disabled", true);
 		updateActions();
 		try {
 			const { message } = await frappe.call({
 				method: api + "save_settings",
-				args: { company: settings.company, modified: settings.modified, values },
+				args: { company: settings.company, modified, values },
 				freeze: true,
 			});
 			render(message);
-			frappe.show_alert({ message: __("Settings saved"), indicator: "green" });
+			if (message.modified !== modified) {
+				frappe.show_alert({ message: __("Settings saved"), indicator: "green" });
+			}
 		} catch {
 			// The server displays the validation error. Keep the edited values for correction.
 		} finally {

@@ -7,6 +7,7 @@ from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 SERVICE_CREATE_DOCTYPES = ("Work Order", "Material Request", "Purchase Order", "Purchase Comparison")
 PLAN_SUPPLY_FIELD = "custom_aki_plan_supply"
+DEFAULTS_PENDING = "custom_aki_pending_fulfilment_switches"
 SUPPLY_DEMAND_FIELD = "custom_aki_supply_demand"
 DEMAND_SOURCE_DOCTYPES = ("Work Order", "Material Request", "ToDo")
 
@@ -20,7 +21,16 @@ def ensure_schema():
 				fieldtype="Check",
 				insert_after="custom_aki_auto_delivery",
 				default="0",
-			)
+			),
+			dict(
+				fieldname=DEFAULTS_PENDING,
+				label="Default Fulfilment Settings Pending",
+				fieldtype="Small Text",
+				insert_after=PLAN_SUPPLY_FIELD,
+				hidden=1,
+				read_only=1,
+				no_copy=1,
+			),
 		],
 		"Sales Order": [
 			dict(

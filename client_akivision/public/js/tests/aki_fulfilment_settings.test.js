@@ -8,9 +8,10 @@ const source = fs.readFileSync(
 	"utf8",
 );
 
-test("save is blocked before a typed company is confirmed and recovers when switching is cancelled", async () => {
-	const layerField = "custom_enable_layered_manufacturing";
-	const snapshot = {
+const layerField = "custom_enable_layered_manufacturing";
+
+function companySettings() {
+	return {
 		company: "Company A",
 		modified: "original",
 		fields: {
@@ -19,8 +20,12 @@ test("save is blocked before a typed company is confirmed and recovers when swit
 		missing_fields: [],
 		checks: [],
 	};
+}
+
+async function openSettingsPage(snapshot, postResponse = snapshot) {
 	const posts = [];
 	let save;
+	let refresh;
 	let changeCompany;
 	let cancelSwitch;
 	let editField;
@@ -60,7 +65,9 @@ test("save is blocked before a typed company is confirmed and recovers when swit
 					save = callback;
 					return { prop: (name, value) => { saveDisabled = value; } };
 				},
-				set_secondary_action() {},
+				set_secondary_action(label, callback) {
+					refresh = callback;
+				},
 			}),
 			form: {
 				make_control({ doc, df }) {
@@ -78,7 +85,7 @@ test("save is blocked before a typed company is confirmed and recovers when swit
 		async call({ method, args }) {
 			if (method.endsWith(".get_settings")) return { message: snapshot };
 			posts.push(JSON.parse(JSON.stringify(args)));
-			return { message: snapshot };
+			return { message: postResponse };
 		},
 		show_alert() {},
 	};
@@ -86,18 +93,57 @@ test("save is blocked before a typed company is confirmed and recovers when swit
 	frappe.pages["aki-fulfilment-settings"].on_page_load({});
 	await new Promise(setImmediate);
 
-	editField(1);
-	assert.equal(saveDisabled, false);
-	selectedCompany = "Company B";
-	inputEvent();
-	assert.equal(saveDisabled, true);
-	await save();
-	assert.deepEqual(posts, []);
+	return {
+		posts,
+		save,
+		editField,
+		typeCompany(name) {
+			selectedCompany = name;
+			inputEvent();
+		},
+		cancelCompanySwitch() {
+			changeCompany();
+			cancelSwitch();
+		},
+		async refresh() {
+			refresh();
+			await new Promise(setImmediate);
+		},
+		get company() {
+			return selectedCompany;
+		},
+		get saveDisabled() {
+			return saveDisabled;
+		},
+	};
+}
 
-	changeCompany();
-	cancelSwitch();
-	assert.equal(selectedCompany, "Company A");
-	assert.equal(saveDisabled, false);
-	await save();
-	assert.deepEqual(posts, [{ company: "Company A", modified: "original", values: { [layerField]: 1 } }]);
+test("save is blocked before a typed company is confirmed and recovers when switching is cancelled", async () => {
+	const page = await openSettingsPage(companySettings());
+	page.editField(1);
+	assert.equal(page.saveDisabled, false);
+	page.typeCompany("Company B");
+	assert.equal(page.saveDisabled, true);
+	await page.save();
+	assert.deepEqual(page.posts, []);
+
+	page.cancelCompanySwitch();
+	assert.equal(page.company, "Company A");
+	assert.equal(page.saveDisabled, false);
+	await page.save();
+	assert.deepEqual(page.posts, [{ company: "Company A", modified: "original", values: { [layerField]: 1 } }]);
+});
+
+test("a pending default can be retried after refreshing without changing fields", async () => {
+	const snapshot = { ...companySettings(), defaults_pending: true, can_retry_defaults: false };
+	const applied = { ...companySettings(), modified: "saved", defaults_pending: false };
+	const page = await openSettingsPage(snapshot, applied);
+	assert.equal(page.saveDisabled, true);
+
+	snapshot.can_retry_defaults = true;
+	await page.refresh();
+	assert.equal(page.saveDisabled, false);
+	await page.save();
+	assert.deepEqual(page.posts, [{ company: "Company A", modified: "original", values: {} }]);
+	assert.equal(page.saveDisabled, true);
 });
