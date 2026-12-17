@@ -135,15 +135,15 @@
 	function install_inventory_columns(listview) {
 		if (listview._inventory_setup_columns) return;
 		// Keep the header and rows in one horizontal viewport. The native result
-		// wrapper otherwise clips the last stock/company columns on narrow screens.
+		// wrapper otherwise clips the last stock columns on narrow screens.
 		listview.$result.css("overflow-x", "auto");
 		listview._inventory_setup_columns = listview.setup_columns.bind(listview);
 		listview.setup_columns = function () {
 			this.meta = {...this.meta, title_field: "item_code"};
 			this._inventory_setup_columns();
-			const fields = ["warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value", "company"];
+			const fields = ["warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value"];
 			const extra = this.columns.filter(column => column.type === "Field"
-				&& !["name", "item_code", ...fields].includes(column.df?.fieldname));
+				&& !["name", "item_code", "company", ...fields].includes(column.df?.fieldname));
 			this.columns = [
 				{type: "Subject", df: frappe.meta.get_docfield("Bin", "item_code")},
 				{type: "Tag"},
@@ -153,8 +153,36 @@
 				...extra,
 			];
 		};
+		install_inventory_list_settings(listview);
 		listview.setup_columns();
 		listview.render_header(true);
+	}
+
+	function install_inventory_list_settings(listview) {
+		const show_list_settings = listview.show_list_settings?.bind(listview);
+		if (!show_list_settings) return;
+
+		listview.show_list_settings = function () {
+			return frappe.model.with_doctype("Bin", () => {
+				const without_company = field => field.fieldname !== "company";
+				const get_meta = frappe.get_meta;
+				const settings = this.list_view_settings;
+				const fields = (JSON.parse(settings?.fields || "null") || []).filter(without_company);
+				const list_meta = {...this.meta, fields: this.meta.fields.filter(without_company)};
+
+				// The native dialog reads the shared metadata when it is constructed.
+				frappe.get_meta = function (doctype, ...args) {
+					return doctype === "Bin" ? list_meta : get_meta.call(this, doctype, ...args);
+				};
+				this.list_view_settings = {...settings, fields: fields.length ? JSON.stringify(fields) : null};
+				try {
+					show_list_settings();
+				} finally {
+					this.list_view_settings = settings;
+					frappe.get_meta = get_meta;
+				}
+			});
+		};
 	}
 
 	function company_value(listview) {

@@ -9,9 +9,21 @@ const company = ["Bin", "company", "=", "AKI"];
 const warehouse = ["Bin", "warehouse", "in", ["FG - AKI", "FG2 - AKI"]];
 const legacy_id = ["Bin", "name", "like", "%136820%"];
 
-function make_bin_list({exact = "", saved = [], advanced = []} = {}) {
+function make_bin_list({exact = "", saved = [], advanced = [], configured_columns = []} = {}) {
 	const listview_settings = {};
-	vm.runInNewContext(source, {frappe: {listview_settings}, __: value => value});
+	const meta = {fields: ["item_code", "warehouse", "actual_qty", "company", "ordered_qty"]
+		.map(fieldname => ({fieldname}))};
+	let settings_dialog;
+	const frappe = {
+		listview_settings,
+		get_meta: () => meta,
+		model: {
+			with_doctype: (_doctype, callback) => callback(),
+		},
+		meta: {get_docfield: (_doctype, fieldname) => ({fieldname})},
+		perm: {has_perm: () => true},
+	};
+	vm.runInNewContext(source, {frappe, __: value => value});
 	const settings = listview_settings.Bin;
 
 	const fields_dict = {
@@ -71,10 +83,32 @@ function make_bin_list({exact = "", saved = [], advanced = []} = {}) {
 				...this.get_standard_filters()];
 		},
 	};
-	settings.onload({view: "List", page, filter_area, view_user_settings: {filters: saved}, _inventory_setup_columns: true});
+	const listview = {
+		view: "List",
+		page,
+		filter_area,
+		meta,
+		list_view_settings: {
+			disable_auto_refresh: 1,
+			fields: JSON.stringify(configured_columns.map(fieldname => ({fieldname}))),
+		},
+		view_user_settings: {filters: saved},
+		$result: {css() {}},
+		setup_columns() {
+			this.columns = configured_columns.map(fieldname => ({type: "Field", df: {fieldname}}));
+		},
+		show_list_settings() {
+			frappe.model.with_doctype("Bin", () => {
+				settings_dialog = {meta: frappe.get_meta("Bin"), settings: this.list_view_settings};
+			});
+		},
+		render_header() {},
+	};
+	settings.onload(listview);
 
 	return {
-		settings, filter_area, fields_dict, filter_list,
+		settings, filter_area, fields_dict, filter_list, listview, frappe,
+		get settings_dialog() {return settings_dialog;},
 		type(term) {value = term; input();},
 	};
 }
@@ -134,4 +168,35 @@ test("Bin decodes prefix patterns while keeping explicitly routed conditions", (
 	const exact = ["Bin", "item_code", "=", "1368201108-v0"];
 	const item_subset = ["Bin", "item_code", "in", ["1368201108-v0", "1001201000-v0"]];
 	assert.deepEqual(filter_area.set_standard_filter([exact, item_subset, warehouse]), [exact, item_subset, warehouse]);
+});
+
+test("Bin drops the configured company column and keeps warehouse and actual stock separate", () => {
+	const {listview, filter_area} = make_bin_list({configured_columns: ["company", "ordered_qty", "actual_qty"]});
+
+	listview.setup_columns();
+	const fields = Array.from(listview.columns, column => column.df?.fieldname).filter(Boolean);
+	assert.deepEqual(fields, [
+		"item_code", "warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value", "ordered_qty",
+	]);
+	assert.deepEqual(filter_area.get(), [company]);
+});
+
+test("Bin list settings exclude company from options and previously selected fields", () => {
+	const fixture = make_bin_list({configured_columns: ["warehouse", "company", "ordered_qty"]});
+	const {listview, frappe} = fixture;
+	const original_get_meta = frappe.get_meta;
+	const original_settings = listview.list_view_settings;
+
+	listview.show_list_settings();
+
+	assert.deepEqual(fixture.settings_dialog.meta.fields.map(field => field.fieldname), [
+		"item_code", "warehouse", "actual_qty", "ordered_qty",
+	]);
+	assert.deepEqual(JSON.parse(fixture.settings_dialog.settings.fields), [
+		{fieldname: "warehouse"}, {fieldname: "ordered_qty"},
+	]);
+	assert.equal(fixture.settings_dialog.settings.disable_auto_refresh, 1);
+	assert.equal(frappe.get_meta, original_get_meta);
+	assert(frappe.get_meta("Bin").fields.some(field => field.fieldname === "company"));
+	assert.equal(listview.list_view_settings, original_settings);
 });
