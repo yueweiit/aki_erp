@@ -590,37 +590,76 @@ def validate_selection(doc, method=None):
 
 
 class WorkOrderSalesLineMixin:
+	def validate_work_order_against_so(self):
+		from client_akivision.utils import supply_setup
+
+		if not supply_setup.has_stock_build_field():
+			return super().validate_work_order_against_so()
+		from frappe.query_builder.functions import Sum
+
+		work = frappe.qb.DocType("Work Order")
+		other_stock_qty = (
+			frappe.qb.from_(work)
+			.select(Sum(work[supply_setup.STOCK_BUILD_QTY]))
+			.where(
+				(work.sales_order == self.sales_order)
+				& (work.production_item == self.production_item)
+				& (work.docstatus == 1)
+				& (work.status != "Closed")
+				& (work.name != self.name)
+				& (work[supply_setup.STOCK_BUILD_QTY] > 0)
+			)
+			.run()[0][0]
+		)
+		if not (other_stock_qty or self.get(supply_setup.STOCK_BUILD_QTY)):
+			return super().validate_work_order_against_so()
+		# ERPNext adds the full quantities on sibling work orders. Deduct their
+		# stock build and pass this work order's sales allocation into that check.
+		planned_qty = self.qty
+		try:
+			self.qty = supply_setup.sales_production_qty(self) - flt(other_stock_qty)
+			return super().validate_work_order_against_so()
+		finally:
+			self.qty = planned_qty
+
 	def update_work_order_qty_in_so(self):
 		# Native ERPNext totals by item code. Two order lines for the same item must
 		# each receive the quantity of the work specifically bound to that line.
 		if not self.sales_order_item or not self.sales_order or self.production_plan_sub_assembly_item:
 			return super().update_work_order_qty_in_so()
+		from client_akivision.utils import supply_setup
+
 		code = self.product_bundle_item or self.production_item
-		if frappe.db.count("Sales Order Item", {"parent": self.sales_order, "item_code": code}) < 2:
+		per_line = frappe.db.count("Sales Order Item", {"parent": self.sales_order, "item_code": code}) > 1
+		with_stock = not self.product_bundle_item and supply_setup.has_stock_build_field() and frappe.db.exists(
+			"Work Order",
+			{"sales_order": self.sales_order, "production_item": code, supply_setup.STOCK_BUILD_QTY: [">", 0]},
+		)
+		if not per_line and not with_stock:
 			return super().update_work_order_qty_in_so()
-		from frappe.query_builder.functions import Sum
+		from frappe.query_builder.functions import Coalesce, Sum
 
 		work = frappe.qb.DocType("Work Order")
 		product = work.product_bundle_item if self.product_bundle_item else work.production_item
-		total = (
+		qty = work.qty - Coalesce(work[supply_setup.STOCK_BUILD_QTY], 0) if with_stock else work.qty
+		query = (
 			frappe.qb.from_(work)
-			.select(Sum(work.qty))
+			.select(Sum(qty))
 			.where(
 				(work.sales_order == self.sales_order)
-				& (work.sales_order_item == self.sales_order_item)
 				& (product == code)
 				& (work.docstatus == 1)
 				& (work.status != "Closed")
 			)
-			.for_update()
-			.run()[0][0]
 		)
+		if per_line:
+			query = query.where(work.sales_order_item == self.sales_order_item)
+		total = query.for_update().run()[0][0]
 		divisor = 1
 		if self.product_bundle_item:
 			bundle = frappe.qb.DocType("Product Bundle Item")
 			divisor = (
 				frappe.qb.from_(bundle).select(Sum(bundle.qty)).where(bundle.parent == code).run()[0][0] or 1
 			)
-		frappe.db.set_value(
-			"Sales Order Item", self.sales_order_item, "work_order_qty", flt(flt(total) / flt(divisor), 2)
-		)
+		line = self.sales_order_item if per_line else {"parent": self.sales_order, "item_code": code}
+		frappe.db.set_value("Sales Order Item", line, "work_order_qty", flt(flt(total) / flt(divisor), 2))

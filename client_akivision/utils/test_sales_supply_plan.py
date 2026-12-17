@@ -1,13 +1,14 @@
 """Native AKI supply planning regression. Run in an isolated, migrated Bench test site."""
 
 import unittest
+from unittest.mock import patch
 
 import frappe
-from frappe.utils import add_days, getdate, today
+from frappe.utils import add_days, flt, getdate, today
 
 from client_akivision.utils import auto_draft_read
 from client_akivision.utils import automatic_delivery as auto
-from client_akivision.utils import supply_buying, supply_events, supply_stock, supply_view
+from client_akivision.utils import supply_buying, supply_events, supply_setup, supply_stock, supply_view
 from client_akivision.utils import test_rollout_workflow as rollout
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 
@@ -106,12 +107,13 @@ class TestSalesSupplyPlan(unittest.TestCase):
 			.submit()
 		)
 
-	def make_bom(self, product, component, qty):
+	def make_bom(self, product, component, qty, *, output_qty=1):
+		uom = frappe.db.get_value("Item", component, "stock_uom")
 		bom = frappe.get_doc(
 			dict(
 				doctype="BOM",
 				item=product,
-				quantity=1,
+				quantity=output_qty,
 				company=self.company.name,
 				currency="CNY",
 				conversion_rate=1,
@@ -121,8 +123,8 @@ class TestSalesSupplyPlan(unittest.TestCase):
 						item_code=component,
 						qty=qty,
 						rate=20,
-						uom="Nos",
-						stock_uom="Nos",
+						uom=uom,
+						stock_uom=uom,
 						source_warehouse=self.wh,
 					)
 				],
@@ -170,6 +172,193 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.assertIn(po.name, [r.reference_name for r in d.supplies])
 		self.assertEqual(auto.process(order.name)["work_orders"], [])
 		self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 1)
+
+	def make_adjustment_wip(self):
+		return frappe.get_doc(dict(
+			doctype="Warehouse", warehouse_name="Production Plan Adjustment WIP", company=self.company.name,
+			custom_aki_stock_state="Available",
+		)).insert().name
+
+	def submit_sales_work(self, qty, wip=None, batch_size=0):
+		order = self.fixture.order(qty)
+		work = frappe.get_doc("Work Order", auto.process(order.name)["work_orders"][0])
+		work.wip_warehouse = wip or self.make_adjustment_wip()
+		work.batch_size = batch_size
+		work.submit()
+		return order, work.reload()
+
+	def test_adjust_planned_production_keeps_extra_stock_outside_sales_demand(self):
+		from client_akivision.utils import quality_release, work_order_plan_quantity
+		from client_akivision.utils.auto_draft_origin import make_work_order_stock_entry
+
+		wip = self.make_adjustment_wip()
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "外购")
+		self.stock(raw.name, 60)
+		frappe.db.set_single_value("Manufacturing Settings", {
+			"overproduction_percentage_for_sales_order": 0, "overproduction_percentage_for_work_order": 0,
+		})
+		order, work = self.submit_sales_work(30, wip)
+		version = str(work.modified)
+		with self.assertRaises(frappe.ValidationError):
+			work_order_plan_quantity.adjust(work.name, 29, version)
+		with patch.object(work_order_plan_quantity, "_check_unstarted", side_effect=frappe.QueryDeadlockError):
+			with self.assertRaises(frappe.TimestampMismatchError):
+				work_order_plan_quantity.adjust(work.name, 33, version)
+		self.assertEqual(work.reload().qty, 30)
+		work_order_plan_quantity.adjust(work.name, 33, version)
+		work.reload()
+		self.assertEqual((work.qty, work.get(supply_setup.STOCK_BUILD_QTY), work.required_items[0].required_qty), (33, 3, 66))
+		with self.assertRaises(frappe.TimestampMismatchError):
+			work_order_plan_quantity.adjust(work.name, 34, version)
+
+		result = auto.process(order.name)
+		self.assertEqual(result["work_orders"], [])
+		root = self.demand(order)
+		child = self.demand(order, raw.name)
+		self.assertEqual(
+			(root.required_qty, root.arranged_qty, child.required_qty, child.stock_qty, child.arranged_qty),
+			(30, 30, 66, 60, 6),
+		)
+		request = next(ref for ref in child.supplies if ref.reference_type == "Material Request")
+		self.assertEqual(frappe.db.get_value("Material Request Item", {"parent": request.reference_name}, "qty"), 6)
+		self.assertEqual(frappe.db.get_value("Sales Order Item", order.items[0].name, "work_order_qty"), 30)
+		self.assertEqual(frappe.db.get_value("Delivery Note Item", {"parent": result["draft"]}, "qty"), 30)
+
+		raw_receipt = self.fixture.receive(6, item_code=raw.name, posting_time="00:00:03")
+		self.fixture.release(self.fixture.inspect(raw_receipt, 6, 6), 6, posting_time="00:00:04")
+		auto.process(order.name)
+		self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": child.name}), 1)
+		transfer = frappe.get_doc(make_work_order_stock_entry(work.name, "Material Transfer for Manufacture", 33))
+		transfer.stock_entry_type = "Material Transfer for Manufacture"
+		transfer.insert()
+		with self.assertRaisesRegex(frappe.ValidationError, "existing stock documents"):
+			work_order_plan_quantity.adjust(work.name, 34, str(work.reload().modified))
+		transfer.submit()
+		with self.assertRaises(frappe.ValidationError):
+			work_order_plan_quantity.adjust(work.name, 34, str(work.reload().modified))
+		receipt = frappe.get_doc(make_work_order_stock_entry(work.name, "Manufacture", 33))
+		receipt.stock_entry_type = "Manufacture"
+		receipt.insert().submit()
+		finished = next(r for r in receipt.items if r.is_finished_item)
+		auto.process(order.name)
+		self.assertEqual(self.demand(order).held_qty, 30)
+		inspection = frappe.get_doc(quality_release.make_inspection("Stock Entry", receipt.name, finished.name))
+		inspection.update(dict(custom_inspection_qty=33, custom_accepted_qty=33, custom_rejected_qty=0))
+		inspection.insert().submit()
+		self.fixture.release(inspection, 33)
+		auto.process(order.name)
+		self.assertEqual((order.reload().items[0].qty, order.items[0].delivered_qty), (30, 30))
+		self.assertEqual(frappe.db.get_value("Bin", {"item_code": self.item, "warehouse": self.wh}, "actual_qty"), 3)
+
+	def test_approved_stock_build_follows_sales_reduction(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		from client_akivision.utils.work_order_plan_quantity import adjust
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		order, work = self.submit_sales_work(30)
+		adjust(work.name, 33, str(work.modified))
+		row = order.items[0].as_dict()
+		row.update(docname=row.name, qty=20)
+		update_child_qty_rate("Sales Order", frappe.as_json([row]), order.name)
+		self.set_mode(raw.name, "外购")
+		auto.process(order.name)
+		demand = self.demand(order, raw.name)
+		self.assertEqual(demand.required_qty, 46)
+		request = frappe.get_doc("Material Request", demand.supplies[0].reference_name)
+		self.assertEqual(request.items[0].stock_qty, 46)
+		request.custom_preferred_supplier = self.supplier
+		request.submit()
+		self.assertEqual(request.docstatus, 1)
+
+	def test_stock_build_child_components_remain_approvable_after_sales_delivery(self):
+		from client_akivision.utils.work_order_plan_quantity import adjust
+
+		raw, semi = self.component(), self.component()
+		self.make_bom(semi.name, raw.name, 3)
+		self.make_bom(self.item, semi.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(semi.name, "自制")
+		order, work = self.submit_sales_work(30)
+		adjust(work.name, 33, str(work.modified))
+		self.stock(self.item, 30)
+		self.set_mode(raw.name, "外购")
+		auto.process(order.name)
+		self.assertEqual(order.reload().items[0].delivered_qty, 30)
+		self.assertEqual(self.demand(order, semi.name).required_qty, 6)
+		demand = self.demand(order, raw.name)
+		self.assertEqual(demand.required_qty, 18)
+		request = frappe.get_doc("Material Request", demand.supplies[0].reference_name)
+		request.custom_preferred_supplier = self.supplier
+		request.submit()
+		self.assertEqual((request.docstatus, request.items[0].stock_qty), (1, 18))
+
+	def test_repeated_work_order_adjustments_use_original_component_quantities(self):
+		from client_akivision.utils.work_order_plan_quantity import adjust
+
+		raw = self.component()
+		raw.stock_uom = frappe.get_doc(dict(
+			doctype="UOM", uom_name="Plan Adjustment Fractional", must_be_whole_number=0,
+		)).insert().name
+		raw.save()
+		self.make_bom(self.item, raw.name, 1, output_qty=7)
+		self.set_mode(self.item, "自制")
+		_, work = self.submit_sales_work(30)
+		adjust(work.name, 31, str(work.modified))
+		adjust(work.name, 3000, str(work.reload().modified))
+		component = work.reload().required_items[0]
+		self.assertEqual(component.required_qty, flt(3000 / 7, component.precision("required_qty")))
+
+	def test_plan_adjustment_adds_tracking_capacity_for_manufacture(self):
+		from erpnext.stock.serial_batch_bundle import get_serial_nos_from_bundle
+
+		from client_akivision.utils.auto_draft_origin import make_work_order_stock_entry
+		from client_akivision.utils.work_order_plan_quantity import adjust
+
+		frappe.defaults.set_user_default("Company", self.company.name)
+		frappe.defaults.set_global_default("company", self.company.name)
+		frappe.db.set_single_value("Stock Settings", "enable_serial_and_batch_no_for_item", 1)
+		frappe.clear_document_cache("Stock Settings", "Stock Settings")
+		frappe.db.set_single_value("Manufacturing Settings", "make_serial_no_batch_from_work_order", 1)
+		frappe.clear_document_cache("Manufacturing Settings", "Manufacturing Settings")
+		item = frappe.get_doc("Item", self.item)
+		item.update(dict(
+			has_serial_no=1, serial_no_series="PLAN-ADJUST-SERIAL-.#####",
+			has_batch_no=1, create_new_batch=1, batch_number_series="PLAN-ADJUST-BATCH-.#####",
+		))
+		item.save()
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		wip = self.make_adjustment_wip()
+		self.stock(raw.name, 16)
+		_, work = self.submit_sales_work(5, wip, batch_size=3)
+		filters = {"work_order": work.name, "item_code": self.item}
+		original = set(frappe.get_all("Serial No", filters=filters, pluck="name"))
+		self.assertEqual(len(original), 5)
+		for qty in (8, 6, 8):
+			adjust(work.name, qty, str(work.reload().modified))
+		serials = set(frappe.get_all("Serial No", filters=filters, pluck="name"))
+		self.assertEqual(len(serials), 8)
+		self.assertTrue(original.issubset(serials))
+		transfer = frappe.get_doc(make_work_order_stock_entry(work.name, "Material Transfer for Manufacture", 8))
+		transfer.stock_entry_type = "Material Transfer for Manufacture"
+		transfer.insert().submit()
+		receipt = frappe.get_doc(make_work_order_stock_entry(work.name, "Manufacture", 8))
+		receipt.stock_entry_type = "Manufacture"
+		receipt.insert().submit()
+		finished_serials = {
+			serial for row in receipt.items if row.is_finished_item
+			for serial in get_serial_nos_from_bundle(row.serial_and_batch_bundle)
+		}
+		self.assertEqual(finished_serials, serials)
+		self.assertEqual(frappe.db.count("Batch", {"item": self.item}), 3)
+		self.assertEqual(work.reload().produced_qty, 8)
 
 	def test_nested_production_only_requests_uncovered_leaf_material(self):
 		raw, semi = self.component(), self.component()

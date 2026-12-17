@@ -322,13 +322,18 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			pending[row.name] = needed
 		if not pending:
 			if managed:
-				from client_akivision.utils.supply_planning import release_unused
-				release_unused(doc)
+				from client_akivision.utils.supply_planning import plan_order
+
+				plan_order(doc, {}, set(), result, {}, sales_rows)
 			frappe.db.set_value("ToDo", {"reference_type": "Sales Order", "reference_name": doc.name,
 				"custom_aki_warehouse_task": 1}, "status", "Closed")
 			return result
 		recalculating = set(pending) if sales_rows is None else pending.keys() & sales_rows
 		if not recalculating:
+			if managed:
+				from client_akivision.utils.supply_planning import plan_order
+
+				plan_order(doc, {}, set(), result, {}, sales_rows)
 			return result
 		baseline = None
 		if delivery_blocked:

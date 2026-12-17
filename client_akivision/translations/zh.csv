@@ -2031,11 +2031,27 @@ Source Row,来源明细
 Source Type,来源类型
 Stock Quantity,库存单位数量
 Supply Plan,备料进度
+Adjust Planned Production Quantity,调整计划总产量
+Planned Production Quantity,计划总产量
+Planned Stock Build Quantity,计划备库数量
+Production Plan Quantity Basis,生产计划用量基准
+Sales allocation {0}. Additional units are planned for stock.,销售分配数量为 {0}。超出部分计入备库计划。
+Use Adjust Planned Production Quantity to change this work order.,请通过「调整计划总产量」修改此工单。
+Resolve this work order's existing stock documents or job cards before adjusting its plan.,请先处理本工单已有的库存单据或工序作业卡，再调整计划。
+Release this work order's stock reservations before adjusting its plan.,请先释放本工单的库存预留，再调整计划。
+This work order is outside the adjustable sales production plan.,此工单不在可调整的销售备料计划范围内。
+The work order or a related document has changed. Reload the work order before adjusting the plan.,工单或关联单据已变更，请刷新工单后再调整计划。
+Save the work order before adjusting planned production.,请先保存工单，再调整计划总产量。
+Set up enough production batches for this work order before adjusting its quantity.,请先为此工单配置足够的生产批次，再调整计划总产量。
+Review the serial numbers and batches already assigned to this work order.,请核对已分配给此工单的序列号及批次。
+Set a serial number series on the finished item to generate the additional serial numbers.,请先在成品物料中填写序列号编号模板，以便补齐新增数量的序列号。
+The planned production quantity must be at least the sales production quantity of {0}.,计划总产量至少为销售生产数量 {0}。
+"Planned production changed from {0} to {1}. Sales allocation {2}, stock build {3}.",计划总产量从 {0} 调整为 {1}。其中销售分配 {2}，备库 {3}。
 Ordered / Delivered,订购量 / 已送货量
 Awaiting supply planning,待计算备料
 There is no open material demand for this work order.,此工单当前没有待安排的物料需求。
 Delivered,已送货
-Recalculate supply after the sales quantity change before approving this document.,销售订单数量已调整，请重算备料后再审批此单据。
+Recalculate supply after the sales or work order quantity change before approving this document.,销售订单或生产工单数量已调整，请重算备料后再审批此单据。
 Supply References,关联供应单据
 Supply planning has been queued.,已提交重新计算备料的任务。
 The document exceeds the outstanding planned quantity. Recalculate supply and review its quantity.,单据数量超过当前备料缺口，请重新计算并核对数量。

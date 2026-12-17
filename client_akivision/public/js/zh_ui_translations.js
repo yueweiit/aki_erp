@@ -31,4 +31,15 @@
 		"{0} steps completed": "{0} 个步骤已完成",
 		"{0}% completed": "已完成 {0}%",
 	});
+
+	// A cached Desk boot may predate the Work Order form script.
+	for (const [source, translation] of Object.entries({
+		"Adjust Planned Production Quantity": "调整计划总产量",
+		"Planned Production Quantity": "计划总产量",
+		"Planned Stock Build Quantity": "计划备库数量",
+		"Sales allocation {0}. Additional units are planned for stock.": "销售分配数量为 {0}。超出部分计入备库计划。",
+		"Save the work order before adjusting planned production.": "请先保存工单，再调整计划总产量。",
+	})) {
+		frappe._messages[source] ??= translation;
+	}
 })();

@@ -25,7 +25,10 @@ def ensure_inward_batches(doc, method=None):
 		batch_no = row.get("custom_manual_batch_no") or row.get("batch_no")
 		if row.get("custom_manual_batch_no"):
 			row.batch_no = batch_no
-		if not batch_no and item.has_batch_no and item.create_new_batch and item.batch_number_series:
+		if (
+			not batch_no and not row.serial_and_batch_bundle
+			and item.has_batch_no and item.create_new_batch and item.batch_number_series
+		):
 			batch = frappe.get_doc({"doctype": "Batch", "item": row.item_code})
 			batch.insert(ignore_permissions=True)
 			batch_no = batch.name

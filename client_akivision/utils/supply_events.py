@@ -252,7 +252,7 @@ def validate_source(doc, method=None):
 	else:
 		if doc.production_item != d.item_code or doc.fg_warehouse != d.warehouse:
 			frappe.throw(_("The work order no longer matches its source material and warehouse."))
-		qty = flt(doc.qty)
+		qty = supply_setup.sales_production_qty(doc)
 	allocated = sum(
 		flt(r.qty) for r in d.supplies if r.reference_type == doc.doctype and r.reference_name == doc.name
 	)

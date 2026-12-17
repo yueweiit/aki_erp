@@ -4,7 +4,7 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate, today
+from frappe.utils import flt, get_datetime, getdate, today
 
 EPSILON = 0.000001
 
@@ -111,29 +111,46 @@ def current_demand_stock(demand, required, order):
 def excess_supply(demand):
 	"""Guard approvals between an order change and its after-commit planning job."""
 	from client_akivision.utils.sales_order_auto_fulfilment import _get_pending_stock_qty
+	from client_akivision.utils.supply_planning import OPEN_WORK, work_references
+	from client_akivision.utils.supply_setup import PLAN_QUANTITY_BASIS, STOCK_BUILD_QTY
 
 	order = frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
 	row = next((r for r in order.items if r.name == demand.sales_order_item), None)
 	if not row:
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
 	pending = _get_pending_stock_qty(row)
-	work = None
-	if demand.work_order and pending > EPSILON:
-		root = frappe.db.get_value(
-			"AKI Supply Demand",
-			{
-				"sales_order_item": demand.sales_order_item,
-				"work_order": ["is", "not set"],
-				"status": ["!=", "Released"],
-			},
-			"required_qty",
-			for_update=True,
+	work = frappe.get_doc("Work Order", demand.work_order, for_update=True) if demand.work_order else None
+	if work:
+		root_name = work.get("custom_root_work_order")
+		root = frappe.get_doc("Work Order", root_name, for_update=True) if root_name else work
+		same_sales_line = (
+			root.company == demand.company and root.sales_order == order.name and root.sales_order_item == row.name
 		)
-		if root is None or pending + EPSILON < flt(root):
-			frappe.throw(
-				_("Recalculate supply after the sales quantity change before approving this document.")
+		stock_build = (
+			same_sales_line and root.docstatus == 1 and root.status not in OPEN_WORK
+			and flt(root.get(STOCK_BUILD_QTY)) > EPSILON
+		)
+		# A child work order can still supply an approved stock build after sales delivery ends.
+		basis = frappe.parse_json(root.get(PLAN_QUANTITY_BASIS)) if same_sales_line else None
+		recalculate = _(
+			"Recalculate supply after the sales or work order quantity change before approving this document."
+		)
+		if basis and get_datetime(demand.modified) < get_datetime(basis["changed_at"]):
+			frappe.throw(recalculate)
+		if pending > EPSILON or stock_build:
+			root_required = frappe.db.get_value(
+				"AKI Supply Demand",
+				{
+					"sales_order": order.name,
+					"sales_order_item": demand.sales_order_item,
+					"work_order": ["is", "not set"],
+					"status": ["!=", "Released"],
+				},
+				"required_qty",
+				for_update=True,
 			)
-		work = frappe.get_doc("Work Order", demand.work_order, for_update=True)
+			if pending + EPSILON < flt(root_required) or (root_required is None and pending > EPSILON):
+				frappe.throw(recalculate)
 		pending = (
 			sum(
 				component_remaining(work, r)
@@ -141,11 +158,10 @@ def excess_supply(demand):
 				if r.item_code == demand.item_code
 				and (r.source_warehouse or work.source_warehouse) == demand.warehouse
 			)
-			if work.docstatus < 2 and work.status not in ("Closed", "Stopped", "Completed", "Cancelled")
+			if (pending > EPSILON or stock_build) and work.docstatus < 2 and work.status not in OPEN_WORK
 			else 0
 		)
 	live_required = min(flt(demand.required_qty), pending)
-	from client_akivision.utils.supply_planning import work_references
 
 	on_hand = current_demand_stock(demand, live_required, order)
 	ambiguous = sum(r.item_code == row.item_code for r in order.items) > 1

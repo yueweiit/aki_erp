@@ -3,12 +3,15 @@
 import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+from frappe.utils import flt
 
 
 SERVICE_CREATE_DOCTYPES = ("Work Order", "Material Request", "Purchase Order", "Purchase Comparison")
 PLAN_SUPPLY_FIELD = "custom_aki_plan_supply"
 DEFAULTS_PENDING = "custom_aki_pending_fulfilment_switches"
 SUPPLY_DEMAND_FIELD = "custom_aki_supply_demand"
+STOCK_BUILD_QTY = "custom_aki_stock_build_qty"
+PLAN_QUANTITY_BASIS = "custom_aki_plan_quantity_basis"
 DEMAND_SOURCE_DOCTYPES = ("Work Order", "Material Request", "ToDo")
 
 
@@ -57,10 +60,51 @@ def ensure_schema():
 			)
 		]
 	create_custom_fields(fields, update=True)
+	ensure_work_order_plan_schema()
 	frappe.db.add_index("AKI Supply Demand", ["company", "item_code", "warehouse"], "supply_stock_lookup")
 	frappe.db.add_index(
 		"AKI Supply Allocation", ["reference_type", "reference_row", "kind"], "supply_incoming_lookup"
 	)
+
+
+def ensure_work_order_plan_schema():
+	create_custom_fields({"Work Order": [
+		dict(
+			fieldname=STOCK_BUILD_QTY,
+			label="Planned Stock Build Quantity",
+			fieldtype="Float",
+			insert_after="qty",
+			read_only=1,
+			no_copy=1,
+			default="0",
+			depends_on=f"eval:doc.{STOCK_BUILD_QTY}",
+		),
+		dict(
+			fieldname=PLAN_QUANTITY_BASIS,
+			label="Production Plan Quantity Basis",
+			fieldtype="Long Text",
+			insert_after=STOCK_BUILD_QTY,
+			hidden=1,
+			read_only=1,
+			no_copy=1,
+		),
+	]}, update=True)
+	# Keep locking reads confined to records for the selected work order.
+	frappe.db.add_index("Pick List", ["work_order"], "aki_plan_pick_work_order")
+	frappe.db.add_index("Batch", ["reference_name"], "aki_plan_batch_work_order")
+	frappe.db.add_index("Serial No", ["work_order"], "aki_plan_serial_work_order")
+
+
+def has_stock_build_field():
+	return frappe.db.has_column("Work Order", STOCK_BUILD_QTY)
+
+
+def sales_production_qty(work):
+	return flt(work.qty) - flt(work.get(STOCK_BUILD_QTY))
+
+
+def remaining_sales_production_qty(work):
+	return max(sales_production_qty(work) - flt(work.produced_qty) - flt(work.process_loss_qty), 0)
 
 
 def schema_ready():
@@ -115,3 +159,9 @@ def protect_source(doc, method=None):
 		return
 	previous = doc.get_doc_before_save()
 	doc.custom_aki_supply_demand = previous.get("custom_aki_supply_demand") if previous else None
+	if doc.doctype == "Work Order" and doc.meta.has_field(STOCK_BUILD_QTY):
+		doc.set(STOCK_BUILD_QTY, previous.get(STOCK_BUILD_QTY) if previous else 0)
+		if doc.meta.has_field(PLAN_QUANTITY_BASIS):
+			doc.set(PLAN_QUANTITY_BASIS, previous.get(PLAN_QUANTITY_BASIS) if previous else None)
+		if previous and flt(previous.get(STOCK_BUILD_QTY)) and flt(doc.qty) != flt(previous.qty):
+			frappe.throw(_("Use Adjust Planned Production Quantity to change this work order."))

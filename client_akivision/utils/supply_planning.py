@@ -9,7 +9,7 @@ from frappe import _
 from frappe.utils import flt, getdate, nowdate
 
 from client_akivision.utils import sales_order_auto_fulfilment as fulfilment
-from client_akivision.utils import supply_stock as stock
+from client_akivision.utils import supply_setup, supply_stock as stock
 from client_akivision.utils.quality_release import warehouse_allowed
 
 DEMAND = "AKI Supply Demand"
@@ -202,10 +202,13 @@ def work_references(order, row, parent, d, ambiguous):
 		}
 	else:
 		filters = {"sales_order": order.name, "production_item": row.item_code}
+	fields = ["name", "qty", "produced_qty", "process_loss_qty", "status", "sales_order_item"]
+	if not parent and supply_setup.has_stock_build_field():
+		fields.append(supply_setup.STOCK_BUILD_QTY)
 	works = frappe.qb.get_query(
 		"Work Order",
 		filters={**filters, "docstatus": ["<", 2]},
-		fields=["name", "qty", "produced_qty", "process_loss_qty", "status", "sales_order_item"],
+		fields=fields,
 		order_by="creation,name",
 		for_update=True,
 	).run(as_dict=True)
@@ -216,12 +219,17 @@ def work_references(order, row, parent, d, ambiguous):
 	held = stock.quarantine_quantities("Work Order", [w.name for w in works])
 	refs = []
 	for w in works:
-		open_qty = (
-			0 if w.status in OPEN_WORK else max(flt(w.qty) - flt(w.produced_qty) - flt(w.process_loss_qty), 0)
-		)
-		if open_qty or held.get(w.name):
+		sales_qty = supply_setup.sales_production_qty(w)
+		produced = flt(w.produced_qty)
+		lost = flt(w.process_loss_qty)
+		held_qty = flt(held.get(w.name))
+		open_qty = 0 if w.status in OPEN_WORK else supply_setup.remaining_sales_production_qty(w)
+		if w.get(supply_setup.STOCK_BUILD_QTY):
+			# Released and rejected quantities are already outside the held balance.
+			held_qty = min(held_qty, max(sales_qty - max(produced - held_qty, 0) - lost, 0))
+		if open_qty or held_qty:
 			refs.append(
-				stock.reference("Production", "Work Order", w.name, qty=open_qty, held=held.get(w.name, 0))
+				stock.reference("Production", "Work Order", w.name, qty=open_qty, held=held_qty)
 			)
 	return refs
 
@@ -366,6 +374,7 @@ def plan_line(
 	root_stock=0,
 	root_soft=0,
 	ambiguous=False,
+	sales_production=None,
 ):
 	d = get_demand(order, row, work, item, wh)
 	seen.add(d.name)
@@ -441,6 +450,9 @@ def plan_line(
 		if needed_work <= EPSILON:
 			continue
 		child = frappe.get_doc("Work Order", ref.reference_name)
+		if sales_production is not None and child.get(supply_setup.STOCK_BUILD_QTY):
+			sales_production[child.name] = needed_work
+			continue
 		if (
 			child.bom_no in ancestors
 			or len(ancestors) >= 20
@@ -449,42 +461,38 @@ def plan_line(
 			mark_review(d, _("Review the first-level BOM and supply mode of the linked work order."))
 			save_demand(d)
 			continue
-		material_date = (
-			getdate(child.planned_start_date)
-			if child.planned_start_date
-			and (
-				child.docstatus == 1
-				or not child.get("custom_aki_supply_demand")
-				or getdate(child.planned_start_date) != getdate(child.creation)
-			)
-			else getdate(date)
+		plan_components(order, row, child, date, seen, result, ancestors, ref.qty - needed_work)
+
+
+def plan_components(order, row, work, date, seen, result, ancestors=(), unused_output=0):
+	material_date = (
+		getdate(work.planned_start_date)
+		if work.planned_start_date
+		and (
+			work.docstatus == 1
+			or not work.get("custom_aki_supply_demand")
+			or getdate(work.planned_start_date) != getdate(work.creation)
 		)
-		grouped = defaultdict(float)
-		for component in child.required_items:
-			if component.is_customer_provided_item or not frappe.get_cached_value(
-				"Item", component.item_code, "is_stock_item"
-			):
-				continue
-			remaining = stock.component_remaining(child, component, unused_output=ref.qty - needed_work)
-			grouped[(component.item_code, component.source_warehouse or child.source_warehouse)] += remaining
-		for (code, warehouse), qty in grouped.items():
-			if qty > EPSILON:
-				plan_line(
-					order,
-					row,
-					child,
-					code,
-					warehouse,
-					qty,
-					material_date,
-					seen,
-					result,
-					(*ancestors, child.bom_no),
-				)
+		else getdate(date)
+	)
+	grouped = defaultdict(float)
+	for component in work.required_items:
+		if component.is_customer_provided_item or not frappe.get_cached_value(
+			"Item", component.item_code, "is_stock_item"
+		):
+			continue
+		remaining = stock.component_remaining(work, component, unused_output=unused_output)
+		grouped[(component.item_code, component.source_warehouse or work.source_warehouse)] += remaining
+	for (code, warehouse), qty in grouped.items():
+		if qty > EPSILON:
+			plan_line(
+				order, row, work, code, warehouse, qty, material_date, seen, result, (*ancestors, work.bom_no),
+			)
 
 
 def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None):
 	seen = set()
+	sales_production = {}
 	for row in sorted(order.items, key=lambda r: (getdate(r.delivery_date or order.delivery_date), r.idx)):
 		if sales_rows is not None and row.name not in sales_rows:
 			continue
@@ -506,5 +514,20 @@ def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None)
 			root_stock=max(qty - shortages.get(row.name, qty), 0),
 			root_soft=unreserved.get(row.name, 0),
 			ambiguous=row.item_code in ambiguous,
+			sales_production=sales_production,
 		)
+	if supply_setup.has_stock_build_field():
+		rows = {row.name: row for row in order.items if sales_rows is None or row.name in sales_rows}
+		for linked in frappe.get_all("Work Order", filters={
+			"company": order.company, "sales_order": order.name, "docstatus": 1,
+			"status": ["not in", OPEN_WORK], supply_setup.STOCK_BUILD_QTY: [">", 0],
+		}, fields=["name", "sales_order_item"], order_by="name"):
+			if row := rows.get(linked.sales_order_item):
+				work = frappe.get_doc("Work Order", linked.name, for_update=True)
+				# Keep the approved stock build and the share of production still needed for sales.
+				unused_output = supply_setup.remaining_sales_production_qty(work) - sales_production.get(work.name, 0)
+				plan_components(
+					order, row, work, row.delivery_date or order.delivery_date, seen, result,
+					unused_output=max(unused_output, 0),
+				)
 	release_unused(order, seen, sales_rows)

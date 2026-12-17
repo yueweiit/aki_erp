@@ -60,10 +60,45 @@
 		});
 		dialog.show();
 	}
+
+	function adjust_work_order_plan(frm) {
+		if (frm.is_dirty()) {
+			frappe.msgprint(__("Save the work order before adjusting planned production."));
+			return;
+		}
+		const name = frm.doc.name;
+		const modified = frm.doc.modified;
+		const dialog = new frappe.ui.Dialog({
+			title: __("Adjust Planned Production Quantity"),
+			fields: [{
+				fieldtype: "Float", fieldname: "quantity", label: __("Planned Production Quantity"),
+				default: frm.doc.qty, reqd: 1,
+				description: __("Sales allocation {0}. Additional units are planned for stock.", [
+					format_number(flt(frm.doc.qty) - flt(frm.doc.custom_aki_stock_build_qty)),
+				]),
+			}],
+			primary_action_label: __("Confirm"),
+			async primary_action(values) {
+				await frappe.call({
+					method: "client_akivision.utils.work_order_plan_quantity.adjust",
+					args: {work_order: name, quantity: values.quantity, modified},
+					btn: dialog.get_primary_btn(),
+					freeze: true,
+				});
+				dialog.hide();
+				await frm.reload_doc();
+			},
+		});
+		dialog.show();
+	}
+
 	for (const doctype of ["Sales Order", "Work Order", "Material Request"]) {
 		frappe.ui.form.on(doctype, {refresh(frm) {
 			if (frm.is_new() || !frm.doc.__onload?.aki_has_supply_plan) return;
 			frm.add_custom_button(__("Supply Plan"), () => show_plan(frm));
+			if (doctype === "Work Order" && frm.doc.__onload.aki_can_adjust_planned_production) {
+				frm.add_custom_button(__("Adjust Planned Production Quantity"), () => adjust_work_order_plan(frm));
+			}
 		}});
 	}
 })();

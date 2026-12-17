@@ -18,6 +18,11 @@ def show_plan_on_form(doc, method=None):
 		managed = frappe.db.exists(DEMAND, {"work_order": doc.name, "company": doc.company})
 	if managed:
 		doc.set_onload("aki_has_supply_plan", True)
+		if doc.doctype == "Work Order":
+			from client_akivision.utils.work_order_plan_quantity import can_adjust
+
+			if can_adjust(doc):
+				doc.set_onload("aki_can_adjust_planned_production", True)
 
 
 def scope(doctype, name, write=False):

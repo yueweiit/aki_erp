@@ -288,7 +288,9 @@ class TestNativeRollout(unittest.TestCase):
 		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
 		frappe.clear_document_cache("Selling Settings", "Selling Settings")
 		self.production_bom()
-		receipt = self.receive(6); qi = self.inspect(receipt, 6, 6); self.release(qi, 6)
+		receipt = self.receive(6, posting_time="00:00:01")
+		qi = self.inspect(receipt, 6, 6)
+		self.release(qi, 6, posting_time="00:00:02")
 		rows = [{"item_code": self.item.name, "qty": 5, "rate": 100,
 			"warehouse": self.warehouses["Available"], "delivery_date": add_days(today(), 7)} for _ in range(2)]
 		order = self.order(10, items=rows)
@@ -379,10 +381,12 @@ class TestNativeRollout(unittest.TestCase):
 		with self.assertRaises(frappe.ValidationError): new.submit()
 
 	def test_full_delivery_and_cancellation_pause(self):
-		receipt = self.receive(10); qi = self.inspect(receipt, 10, 10); self.release(qi, 10)
+		receipt = self.receive(10, posting_time="00:00:01")
+		qi = self.inspect(receipt, 10, 10)
+		self.release(qi, 10, posting_time="00:00:02")
 		order = self.order(10)
 		result = auto.process(order.name)
-		self.assertIsNone(result["draft"])
+		self.assertIsNone(result["draft"], result)
 		delivery = frappe.get_doc("Delivery Note", result["delivery_note"])
 		delivery.cancel()
 		order.reload()
@@ -582,12 +586,15 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertEqual((last.additional_discount_percentage, last.discount_amount), (50, 450))
 
 	def test_fixed_discount_rounding_preserves_order_total(self):
-		receipt = self.receive(3); qi = self.inspect(receipt, 3, 3)
+		receipt = self.receive(3, posting_time="00:00:01")
+		qi = self.inspect(receipt, 3, 3)
 		order = self.order(3, discount_amount=1, apply_discount_on="Net Total")
 		discounts, totals = [], []
-		for _ in range(3):
-			self.release(qi, 1)
-			delivery = frappe.get_doc("Delivery Note", auto.process(order.name)["delivery_note"])
+		for second in range(2, 5):
+			self.release(qi, 1, posting_time=f"00:00:{second:02d}")
+			result = auto.process(order.name)
+			self.assertIsNotNone(result["delivery_note"], result)
+			delivery = frappe.get_doc("Delivery Note", result["delivery_note"])
 			discounts.append(delivery.discount_amount); totals.append(delivery.grand_total)
 		self.assertAlmostEqual(sum(discounts), 1)
 		self.assertAlmostEqual(sum(totals), order.grand_total)
@@ -990,6 +997,8 @@ class TestNativeRollout(unittest.TestCase):
 	def test_return_components_keeps_the_work_order_and_reverses_the_transfer(self):
 		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry, make_stock_return_entry
 
+		wip = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Return test WIP", "company": self.company.name,
+			"custom_aki_stock_state": "Available"}).insert().name
 		bom = self.production_bom()
 		receipt = self.receive(3, item_code=bom.items[0].item_code)
 		inspection = self.inspect(receipt, 3, 3)
@@ -1000,8 +1009,6 @@ class TestNativeRollout(unittest.TestCase):
 		release.reload()
 		self.assertEqual((release.docstatus, release.custom_aki_movement_direction), (0, "Warehouse Transfer"))
 		release.submit()
-		wip = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Return test WIP", "company": self.company.name,
-			"custom_aki_stock_state": "Available"}).insert().name
 		work = frappe.get_doc({"doctype": "Work Order", "company": self.company.name, "production_item": self.item.name,
 			"bom_no": bom.name, "qty": 3, "source_warehouse": source, "wip_warehouse": wip,
 			"fg_warehouse": self.warehouses["Quarantine"], "planned_start_date": today(), "skip_transfer": 0})
@@ -1229,11 +1236,11 @@ class TestNativeRollout(unittest.TestCase):
 		from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 
 		source, held = self.warehouses["Available"], self.warehouses["Quarantine"]
+		wip = frappe.get_doc({"doctype": "Warehouse", "company": self.company.name,
+			"warehouse_name": "Rollout Job WIP", "custom_aki_stock_state": "Available"}).insert().name
 		bom = self.production_bom()
 		receipt = self.receive(2, item_code=bom.items[0].item_code)
 		self.release(self.inspect(receipt, 2, 2), 2)
-		wip = frappe.get_doc({"doctype": "Warehouse", "company": self.company.name,
-			"warehouse_name": "Rollout Job WIP", "custom_aki_stock_state": "Available"}).insert().name
 		operation = frappe.get_doc({"doctype": "Operation", "name": "Rollout Assembly"}).insert().name
 		station = frappe.get_doc({"doctype": "Workstation", "workstation_name": "Rollout Assembly Bench",
 			"production_capacity": 1}).insert().name
