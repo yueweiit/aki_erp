@@ -588,6 +588,7 @@ Monthly,月度
 Quarterly,季度
 Yearly,年度
 Sales Invoice,销售发票
+The AKI order numbering template conflicts with the naming rules for {0}.,AKI 订单编号模板与 {0} 当前的单据命名规则冲突。
 Posting Date,过账日期
 Purchase Orders,采购订单数
 On-time Orders,按时订单数

@@ -8,6 +8,8 @@ from frappe.model import get_permitted_fields
 from frappe.utils import cint, cstr, formatdate, getdate
 from markupsafe import escape
 
+from client_akivision.utils.numbering import current_numbering_sql
+
 
 DOCTYPE = "Delivery Note"
 NUMBER_FIELD = "custom_excel_delivery_no"
@@ -17,20 +19,6 @@ PRINT_NUMBER_MARKUP = {
 	"Delivery Note with Item Image": '<div class="info-text">{{ doc.name }}</div>',
 	"Delivery Note Standard": '<td><span class="heading">{{ _("Delivery Note") }}:</span> {{ doc.name }}</td>',
 }
-
-
-@frappe.request_cache
-def _has_snapshot_isolation():
-	return frappe.db.db_type == "mariadb" and bool(
-		frappe.db.sql("SHOW SESSION VARIABLES LIKE 'innodb_snapshot_isolation'")
-	)
-
-
-def _current_sql(statement, values):
-	# The locked rows must use their current values even if other reads started earlier.
-	if _has_snapshot_isolation():
-		statement = "SET STATEMENT innodb_snapshot_isolation=OFF FOR " + statement
-	return frappe.db.sql(statement, values)
 
 
 def _last_issued_number(prefix):
@@ -57,18 +45,18 @@ def _lock_day(prefix):
 		insert = 'INSERT INTO "tabSeries" (name, current) VALUES (%s, 0) ON CONFLICT (name) DO NOTHING'
 	else:
 		insert = "INSERT INTO `tabSeries` (name, current) VALUES (%s, 0) ON DUPLICATE KEY UPDATE name = name"
-	_current_sql(insert, (series,))
+	current_numbering_sql(insert, (series,))
 
 	table = frappe.qb.DocType("Series")
 	query = frappe.qb.from_(table).select(table.current).where(table.name == series).for_update()
-	current = cint(_current_sql(*query.walk())[0][0])
+	current = cint(current_numbering_sql(*query.walk())[0][0])
 	return series, current or _last_issued_number(prefix)
 
 
 def _set_counter(series, number):
 	table = frappe.qb.DocType("Series")
 	query = frappe.qb.update(table).set(table.current, number).where(table.name == series)
-	_current_sql(*query.walk())
+	current_numbering_sql(*query.walk())
 
 
 def _reserve_original_number(doc, number):
@@ -83,7 +71,7 @@ def _reserve_original_number(doc, number):
 	)
 	for field in (notes[NUMBER_FIELD], notes.name):
 		query = submitted.where(field == number).limit(1).for_update()
-		if _current_sql(*query.walk()):
+		if current_numbering_sql(*query.walk()):
 			frappe.throw(_("An active delivery note already has this original delivery number in this company."))
 	_set_counter(series, max(current, int(match[2])))
 

@@ -252,6 +252,7 @@ after_migrate = [
 	"client_akivision.utils.item_purchase_average.ensure_schema",
 	"client_akivision.utils.stock_entry_types.sync_stock_entry_types",
 	"client_akivision.utils.deployment_defaults.sync_deployment_defaults",
+	"client_akivision.utils.order_numbering.sync_order_naming_series",
 	"client_akivision.utils.misc_purchase.sync_misc_purchase_item_name",
 	"client_akivision.utils.operations_management.sync_operations_management_desktop_icon",
 	"client_akivision.utils.master_data_sidebar.sync_master_data_sidebar",
@@ -802,6 +803,7 @@ after_install = [
 	"client_akivision.utils.local_procurement.ensure_schema",
 	"client_akivision.utils.selling_dashboard_metrics.ensure_selling_dashboard_cards",
 	"client_akivision.utils.buying_dashboard_metrics.ensure_buying_dashboard_chart",
+	"client_akivision.utils.order_numbering.sync_order_naming_series",
 ]
 
 # Procurement and stock helpers belong to this App, independent of MES.
@@ -876,6 +878,13 @@ def _aki_add_event(doctype, event, handler):
 	mapping = doc_events.setdefault(doctype, {})
 	previous = mapping.get(event, [])
 	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
+
+
+for _dt in ("Sales Order", "Purchase Order"):
+	_aki_add_event(_dt, "autoname", "client_akivision.utils.order_numbering.assign_order_name")
+	_aki_add_event(_dt, "before_validate", "client_akivision.utils.order_numbering.observe_explicit_order_name")
+	_aki_add_event(_dt, "on_trash", "client_akivision.utils.order_numbering.use_issued_prefix_for_delete")
+	_aki_add_event(_dt, "after_delete", "client_akivision.utils.order_numbering.restore_deleted_order_template")
 
 after_install.append("client_akivision.patches.enable_manual_order_reminders.execute")
 after_install.append("client_akivision.utils.finance_auto_draft_settings.ensure_schema")
