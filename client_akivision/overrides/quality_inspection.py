@@ -4,6 +4,12 @@ from erpnext.stock.doctype.quality_inspection.quality_inspection import QualityI
 
 
 class WorkOrderQualityInspection(QualityInspection):
+	def check_if_latest(self):
+		from client_akivision.utils.purchase_receiving_automation import lock_before_document_save
+
+		lock_before_document_save(self)
+		return super().check_if_latest()
+
 	def validate_inspection_required(self):
 		if self.get("custom_aki_source_row"):
 			from client_akivision.utils.quality_release import source_details

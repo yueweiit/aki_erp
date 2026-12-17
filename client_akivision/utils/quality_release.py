@@ -289,7 +289,13 @@ def validate_transfer(doc, method=None):
 				frappe.throw(_("Enter each numbered sample once, with a quantity of one."))
 			warehouse_allowed(row.s_warehouse, doc.company, "Quarantine")
 			warehouse_allowed(row.t_warehouse, doc.company, "Available" if kind == "Accepted" else "Rejected")
-			if not frappe.flags.aki_building_quality_release:
+			from client_akivision.utils.purchase_receiving_automation import GENERATED
+
+			awaiting_identifiers = (
+				doc.docstatus == 0 and doc.get(GENERATED)
+				and not (row.serial_no or row.batch_no or row.serial_and_batch_bundle)
+			)
+			if not frappe.flags.aki_building_quality_release and not awaiting_identifiers:
 				validate_serial_batch_source(row, source_row, doc)
 			used[kind] += flt(row.transfer_qty)
 			limit = flt(qi.get("custom_accepted_qty" if kind == "Accepted" else "custom_rejected_qty"))
@@ -322,6 +328,21 @@ def before_cancel(doc, method=None):
 
 @frappe.whitelist()
 def make_inspection(source_type, source_name, source_row):
+	from client_akivision.utils.purchase_receiving_automation import existing_draft
+
+	if source_type == "Purchase Receipt":
+		receipt = frappe.get_doc(source_type, source_name)
+		receipt.check_permission("read")
+		frappe.has_permission("Quality Inspection", "create", throw=True)
+		if draft := existing_draft(receipt, source_row):
+			return draft.as_dict()
+	qi = build_inspection(source_type, source_name, source_row)
+	if not qi:
+		frappe.throw(_("This receipt item has no uninspected quantity remaining."))
+	return prepare_generated_draft(qi.as_dict())
+
+
+def build_inspection(source_type, source_name, source_row):
 	if source_type not in ("Purchase Receipt", "Stock Entry"):
 		frappe.throw(_("Unsupported quality receipt type."))
 	source = frappe.get_doc(source_type, source_name); source.check_permission("read")
@@ -338,9 +359,9 @@ def make_inspection(source_type, source_name, source_row):
 		WHERE reference_type=%s AND reference_name=%s AND custom_aki_source_row=%s AND docstatus=1""", (source_type, source_name, row.name))[0][0]
 	qi.custom_inspection_qty = max(quantity - flt(inspected), 0)
 	if qi.custom_inspection_qty <= EPSILON:
-		frappe.throw(_("This receipt item has no uninspected quantity remaining."))
+		return None
 	qi.sample_size = qi.custom_inspection_qty
-	return prepare_generated_draft(qi.as_dict())
+	return qi
 
 
 def sample_release_origin(source, row):
@@ -377,6 +398,18 @@ def sample_release_defaults(inspection):
 
 @frappe.whitelist()
 def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=None, rejected_warehouse=None):
+	from client_akivision.utils.purchase_receiving_automation import existing_draft
+
+	qi = frappe.get_doc("Quality Inspection", inspection)
+	qi.check_permission("read")
+	frappe.has_permission("Stock Entry", "create", throw=True)
+	if draft := existing_draft(qi):
+		return draft.as_dict()
+	entry = build_release(inspection, accepted_qty, rejected_qty, accepted_warehouse, rejected_warehouse)
+	return prepare_generated_draft(entry.as_dict())
+
+
+def build_release(inspection, accepted_qty, rejected_qty, accepted_warehouse, rejected_warehouse):
 	qi = frappe.get_doc("Quality Inspection", inspection); qi.check_permission("read")
 	frappe.has_permission("Stock Entry", "create", throw=True)
 	source, row, warehouse, source_qty = source_details(qi)
@@ -408,7 +441,7 @@ def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=
 	finally:
 		frappe.flags.aki_building_quality_release = previous
 	set_classification(entry)
-	return prepare_generated_draft(entry.as_dict())
+	return entry
 
 
 def validate_warehouse(doc, method=None):
@@ -460,60 +493,127 @@ def company_quality_mode(company):
 	return {"quarantine": enabled(company)}
 
 
-def outstanding_notice_qty(purchase_order, purchase_order_item, exclude="", notice=""):
-	return flt(frappe.db.sql("""SELECT COALESCE(SUM(GREATEST(i.received_qty-COALESCE(
+def outstanding_notice_qty(purchase_order, purchase_order_item, exclude="", notice="", *, lock=False):
+	lock_clause = "FOR UPDATE" if lock else ""
+	return flt(frappe.db.sql(f"""SELECT COALESCE(SUM(GREATEST(i.received_qty-COALESCE(
 		(SELECT SUM(r.stock_qty / COALESCE(NULLIF(poi.conversion_factor,0),1)) FROM `tabPurchase Receipt Item` r
 		JOIN `tabPurchase Receipt` p ON p.name=r.parent JOIN `tabPurchase Order Item` poi ON poi.name=r.purchase_order_item
-		WHERE p.docstatus=1 AND p.is_return=0 AND p.custom_receiving_notice=n.name AND r.purchase_order_item=i.purchase_order_item),0),0)),0)
+		WHERE p.docstatus=1 AND p.is_return=0 AND p.custom_receiving_notice=n.name AND r.purchase_order_item=i.purchase_order_item
+		{lock_clause}),0),0)),0)
 		FROM `tabPurchase Receiving Notice Item` i JOIN `tabPurchase Receiving Notice` n ON n.name=i.parent
-		WHERE n.docstatus=1 AND n.purchase_order=%s AND i.purchase_order_item=%s AND n.name!=%s AND (%s='' OR n.name=%s)""",
+		WHERE n.docstatus=1 AND n.purchase_order=%s AND i.purchase_order_item=%s AND n.name!=%s AND (%s='' OR n.name=%s)
+		{lock_clause}""",
 		(purchase_order, purchase_order_item, exclude, notice, notice))[0][0])
 
 
 @frappe.whitelist()
 def make_quarantine_receipt(purchase_order=None, receiving_notice=None):
-	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
-	frappe.has_permission("Purchase Receipt", "create", throw=True)
-	notice = frappe.get_doc("Purchase Receiving Notice", receiving_notice) if receiving_notice else None
-	if notice:
+	from client_akivision.utils import purchase_receiving_automation as automation
+
+	if purchase_order and not receiving_notice:
+		order = frappe.get_doc("Purchase Order", purchase_order)
+		order.check_permission("read")
+		if automation.enabled(order.company):
+			receiving_notice = automation.open_notice_for_order(order)
+
+	if receiving_notice:
+		notice = frappe.get_doc("Purchase Receiving Notice", receiving_notice)
 		notice.check_permission("read")
-		if notice.docstatus != 1: frappe.throw(_("Submit the receiving notice first."))
-		purchase_order = notice.purchase_order
-	po = frappe.get_doc("Purchase Order", purchase_order); po.check_permission("read")
-	if not enabled(po.company): frappe.throw(_("Quarantine receipt processing is not enabled for this company."))
-	doc = make_purchase_receipt(po.name)
-	if notice:
-		limits = {r.purchase_order_item: flt(r.received_qty) for r in notice.items}
-		doc.custom_receiving_notice = notice.name
-		for row in list(doc.items):
-			used = flt(frappe.db.sql("""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
-				JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus<2 AND p.is_return=0
-				AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s""", (notice.name,row.purchase_order_item))[0][0])
-			remaining = limits.get(row.purchase_order_item,0) - used / (flt(row.conversion_factor) or 1)
-			row.qty = min(flt(row.qty), remaining)
-			if row.qty <= 0: doc.remove(row)
-	if not doc.items: frappe.throw(_("No unreceived notice quantities remain."))
-	prepare_receipt(doc)
+		frappe.has_permission("Purchase Receipt", "create", throw=True)
+		if draft := automation.existing_draft(notice):
+			draft.apply_fieldlevel_read_permissions()
+			return draft.as_dict()
+	doc = build_quarantine_receipt(purchase_order, receiving_notice)
+	if not doc.items:
+		frappe.throw(_("No unreceived notice quantities remain."))
 	return prepare_generated_draft(doc.as_dict())
 
 
+def build_quarantine_receipt(purchase_order=None, receiving_notice=None):
+	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+	from client_akivision.utils import purchase_receiving_automation as automation
+
+	frappe.has_permission("Purchase Receipt", "create", throw=True)
+	notice = frappe.get_doc("Purchase Receiving Notice", receiving_notice) if receiving_notice else None
+	if notice:
+		purchase_order = notice.purchase_order
+	po = frappe.get_doc("Purchase Order", purchase_order)
+	automated = automation.enabled(po.company)
+	if automated:
+		po = frappe.get_doc("Purchase Order", purchase_order, for_update=True)
+		if notice:
+			notice = frappe.get_doc("Purchase Receiving Notice", notice.name, for_update=True)
+		if po.docstatus != 1 or po.status in ("Closed", "Cancelled", "On Hold"):
+			frappe.throw(_("采购订单必须已提交且未关闭"))
+	po.check_permission("read")
+	if notice:
+		notice.check_permission("read")
+		if notice.docstatus != 1:
+			frappe.throw(_("Submit the receiving notice first."))
+	if not enabled(po.company):
+		frappe.throw(_("Quarantine receipt processing is not enabled for this company."))
+	doc = make_purchase_receipt(po.name)
+	if automated:
+		unreceived = {row.name: max(flt(row.qty) - flt(row.received_qty), 0) for row in po.items}
+		for row in doc.items:
+			row.qty = min(flt(row.qty), unreceived.get(row.purchase_order_item, 0))
+	if notice:
+		limits = {r.purchase_order_item: flt(r.received_qty) for r in notice.items}
+		doc.custom_receiving_notice = notice.name
+		lock_clause = "FOR UPDATE" if automated else ""
+		for row in list(doc.items):
+			used = flt(frappe.db.sql(f"""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
+				JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus<2 AND p.is_return=0
+				AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s {lock_clause}""",
+				(notice.name, row.purchase_order_item),
+			)[0][0])
+			remaining = limits.get(row.purchase_order_item,0) - used / (flt(row.conversion_factor) or 1)
+			row.qty = min(flt(row.qty), remaining)
+			if row.qty <= 0:
+				doc.remove(row)
+			else:
+				row.received_qty = row.qty
+	elif automated:
+		noticed = automation.noticed_order_items({po.name})
+		for row in list(doc.items):
+			if row.purchase_order_item in noticed or flt(row.qty) <= 0:
+				doc.remove(row)
+			else:
+				row.received_qty = row.qty
+		if noticed and not doc.items:
+			frappe.throw(_("These purchase order items already receive against notices. Open the notice for this arrival."))
+	if doc.items:
+		prepare_receipt(doc)
+		if automated:
+			doc.run_method("calculate_taxes_and_totals")
+	return doc
+
+
 def validate_notice_receipt(doc, method=None):
-	if not quarantine_receipt(doc) or doc.doctype != "Purchase Receipt" or not doc.get("custom_receiving_notice"): return
-	frappe.db.sql("SELECT name FROM `tabPurchase Receiving Notice` WHERE name=%s FOR UPDATE", doc.custom_receiving_notice)
+	from client_akivision.utils import purchase_receiving_automation as automation
+
+	if doc.doctype != "Purchase Receipt" or doc.is_return or not doc.get("custom_receiving_notice"):
+		return
+	if not doc.get(automation.GENERATED) and not quarantine_receipt(doc):
+		return
+	lock = bool(doc.get(automation.GENERATED) or automation.enabled(doc.company))
+	if lock:
+		automation.lock_purchase_orders({row.purchase_order for row in doc.items})
 	notice = frappe.get_doc("Purchase Receiving Notice", doc.custom_receiving_notice, for_update=True)
 	notice.check_permission("read")
 	if notice.docstatus != 1 or notice.company != doc.company or notice.supplier != doc.supplier:
 		frappe.throw(_("The receiving notice must match the submitted receipt's company and supplier."))
 	limits = {r.purchase_order_item: flt(r.received_qty) for r in notice.items}
 	consumed = {}
+	lock_clause = "FOR UPDATE" if lock else ""
 	for row in doc.items:
 		if row.purchase_order != notice.purchase_order or row.purchase_order_item not in limits:
 			frappe.throw(_("Receipt items must belong to the receiving notice."))
 		factor = flt(frappe.db.get_value("Purchase Order Item", row.purchase_order_item, "conversion_factor")) or 1
 		consumed[row.purchase_order_item] = consumed.get(row.purchase_order_item, 0) + flt(row.stock_qty) / factor
-		used = flt(frappe.db.sql("""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
+		used = flt(frappe.db.sql(f"""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
 			JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus<2 AND p.is_return=0
-			AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s AND p.name!=%s""",
+			AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s AND p.name!=%s {lock_clause}""",
 			(notice.name,row.purchase_order_item,doc.name))[0][0]) / factor
 		if used + consumed[row.purchase_order_item] > limits[row.purchase_order_item] + EPSILON:
 			frappe.throw(_("Receipt quantity exceeds the receiving notice balance."))

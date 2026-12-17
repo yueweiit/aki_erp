@@ -187,6 +187,10 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 		doctype, fields=fields, filters=filters, distinct=True, ignore_permissions=False
 	)
 	query = _apply_document_read(query, doctype, user)
+	if source == DRAFT_REVISION:
+		from client_akivision.utils.purchase_receiving_automation import filter_active_unread_drafts
+
+		query = filter_active_unread_drafts(query, doctype)
 	if unread:
 		receipt = frappe.qb.DocType(READ_RECORD)
 		table = frappe.qb.DocType(doctype)

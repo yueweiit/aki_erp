@@ -4,24 +4,84 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr
 
-from client_akivision.utils import automatic_delivery, supply_setup
+from client_akivision.utils import automatic_delivery, purchase_receiving_automation, supply_setup
+from client_akivision.utils.erp_rollout import DEFAULTS_PENDING
 from client_akivision.utils.quality_release import warehouse_allowed
 
 
 PLAN_SUPPLY = supply_setup.PLAN_SUPPLY_FIELD
+AUTO_RECEIVING = purchase_receiving_automation.AUTO_RECEIVING
 SERVICE_USER = "custom_aki_fulfilment_user"
+AUTO_DELIVERY = "custom_aki_auto_delivery"
+LAYERED_MANUFACTURING = "custom_enable_layered_manufacturing"
+QUALITY_HOLD = "custom_aki_quality_hold"
 WAREHOUSE_STATES = {
 	"custom_aki_quarantine_warehouse": "Quarantine",
 	"custom_aki_rejected_warehouse": "Rejected",
 }
-COMPANY_FIELDS = (
-	"custom_aki_auto_delivery",
-	"custom_enable_layered_manufacturing",
+COMPANY_SWITCHES = (
+	AUTO_DELIVERY,
+	LAYERED_MANUFACTURING,
 	PLAN_SUPPLY,
-	"custom_aki_quality_hold",
+	QUALITY_HOLD,
+	AUTO_RECEIVING,
+)
+COMPANY_FIELDS = (
+	*COMPANY_SWITCHES,
 	*WAREHOUSE_STATES,
 	SERVICE_USER,
 )
+
+
+def apply_company_defaults(doc, method=None):
+	"""Enable workflow defaults once a new company's prerequisites are configured."""
+	if not doc.meta.has_field(DEFAULTS_PENDING) or not frappe.db.has_column("Company", DEFAULTS_PENDING):
+		return
+	if doc.is_new():
+		doc.set(DEFAULTS_PENDING, int(not any(cint(doc.get(key)) for key in COMPANY_SWITCHES)))
+		return
+
+	previous = doc.get_doc_before_save()
+	pending = cint(previous and previous.get(DEFAULTS_PENDING))
+	doc.set(DEFAULTS_PENDING, pending)
+	if not pending:
+		return
+	if doc.flags.explicit_fulfilment_choices or any(
+		cint(doc.get(key)) != cint(previous.get(key)) for key in COMPANY_SWITCHES
+	):
+		doc.set(DEFAULTS_PENDING, 0)
+		return
+	if frappe.session.user != "Administrator" and "System Manager" not in frappe.get_roles():
+		return
+	if not doc.get(SERVICE_USER) or not all(doc.get(key) for key in WAREHOUSE_STATES):
+		return
+
+	available = _available_fields(doc)
+	writable = set(doc.meta.get_permitted_fieldnames(permission_type="write"))
+	validators = (
+		(LAYERED_MANUFACTURING, None),
+		(QUALITY_HOLD, automatic_delivery.validate_company),
+		(AUTO_DELIVERY, automatic_delivery.validate_company),
+		(PLAN_SUPPLY, supply_setup.validate_company),
+		(AUTO_RECEIVING, purchase_receiving_automation.validate_company),
+	)
+	previous_mute = frappe.flags.mute_messages
+	frappe.flags.mute_messages = True
+	try:
+		for key, validate in validators:
+			if key not in writable or key not in available or available[key].read_only or doc.get(key):
+				continue
+			value = doc.get(key)
+			doc.set(key, 1)
+			try:
+				if validate:
+					validate(doc)
+			except (frappe.PermissionError, frappe.ValidationError, frappe.DoesNotExistError):
+				doc.set(key, value)
+	finally:
+		frappe.flags.mute_messages = previous_mute
+	if all(doc.get(key) for key in COMPANY_SWITCHES):
+		doc.set(DEFAULTS_PENDING, 0)
 
 
 @frappe.whitelist(methods=["GET"])
@@ -82,6 +142,7 @@ def save_settings(company: str, modified: str, values: dict | str):
 				changes[key] = value
 
 	if changes:
+		doc.flags.explicit_fulfilment_choices = any(key in COMPANY_SWITCHES for key in values)
 		doc.update(changes)
 		doc.save()
 	return _settings_snapshot(doc)
@@ -92,6 +153,8 @@ def _available_fields(doc):
 	fields = {key: doc.meta.get_field(key) for key in COMPANY_FIELDS if key in columns and doc.meta.has_field(key)}
 	if PLAN_SUPPLY in fields and not supply_setup.schema_ready():
 		fields.pop(PLAN_SUPPLY)
+	if AUTO_RECEIVING in fields and not purchase_receiving_automation.schema_ready():
+		fields.pop(AUTO_RECEIVING)
 	return fields
 
 
@@ -150,11 +213,19 @@ def _settings_snapshot(doc):
 					for doctype in supply_setup.SERVICE_CREATE_DOCTYPES
 				),
 			))
+		if AUTO_RECEIVING in fields:
+			company_checks.append((
+				_("Service user has purchase receiving draft permissions"),
+				purchase_receiving_automation.service_ready(user, doc),
+			))
 
 	return {
 		"company": doc.name,
 		"modified": cstr(doc.modified),
 		"fields": fields,
+		"defaults_pending": (
+			doc.meta.has_field(DEFAULTS_PENDING) and bool(cint(doc.get(DEFAULTS_PENDING)))
+		),
 		"missing_fields": [key for key in COMPANY_FIELDS if key not in available],
 		"checks": [
 			{"label": _("Company"), "items": company_checks},

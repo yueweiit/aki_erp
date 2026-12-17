@@ -9,11 +9,13 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 	const body = $('<main class="aki-fulfilment-settings"></main>').appendTo(page.body);
 	const autoDelivery = "custom_aki_auto_delivery";
 	const supplyPlanning = "custom_aki_plan_supply";
+	const autoReceiving = "custom_aki_auto_purchase_receiving";
 	const sections = [
 		[__("Sales Delivery"), [autoDelivery]],
 		[__("Production and Supply Planning"), ["custom_enable_layered_manufacturing", supplyPlanning]],
 		[__("Quality and Execution"), [
 			"custom_aki_quality_hold",
+			autoReceiving,
 			"custom_aki_quarantine_warehouse",
 			"custom_aki_rejected_warehouse",
 			"custom_aki_fulfilment_user",
@@ -129,6 +131,9 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 					if (key === supplyPlanning && data.missing_fields.includes(key)) {
 						appendHint(section, __("Sales supply planning is awaiting site synchronization."));
 					}
+					if (key === autoReceiving && data.missing_fields.includes(key)) {
+						appendHint(section, __("Purchase receiving automation is awaiting site synchronization."));
+					}
 					continue;
 				}
 				draft[key] = field.value;
@@ -152,10 +157,16 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 				if (key === supplyPlanning) {
 					appendHint(section, __("Requires automatic delivery and layered manufacturing for new sales orders."));
 				}
+				if (key === autoReceiving) {
+					appendHint(section, __("After each confirmation the system prepares the next purchase receiving draft."));
+				}
 			}
 		}
-		if (data.missing_fields.some(key => key !== supplyPlanning)) {
+		if (data.missing_fields.some(key => key !== supplyPlanning && key !== autoReceiving)) {
 			appendHint(form, __("Some fulfilment settings are awaiting site synchronization."));
+		}
+		if (data.defaults_pending) {
+			appendHint(form, __("Default fulfilment switches activate as their requirements are met."));
 		}
 		renderChecks(layout, data.checks);
 		updateActions();

@@ -931,6 +931,7 @@ for _dt in ("Stock Entry", "Stock Reconciliation", "Delivery Note", "Sales Invoi
 _aki_add_event("Company", "validate", "client_akivision.utils.sample_loan_settings.validate_company")
 _aki_add_event("Company", "on_update", "client_akivision.utils.sample_loan_settings.sync_company_storage")
 _aki_add_event("Warehouse", "validate", "client_akivision.utils.sample_loan_settings.validate_warehouse")
+_aki_add_event("Company", "before_validate", "client_akivision.utils.fulfilment_settings.apply_company_defaults")
 _aki_add_event("Company", "validate", "client_akivision.utils.automatic_delivery.validate_company")
 _aki_add_event("Selling Settings", "validate", "client_akivision.utils.customer_numbering.validate_settings")
 _aki_add_event("Customer", "before_naming", "client_akivision.utils.customer_numbering.prepare_customer_name")
@@ -960,6 +961,22 @@ _aki_add_event("Purchase Receipt", "before_submit", "client_akivision.utils.qual
 for _dt in ("Purchase Order", "Purchase Receiving Notice"):
 	_previous_js = doctype_js.get(_dt, [])
 	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + ["public/js/erp_rollout.js"]
+
+_purchase_receiving = "client_akivision.utils.purchase_receiving_automation"
+after_install.append(_purchase_receiving + ".ensure_schema")
+after_migrate.append(_purchase_receiving + ".ensure_schema")
+_aki_add_event("Company", "validate", _purchase_receiving + ".validate_company")
+_aki_add_event("Purchase Receipt", "before_submit", _purchase_receiving + ".validate_receipt_batch")
+_aki_add_event("Stock Entry", "on_submit", _purchase_receiving + ".enqueue_remaining_release")
+for _dt in ("Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection"):
+	_aki_add_event(_dt, "on_submit", _purchase_receiving + ".enqueue_next")
+	_aki_add_event(_dt, "on_cancel", _purchase_receiving + ".invalidate_downstream_drafts")
+	_previous_js = doctype_js.get(_dt, [])
+	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + [
+		"public/js/purchase_receiving_drafts.js"
+	]
+for _dt in ("Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"):
+	_aki_add_event(_dt, "before_validate", _purchase_receiving + ".validate_confirmation")
 
 _aki_add_event("Purchase Receipt", "before_validate", "client_akivision.utils.access_policy.preserve_receipt_prices")
 _aki_add_event("Stock Settings", "validate", "client_akivision.utils.access_policy.validate_stock_settings")

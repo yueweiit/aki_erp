@@ -113,6 +113,31 @@ def operational_purchase_condition(doctype, alias, user, ptype):
 	return None
 
 
+def _incoming_inspection_drafts(alias, user):
+	from client_akivision.utils.auto_draft_read import _apply_document_read
+	from client_akivision.utils.purchase_receiving_automation import GENERATED
+
+	if not frappe.db.has_column("Quality Inspection", GENERATED) or not frappe.has_permission(
+		"Purchase Receipt", "read", user=user
+	):
+		return "1=0"
+	# Keep native company, supplier, and warehouse restrictions on the actual receipt.
+	receipts = frappe.qb.get_query(
+		"Purchase Receipt", fields=["name", "company"],
+		filters={"docstatus": 1, "is_return": 0, "custom_aki_quarantine_receipt": 1},
+		user=user, ignore_permissions=False,
+	)
+	receipts = _apply_document_read(receipts, "Purchase Receipt", user)
+	return f"""({alias}.docstatus=0 AND {alias}.{GENERATED}=1 AND {alias}.reference_type='Purchase Receipt'
+		AND EXISTS (SELECT 1 FROM ({receipts.get_sql()}) permitted
+			JOIN `tabPurchase Receipt Item` ri ON ri.parent=permitted.name
+			WHERE permitted.name={alias}.reference_name AND permitted.company={alias}.company
+			  AND ri.name={alias}.custom_aki_source_row AND ri.item_code={alias}.item_code
+			  AND ({warehouse_condition('ri', user, 'warehouse')}))
+		AND NOT EXISTS (SELECT 1 FROM `tabToDo` todo WHERE todo.reference_type='Quality Inspection'
+			AND todo.reference_name={alias}.name AND todo.status='Open'))"""
+
+
 def condition(doctype, user=None, alias=None, ptype="read"):
 	user = user or frappe.session.user
 	if not enabled() or user == "Administrator":
@@ -167,6 +192,13 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 	if doctype in PURCHASE:
 		operational = operational_purchase_condition(doctype, a, user, ptype)
 		purchase = f"{a}.owner={u}" if settings().get("procurement_scope") == "Creator" else f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
+		if doctype == "Purchase Receiving Notice" and settings().get("procurement_scope") == "Creator":
+			from client_akivision.utils.purchase_receiving_automation import GENERATED
+
+			if frappe.db.has_column(doctype, GENERATED):
+				purchase = f"""({purchase} OR ({a}.{GENERATED}=1 AND EXISTS
+					(SELECT 1 FROM `tabPurchase Order` notice_order WHERE notice_order.name={a}.purchase_order
+					AND notice_order.owner={u} AND notice_order.company={a}.company AND notice_order.supplier={a}.supplier)))"""
 		if operational is not None:
 			if is_warehouse_operator(user) and roles(user) & {"Purchase User", "Purchase Manager", PRICE_ENTRY}:
 				return f"({purchase} OR ({operational}))"
@@ -210,6 +242,8 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		if doctype in {"Work Order", "Job Card"}:
 			pc = condition("Project", user, "p", ptype)
 			return f"({assignment} OR EXISTS (SELECT 1 FROM `tabProject` p WHERE p.name={a}.project AND ({pc})))"
+		if ptype in {None, "read", "select"} and "AKI Quality Operator" in roles(user):
+			return f"({assignment} OR {_incoming_inspection_drafts(a, user)})"
 		return assignment
 	return ""
 

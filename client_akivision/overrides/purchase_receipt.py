@@ -5,6 +5,12 @@ from erpnext.stock.doctype.purchase_receipt.purchase_receipt import PurchaseRece
 
 
 class QualityCheckedPurchaseReceipt(PurchaseReceipt):
+	def check_if_latest(self):
+		from client_akivision.utils.purchase_receiving_automation import lock_before_document_save
+
+		lock_before_document_save(self)
+		return super().check_if_latest()
+
 	def validate_inspection(self):
 		from client_akivision.utils.quality_release import quarantine_receipt, validate_receipt
 		if quarantine_receipt(self):

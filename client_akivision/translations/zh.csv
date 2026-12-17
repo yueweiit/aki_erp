@@ -1289,6 +1289,8 @@ Fulfilment service user is enabled,履约服务用户已启用
 Service user has automatic delivery permissions,履约服务用户具备自动送货基础权限
 Service user has sales supply planning permissions,履约服务用户具备销售备料基础权限
 Quarantine receipt processing is enabled,待检收货已启用
+Default Fulfilment Settings Pending,自动履约默认设置待生效
+Default fulfilment switches activate as their requirements are met.,满足启用条件后自动开启默认的履约功能。
 Stock reservation is enabled,库存预留已开启
 Partial reservation is enabled,部分预留已开启
 Negative stock is disabled,负库存已关闭
@@ -1310,6 +1312,43 @@ Needs Configuration,待配置
 Stock is issued when the delivery note is submitted. Warehouse staff confirm dispatch.,提交送货单即出库，由仓库人员确认实际发运。
 Draft delivery notes and work orders may still be created.,系统仍可生成送货单和生产工单草稿。
 Settings saved,设置已保存
+Automatically Prepare Purchase Receiving Drafts,自动生成采购收货与质检草稿
+Pending Receipt Quantity,待收数量
+Purchase Receiving Draft Issue,采购收货草稿生成问题
+Generated Purchase Receiving Draft,系统生成采购收货草稿
+Purchase receiving automation is awaiting site synchronization.,采购收货自动生成待同步。
+Enable quarantine receiving before preparing purchase receiving drafts automatically.,请先开启待检收货再启用采购收货草稿自动生成。
+Configure the quarantine and rejected warehouses for purchase receiving.,请配置采购收货使用的待检仓和不合格仓。
+The fulfilment service user needs read and create permissions for purchase receiving drafts.,履约服务用户需要读取采购来源和创建收料通知、采购收货、质检及放行草稿的权限。
+The fulfilment service user cannot access the source document or warehouse.,履约服务用户无权访问来源单据或仓库。
+The fulfilment service user needs company-wide procurement access under AKI responsibility rules.,启用 AKI 负责范围规则时，履约服务用户需具备该公司的跨采购人员单据权限。
+The fulfilment service user's Company permissions exclude this company.,履约服务用户的公司权限未包含当前公司。
+The fulfilment service user cannot access the configured quarantine or rejected warehouse.,履约服务用户无权访问配置的待检仓或不合格仓。
+Service user has purchase receiving draft permissions,履约服务用户具备采购收货草稿权限
+After each confirmation the system prepares the next purchase receiving draft.,每个环节确认后，系统会生成下一环节的采购收货草稿。
+Enter the actual arrival date.,请填写实际到货日期。
+Enter the purchase order item only once on this notice.,同一采购订单明细在本张收料通知中只能填写一次。
+Enter the actual inspector before submitting the inspection.,提交质检单前请填写实际检验员。
+Select the serial numbers and batches from the inspected receipt before submitting.,提交前请选择已检验收货明细对应的批次和序列号。
+Select an available destination warehouse from the inspection to prepare the release.,请从质检单选择可用的目标仓库再办理放行。
+The source of an automatically prepared purchase draft cannot be changed.,系统生成的采购草稿不能更换来源单据。
+Review the existing drafts linked to this document.,请核对本单据已有的关联草稿。
+Review the existing direct purchase receipt draft before receiving this notice.,请先核对已有的直接采购收货草稿，再按本通知收货。
+These purchase order items already receive against notices. Open the notice for this arrival.,这些采购明细已按收料通知办理，请打开本批到货对应的通知收货。
+Open the receiving notice for this arrival to continue receiving.,请打开本批到货对应的收料通知后继续收货。
+This supplier delivery note already has a submitted receipt for these items under another source.,同一供应商送货单号下这些采购明细已通过另一来源收货。
+Receipt line {0}: {1},收货第 {0} 行：{1}
+A draft already exists for this step. Open the draft from the source document.,当前环节已有草稿，请从来源单据打开。
+Unable to prepare purchase receiving draft,采购收货草稿生成失败
+The purchase receiving draft could not be prepared. Review the error log and retry.,采购收货草稿生成失败，请查看错误日志后重试。
+Unsupported purchase receiving source.,不支持的采购收货来源。
+This document is not ready for automatic purchase receiving.,当前单据尚不满足采购收货自动生成条件。
+Open Next Drafts,查看后续草稿
+Prepare Next Draft Again,补生成下一步草稿
+Purchase receiving draft preparation queued.,已安排生成采购收货草稿。
+Claim Incoming Inspection,领取来料质检
+Only a generated incoming inspection draft can be claimed.,仅可领取系统生成的来料质检草稿。
+This inspection has already been claimed.,这张质检单已被领取。
 Accepted Qty,合格数量
 Accepted Warehouse,合格品仓库
 Another order uses this customer purchase order number. Split orders are allowed.,其他订单已使用此客户订单号；允许拆单，请核对。

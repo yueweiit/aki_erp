@@ -187,6 +187,13 @@ def make_work_order_stock_entry(
 def make_purchase_receipt(source_name, target_doc=None, args=None):
 	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt as map_receipt
 
+	if not target_doc and not args and not frappe.flags.selected_children:
+		from client_akivision.utils import purchase_receiving_automation, quality_release
+
+		company = frappe.db.get_value("Purchase Order", source_name, "company")
+		if purchase_receiving_automation.enabled(company):
+			return frappe.get_doc(quality_release.make_quarantine_receipt(purchase_order=source_name))
+
 	if isinstance(target_doc, str) and target_doc:
 		target_doc = frappe.get_doc(frappe.parse_json(target_doc))
 	previous = target_doc.as_dict() if target_doc else None

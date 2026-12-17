@@ -12,6 +12,12 @@ from client_akivision.utils.stock_movement import set_classification
 
 
 class QuarantineStockEntry(StockEntry):
+	def check_if_latest(self):
+		from client_akivision.utils.purchase_receiving_automation import lock_before_document_save
+
+		lock_before_document_save(self)
+		return super().check_if_latest()
+
 	def add_transfered_raw_materials_in_items(self):
 		if self.is_new() and self.work_order and is_work_order_return(self):
 			# ERPNext's Return Components factory starts with the user's default company.
