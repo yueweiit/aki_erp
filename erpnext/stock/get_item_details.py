@@ -91,6 +91,12 @@ def get_item_details(ctx, doc=None, for_validate=False, overwrite_warehouse=True
 
 	if doc:
 		ctx.transaction_date = doc.get("transaction_date") or doc.get("posting_date")
+		if ctx.doctype in ("Purchase Order", "Purchase Receipt", "Supplier Quotation"):
+			for key in ("is_subcontracted", "is_return"):
+				if doc.get(key):
+					ctx[key] = doc.get(key)
+		if ctx.doctype == "Material Request" and doc.get("material_request_type"):
+			ctx.material_request_type = doc.get("material_request_type")
 
 		if doc.get("doctype") == "Purchase Invoice":
 			ctx.bill_date = doc.get("bill_date")
@@ -407,13 +413,12 @@ def get_basic_details(ctx: ItemDetailsCtx, item, overwrite_warehouse=True) -> It
 		}
 	)
 
-	warehouse = get_item_warehouse_(ctx, item, overwrite_warehouse, defaults)
-
 	if ctx.doctype == "Material Request" and not ctx.material_request_type:
 		ctx["material_request_type"] = frappe.db.get_value(
 			"Material Request", ctx.name, "material_request_type", cache=True
 		)
 
+	warehouse = get_item_warehouse_(ctx, item, overwrite_warehouse, defaults)
 	expense_account = None
 
 	if item.is_fixed_asset:
@@ -600,6 +605,11 @@ from erpnext.deprecation_dumpster import get_item_warehouse
 
 @erpnext.normalize_ctx_input(ItemDetailsCtx)
 def get_item_warehouse_(ctx: ItemDetailsCtx, item, overwrite_warehouse, defaults=None):
+	from erpnext.buying.utils import defer_purchase_warehouse
+
+	if defer_purchase_warehouse(ctx, for_default=True):
+		return ctx.get("warehouse") or ctx.get("set_warehouse")
+
 	if not defaults:
 		defaults = frappe._dict(
 			{

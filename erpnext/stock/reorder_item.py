@@ -72,6 +72,7 @@ def _reorder_item():
 				{
 					"item_code": kwargs.item_code,
 					"warehouse": kwargs.warehouse,
+					"warehouse_group": kwargs.warehouse_group,
 					"reorder_qty": reorder_qty,
 					"item_details": kwargs.item_details,
 					"projected_on_hand": projected_qty,

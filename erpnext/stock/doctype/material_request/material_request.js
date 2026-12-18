@@ -360,7 +360,8 @@ frappe.ui.form.on("Material Request", {
 					fieldtype: "Link",
 					label: __("For Warehouse"),
 					options: "Warehouse",
-					reqd: 1,
+					hidden: Boolean(frm.defer_purchase_warehouse),
+					reqd: !frm.defer_purchase_warehouse,
 					get_query: function () {
 						return { filters: { company: frm.doc.company } };
 					},

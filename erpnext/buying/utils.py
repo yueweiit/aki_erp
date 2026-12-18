@@ -46,12 +46,27 @@ def update_last_purchase_rate(doc, is_submit) -> None:
 		frappe.db.set_value("Item", d.item_code, "last_purchase_rate", flt(last_purchase_rate))
 
 
+def defer_purchase_warehouse(doc, *, for_default=False) -> bool:
+	"""Suppress item defaults on receipts without ever waiving their warehouse validation."""
+	if doc.get("doctype") not in (
+		"Material Request", "Request for Quotation", "Supplier Quotation", "Purchase Order"
+	) and not (for_default and doc.get("doctype") == "Purchase Receipt"):
+		return False
+	if doc.get("doctype") == "Material Request" and doc.get("material_request_type") != "Purchase":
+		return False
+	if cint(doc.get("is_subcontracted")) or cint(doc.get("is_return")):
+		return False
+	return any(frappe.get_attr(handler)(doc) for handler in frappe.get_hooks("defer_purchase_warehouse"))
+
+
 def validate_for_items(doc) -> None:
+	deferred = defer_purchase_warehouse(doc)
 	items = []
 	for d in doc.get("items"):
 		set_stock_levels(row=d)  # update with latest quantities
 		item = validate_item_and_get_basic_data(row=d)
-		validate_stock_item_warehouse(row=d, item=item)
+		if not deferred:
+			validate_stock_item_warehouse(row=d, item=item)
 		validate_end_of_life(d.item_code, item.end_of_life, item.disabled)
 
 		items.append(cstr(d.item_code))
