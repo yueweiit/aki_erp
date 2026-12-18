@@ -187,7 +187,7 @@ def excess_supply(demand):
 	return max(covered - live_required, 0)
 
 
-def pending_quarantine_qty(source_type, qty):
+def pending_quarantine_qty(source_type, qty, *, include_rejected=False):
 	# r is the receipt detail, p its parent. Both inspection and release quantities are stock units.
 	# A return from quarantine reduces the uninspected balance. Returns after release
 	# come from a different warehouse and have already left this pool.
@@ -196,6 +196,14 @@ def pending_quarantine_qty(source_type, qty):
 		returned = """-COALESCE((SELECT SUM(ABS(ret.stock_qty)) FROM `tabPurchase Receipt Item` ret
 			JOIN `tabPurchase Receipt` pr ON pr.name=ret.parent WHERE pr.docstatus=1 AND pr.is_return=1
 			AND pr.return_against=p.name AND ret.purchase_receipt_item=r.name AND ret.warehouse=r.warehouse),0)"""
+	if include_rejected:
+		# For a workflow shutdown, rejected units still need to leave quarantine.
+		# Supply planning below excludes them as soon as inspection is submitted.
+		warehouse = "r.warehouse" if source_type == "Purchase Receipt" else "r.t_warehouse"
+		return f"""GREATEST({qty} {returned}
+			-COALESCE((SELECT SUM(s.transfer_qty) FROM `tabStock Entry Detail` s WHERE s.docstatus=1
+				AND s.custom_aki_release_kind IN ('Accepted','Rejected') AND s.custom_aki_source_row=r.name
+				AND s.s_warehouse={warehouse} AND s.item_code=r.item_code),0),0)"""
 	return f"""GREATEST({qty} {returned}
 		-COALESCE((SELECT SUM(q.custom_rejected_qty) FROM `tabQuality Inspection` q
 			WHERE q.docstatus=1 AND q.reference_type='{source_type}' AND q.reference_name=p.name

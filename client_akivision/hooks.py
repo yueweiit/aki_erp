@@ -133,7 +133,7 @@ doctype_js = {
 	"Work Order": ["public/js/customer_order_reference.js", "public/js/work_order.js", "public/js/work_order_warehouses.js"],
 	"Job Card": "public/js/job_card_layout.js",
 	"Purchase Invoice": "public/js/purchase_invoice.js",
-	"Purchase Order": ["public/js/customer_order_reference.js", "public/js/purchase_order.js", "public/js/purchase_quality_flow.js"],
+	"Purchase Order": ["public/js/customer_order_reference.js", "public/js/purchase_order.js"],
 	"Quality Inspection": ["public/js/purchase_quality_flow.js", "public/js/quality_inspection_layout.js"],
 	"BOM": "public/js/bom.js",
 	"Sales Order": "public/js/sales_order_delivery.js",
@@ -1053,6 +1053,8 @@ for _dt in ("Sales Order", "Work Order", "Material Request", "Purchase Order", "
 	"Purchase Receipt", "Quality Inspection", "Stock Entry", "Delivery Note"):
 	if _dt not in ("Sales Order", "Material Request", "Delivery Note"):
 		_aki_add_event(_dt, "onload", "client_akivision.utils.fulfilment_tasks.onload")
+	if _dt == "Purchase Receiving Notice":
+		continue
 	_scripts = doctype_list_js.get(_dt, [])
 	doctype_list_js[_dt] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + ["public/js/fulfilment_list.js"]
 	if _dt in ("Sales Order", "Work Order", "Material Request"):

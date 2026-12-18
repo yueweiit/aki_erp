@@ -31,6 +31,7 @@ def sync_buying_sidebar_entries():
 
 	# The Purchase Recommendation report link is superseded by Purchase Comparison.
 	_remove_links("Report", "Purchase Recommendation")
+	_remove_links("DocType", "Purchase Receiving Notice")
 
 	# Native scorecard masters are superseded by the auto rating engine
 	# (Supplier Rating Settings); hide them from purchasing users.
@@ -71,16 +72,7 @@ def sync_buying_sidebar_entries():
 		icon="receipt-text",
 		child=0,
 	)
-	receiving_notice = _ensure_single_link(
-		items,
-		link_type="DocType",
-		link_to="Purchase Receiving Notice",
-		label="收料通知单",
-		icon="package-check",
-		child=0,
-	)
-	items = _move_after(items, receiving_notice.name, "Purchase Order")
-	items = _move_after(items, purchase_receipt.name, "Purchase Receiving Notice")
+	items = _move_after(items, purchase_receipt.name, "Purchase Order")
 	if frappe.db.exists("DocType", "Purchase Quality Return"):
 		purchase_return = _ensure_single_link(
 			items, link_type="DocType", link_to="Purchase Quality Return",
@@ -194,7 +186,7 @@ def group_buying_sidebar_entries():
 	items = _get_items()
 	groups = [
 		("需求与询价", ["Material Request", "Request for Quotation"]),
-		("订购与收货", ["Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Purchase Quality Return"]),
+		("订购与收货", ["Purchase Order", "Purchase Receipt", "Purchase Quality Return"]),
 		("对账与开票", ["Purchase Follow Up", "Purchase Invoice"]),
 	]
 	ordered = [item for item in items if item.type == "Link" and item.link_to == "Buying"]

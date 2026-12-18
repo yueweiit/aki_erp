@@ -1338,7 +1338,7 @@ Review the existing drafts linked to this document.,请核对本单据已有的�
 Review the existing direct purchase receipt draft before receiving this notice.,请先核对已有的直接采购收货草稿，再按本通知收货。
 These purchase order items already receive against notices. Open the notice for this arrival.,这些采购明细已按收料通知办理，请打开本批到货对应的通知收货。
 Open the receiving notice for this arrival to continue receiving.,请打开本批到货对应的收料通知后继续收货。
-This supplier delivery note already has a submitted receipt for these items under another source.,同一供应商送货单号下这些采购明细已通过另一来源收货。
+This supplier delivery note already has a submitted receipt for the same purchase order line.,同一供应商送货单号下的这条采购订单明细已收货，请核对送货单号。
 Receipt line {0}: {1},收货第 {0} 行：{1}
 A draft already exists for this step. Open the draft from the source document.,当前环节已有草稿，请从来源单据打开。
 Unable to prepare purchase receiving draft,采购收货草稿生成失败
@@ -2442,6 +2442,7 @@ Review Production Stock Entry,核对生产出入库单
 Production Batch,本批生产
 Record Inspection Results,填写质检结果
 Confirm Receipt into Quarantine,确认待检收货
+Check Supplier Address Access,核对供应商地址权限
 Confirm Quality Release,确认质检放行
 Sales Fulfilment Progress,销售履约进度
 Awaiting Arrival,等待到货
@@ -2573,4 +2574,14 @@ Confirm the actual service quantities. Service acceptance does not post stock.,�
 This order has no outstanding service items.,此订单没有待验收的服务项目。
 The order has changed. Review the quantities and units on the existing receipt.,采购订单已变更，请核对现有采购收货单的实收数量和单位。
 Keep quarantine enabled until outstanding direct orders have been received.,还有直接收货的采购订单未收齐，请先保留待检流程。
+"Keep quarantine enabled until pending receipts, inspections and stock releases are complete.",还有采购收货、质检或库存放行未完成，请完成后再关闭待检流程。
 The fulfilment service user needs a warehouse role and permission to update purchase receipts.,履约服务用户需要仓管角色和采购收货单的写入权限。
+New stock purchase orders prepare a receipt draft on submission. Warehouse staff confirm actual quantities on arrival. Requires quarantine.,普通库存采购订单提交后自动生成待收货草稿，货到时由仓管确认实收数量。需启用待检收货。
+"The fulfilment service user needs permission to read purchase orders, create and update receipts, and prepare inspections and releases.",履约服务用户需要采购订单读取、采购收货创建与编辑、质检和放行草稿创建权限。
+Receiving notices are retired. Use Purchase Receipt from the purchase order.,已停用新建收料通知单，请从采购订单办理采购收货。
+The source purchase order of a historical receiving notice cannot be changed.,历史收料通知单的来源采购订单不能更改。
+Only unreceived stock orders can switch to direct receiving.,只有尚未收货且符合自动收货条件的库存采购订单才能切换为直接收货。
+This order already has receiving or inspection records. Keep its original workflow.,此订单已经有关联的收料通知、采购收货或质检记录，请沿用原流程。
+"Enter the inspected, accepted and rejected quantities. Submit the inspection before receiving accepted items.",填写检测总数、合格数和不合格数并提交质检单后，合格数量才能入库。
+The fulfilment service user cannot read the supplier address. Check address permissions and retry preparing the receipt.,履约服务账号无法读取供应商地址，请核对该地址的读取权限后重试生成采购收货单。
+You need read access to the supplier address to confirm this receipt. Ask an administrator to check your permissions.,确认收货需要读取本单的供应商地址，请联系管理员核对该地址的读取权限。

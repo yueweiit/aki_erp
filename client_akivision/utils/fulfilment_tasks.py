@@ -40,14 +40,17 @@ def available_roles():
 
 
 def configure_sidebar(bootinfo):
+	# Desk also uses this list for search, linked fields and the empty list action.
+	user = bootinfo.get("user")
+	if user and user.get("can_create"):
+		user["can_create"] = [dt for dt in user["can_create"] if dt != receiving.NOTICE]
 	sidebars = bootinfo.get("workspace_sidebar_item", {})
-	if sidebars.get("buying") and _use_direct_receiving_sidebar():
+	if sidebars.get("buying"):
 		from client_akivision.utils.workspace_sidebar import is_plain_link
 
 		buying = sidebars["buying"]
 		buying["items"] = [row for row in buying.get("items", [])
 			if not is_plain_link(row, "DocType", receiving.NOTICE)]
-		bootinfo["aki_receiving_notice_history"] = True
 	views = {}
 	for role in available_roles():
 		for view in ("actionable", "waiting", "blocked"):
@@ -95,21 +98,6 @@ def _shortage_request():
 	}
 
 
-def _use_direct_receiving_sidebar():
-	"""Keep the normal link for mixed companies and for buyers with open legacy arrivals."""
-	if not receiving.direct_schema_ready() or not frappe.has_permission("Company", "read"):
-		return False
-	companies = frappe.get_list("Company", pluck="name", limit=0)
-	if not companies or frappe.db.exists("Company", {
-		"name": ["in", companies], receiving.DIRECT_RECEIPT: 0,
-	}):
-		return False
-	return not (frappe.has_permission(receiving.NOTICE, "read") and frappe.get_list(
-		receiving.NOTICE, filters={"company": ["in", companies], "docstatus": ["<", 2],
-			"status": ["!=", "Received"]}, limit=1,
-	))
-
-
 def _sources(role, view):
 	"""Each row points at the document the operator will act on or review."""
 	receipt = {"is_return": 0, "docstatus": 1, QUALITY_SOURCE: 1}
@@ -131,7 +119,7 @@ def _sources(role, view):
 				("retry", "Stock Entry", {**manufacture, ISSUE: ["is", "set"]}),
 			],
 			"warehouse": [
-				("retry", "Purchase Receiving Notice", {"docstatus": 1, ISSUE: ["is", "set"]}),
+				("receipt_address", "Purchase Receipt", {**receipt, "docstatus": 0, receiving.GENERATED: 1}),
 				("retry", "Quality Inspection", {"docstatus": 1, ISSUE: ["is", "set"]}),
 				("delivery_exception", "Delivery Note", {**waiting_delivery, "custom_aki_dispatch_status": "Blocked"}),
 			],
@@ -150,7 +138,6 @@ def _sources(role, view):
 			],
 			"warehouse": [
 				("await_replenishment", "Delivery Note", waiting_delivery),
-				("await_receipt_draft", "Purchase Receiving Notice", {"docstatus": 1, "status": ["!=", "Received"]}),
 				("await_release_draft", "Quality Inspection", {"docstatus": 1, "custom_aki_source_row": ["is", "set"]}),
 			],
 		}[role]
@@ -159,7 +146,6 @@ def _sources(role, view):
 		"buying": [
 			("confirm_purchase", "Material Request", {**_shortage_request(), "docstatus": 1, "per_ordered": ["<", 100]}),
 			("review_purchase_order", "Purchase Order", {"docstatus": 0}),
-			("confirm_arrival", "Purchase Receiving Notice", {"docstatus": 0}),
 		],
 		"production": [
 			("review_work_order", "Work Order", {"docstatus": 0}),
@@ -279,7 +265,8 @@ def _candidate_query(stage, doctype, filters, company, query):
 	rows = frappe.qb.get_query(doctype, fields=["name", "modified"], ignore_permissions=False,
 		filters={"company": company, **filters}, distinct=True)
 	rows = _apply_document_read(rows, doctype, frappe.session.user)
-	rows = receiving.filter_active_unread_drafts(rows, doctype) if filters.get("docstatus") == 0 else rows
+	if filters.get("docstatus") == 0:
+		rows = receiving.filter_active_unread_drafts(rows, doctype, blocked_address=stage == "receipt_address")
 	if query:
 		rows = rows.where(_search_condition(doctype, query))
 	if doctype == "Work Order":
@@ -320,7 +307,7 @@ def _candidate_query(stage, doctype, filters, company, query):
 		rows = rows.where(~ExistsCriterion(frappe.qb.from_(entry).select(entry.name).where(
 			(entry.work_order == table.name) & (entry.docstatus == 0) & entry.purpose.isin(PRODUCTION_PURPOSES)
 		)))
-	if stage in ("await_inspection_draft", "await_receipt_draft", "await_release_draft", "putaway"):
+	if stage in ("await_inspection_draft", "await_release_draft", "putaway"):
 		if stage == "await_inspection_draft":
 			if not (frappe.has_permission("Warehouse", "read") and frappe.has_permission("Quality Inspection", "create")):
 				return None
@@ -370,9 +357,6 @@ def _item_preview(doc):
 	if doc.doctype == "Quality Inspection":
 		return [dict(item_code=doc.item_code, qty=doc.get("custom_inspection_qty"),
 			uom=frappe.get_cached_value("Item", doc.item_code, "stock_uom"))]
-	if doc.doctype == receiving.NOTICE and doc.docstatus == 0 and doc.get(receiving.GENERATED):
-		return [dict(item_code=row.item_code, qty=row.get(receiving.PENDING_QTY), uom=row.uom)
-			for row in doc.items[:4]]
 	return [dict(item_code=row.item_code, qty=row.get("qty", default=row.get("received_qty")), uom=row.get("uom"))
 		for row in (doc.get("items") or [])[:4]]
 
@@ -387,8 +371,13 @@ def _task(candidate, company, view):
 	status = doc.get("custom_aki_dispatch_status") or doc.get("status") or ("Draft" if doc.docstatus == 0 else "Submitted")
 	task = dict(doctype=doc.doctype, name=doc.name, stage=stage, status=status,
 		action="open", issue=None)
-	if doc.docstatus == 0 and stage != "inspect" and view == "actionable" and not doc.has_permission("submit"):
+	if (doc.docstatus == 0 and stage != "inspect" and (view == "actionable" or stage == "receipt_address")
+		and not doc.has_permission("submit")):
 		return None
+	if stage in ("review_receipt", "receipt_address"):
+		task["issue"] = receiving.receipt_address_issue(doc)
+		if bool(task["issue"]) != (stage == "receipt_address"):
+			return None
 	if stage == "purchase_exception":
 		task["issue"] = frappe.db.get_value("AKI Supply Demand", {
 			"name": doc.get(SUPPLY_DEMAND), "company": company,
@@ -428,7 +417,7 @@ def _task(candidate, company, view):
 		info = receiving.get_next_step(doc.doctype, doc.name)
 		if info and info["issue"]:
 			return None
-	elif stage in ("retry", "await_receipt_draft", "await_release_draft"):
+	elif stage in ("retry", "await_release_draft"):
 		info = receiving.get_next_step(doc.doctype, doc.name)
 		if not info or (stage != "retry" and (info["issue"] or info["drafts"])):
 			return None
@@ -551,9 +540,13 @@ def onload(doc, method=None):
 			and not doc.is_return and receiving.pinned_order(doc.get("custom_purchase_order"))):
 			doc.set_onload("aki_service_receipt", True)
 		if (doc.doctype == receiving.RECEIPT and doc.docstatus == 0 and doc.get(receiving.GENERATED)
-			and not doc.is_return and not doc.get("custom_receiving_notice") and not doc.set_posting_time):
-			# Drafts may be prepared days before delivery. Show the same site date the submit path will use.
-			doc.validate_posting_time()
+			and not doc.is_return and not doc.get("custom_receiving_notice")):
+			doc.set_onload("aki_receipt_address_blocked", bool(
+				doc.has_permission("submit") and receiving.receipt_address_issue(doc)
+			))
+			if not doc.set_posting_time:
+				# Drafts may be prepared days before delivery. Show the same site date the submit path will use.
+				doc.validate_posting_time()
 		if doc.doctype == "Stock Entry" and doc.work_order:
 			if doc.purpose == MAKE:
 				doc.set_onload("aki_post_receipt_inspection", quality_release.enabled(doc.company))

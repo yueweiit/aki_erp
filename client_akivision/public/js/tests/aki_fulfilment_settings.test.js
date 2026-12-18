@@ -24,6 +24,7 @@ function companySettings() {
 
 async function openSettingsPage(snapshot, postResponse = snapshot) {
 	const posts = [];
+	const controls = [];
 	let save;
 	let refresh;
 	let changeCompany;
@@ -71,6 +72,7 @@ async function openSettingsPage(snapshot, postResponse = snapshot) {
 			}),
 			form: {
 				make_control({ doc, df }) {
+					controls.push(df.fieldname);
 					editField = (value) => {
 						doc[df.fieldname] = value;
 						df.change();
@@ -95,6 +97,7 @@ async function openSettingsPage(snapshot, postResponse = snapshot) {
 
 	return {
 		posts,
+		controls,
 		save,
 		editField,
 		typeCompany(name) {
@@ -117,6 +120,21 @@ async function openSettingsPage(snapshot, postResponse = snapshot) {
 		},
 	};
 }
+
+test("automatic receiving is the only receiving switch even with an older company snapshot", async () => {
+	const snapshot = companySettings();
+	const master = "custom_aki_auto_purchase_receiving";
+	const retired = "custom_aki_direct_purchase_receipt";
+	snapshot.fields = {
+		[master]: {label: "Receiving", fieldtype: "Check", value: 0},
+		[retired]: {label: "Legacy", fieldtype: "Check", value: 0},
+	};
+	const page = await openSettingsPage(snapshot);
+	assert.deepEqual(page.controls, [master]);
+	page.editField(1);
+	await page.save();
+	assert.deepEqual(page.posts[0].values, {[master]: 1});
+});
 
 test("save is blocked before a typed company is confirmed and recovers when switching is cancelled", async () => {
 	const page = await openSettingsPage(companySettings());

@@ -309,7 +309,9 @@ def _notify(room):
 
 
 def draft_changed(doc, method=None):
-	source = SOURCE_FIELDS[doc.doctype]
+	source = SOURCE_FIELDS.get(doc.doctype)
+	if not source:
+		return
 	previous = doc.get_doc_before_save()
 	if not doc.get(source) and not (previous and previous.get(source)):
 		return

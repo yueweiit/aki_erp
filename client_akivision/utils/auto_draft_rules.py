@@ -13,7 +13,6 @@ SOURCE_FIELDS = {
 	"China Sales Settlement": FINANCE_SOURCE,
 	"Purchase Follow Up": FINANCE_SOURCE,
 	"Purchase Order": DRAFT_REVISION,
-	"Purchase Receiving Notice": DRAFT_REVISION,
 	"Purchase Receipt": DRAFT_REVISION,
 	"Quality Inspection": DRAFT_REVISION,
 	"Stock Entry": DRAFT_REVISION,

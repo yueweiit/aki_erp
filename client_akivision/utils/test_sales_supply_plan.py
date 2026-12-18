@@ -401,7 +401,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		frappe.clear_messages()
 		from client_akivision.utils import purchase_quality_flow as flow
 
-		notice = frappe.get_doc("Purchase Receiving Notice", flow.create_receiving_notice(po.name)["receiving_notice"])
+		notice = rollout.historical_notice(po)
 		notice.submit()
 		qi = frappe.get_doc("Quality Inspection", flow.create_quality_inspections_from_notice(notice.name)["created"][0])
 		qi.custom_purchase_quality_items[0].accepted_qty = 5
@@ -1153,7 +1153,6 @@ class TestSalesSupplyPlan(unittest.TestCase):
 
 	def test_partially_received_closed_batch_replaces_only_its_unreceived_balance(self):
 		from client_akivision.utils import purchase_comparison, quality_release
-		from client_akivision.utils.purchase_quality_flow import create_receiving_notice
 
 		order, mr = self.purchase_request(10)
 		mr.submit()
@@ -1165,9 +1164,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		comp.save()
 		(original,) = purchase_comparison.create_po_drafts(comp.name)
 		po = frappe.get_doc("Purchase Order", original).submit()
-		notice = frappe.get_doc(
-			"Purchase Receiving Notice", create_receiving_notice(po.name)["receiving_notice"]
-		)
+		notice = rollout.historical_notice(po)
 		notice.items[0].received_qty = 2
 		notice.submit()
 		frappe.get_doc(
@@ -1481,7 +1478,6 @@ class TestSalesSupplyPlan(unittest.TestCase):
 
 	def test_delayed_worker_respects_earlier_delivery_and_partial_quality_release(self):
 		from client_akivision.utils import quality_release
-		from client_akivision.utils.purchase_quality_flow import create_receiving_notice
 
 		po = self.purchase(self.item, 5)
 		later = self.fixture.order(
@@ -1501,9 +1497,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		auto.process(later.name)
 		self.assertEqual(self.demand(early).incoming_qty, 5)
 		self.assertEqual(self.demand(later).incoming_qty, 0)
-		notice = frappe.get_doc(
-			"Purchase Receiving Notice", create_receiving_notice(po.name)["receiving_notice"]
-		)
+		notice = rollout.historical_notice(po)
 		notice.submit()
 		receipt = frappe.get_doc(quality_release.make_quarantine_receipt(receiving_notice=notice.name))
 		receipt.insert()
@@ -1627,7 +1621,6 @@ class TestSalesSupplyPlan(unittest.TestCase):
 
 		from client_akivision.utils import quality_release
 		from client_akivision.utils.auto_draft_origin import TEMPLATE_DOCTYPE
-		from client_akivision.utils.purchase_quality_flow import create_receiving_notice
 
 		def assert_unread(doc, expected=True):
 			names = auto_draft_read.get_unread_auto_draft_names(doc.doctype, [doc.name])
@@ -1671,13 +1664,12 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		)
 		self.assertTrue(native_receipt.get(DRAFT_REVISION))
 		self.assertFalse(frappe.db.exists(native_receipt.doctype, {DRAFT_REVISION: native_receipt.get(DRAFT_REVISION)}))
-		notice = frappe.get_doc("Purchase Receiving Notice", create_receiving_notice(po.name)["receiving_notice"])
-		assert_unread(notice)
+		notice = rollout.historical_notice(po)
+		assert_unread(notice, False)
 		copy = frappe.copy_doc(notice, ignore_no_copy=False)
-		self.assertFalse(copy.get(DRAFT_REVISION))
-		copy.set(DRAFT_REVISION, notice.get(DRAFT_REVISION))
-		copy.insert()
-		assert_unread(copy, False)
+		copy.set(DRAFT_REVISION, frappe.generate_hash(length=12))
+		with self.assertRaisesRegex(frappe.ValidationError, "retired"):
+			copy.insert()
 		notice.submit()
 		receipt = save_template(quality_release.make_quarantine_receipt(receiving_notice=notice.name))
 		receipt.submit()

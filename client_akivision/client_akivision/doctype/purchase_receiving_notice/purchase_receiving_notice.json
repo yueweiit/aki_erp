@@ -13,11 +13,11 @@
   {"fieldname":"remarks","label":"备注","fieldtype":"Small Text"}
  ],
  "permissions":[
-  {"role":"Purchase User","read":1,"create":1,"write":1,"submit":1,"cancel":1,"print":1,"email":1,"export":1,"share":1},
-  {"role":"Purchase Manager","read":1,"create":1,"write":1,"submit":1,"cancel":1,"delete":1,"print":1,"email":1,"export":1,"share":1},
-  {"role":"Stock User","read":1,"create":1,"write":1,"submit":1,"print":1,"email":1,"export":1,"share":1},
-  {"role":"Stock Manager","read":1,"create":1,"write":1,"submit":1,"cancel":1,"delete":1,"print":1,"email":1,"export":1,"share":1},
-  {"role":"System Manager","read":1,"create":1,"write":1,"submit":1,"cancel":1,"delete":1,"print":1,"email":1,"export":1,"share":1}
+  {"role":"Purchase User","read":1,"write":1,"submit":1,"cancel":1,"print":1,"email":1,"export":1,"share":1},
+  {"role":"Purchase Manager","read":1,"write":1,"submit":1,"cancel":1,"delete":1,"print":1,"email":1,"export":1,"share":1},
+  {"role":"Stock User","read":1,"write":1,"submit":1,"print":1,"email":1,"export":1,"share":1},
+  {"role":"Stock Manager","read":1,"write":1,"submit":1,"cancel":1,"delete":1,"print":1,"email":1,"export":1,"share":1},
+  {"role":"System Manager","read":1,"write":1,"submit":1,"cancel":1,"delete":1,"print":1,"email":1,"export":1,"share":1}
  ],
  "actions":[], "links":[], "states":[], "sort_field":"modified", "sort_order":"DESC"
 }

@@ -191,7 +191,7 @@ def make_purchase_receipt(source_name, target_doc=None, args=None):
 		from client_akivision.utils import purchase_receiving_automation, quality_release
 
 		company = frappe.db.get_value("Purchase Order", source_name, "company")
-		if purchase_receiving_automation.enabled(company) or purchase_receiving_automation.pinned_order(source_name):
+		if purchase_receiving_automation.use_receipt_flow(source_name, company):
 			return frappe.get_doc(quality_release.make_quarantine_receipt(purchase_order=source_name))
 
 	if isinstance(target_doc, str) and target_doc:

@@ -1,23 +1,3 @@
-frappe.ui.form.on("Purchase Order", {
-	refresh(frm) {
-		if (frm.doc.custom_aki_direct_purchase_receipt || frm.doc.__onload?.aki_auto_receiving
-			|| frm.doc.docstatus !== 1 || ["Closed", "Cancelled", "On Hold"].includes(frm.doc.status)) return;
-
-		frm.add_custom_button(__("创建收料通知单"), () => {
-			frappe.call({
-				method: "client_akivision.utils.purchase_quality_flow.create_receiving_notice",
-				args: { purchase_order: frm.doc.name },
-				freeze: true,
-				freeze_message: __("正在创建收料通知单..."),
-			}).then(({ message }) => {
-				if (message?.receiving_notice) {
-					frappe.msgprint(frappe.utils.get_form_link("Purchase Receiving Notice", message.receiving_notice, true, frappe.utils.escape_html(message.receiving_notice)));
-				}
-			});
-		}, __("创建"));
-	},
-});
-
 frappe.ui.form.on("Quality Inspection", {
 	refresh(frm) {
 		if (!frm.doc.custom_purchase_order) return;
@@ -27,7 +7,7 @@ frappe.ui.form.on("Quality Inspection", {
 		frm.toggle_display("reference_name", !waitingForReceipt);
 		frm.toggle_display("custom_purchase_order", true);
 		frm.toggle_display("custom_purchase_order_item", false);
-		frm.toggle_display("custom_receiving_notice", true);
+		frm.toggle_display("custom_receiving_notice", !!frm.doc.custom_receiving_notice);
 		frm.toggle_display("custom_receiving_notice_item", false);
 		[
 			"item_code", "item_name", "item_serial_no", "batch_no", "sample_size",
@@ -45,7 +25,7 @@ frappe.ui.form.on("Quality Inspection", {
 		frm.set_intro(
 			frm.doc.docstatus === 1 && ["Accepted", "Rejected"].includes(frm.doc.status)
 				? __("质检已完成，可以按各物料合格数量创建采购入库单。")
-				: __("此质检单来源于收料通知单。填写检测总数、合格数和不合格数并提交后，合格数量才能入库。"),
+				: __("Enter the inspected, accepted and rejected quantities. Submit the inspection before receiving accepted items."),
 			frm.doc.status === "Rejected" ? "red" : "blue",
 		);
 

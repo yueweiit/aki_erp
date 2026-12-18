@@ -5,6 +5,27 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(require.resolve("../purchase_receiving_drafts.js"), "utf8");
 
+test("order list offers historical arrivals only with notice read permission", () => {
+	const listSource = fs.readFileSync(require.resolve("../purchase_order_list.js"), "utf8");
+	for (const readable of [true, false]) {
+		const menu = {}, routes = [];
+		const frappe = {
+			listview_settings: {}, set_route: (...args) => routes.push(args),
+			model: {can_read: dt => readable && dt === "Purchase Receiving Notice"},
+		};
+		vm.runInNewContext(listSource, {frappe, __: label => label});
+		frappe.listview_settings["Purchase Order"].onload({
+			setup_columns() {}, render_header() {},
+			page: {add_menu_item(label, action) { menu[label] = action; }, add_action_item() {}},
+		});
+		assert.equal(Boolean(menu["Historical Receiving Notices"]), readable);
+		if (readable) {
+			menu["Historical Receiving Notices"]();
+			assert.deepEqual(routes, [["List", "Purchase Receiving Notice"]]);
+		}
+	}
+});
+
 function setup(doctype, values) {
 	const handlers = {}, calls = [], routes = [], actions = {};
 	const timers = [];
@@ -107,6 +128,27 @@ test("a mixed direct order offers service acceptance even after the last stock r
 	assert.equal(flow.calls.length, 0);
 	const stock = setup("Purchase Order", {docstatus: 1, custom_aki_direct_purchase_receipt: 1});
 	assert.equal(stock.actions["Accept Service Items"], undefined);
+});
+
+test("direct receipt explains missing address access and clears the warning after a reload", () => {
+	let refresh;
+	const context = {frappe: {ui: {form: {on: (dt, handlers) => { refresh = handlers.refresh; }}}}, __: key => key};
+	vm.runInNewContext(fs.readFileSync(require.resolve("../purchase_receipt_quality_gate.js"), "utf8"), context);
+	const messages = [];
+	const frm = {
+		doc: {docstatus: 0, custom_purchase_order: "PO-1", custom_aki_purchase_receiving_draft: 1},
+		is_new: () => false, fields_dict: {}, set_df_property() {}, toggle_display() {},
+		toolbar: {set_title() {}}, set_intro(text, color) { if (text) messages.push([text, color]); },
+	};
+	for (const blocked of [true, false]) {
+		frm.doc.__onload = {aki_receipt_address_blocked: blocked};
+		refresh(frm);
+	}
+	assert.equal(messages.length, 2);
+	assert.match(messages[0][0], /read access to the supplier address/);
+	assert.equal(messages[0][1], "orange");
+	assert.match(messages[1][0], /actual arrival date/);
+	assert.equal(messages[1][1], "blue");
 });
 
 test("a service acceptance displays only the service confirmation, without a stock inspection instruction", () => {

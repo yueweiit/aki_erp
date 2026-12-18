@@ -10,6 +10,33 @@ from client_akivision.utils import quality_release as quality
 from client_akivision.utils.stock_entry_types import OTHER_RECEIPT_REASON
 
 
+def historical_notice(po, *, automatic=False):
+	"""Seed a pre-cutover draft and exercise normal save/submit on the persisted record."""
+	from client_akivision.utils import purchase_receiving_automation as receiving
+	from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
+
+	if receiving.direct_order(po):
+		assert not frappe.db.exists("Purchase Receipt Item", {"purchase_order": po.name})
+		frappe.db.set_value(po.doctype, po.name, receiving.DIRECT_RECEIPT, 0)
+		po.reload()
+	notice = frappe.new_doc(receiving.NOTICE)
+	notice.name = "QA-RN-" + frappe.generate_hash(length=12)
+	notice.update(dict(company=po.company, supplier=po.supplier, purchase_order=po.name))
+	notice.posting_date = None if automatic else today()
+	notice.set(receiving.GENERATED, int(automatic))
+	if automatic:
+		notice.set(DRAFT_REVISION, frappe.generate_hash(length=12))
+	notice.db_insert()
+	for row in po.items:
+		child = notice.append("items", {
+			"item_code": row.item_code, "item_name": row.item_name, "purchase_order_item": row.name,
+			"ordered_qty": row.qty, "received_qty": 0 if automatic else row.qty - (row.received_qty or 0),
+			"uom": row.uom, "warehouse": row.warehouse,
+		})
+		child.db_insert()
+	return frappe.get_doc(receiving.NOTICE, notice.name).save()
+
+
 def setup_company():
 	if not frappe.db.exists("Warehouse Type", "Transit"):
 		frappe.get_doc({"doctype": "Warehouse Type", "name": "Transit"}).insert()
@@ -828,14 +855,11 @@ class TestNativeRollout(unittest.TestCase):
 		return unit
 
 	def receive_purchase_order(self, po, qty=None):
-		from client_akivision.utils.purchase_quality_flow import create_receiving_notice
-
-		name = create_receiving_notice(po.name)["receiving_notice"]
-		notice = frappe.get_doc("Purchase Receiving Notice", name)
+		notice = historical_notice(po)
 		if qty is not None:
 			notice.items[0].received_qty = qty
 		notice.submit()
-		frappe.get_doc(quality.make_quarantine_receipt(receiving_notice=name)).insert().submit()
+		frappe.get_doc(quality.make_quarantine_receipt(receiving_notice=notice.name)).insert().submit()
 
 	def test_closed_shortage_order_releases_unreceived_stock_for_repurchase(self):
 		from client_akivision.utils.material_request_workflow import make_merged_purchase_order
@@ -955,10 +979,8 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertEqual(project_purchasing.get_overview(project.name)["total"], po.base_net_total)
 		self.assertFalse(frappe.db.get_value("Purchase Order", po.name, "project"))
 		with self.assertRaises(frappe.ValidationError): project_purchasing.link_items(project.name, po.name, [po.items[0].name])
-		from client_akivision.utils.purchase_quality_flow import create_receiving_notice
-		name = create_receiving_notice(po.name)["receiving_notice"]
-		notice = frappe.get_doc("Purchase Receiving Notice", name); notice.submit()
-		receipt = frappe.get_doc(quality.make_quarantine_receipt(receiving_notice=name)); receipt.insert(); receipt.submit()
+		notice = historical_notice(po).submit()
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(receiving_notice=notice.name)).insert().submit()
 		self.assertEqual(quality.outstanding_notice_qty(po.name, po.items[0].name), 0)
 		self.assertEqual(receipt.items[0].warehouse, self.warehouses["Quarantine"])
 		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))

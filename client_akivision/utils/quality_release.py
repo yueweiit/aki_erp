@@ -521,8 +521,7 @@ def make_quarantine_receipt(purchase_order=None, receiving_notice=None):
 				draft.apply_fieldlevel_read_permissions()
 				return draft.as_dict()
 			frappe.throw(_("No direct receipt draft is available. Check the purchase order and retry preparation there."))
-		if automation.enabled(order.company):
-			receiving_notice = automation.open_notice_for_order(order)
+		receiving_notice = automation.open_notice_for_order(order)
 
 	if receiving_notice:
 		notice = frappe.get_doc("Purchase Receiving Notice", receiving_notice)
@@ -546,7 +545,7 @@ def build_quarantine_receipt(purchase_order=None, receiving_notice=None):
 	if notice:
 		purchase_order = notice.purchase_order
 	po = frappe.get_doc("Purchase Order", purchase_order)
-	automated = automation.enabled(po.company) or automation.direct_order(po)
+	automated = bool(notice or automation.enabled(po.company) or automation.direct_order(po))
 	if automated:
 		po = frappe.get_doc("Purchase Order", purchase_order, for_update=True)
 		if notice:
@@ -611,24 +610,21 @@ def validate_notice_receipt(doc, method=None):
 		return
 	if not doc.get(automation.GENERATED) and not quarantine_receipt(doc):
 		return
-	lock = bool(doc.get(automation.GENERATED) or automation.enabled(doc.company))
-	if lock:
-		automation.lock_purchase_orders({row.purchase_order for row in doc.items})
+	automation.lock_purchase_orders({row.purchase_order for row in doc.items})
 	notice = frappe.get_doc("Purchase Receiving Notice", doc.custom_receiving_notice, for_update=True)
 	notice.check_permission("read")
 	if notice.docstatus != 1 or notice.company != doc.company or notice.supplier != doc.supplier:
 		frappe.throw(_("The receiving notice must match the submitted receipt's company and supplier."))
 	limits = {r.purchase_order_item: flt(r.received_qty) for r in notice.items}
 	consumed = {}
-	lock_clause = "FOR UPDATE" if lock else ""
 	for row in doc.items:
 		if row.purchase_order != notice.purchase_order or row.purchase_order_item not in limits:
 			frappe.throw(_("Receipt items must belong to the receiving notice."))
 		factor = flt(frappe.db.get_value("Purchase Order Item", row.purchase_order_item, "conversion_factor")) or 1
 		consumed[row.purchase_order_item] = consumed.get(row.purchase_order_item, 0) + flt(row.stock_qty) / factor
-		used = flt(frappe.db.sql(f"""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
+		used = flt(frappe.db.sql("""SELECT COALESCE(SUM(i.stock_qty),0) FROM `tabPurchase Receipt Item` i
 			JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus<2 AND p.is_return=0
-			AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s AND p.name!=%s {lock_clause}""",
+			AND p.custom_receiving_notice=%s AND i.purchase_order_item=%s AND p.name!=%s FOR UPDATE""",
 			(notice.name,row.purchase_order_item,doc.name))[0][0]) / factor
 		if used + consumed[row.purchase_order_item] > limits[row.purchase_order_item] + EPSILON:
 			frappe.throw(_("Receipt quantity exceeds the receiving notice balance."))

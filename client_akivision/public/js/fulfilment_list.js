@@ -3,15 +3,16 @@
 	const labels = {actionable: __("My Pending Tasks"), waiting: __("Waiting for Previous Step"), blocked: __("Needs Attention")};
 	const stages = {
 		review_order: __("Review Sales Order"), confirm_purchase: __("Confirm Purchase Terms"),
-		review_purchase_order: __("Review Purchase Order"), confirm_arrival: __("Confirm Arrival Notice"),
+		review_purchase_order: __("Review Purchase Order"),
 		review_work_order: __("Review Work Order"), review_request: __("Review Material Request"),
 		review_stock_entry: __("Review Production Stock Entry"), production_batch: __("Production Batch"),
 		inspect: __("Record Inspection Results"), review_receipt: __("Confirm Receipt into Quarantine"),
+		receipt_address: __("Check Supplier Address Access"),
 		warehouse_transfer: __("Awaiting Warehouse Transfer"),
 		putaway: __("Awaiting Putaway Location"), review_release: __("Confirm Quality Release"), dispatch: __("Confirm Physical Dispatch"),
 		sales_progress: __("Sales Fulfilment Progress"), await_arrival: __("Awaiting Arrival"),
 		await_material: __("Awaiting Materials"), await_inspection_draft: __("Inspection to Create"),
-		await_receipt_draft: __("Awaiting Receipt Draft"), await_release_draft: __("Awaiting Release Draft"),
+		await_release_draft: __("Awaiting Release Draft"),
 		await_replenishment: __("Awaiting Stock"), sales_exception: __("Review Sales Fulfilment"),
 		production_exception: __("Review Production Supply"), purchase_exception: __("Confirm Purchase Terms"),
 		delivery_exception: __("Review Stock Issue"), retry: __("Draft Preparation Needs Attention"),

@@ -11,7 +11,6 @@ from client_akivision.utils.quality_release import warehouse_allowed
 PLAN_SUPPLY = supply_setup.PLAN_SUPPLY_FIELD
 DEFAULTS_PENDING = supply_setup.DEFAULTS_PENDING
 AUTO_RECEIVING = purchase_receiving_automation.AUTO_RECEIVING
-DIRECT_RECEIPT = purchase_receiving_automation.DIRECT_RECEIPT
 AUTO_PRODUCTION_QUALITY = purchase_receiving_automation.AUTO_PRODUCTION_QUALITY
 SERVICE_USER = "custom_aki_fulfilment_user"
 AUTO_DELIVERY = "custom_aki_auto_delivery"
@@ -30,7 +29,6 @@ COMPANY_SWITCHES = (
 )
 COMPANY_FIELDS = (
 	*COMPANY_SWITCHES,
-	DIRECT_RECEIPT,
 	AUTO_PRODUCTION_QUALITY,
 	production_drafts.SWITCH,
 	*WAREHOUSE_STATES,
@@ -170,10 +168,10 @@ def _available_fields(doc):
 	fields = {key: doc.meta.get_field(key) for key in COMPANY_FIELDS if key in columns and doc.meta.has_field(key)}
 	if PLAN_SUPPLY in fields and not supply_setup.schema_ready():
 		fields.pop(PLAN_SUPPLY)
-	if AUTO_RECEIVING in fields and not purchase_receiving_automation.schema_ready():
+	if AUTO_RECEIVING in fields and not (
+		purchase_receiving_automation.schema_ready() and purchase_receiving_automation.direct_schema_ready()
+	):
 		fields.pop(AUTO_RECEIVING)
-	if DIRECT_RECEIPT in fields and (AUTO_RECEIVING not in fields or not purchase_receiving_automation.direct_schema_ready()):
-		fields.pop(DIRECT_RECEIPT)
 	if AUTO_PRODUCTION_QUALITY in fields and not purchase_receiving_automation.production_schema_ready():
 		fields.pop(AUTO_PRODUCTION_QUALITY)
 	if production_drafts.SWITCH in fields and not production_drafts.schema_ready():

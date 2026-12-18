@@ -8,6 +8,7 @@ frappe.ui.form.on("Purchase Receipt", {
 		const direct = Boolean(frm.doc.custom_aki_purchase_receiving_draft
 			&& !frm.doc.custom_receiving_notice && !frm.doc.is_return);
 		configure_direct_receiving(frm, direct);
+		frm.toggle_display("custom_receiving_notice", !!frm.doc.custom_receiving_notice);
 		frm.toggle_display("custom_rejected_source_receipt", false);
 		if (!frm.doc.is_return && frm.doc.custom_rejected_source_receipt && frm.doc.docstatus === 0) {
 			frm.set_intro("此草稿来自已停用的补录流程，请勿提交。请到质量不合格列表创建采购退货单。", "orange");
@@ -35,6 +36,10 @@ frappe.ui.form.on("Purchase Receipt", {
 		const purchaseOrder = frm.doc.custom_purchase_order;
 		if (purchaseOrder && frm.doc.docstatus === 0) {
 			if (direct) {
+				if (frm.doc.__onload?.aki_receipt_address_blocked) {
+					frm.set_intro(__("You need read access to the supplier address to confirm this receipt. Ask an administrator to check your permissions."), "orange");
+					return;
+				}
 				frm.set_intro(__("Check the actual arrival date and quantity. Remove undelivered lines. Submit to receive into quarantine and prepare inspection."), "blue");
 				return;
 			}

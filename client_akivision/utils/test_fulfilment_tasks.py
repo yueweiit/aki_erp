@@ -9,6 +9,7 @@ from frappe.utils import today
 from client_akivision.utils import access_policy, automatic_delivery, fulfilment_tasks, production_drafts, supply_buying
 from client_akivision.utils import purchase_receiving_automation as receiving
 from client_akivision.utils import test_sales_supply_plan as supply_tests
+from client_akivision.utils.test_rollout_workflow import historical_notice
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 from client_akivision.utils.fulfilment_settings import get_settings, save_settings
 from client_akivision.utils.test_access_policy import record
@@ -166,7 +167,7 @@ class TestFulfilmentTasks(unittest.TestCase):
 			make_request_for_quotation,
 		)
 
-		from client_akivision.utils import purchase_comparison, purchase_quality_flow
+		from client_akivision.utils import purchase_comparison
 
 		frappe.db.set_single_value(access_policy.SETTINGS, "procurement_scope", "Creator")
 		frappe.clear_document_cache(access_policy.SETTINGS, access_policy.SETTINGS)
@@ -196,8 +197,7 @@ class TestFulfilmentTasks(unittest.TestCase):
 				po.items[0].rate = 5
 				po.insert().submit().reload()
 				self.assertEqual(po.items[0].warehouse or None, destination)
-				notice = purchase_quality_flow.create_receiving_notice(po.name)["receiving_notice"]
-				doc = frappe.get_doc("Purchase Receiving Notice", notice)
+				doc = historical_notice(po)
 				self.assertEqual(doc.items[0].warehouse or None, destination)
 		finally:
 			frappe.set_user("Administrator")
@@ -217,9 +217,7 @@ class TestFulfilmentTasks(unittest.TestCase):
 		raw = self.plan.component()
 		fixed = self.plan.purchase(raw.name, 2, warehouse=self.wip)
 		po = self.plan.purchase(raw.name, 5, warehouse="")
-		notice = frappe.get_doc(
-			"Purchase Receiving Notice", flow.create_receiving_notice(po.name)["receiving_notice"]
-		).submit()
+		notice = historical_notice(po).submit()
 		qi = frappe.get_doc("Quality Inspection", flow.create_quality_inspections_from_notice(notice.name)["created"][0])
 		qi.custom_purchase_quality_items[0].accepted_qty = 5
 		qi.submit()
@@ -396,17 +394,14 @@ class TestFulfilmentTasks(unittest.TestCase):
 		purchase.submit()
 
 		for raw_quantity, made, sales_delivered in ((2, 1, 1), (4, 2, 2)):
-			frappe.set_user(buyer)
-			notice = self.next_document(purchase)
-			self.task("buying", notice, "confirm_arrival")
-			notice.posting_date = today()
-			notice.items[0].received_qty = raw_quantity
-			notice.submit()
-
 			frappe.set_user(warehouse)
-			receipt = self.next_document(notice)
+			receipt = self.next_document(purchase)
+			self.assertEqual(receipt.doctype, receiving.RECEIPT)
+			self.assertFalse(frappe.db.exists(receiving.NOTICE, {"purchase_order": purchase.name}))
 			self.task("warehouse", receipt, "review_receipt")
-			self.assertEqual(receipt.items[0].qty, raw_quantity)
+			line = purchase.reload().items[0]
+			self.assertEqual(receipt.items[0].qty, line.qty - line.received_qty)
+			receipt.items[0].qty = raw_quantity
 			receipt.submit()
 			self.assertEqual(get_stock_balance(raw.name, self.plan.wh), 0)
 			self.inspect_and_release(receipt, raw_quantity, inspector, inspector)

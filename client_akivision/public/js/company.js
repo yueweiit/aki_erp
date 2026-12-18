@@ -1,5 +1,8 @@
 frappe.ui.form.on("Company", {
 	refresh(frm) {
+		if (frm.fields_dict.custom_aki_direct_purchase_receipt) {
+			frm.toggle_display("custom_aki_direct_purchase_receipt", false);
+		}
 		if (!frm.is_new()) return;
 
 		["company_name", "abbr", "default_currency"].forEach((fieldname) => {

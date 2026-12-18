@@ -136,57 +136,23 @@ def validate_purchase_order_source(doc, method=None):
 
 @frappe.whitelist()
 def create_receiving_notice(purchase_order):
-	from client_akivision.utils.purchase_receiving_automation import existing_draft, require_notice_route
+	"""Older clients can reopen a visible legacy draft, never create another notice."""
+	from client_akivision.utils.purchase_receiving_automation import NOTICE, require_notice_route
 
 	po = frappe.get_doc("Purchase Order", purchase_order, for_update=True)
 	po.check_permission("read")
-	frappe.has_permission("Purchase Receiving Notice", ptype="create", throw=True)
 	require_notice_route(po)
 	if po.docstatus != 1 or po.status in ("Closed", "Cancelled"):
 		frappe.throw(_("采购订单必须已提交且未关闭"))
-	if existing := existing_draft(po):
-		return {"receiving_notice": existing.name}
-
-	notice = build_receiving_notice(po)
-	if not notice.items:
-		frappe.throw(_("采购订单没有可通知的待收物料"))
-	register_generated_draft(notice)
-	notice.insert()
-	return {"receiving_notice": notice.name}
-
-
-def build_receiving_notice(po, *, confirm_later=False):
-	from client_akivision.utils.quality_release import enabled, outstanding_notice_qty
-
-	notice = frappe.new_doc("Purchase Receiving Notice")
-	notice.company = po.company
-	notice.supplier = po.supplier
-	notice.purchase_order = po.name
-	quarantine = enabled(po.company)
-	for row in po.items:
-		if row.get("delivered_by_supplier") or (
-			confirm_later and not frappe.get_cached_value("Item", row.item_code, "is_stock_item")
-		):
-			continue
-		if quarantine:
-			previously_notified = outstanding_notice_qty(po.name, row.name, lock=confirm_later)
-		else:
-			previously_notified = flt(frappe.db.sql(
-				"""select sum(item.received_qty) from `tabPurchase Receiving Notice Item` item
-				join `tabPurchase Receiving Notice` notice on notice.name = item.parent
-				where notice.docstatus = 1 and notice.purchase_order = %s and item.purchase_order_item = %s""",
-				(po.name, row.name),
-			)[0][0])
-		remaining = flt(row.qty) - flt(row.received_qty) - previously_notified
-		if remaining <= 0:
-			continue
-		notice.append("items", {
-			"item_code": row.item_code, "item_name": row.item_name,
-			"purchase_order_item": row.name, "ordered_qty": row.qty,
-			"previously_notified_qty": previously_notified, "received_qty": 0 if confirm_later else remaining,
-			"uom": row.uom, "warehouse": row.warehouse,
-		})
-	return notice
+	drafts = frappe.get_list(NOTICE, filters={
+		"purchase_order": po.name, "company": po.company, "supplier": po.supplier, "docstatus": 0,
+	}, pluck="name", limit=2)
+	if len(drafts) > 1:
+		frappe.throw(_("Review the existing drafts linked to this document."))
+	if drafts:
+		frappe.get_doc(NOTICE, drafts[0]).check_permission("read")
+		return {"receiving_notice": drafts[0]}
+	frappe.throw(_("Receiving notices are retired. Use Purchase Receipt from the purchase order."))
 
 
 @frappe.whitelist()

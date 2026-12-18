@@ -30,16 +30,18 @@ RECEIPT = "Purchase Receipt"
 INSPECTION = "Quality Inspection"
 TRANSFER = "Stock Entry"
 PURCHASE_STAGES = {
-	"Purchase Order": (NOTICE, "purchase_order"),
+	ORDER: (RECEIPT, "custom_purchase_order"),
 	NOTICE: (RECEIPT, "custom_receiving_notice"),
 	RECEIPT: (INSPECTION, "reference_name"),
 	INSPECTION: (TRANSFER, "custom_quality_inspection"),
 }
 STAGES = {**PURCHASE_STAGES, TRANSFER: (INSPECTION, "reference_name")}
-DRAFT_SOURCES = {target: (source, field) for source, (target, field) in PURCHASE_STAGES.items()}
+# Historical receipts use their notice as the source. Direct receipts require a
+# separate permission and balance check against the order in filter_active_unread_drafts.
+DRAFT_SOURCES = {target: (source, field) for source, (target, field) in PURCHASE_STAGES.items() if source != ORDER}
 SERVICE_PERMISSIONS = (
-	*((doctype, "read") for doctype in PURCHASE_STAGES),
-	*((doctype, "create") for doctype, _ in PURCHASE_STAGES.values()),
+	(ORDER, "read"), (RECEIPT, "read"), (RECEIPT, "create"), (RECEIPT, "write"),
+	(INSPECTION, "read"), (INSPECTION, "create"), (TRANSFER, "create"),
 	("Warehouse", "read"),
 )
 PRODUCTION_SERVICE_PERMISSIONS = (
@@ -59,7 +61,7 @@ def ensure_schema():
 			{
 				"fieldname": DIRECT_RECEIPT, "fieldtype": "Check", "default": "0",
 				"label": "Prepare Purchase Receipts Directly from Purchase Orders",
-				"insert_after": AUTO_RECEIVING,
+				"insert_after": AUTO_RECEIVING, "hidden": 1, "read_only": 1,
 			},
 			{
 				"fieldname": AUTO_PRODUCTION_QUALITY, "fieldtype": "Check", "default": "0",
@@ -92,7 +94,7 @@ def ensure_schema():
 			"fieldname": ISSUE, "fieldtype": "Small Text", "hidden": 1, "read_only": 1,
 			"no_copy": 1, "label": "Purchase Receiving Draft Issue",
 		})
-	for doctype in DRAFT_SOURCES:
+	for doctype in (*DRAFT_SOURCES, NOTICE):
 		fields.setdefault(doctype, []).append({
 			"fieldname": GENERATED, "fieldtype": "Check", "default": "0",
 			"hidden": 1, "read_only": 1, "no_copy": 1, "label": "Generated Purchase Receiving Draft",
@@ -107,7 +109,7 @@ def ensure_schema():
 def schema_ready():
 	fields = [(dt, ISSUE) for dt in PURCHASE_STAGES]
 	fields.extend((dt, field) for dt in DRAFT_SOURCES for field in (GENERATED, DRAFT_REVISION))
-	fields.extend([("Company", AUTO_RECEIVING), ("Purchase Receiving Notice Item", PENDING_QTY)])
+	fields.extend([("Company", AUTO_RECEIVING), (NOTICE, GENERATED), ("Purchase Receiving Notice Item", PENDING_QTY)])
 	return _fields_ready(fields) and not (
 		frappe.get_meta(INSPECTION).get_field("inspected_by").reqd
 		or frappe.get_meta(NOTICE).get_field("posting_date").reqd
@@ -116,7 +118,7 @@ def schema_ready():
 
 def direct_schema_ready():
 	return _fields_ready([
-		("Company", DIRECT_RECEIPT), (ORDER, DIRECT_RECEIPT), (RECEIPT, "custom_purchase_order"),
+		(ORDER, DIRECT_RECEIPT), (RECEIPT, "custom_purchase_order"),
 		("Purchase Receipt Item", ORDERED_QTY), ("Purchase Receipt Item", PENDING_QTY),
 	])
 
@@ -155,7 +157,9 @@ def _service_issue(user, company, *, production=False):
 	):
 		if production:
 			return _("The fulfilment service user needs permission to prepare finished goods quality drafts.")
-		return _("The fulfilment service user needs read and create permissions for purchase receiving drafts.")
+		return _("The fulfilment service user needs permission to read purchase orders, create and update receipts, and prepare inspections and releases.")
+	if not production and not _warehouse_role(user):
+		return _("The fulfilment service user needs a warehouse role and permission to update purchase receipts.")
 	# The company switch covers orders from all buyers, including suppliers
 	# that are outside an individual buyer's responsibility scope.
 	if access_policy.enabled() and not access_policy.is_admin(user):
@@ -178,36 +182,65 @@ def service_ready(user, company=None, *, production=False):
 	return not _service_issue(user, company, production=production)
 
 
+def _pending_purchase_receiving(company, *, automatic_only):
+	"""The PO can be fully received while its stock still awaits inspection or release."""
+	from client_akivision.utils.supply_stock import pending_quarantine_qty
+
+	if not frappe.db.has_column(RECEIPT, GENERATED):
+		return False
+	# Cancelled or closed orders can retain unposted drafts. Only a live order
+	# needs those drafts, whereas posted stock still needs release after closure.
+	if frappe.db.sql(
+		f"""SELECT n.name FROM `tabPurchase Receiving Notice` n
+		JOIN `tabPurchase Order` po ON po.name = n.purchase_order AND po.company = n.company
+		WHERE n.company = %s AND po.docstatus = 1 AND po.status NOT IN ('Closed','Cancelled')
+			AND ((n.docstatus = 0 AND n.{GENERATED} = 1) OR (n.docstatus = 1 AND n.status != 'Received'))
+			{"AND n." + GENERATED + " = 1" if automatic_only else ""} LIMIT 1""",
+		(company,),
+	):
+		return True
+	balance = pending_quarantine_qty(RECEIPT, "r.stock_qty", include_rejected=True)
+	return bool(frappe.db.sql(
+		f"""SELECT p.name FROM `tabPurchase Receipt` p
+		JOIN `tabPurchase Receipt Item` r ON r.parent = p.name
+		JOIN `tabWarehouse` w ON w.name = r.warehouse AND w.company = p.company
+		JOIN `tabItem` i ON i.name = r.item_code AND i.is_stock_item = 1
+		WHERE p.company = %s AND p.docstatus < 2 AND p.is_return = 0
+			AND p.custom_aki_quarantine_receipt = 1 AND w.custom_aki_stock_state = 'Quarantine'
+			{"AND p." + GENERATED + " = 1" if automatic_only else ""}
+			AND ((p.docstatus = 0 AND EXISTS (
+				SELECT 1 FROM `tabPurchase Order` po
+				WHERE po.name = r.purchase_order AND po.company = p.company AND po.docstatus = 1
+					AND po.status NOT IN ('Closed','Cancelled') AND po.per_received < 100
+			)) OR (p.docstatus = 1 AND {balance} > %s)) LIMIT 1""",
+		(company, quality.EPSILON),
+	))
+
+
 def validate_company(doc, method=None):
 	_validate_switch(doc, AUTO_RECEIVING)
 	_validate_switch(doc, AUTO_PRODUCTION_QUALITY)
 	previous = doc.get_doc_before_save()
-	direct = cint(doc.get(DIRECT_RECEIPT))
-	if direct != cint(previous and previous.get(DIRECT_RECEIPT)):
-		frappe.only_for("System Manager")
-		frappe.db.after_commit.add(lambda: frappe.cache.delete_key("bootinfo"))
-	if direct:
-		if not direct_schema_ready():
-			frappe.throw(_("Purchase receiving automation is awaiting site synchronization."))
-		if not cint(doc.get(AUTO_RECEIVING)) or not cint(doc.get("custom_aki_quality_hold")):
-			frappe.throw(_("Direct receiving requires automatic purchase receiving and quarantine."))
-	# The two automation switches can be turned off together. In-flight direct orders
-	# still need quarantine and a service account capable of refreshing an existing draft.
+	# The retired Company flag is retained only for compatibility. Submitted orders
+	# keep their own route and still require quarantine when automation is turned off.
+	if cint(doc.get(AUTO_RECEIVING)):
+		return
 	dependencies = ("custom_aki_quality_hold", "custom_aki_fulfilment_user",
 		"custom_aki_quarantine_warehouse", "custom_aki_rejected_warehouse")
-	keep_running = (previous and any(doc.get(key) != previous.get(key) for key in dependencies)
-		and frappe.db.has_column(ORDER, DIRECT_RECEIPT) and frappe.db.exists(ORDER, {
-			"company": doc.name, "docstatus": 1, DIRECT_RECEIPT: 1, "per_received": ["<", 100],
-			"status": ["not in", ("Closed", "Cancelled")],
-		}))
-	if direct or keep_running:
-		if not cint(doc.get("custom_aki_quality_hold")):
+	if not previous or not any(doc.get(key) != previous.get(key) for key in dependencies):
+		return
+	keep_running = frappe.db.has_column(ORDER, DIRECT_RECEIPT) and frappe.db.exists(ORDER, {
+		"company": doc.name, "docstatus": 1, DIRECT_RECEIPT: 1, "per_received": ["<", 100],
+		"status": ["not in", ("Closed", "Cancelled")],
+	})
+	if not cint(doc.get("custom_aki_quality_hold")):
+		if keep_running:
 			frappe.throw(_("Keep quarantine enabled until outstanding direct orders have been received."))
-		user = doc.custom_aki_fulfilment_user
-		if not cint(doc.get(AUTO_RECEIVING)) and (issue := _service_issue(user, doc)):
+		if previous.get("custom_aki_quality_hold") and _pending_purchase_receiving(doc.name, automatic_only=False):
+			frappe.throw(_("Keep quarantine enabled until pending receipts, inspections and stock releases are complete."))
+	elif keep_running or _pending_purchase_receiving(doc.name, automatic_only=True):
+		if issue := _service_issue(doc.custom_aki_fulfilment_user, doc):
 			frappe.throw(issue)
-		if not _warehouse_role(user) or not frappe.has_permission(RECEIPT, "write", user=user):
-			frappe.throw(_("The fulfilment service user needs a warehouse role and permission to update purchase receipts."))
 
 
 def _validate_switch(doc, field):
@@ -224,7 +257,7 @@ def _validate_switch(doc, field):
 		if not doc.get("custom_aki_quality_hold"):
 			frappe.throw(_("Enable quarantine receiving before preparing finished goods quality drafts."))
 	else:
-		if not schema_ready():
+		if not schema_ready() or not direct_schema_ready():
 			frappe.throw(_("Purchase receiving automation is awaiting site synchronization."))
 		if not doc.get("custom_aki_quality_hold"):
 			frappe.throw(_("Enable quarantine receiving before preparing purchase receiving drafts automatically."))
@@ -301,16 +334,66 @@ def stock_order_rows(order):
 
 def set_receiving_route(doc, method=None):
 	"""Pin the workflow on first submission, including when a copied order is submitted."""
-	if not doc.meta.has_field(DIRECT_RECEIPT):
+	if doc.docstatus == 0:
+		if doc.meta.has_field(DIRECT_RECEIPT):
+			doc.set(DIRECT_RECEIPT, 0)
 		return
-	doc.set(DIRECT_RECEIPT, int(bool(
-		doc.docstatus == 1 and not doc.get("is_subcontracted") and _enabled(doc.company, DIRECT_RECEIPT)
-		and enabled(doc.company) and quality.enabled(doc.company) and stock_order_rows(doc)
-	)))
+	previous = doc.get_doc_before_save()
+	if doc.docstatus != 1 or (previous and previous.docstatus == 1):
+		return
+	direct = _should_receive_directly(doc)
+	if doc.meta.has_field(DIRECT_RECEIPT):
+		doc.set(DIRECT_RECEIPT, int(direct))
+
+
+def _should_receive_directly(order):
+	if order.get("is_subcontracted") or not enabled(order.company) or not stock_order_rows(order):
+		return False
+	if not direct_schema_ready() or not schema_ready():
+		frappe.throw(_("Purchase receiving automation is awaiting site synchronization."))
+	if not quality.enabled(order.company):
+		frappe.throw(_("Enable quarantine receiving before preparing purchase receiving drafts automatically."))
+	return True
 
 
 def direct_order(doc):
 	return doc.doctype == ORDER and bool(cint(doc.get(DIRECT_RECEIPT)))
+
+
+def adopt_pending_order(name, company):
+	"""Explicit one-order cutover. The caller owns the transaction. Never run during migration."""
+	frappe.only_for("System Manager")
+	order = _lock_source(ORDER, name)
+	order.check_permission("read")
+	order.check_permission("write")
+	if order.company != company or not _open_order(order):
+		frappe.throw(_("This purchase order is no longer available for direct receiving."))
+	if direct_order(order):
+		return False
+	if (not _should_receive_directly(order) or flt(order.per_received)
+		or any(flt(row.received_qty) for row in order.items)):
+		frappe.throw(_("Only unreceived stock orders can switch to direct receiving."))
+	# Include cancelled documents and drafts, even for receipts covering multiple orders.
+	for doctype, filters in (
+		(NOTICE, {"purchase_order": name}),
+		(RECEIPT, {"custom_purchase_order": name}),
+		("Purchase Receipt Item", {"purchase_order": name}),
+		(INSPECTION, {"custom_purchase_order": name}),
+		(INSPECTION, {"reference_type": ORDER, "reference_name": name}),
+	):
+		if frappe.db.get_value(doctype, filters, "name", for_update=True):
+			frappe.throw(_("This order already has receiving or inspection records. Keep its original workflow."))
+	frappe.db.savepoint("aki_adopt_order")
+	try:
+		frappe.db.set_value(ORDER, name, {DIRECT_RECEIPT: 1, ISSUE: ""})
+		order.set(DIRECT_RECEIPT, 1)
+		_prepare_as_service(order)
+		if len(_draft_names(order, lock=True)) != 1:
+			frappe.throw(_("Review the existing drafts linked to this document."))
+		return True
+	except Exception:
+		frappe.db.rollback(save_point="aki_adopt_order")
+		raise
 
 
 def pinned_order(name):
@@ -321,16 +404,21 @@ def pinned_order(name):
 def _pinned_receipt(name, company):
 	return bool(name and frappe.db.has_column(RECEIPT, GENERATED) and frappe.db.exists(RECEIPT, {
 		"name": name, "company": company, "docstatus": 1, "is_return": 0, GENERATED: 1,
-		"custom_receiving_notice": ["is", "not set"], "custom_purchase_order": ["is", "set"],
+		"custom_purchase_order": ["is", "set"],
 	}))
 
 
 def _pinned_source(doc):
-	"""Keep an existing direct chain operational when the defaults for new orders change."""
+	"""Keep already generated receiving chains operational when the default changes."""
 	if direct_order(doc):
 		return True
+	if doc.doctype == NOTICE:
+		return doc.get(GENERATED) or frappe.db.exists(RECEIPT, {
+			"custom_receiving_notice": doc.name, "company": doc.company, "is_return": 0,
+			"docstatus": ["<", 2], GENERATED: 1,
+		})
 	if doc.doctype == RECEIPT:
-		return doc.get(GENERATED) and not doc.get("custom_receiving_notice") and not doc.is_return
+		return doc.get(GENERATED) and not doc.is_return
 	return doc.doctype == INSPECTION and doc.reference_type == RECEIPT and _pinned_receipt(
 		doc.reference_name, doc.company
 	)
@@ -364,12 +452,6 @@ def make_service_receipt(source_name: str):
 	doc.set_onload("aki_service_receipt", True)
 	doc.apply_fieldlevel_read_permissions()
 	return doc
-
-
-def _stage(source):
-	if direct_order(source):
-		return RECEIPT, "custom_purchase_order"
-	return STAGES[source.doctype]
 
 
 def _origin(doc):
@@ -412,11 +494,9 @@ def _applies(doc):
 	if not (enabled(doc.get("company")) or _pinned_source(doc)) or not schema_ready():
 		return False
 	if doc.doctype == ORDER:
-		if not _open_order(doc):
+		if not direct_order(doc) or not _open_order(doc):
 			return False
-		if direct_order(doc):
-			return any(flt(r.qty) > flt(r.received_qty) for r in stock_order_rows(doc).values())
-		return flt(doc.per_received) < 100
+		return any(flt(r.qty) > flt(r.received_qty) for r in stock_order_rows(doc).values())
 	if doc.doctype == RECEIPT:
 		return doc.get("custom_aki_quarantine_receipt") and not doc.is_return and any(
 			row.purchase_order for row in doc.items
@@ -434,7 +514,7 @@ def _draft_names(source, row=None, *, lock=False):
 
 
 def _draft_filters(source, row=None):
-	target, field = _stage(source)
+	target, field = STAGES[source.doctype]
 	filters = {field: source.name, "docstatus": 0}
 	if target == INSPECTION:
 		filters["reference_type"] = source.doctype
@@ -468,16 +548,15 @@ def lock_before_document_save(doc):
 		if doc.get(GENERATED) or _enabled_inspection(inspection):
 			_lock_source(INSPECTION, inspection.name)
 		return
-	company_enabled = production_enabled(doc.company) if _production_source(doc) else enabled(doc.get("company"))
-	if not (company_enabled or doc.get(GENERATED)):
-		return
 	if doc.doctype == NOTICE:
 		previous = frappe.db.get_value(NOTICE, doc.name, "purchase_order") if not doc.is_new() else None
 		lock_purchase_orders((doc.purchase_order, previous))
 	elif doc.doctype == RECEIPT:
 		previous = _receipt_orders(doc.name) if not doc.is_new() else []
 		lock_purchase_orders([*(row.purchase_order for row in doc.items), *previous])
-	elif doc.doctype == INSPECTION and (source := _inspection_source(doc)):
+	elif doc.doctype == INSPECTION and (source := _inspection_source(doc)) and (
+		doc.get(GENERATED) or _enabled_inspection(doc)
+	):
 		_lock_inspection_receipt(source, doc.reference_name)
 
 
@@ -518,17 +597,23 @@ def _lock_source(doctype, name):
 	return frappe.get_doc(doctype, name, for_update=True)
 
 
+def _reuse_draft(source):
+	# A manual notice can also have an existing receipt. It does not opt the
+	# company into background generation when automation is disabled.
+	return (source.doctype == NOTICE and source.docstatus == 1 and quality.enabled(source.company)) or _applies(source)
+
+
 def existing_draft(source, row=None):
-	"""Return an actionable draft from the original create button in an opted-in company."""
-	if not _applies(source):
+	"""Reopen the existing draft after checking the source under its lock."""
+	if not _reuse_draft(source):
 		return None
 	source = _lock_source(source.doctype, source.name)
-	if not _applies(source):
+	if not _reuse_draft(source):
 		return None
 	names = _draft_names(source, row, lock=True)
 	if not names:
 		return None
-	target = _stage(source)[0]
+	target = STAGES[source.doctype][0]
 	if len(names) > 1:
 		frappe.throw(_("Review the existing drafts linked to this document."))
 	doc = frappe.get_doc(target, names[0])
@@ -544,11 +629,8 @@ def validate_confirmation(doc, method=None):
 			doc.is_new() and doc.docstatus == 0 and bool(doc.flags.aki_purchase_receiving_draft)
 		)
 		doc.set(GENERATED, int(is_generated))
-		if is_generated and doc.is_new():
-			if doc.doctype == NOTICE:
-				doc.posting_date = None
-			elif doc.doctype == INSPECTION:
-				doc.inspected_by = None
+		if is_generated and doc.is_new() and doc.doctype == INSPECTION:
+			doc.inspected_by = None
 		if is_generated and previous and _origin_key(previous) != _origin_key(doc):
 			frappe.throw(_("The source of an automatically prepared draft cannot be changed."))
 
@@ -568,12 +650,12 @@ def validate_confirmation(doc, method=None):
 				frappe.throw(_("Select the serial numbers and batches from the inspected receipt before submitting."))
 	if not doc.is_new() or doc.docstatus != 0:
 		return
-	if doc.doctype == RECEIPT and enabled(doc.company):
+	if doc.doctype == RECEIPT:
 		validate_receipt_batch(doc)
 	if origin := _origin(doc):
 		source_type, name, row = origin
 		source = _lock_source(source_type, name)
-		if _applies(source) and _draft_names(source, row, lock=True):
+		if _reuse_draft(source) and _draft_names(source, row, lock=True):
 			frappe.throw(_("A draft already exists for this step. Open the draft from the source document."))
 
 
@@ -584,7 +666,7 @@ def noticed_order_items(orders):
 		"""SELECT item.purchase_order_item
 		FROM `tabPurchase Receiving Notice Item` item
 		JOIN `tabPurchase Receiving Notice` notice ON notice.name = item.parent
-		WHERE notice.purchase_order IN %s AND notice.docstatus = 1 FOR UPDATE""",
+		WHERE notice.purchase_order IN %s AND notice.docstatus = 1 AND notice.status != 'Received' FOR UPDATE""",
 		(tuple(orders),), pluck=True,
 	))
 
@@ -611,12 +693,21 @@ def receipt_permission(doc, ptype=None, user=None, debug=False):
 	return True
 
 
+def receipt_address_issue(doc):
+	"""BuyingController renders the supplier address again as the confirming user."""
+	if (doc.get(GENERATED) and not doc.is_return and not doc.get("custom_receiving_notice")
+		and doc.supplier_address and not frappe.has_permission("Address", "read", doc=doc.supplier_address)):
+		return _("You need read access to the supplier address to confirm this receipt. Ask an administrator to check your permissions.")
+
+
 def _validate_direct_receipt(doc, generated):
 	"""Recheck item identity, quantity and commercial terms under the source order lock."""
 	orders = {r.purchase_order for r in doc.items if r.purchase_order}
 	if not orders or not frappe.get_meta(ORDER).has_field(DIRECT_RECEIPT):
 		return
-	if not generated and not frappe.db.exists(ORDER, {"name": ["in", list(orders)], DIRECT_RECEIPT: 1}):
+	if not generated and not frappe.db.get_value(
+		ORDER, {"name": ["in", sorted(orders)], DIRECT_RECEIPT: 1}, "name", for_update=True
+	):
 		return
 	if len(orders) != 1:
 		frappe.throw(_("The source of an automatically prepared draft cannot be changed."))
@@ -628,6 +719,8 @@ def _validate_direct_receipt(doc, generated):
 		frappe.throw(_("Receipt items must belong to an accessible purchase order."))
 	if not _open_order(order) or not quality.enabled(order.company):
 		frappe.throw(_("This purchase order is no longer available for direct receiving."))
+	if generated and not doc.is_new() and (issue := receipt_address_issue(doc)):
+		frappe.throw(issue, frappe.PermissionError)
 	sources = stock_order_rows(order) if generated else pending_services(order)
 	seen = set()
 	for row in doc.items:
@@ -653,19 +746,31 @@ def _validate_direct_receipt(doc, generated):
 	doc.flags.aki_receipt_prices_applied = True
 
 
+def _active_notice_filters(order_name):
+	return {"purchase_order": order_name, "docstatus": 1, "status": ["!=", "Received"]}
+
+
+def use_receipt_flow(order_name, company):
+	"""Keep the native mapper for manual orders without an outstanding notice."""
+	return (enabled(company) or pinned_order(order_name) or (
+		quality.enabled(company) and bool(frappe.db.exists(NOTICE, _active_notice_filters(order_name)))
+	))
+
+
 def open_notice_for_order(order):
 	"""Resolve the order's receipt button to its active arrival, if unique."""
 	lock_purchase_orders((order.name,))
-	notices = frappe.db.get_values(NOTICE, {
-		"purchase_order": order.name, "docstatus": 1, "status": ["!=", "Received"],
-	}, "name", pluck=True, limit=2, for_update=True, order_by="name")
+	notices = frappe.db.get_values(NOTICE, _active_notice_filters(order.name),
+		"name", pluck=True, limit=2, for_update=True, order_by="name")
 	if len(notices) > 1:
 		frappe.throw(_("Open the receiving notice for this arrival to continue receiving."))
 	return notices[0] if notices else None
 
 
 def validate_receipt_batch(doc, method=None):
-	if doc.is_return or not (doc.get(GENERATED) or enabled(doc.company)):
+	# A manual receipt can still be for the balance of a historical order.
+	# Lock and check the same order lines regardless of the current company switch.
+	if doc.is_return:
 		return
 	items = {row.purchase_order_item for row in doc.items if row.purchase_order and row.purchase_order_item}
 	if not items:
@@ -682,12 +787,11 @@ def validate_receipt_batch(doc, method=None):
 		JOIN `tabPurchase Receipt Item` item ON item.parent = pr.name
 		WHERE pr.docstatus = 1 AND pr.is_return = 0 AND pr.name != %s
 			AND pr.company = %s AND pr.supplier = %s AND TRIM(pr.supplier_delivery_note) = %s
-			AND (%s = 1 OR COALESCE(pr.custom_receiving_notice, '') != %s) AND item.purchase_order_item IN %s
+			AND item.purchase_order_item IN %s
 		LIMIT 1 FOR UPDATE""",
-		(doc.name or "", doc.company, doc.supplier, delivery_note,
-			int(bool(doc.get(GENERATED) and not notice)), notice, tuple(items)),
+		(doc.name or "", doc.company, doc.supplier, delivery_note, tuple(items)),
 	):
-		frappe.throw(_("This supplier delivery note already has a submitted receipt for these items under another source."))
+		frappe.throw(_("This supplier delivery note already has a submitted receipt for the same purchase order line."))
 
 
 def _enqueue(doctype, name):
@@ -712,7 +816,23 @@ def enqueue_remaining_release(doc, method=None):
 		_enqueue(INSPECTION, inspection.name)
 
 
-def filter_active_unread_drafts(query, doctype):
+def _receipt_address_condition(draft, blocked):
+	"""Partition eligible direct drafts before counting or paginating, including explicit shares."""
+	from client_akivision.utils.auto_draft_read import _apply_document_read
+
+	address = Coalesce(draft.supplier_address, "")
+	if not frappe.has_permission("Address", "read"):
+		return (address != "") if blocked else (address == "")
+	visible = frappe.qb.get_query("Address", fields=["name"], ignore_permissions=False)
+	visible = _apply_document_read(visible, "Address", frappe.session.user).where(
+		frappe.qb.DocType("Address").name == draft.supplier_address
+	)
+	if blocked:
+		return (address != "") & ~ExistsCriterion(visible)
+	return (address == "") | ExistsCriterion(visible)
+
+
+def filter_active_unread_drafts(query, doctype, *, blocked_address=False):
 	if doctype == TRANSFER:
 		from client_akivision.utils.production_drafts import filter_active_drafts
 
@@ -727,11 +847,6 @@ def filter_active_unread_drafts(query, doctype):
 		active = frappe.qb.from_(source).select(source.name).where(
 			(source.name == draft[field]) & (source.company == draft.company) & (source.docstatus == 1)
 		)
-		if doctype == NOTICE:
-			active = active.where(
-				source.status.notin(("Closed", "On Hold", "Cancelled"))
-				& (Coalesce(source.per_received, 0) < 100)
-			)
 		condition = ExistsCriterion(active)
 		if doctype == INSPECTION:
 			condition &= draft.reference_type == origin
@@ -754,8 +869,13 @@ def filter_active_unread_drafts(query, doctype):
 			& (order.supplier == draft.supplier) & (order.docstatus == 1) & (order[DIRECT_RECEIPT] == 1)
 			& order.status.notin(("Closed", "On Hold", "Cancelled")) & ExistsCriterion(pending)
 		)
-		origins.append((Coalesce(draft.custom_receiving_notice, "") == "") & (draft.is_return == 0)
-			& ExistsCriterion(active))
+		direct = ((Coalesce(draft.custom_receiving_notice, "") == "") & (draft.is_return == 0)
+			& ExistsCriterion(active) & _receipt_address_condition(draft, blocked_address))
+		if blocked_address:
+			return query.where((draft[GENERATED] == 1) & direct)
+		origins.append(direct)
+	if blocked_address:
+		return query.where(draft.docstatus < 0)
 	return query.where((Coalesce(draft[GENERATED], 0) == 0) | Criterion.any(origins))
 
 
@@ -796,16 +916,6 @@ def _save_draft(doc):
 	register_generated_draft(doc)
 	doc.insert()
 	return doc.name
-
-
-def _prepare_notice(po):
-	from client_akivision.utils.purchase_quality_flow import build_receiving_notice
-
-	if _draft_names(po, lock=True):
-		return
-	notice = build_receiving_notice(po, confirm_later=True)
-	if notice.items:
-		_save_draft(notice)
 
 
 def _prepare_receipt(notice):
@@ -918,7 +1028,9 @@ def _refresh_direct_receipt(order, draft):
 
 
 def _prepare(source):
-	if direct_order(source):
+	if source.doctype == ORDER:
+		if not direct_order(source):
+			return
 		names = _draft_names(source, lock=True)
 		if len(names) > 1:
 			frappe.throw(_("Review the existing drafts linked to this document."))
@@ -929,8 +1041,6 @@ def _prepare(source):
 			draft.set_posting_time = 0
 			_save_draft(draft)
 		return
-	if source.doctype == "Purchase Order":
-		return _prepare_notice(source)
 	if source.doctype == NOTICE:
 		return _prepare_receipt(source)
 	if source.doctype == INSPECTION:
@@ -998,6 +1108,16 @@ def _prepare_as_service(source):
 		frappe.set_user(user)
 		source.check_permission("read")
 		return _prepare(source)
+	except frappe.PermissionError:
+		# The native receipt mapper renders the supplier address as the service user.
+		# Give the operator an actionable error without disclosing or sharing that address.
+		if (direct_order(source) and source.get("supplier_address") and source.has_permission("read")
+			and not frappe.has_permission("Address", "read", doc=source.supplier_address)):
+			frappe.throw(
+				_("The fulfilment service user cannot read the supplier address. Check address permissions and retry preparing the receipt."),
+				frappe.PermissionError,
+			)
+		raise
 	finally:
 		frappe.set_user(previous_user)
 
@@ -1054,7 +1174,7 @@ def get_next_step(doctype: str, name: str):
 	doc = _read_source(doctype, name)
 	if not _applies(doc):
 		return None
-	target = _stage(doc)[0]
+	target = STAGES[doc.doctype][0]
 	drafts = []
 	can_read = frappe.has_permission(target, "read")
 	can_retry = frappe.has_permission(target, "create")
@@ -1075,7 +1195,7 @@ def get_next_step(doctype: str, name: str):
 @frappe.whitelist(methods=["POST"])
 def retry_next_step(doctype: str, name: str):
 	doc = _read_source(doctype, name)
-	frappe.has_permission(_stage(doc)[0], "create", throw=True)
+	frappe.has_permission(STAGES[doc.doctype][0], "create", throw=True)
 	if not _applies(doc):
 		frappe.throw(_("This document is not ready to prepare the next fulfilment draft."))
 	_enqueue(doctype, name)

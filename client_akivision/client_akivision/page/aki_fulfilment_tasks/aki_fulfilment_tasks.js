@@ -15,6 +15,7 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 		sales_exception: __("Review Sales Fulfilment"),
 		production_exception: __("Review Production Supply"),
 		delivery_exception: __("Review Stock Issue"),
+		receipt_address: __("Check Supplier Address Access"),
 		retry: __("Draft Preparation Needs Attention"),
 	};
 	let selectedRole;

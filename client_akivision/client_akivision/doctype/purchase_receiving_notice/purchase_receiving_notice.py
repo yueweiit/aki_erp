@@ -14,11 +14,17 @@ from client_akivision.utils.quality_release import enabled, outstanding_notice_q
 
 
 class PurchaseReceivingNotice(Document):
+	def before_insert(self):
+		frappe.throw(_("Receiving notices are retired. Use Purchase Receipt from the purchase order."))
+
 	def check_if_latest(self):
 		lock_before_document_save(self)
 		return super().check_if_latest()
 
 	def validate(self):
+		previous = self.get_doc_before_save()
+		if previous and previous.purchase_order != self.purchase_order:
+			frappe.throw(_("The source purchase order of a historical receiving notice cannot be changed."))
 		automatic = self.get(GENERATED)
 		unconfirmed = automatic and self.docstatus == 0
 		if not unconfirmed and not self.posting_date:
