@@ -82,9 +82,9 @@ frappe.ui.form.on("Supplier Quotation Item", {
 });
 
 function set_default_warehouses(frm) {
-	if (!frm || frm.doc.docstatus === 1 || !frm.doc.items?.length) return;
+	if (!frm || frm.defer_purchase_warehouse || frm.doc.docstatus === 1 || !frm.doc.items?.length) return;
 	frappe.db.get_single_value("Buying Settings", "custom_supplier_quotation_warehouse").then((warehouse) => {
-		if (!warehouse || !frm.doc.items) return;
+		if (frm.defer_purchase_warehouse || !warehouse || !frm.doc.items) return;
 		const apply = () => {
 			if (!frm.doc.items) return;
 			frm.doc.items.forEach((row) => {
