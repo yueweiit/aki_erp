@@ -155,7 +155,7 @@ function make_bin_list({
 				args: {
 					doctype: "Bin",
 					filters: filter_area.get(),
-					fields: [...new Set(["name", "warehouse", "actual_qty", ...configured_columns])]
+					fields: [...new Set(["name", "warehouse", "actual_qty", "reserved_qty", ...configured_columns])]
 						.filter(fieldname => fieldname !== hidden_field).map(fieldname => full_column(fieldname)),
 				},
 			};
@@ -249,7 +249,8 @@ test("Bin hides the company column and retains the saved position of in-transit 
 	const fields = Array.from(listview.columns, column => column.df?.fieldname).filter(Boolean);
 	assert.deepEqual(fields, [
 		"item_code", "warehouse", "inventory_stock_location", "actual_qty", "inventory_total_qty",
-		"reserved_qty", "stock_uom", "stock_value", "projected_qty", "ordered_qty", "planned_qty",
+		"reserved_qty", "inventory_projected_available_qty", "stock_uom", "stock_value",
+		"projected_qty", "ordered_qty", "planned_qty",
 	]);
 	assert.deepEqual(filter_area.get(), [company]);
 });
@@ -310,15 +311,62 @@ test("Bin totals actual and in-transit quantities even when the in-transit colum
 	assert(unsortable_headers.has(selector));
 });
 
+test("Bin shows projected availability after sales reservations, including a shortage", () => {
+	const {listview, header_titles, unsortable_headers} = make_bin_list();
+	const fieldname = "inventory_projected_available_qty";
+	const projected = listview.columns.find(column => column.df?.fieldname === fieldname).df;
+	const format_projected = listview.settings.formatters[fieldname];
+	const selector = `[data-sort-by="${fieldname}"]`;
+	const row = {actual_qty: 60, ordered_qty: "40", reserved_qty: 70, projected_qty: 135};
+
+	assert.equal(projected.label, "Projected Available Qty");
+	assert(listview.get_call_args().args.fields.includes(full_column("ordered_qty")));
+	assert(listview.get_call_args().args.fields.includes(full_column("reserved_qty")));
+	assert.equal(format_projected("", projected, row), "30");
+	assert.equal(format_projected("", projected, {...row, reserved_qty: 100}), "0");
+	assert.equal(format_projected("", projected, {...row, reserved_qty: "100.25"}), "-0.25");
+	assert.equal(format_projected("", projected, {...row, reserved_qty: null}), "100");
+	assert.match(format_projected("", projected, {...row, reserved_qty: undefined}), /—/);
+	assert.match(format_projected("", projected, {...row, reserved_qty: "XXXXXXXX"}), /—/);
+	assert.equal(header_titles.get(selector), "Actual stock plus the quantity in transit minus the sales reserved quantity.");
+	assert(unsortable_headers.has(selector));
+});
+
+test("Bin keeps the configured decimal precision for fractional inventory totals", () => {
+	const {listview, frappe} = make_bin_list();
+	const formatted = [];
+	frappe.format = (value, _df, options) => {
+		formatted.push([value, Boolean(options?.always_show_decimals)]);
+		return String(value);
+	};
+	const {inventory_total_qty, inventory_projected_available_qty} = listview.settings.formatters;
+	const row = {actual_qty: 0, ordered_qty: 1e-7, reserved_qty: 2e-7};
+
+	inventory_total_qty("", {}, row);
+	inventory_projected_available_qty("", {}, row);
+	inventory_projected_available_qty("", {}, {actual_qty: 100, ordered_qty: 20, reserved_qty: 50});
+
+	assert.deepEqual(formatted, [[1e-7, true], [-1e-7, true], [70, false]]);
+});
+
 test("Bin only requests the in-transit operand for permitted inventory rows", () => {
 	const transit = full_column("ordered_qty");
+	const projected = "inventory_projected_available_qty";
 	const report = make_bin_list({view: "Report"});
 	assert(!report.settings.add_fields.includes("ordered_qty"));
 	assert(!report.listview.get_call_args().args.fields.includes(transit));
+	assert(!report.listview.settings.formatters?.[projected]);
 
-	const denied = make_bin_list({hidden_field: "ordered_qty"}).listview;
-	assert(!denied.get_call_args().args.fields.includes(transit));
-	assert(!denied.columns.some(column => column.df?.fieldname === "inventory_total_qty"));
+	for (const hidden_field of ["actual_qty", "ordered_qty"]) {
+		const denied = make_bin_list({hidden_field}).listview;
+		assert(!denied.get_call_args().args.fields.includes(transit));
+		assert(!denied.columns.some(column => column.df?.fieldname === "inventory_total_qty"));
+		assert(!denied.columns.some(column => column.df?.fieldname === projected));
+	}
+
+	const without_sales_reserved = make_bin_list({hidden_field: "reserved_qty"}).listview;
+	assert(without_sales_reserved.columns.some(column => column.df?.fieldname === "inventory_total_qty"));
+	assert(!without_sales_reserved.columns.some(column => column.df?.fieldname === projected));
 
 	const {listview} = make_bin_list({configured_columns: ["ordered_qty"]});
 	assert.equal(listview.get_call_args().args.fields.filter(field => field === transit).length, 1);
@@ -359,7 +407,7 @@ test("Bin displays location beneath its actual warehouse and keeps the stored lo
 		args: {
 			doctype: "Bin",
 			filters: [company],
-			fields: ["name", "warehouse", "actual_qty", "ordered_qty"].map(fieldname => full_column(fieldname)),
+			fields: ["name", "warehouse", "actual_qty", "reserved_qty", "ordered_qty"].map(fieldname => full_column(fieldname)),
 		},
 	});
 });

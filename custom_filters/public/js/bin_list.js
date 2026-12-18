@@ -4,6 +4,7 @@
 	const stock_location_fieldname = "inventory_stock_location";
 	const in_transit_qty_fieldname = "ordered_qty";
 	const total_stock_qty_fieldname = "inventory_total_qty";
+	const projected_available_qty_fieldname = "inventory_projected_available_qty";
 	const empty_cell = '<span class="text-muted">—</span>';
 	let current_settings = wrap_bin_list_settings(frappe.listview_settings["Bin"] || {});
 
@@ -164,15 +165,29 @@
 			}
 			const actual_stock_column = stock_columns.findIndex(column => column.df.fieldname === "actual_qty");
 			if (actual_stock_column !== -1 && readable_inventory_field(in_transit_qty_fieldname)) {
+				const quantity_field = {
+					fieldtype: "Float",
+					precision: stock_columns[actual_stock_column].df.precision,
+				};
 				stock_columns.splice(actual_stock_column + 1, 0, {
 					type: "Field",
 					df: {
+						...quantity_field,
 						fieldname: total_stock_qty_fieldname,
 						label: __("Total Stock Qty"),
-						fieldtype: "Float",
-						precision: stock_columns[actual_stock_column].df.precision,
 					},
 				});
+				const sales_reserved_column = stock_columns.findIndex(column => column.df.fieldname === "reserved_qty");
+				if (sales_reserved_column !== -1) {
+					stock_columns.splice(sales_reserved_column + 1, 0, {
+						type: "Field",
+						df: {
+							...quantity_field,
+							fieldname: projected_available_qty_fieldname,
+							label: __("Projected Available Qty"),
+						},
+					});
+				}
 			}
 			this.columns = [
 				{type: "Subject", df: frappe.meta.get_docfield("Bin", "item_code")},
@@ -265,6 +280,9 @@
 			this.$result.find(`[data-sort-by="${total_stock_qty_fieldname}"]`)
 				.removeAttr("data-sort-by")
 				.attr("title", __("Actual stock plus the quantity in transit."));
+			this.$result.find(`[data-sort-by="${projected_available_qty_fieldname}"]`)
+				.removeAttr("data-sort-by")
+				.attr("title", __("Actual stock plus the quantity in transit minus the sales reserved quantity."));
 		};
 
 		const formatters = listview.settings.formatters;
@@ -282,11 +300,21 @@
 					return value ? warehouse_link(row.warehouse, value) : empty_cell;
 				},
 				[total_stock_qty_fieldname](_value, df, row) {
-					const total = Number(row.actual_qty) + Number(row[in_transit_qty_fieldname]);
-					return Number.isFinite(total) ? frappe.format(total, df, null, row) : empty_cell;
+					return format_stock_total(df, row);
+				},
+				[projected_available_qty_fieldname](_value, df, row) {
+					return format_stock_total(df, row, Number(row.reserved_qty));
 				},
 			},
 		};
+	}
+
+	function format_stock_total(df, row, sales_reserved_qty = 0) {
+		const qty = Number(row.actual_qty) + Number(row[in_transit_qty_fieldname]) - sales_reserved_qty;
+		if (!Number.isFinite(qty)) return empty_cell;
+
+		// Preserve the configured precision for fractions written in scientific notation.
+		return frappe.format(qty, df, {always_show_decimals: !Number.isInteger(qty)}, row);
 	}
 
 	function warehouse_link(warehouse, label = warehouse) {

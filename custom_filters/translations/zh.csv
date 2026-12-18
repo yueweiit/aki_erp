@@ -772,6 +772,8 @@ In-transit Qty,在途数量
 "Pending receipts from submitted purchase and subcontracting orders, including quantities awaiting supplier shipment.",已提交采购和委外订单的待收货数量，包含供应商待发货的数量。
 Total Stock Qty,库存总数
 Actual stock plus the quantity in transit.,实际库存与在途数量之和。
+Projected Available Qty,预计可用库存
+Actual stock plus the quantity in transit minus the sales reserved quantity.,实际库存加在途数量，再减去销售预留数量。
 Item Code Prefix,物料编码前缀
 View Stock,查看库存
 Select at least one item to view stock.,请至少选择一个物料以查看库存。
