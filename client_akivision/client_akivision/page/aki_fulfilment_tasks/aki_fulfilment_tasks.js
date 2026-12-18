@@ -1,7 +1,7 @@
 frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 	const page = frappe.ui.make_app_page({
 		parent: wrapper,
-		title: __("Fulfilment Tasks"),
+		title: __("Fulfilment Exceptions"),
 		single_column: true,
 	});
 	const api = "client_akivision.utils.fulfilment_tasks.";
@@ -11,25 +11,7 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 		quality: __("Quality"), warehouse: __("Warehouse"),
 	};
 	const stageLabels = {
-		review_order: __("Review Sales Order"),
-		confirm_purchase: __("Confirm Purchase Terms"),
-		review_purchase_order: __("Review Purchase Order"),
-		confirm_arrival: __("Confirm Arrival Notice"),
-		review_work_order: __("Review Work Order"),
-		review_request: __("Review Material Request"),
-		review_stock_entry: __("Review Production Stock Entry"),
-		production_batch: __("Production Batch"),
-		inspect: __("Record Inspection Results"),
-		review_receipt: __("Confirm Receipt into Quarantine"),
-		review_release: __("Confirm Quality Release"),
-		dispatch: __("Confirm Physical Dispatch"),
-		sales_progress: __("Sales Fulfilment Progress"),
-		await_arrival: __("Awaiting Arrival"),
-		await_material: __("Awaiting Materials"),
-		await_inspection_draft: __("Inspection to Create"),
-		await_receipt_draft: __("Awaiting Receipt Draft"),
-		await_release_draft: __("Awaiting Release Draft"),
-		await_replenishment: __("Awaiting Stock"),
+		purchase_exception: __("Confirm Purchase Terms"),
 		sales_exception: __("Review Sales Fulfilment"),
 		production_exception: __("Review Production Supply"),
 		delivery_exception: __("Review Stock Issue"),
@@ -37,7 +19,6 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 	};
 	let selectedRole;
 	let selectedCompany;
-	let selectedView = "actionable";
 	let pageNumber = 1;
 	let sequence = 0;
 
@@ -67,7 +48,6 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 
 	const body = $('<div class="aki-fulfilment-tasks"></div>').appendTo(page.body);
 	const roles = $('<div class="aki-task-tabs" role="group"></div>').attr("aria-label", __("Role")).appendTo(body);
-	const views = $('<div class="aki-task-tabs" role="group"></div>').attr("aria-label", __("Status")).appendTo(body);
 	const list = $('<div class="aki-task-list" aria-live="polite"></div>').appendTo(body);
 	const paging = $('<div class="aki-task-pagination"></div>').appendTo(body);
 	const previous = $('<button type="button" class="btn btn-default btn-sm"></button>')
@@ -94,12 +74,12 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 		list.attr("aria-busy", true).empty().append($("<p></p>").text(__("Loading")));
 		try {
 			const { message } = await frappe.call({
-				method: api + "get_fulfilment_tasks",
+				method: api + "get_fulfilment_exceptions",
 				type: "GET",
 				args: {
 					...(selectedCompany ? { company: selectedCompany } : {}),
 					role: selectedRole || undefined,
-					view: selectedView, query: search.get_value() || "", page: requestedPage,
+					query: search.get_value() || "", page: requestedPage,
 				},
 			});
 			if (request !== sequence) return;
@@ -128,17 +108,6 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 		for (const role of data.roles) {
 			tab(roles, roleLabels[role], role === selectedRole, () => {
 				selectedRole = role;
-				load(1);
-			});
-		}
-		views.empty();
-		for (const [view, label] of [
-			["actionable", __("My Pending Tasks")],
-			["waiting", selectedRole === "sales" ? __("Sales Fulfilment Progress") : __("Waiting for Previous Step")],
-			["blocked", __("Needs Attention")],
-		]) {
-			tab(views, label, view === selectedView, () => {
-				selectedView = view;
 				load(1);
 			});
 		}
@@ -185,7 +154,7 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 		const stage = $("<td></td>").appendTo(row);
 		$("<div></div>").text(stageLabels[task.stage]).appendTo(stage);
 		if (task.issue || task.status) $('<div class="text-muted"></div>')
-			.text(task.issue || __(task.status)).appendTo(stage);
+			.text(__(task.issue || task.status)).appendTo(stage);
 		const items = $("<td></td>").appendTo(row);
 		for (const item of task.items) {
 			const quantity = item.qty == null ? "" : format_number(item.qty);
@@ -197,63 +166,23 @@ frappe.pages["aki-fulfilment-tasks"].on_page_load = function (wrapper) {
 				])).appendTo(items);
 			}
 		}
-		const batchLabel = task.purpose === "Manufacture" ? __("Confirm Batch Production") : __("Confirm Batch Material Issue");
-		const label = {
-			claim: __("Claim and Open"), claim_purchase: __("Take Over Purchase Draft"),
-			retry: __("Prepare Next Draft Again"), production_batch: batchLabel,
-		}[task.action] || __("Open Document");
+		const retry = task.action === "retry" || task.action === "retry_production";
+		const label = retry ? __("Prepare Next Draft Again") : __("Open Document");
 		$('<button type="button" class="btn btn-default btn-sm"></button>').text(label).on("click", async function () {
 			if (!canAct()) return;
-			if (task.action === "production_batch") return prepareBatch(task, label, canAct);
-			if (task.action === "open") return openForm(task.doctype, task.name);
+			if (!retry) return openForm(task.doctype, task.name);
 			this.disabled = true;
 			try {
-				if (task.action === "claim") {
-					await frappe.call({ method: drafts + "claim_inspection", type: "POST", args: { name: task.name }, freeze: true });
-					if (canAct()) openForm(task.doctype, task.name);
-				} else if (task.action === "claim_purchase") {
-					const { message: name } = await frappe.call({
-						method: "client_akivision.utils.supply_buying.claim_purchase_draft", type: "POST", freeze: true,
-						args: { material_request: task.name },
-					});
-					if (canAct()) openForm("Purchase Order", name);
-				} else if (task.action === "retry") {
-					await frappe.call({ method: drafts + "retry_next_step", type: "POST",
-						args: { doctype: task.doctype, name: task.name }, freeze: true });
-					if (canAct()) frappe.show_alert(__("Next fulfilment draft preparation queued."));
-				}
+				const production = task.action === "retry_production";
+				await frappe.call({
+					method: production ? "client_akivision.utils.production_drafts.retry" : drafts + "retry_next_step",
+					type: "POST", freeze: true,
+					args: production ? {work_order: task.name} : {doctype: task.doctype, name: task.name},
+				});
+				if (canAct()) frappe.show_alert(__("Next fulfilment draft preparation queued."));
 			} finally {
 				this.disabled = false;
 			}
 		}).appendTo($("<td></td>").appendTo(row));
-	}
-
-	function prepareBatch(task, label, canAct) {
-		const dialog = new frappe.ui.Dialog({
-			title: label,
-			fields: [{
-				fieldname: "qty", label: __("Actual Batch Quantity"), fieldtype: "Float", reqd: 1,
-				description: __("Max: {0}", [format_number(task.max_qty)]),
-			}],
-			primary_action_label: __("Prepare Stock Entry Draft"),
-			async primary_action({ qty }) {
-				if (!canAct()) {
-					dialog.hide();
-					return;
-				}
-				dialog.get_primary_btn().prop("disabled", true);
-				try {
-					const { message: name } = await frappe.call({
-						method: api + "prepare_production_entry", type: "POST", freeze: true,
-						args: { work_order: task.name, purpose: task.purpose, qty, version: task.version },
-					});
-					dialog.hide();
-					if (canAct()) openForm("Stock Entry", name);
-				} finally {
-					dialog.get_primary_btn().prop("disabled", false);
-				}
-			},
-		});
-		dialog.show();
 	}
 };

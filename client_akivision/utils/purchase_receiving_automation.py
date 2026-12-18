@@ -487,6 +487,10 @@ def enqueue_remaining_release(doc, method=None):
 
 
 def filter_active_unread_drafts(query, doctype):
+	if doctype == TRANSFER:
+		from client_akivision.utils.production_drafts import filter_active_drafts
+
+		query = filter_active_drafts(query)
 	if doctype not in DRAFT_SOURCES or not frappe.db.has_column(doctype, GENERATED):
 		return query
 	source_type, field = DRAFT_SOURCES[doctype]
@@ -733,4 +737,7 @@ def claim_inspection(name: str):
 		frappe.throw(_("This inspection has already been claimed."))
 	assign_to.add({"doctype": INSPECTION, "name": name, "assign_to": [user]})
 	doc.check_permission("write")
+	if not doc.inspected_by:
+		doc.inspected_by = user
+		doc.save()
 	draft_changed(doc)

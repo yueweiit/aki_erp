@@ -1,6 +1,6 @@
 frappe.ui.form.on("Purchase Order", {
 	refresh(frm) {
-		if (frm.doc.docstatus !== 1 || ["Closed", "Cancelled"].includes(frm.doc.status)) return;
+		if (frm.doc.__onload?.aki_auto_receiving || frm.doc.docstatus !== 1 || ["Closed", "Cancelled"].includes(frm.doc.status)) return;
 
 		frm.add_custom_button(__("创建收料通知单"), () => {
 			frappe.call({
@@ -10,7 +10,7 @@ frappe.ui.form.on("Purchase Order", {
 				freeze_message: __("正在创建收料通知单..."),
 			}).then(({ message }) => {
 				if (message?.receiving_notice) {
-					frappe.set_route("Form", "Purchase Receiving Notice", message.receiving_notice);
+					frappe.msgprint(frappe.utils.get_form_link("Purchase Receiving Notice", message.receiving_notice, true, frappe.utils.escape_html(message.receiving_notice)));
 				}
 			});
 		}, __("创建"));
@@ -57,7 +57,7 @@ frappe.ui.form.on("Quality Inspection", {
 					freeze_message: __("正在创建采购入库单..."),
 				}).then(({ message }) => {
 					if (message?.purchase_receipt) {
-						frappe.set_route("Form", "Purchase Receipt", message.purchase_receipt);
+						frappe.msgprint(frappe.utils.get_form_link("Purchase Receipt", message.purchase_receipt, true, frappe.utils.escape_html(message.purchase_receipt)));
 					}
 				});
 			}, __("创建"));

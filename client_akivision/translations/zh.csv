@@ -2455,7 +2455,7 @@ Review Stock Issue,检查出库异常
 Draft Preparation Needs Attention,草稿生成异常
 Document Number or Item,单号或物料
 Role,岗位
-Could not load fulfilment tasks. Refresh to retry.,履约待办加载失败，请刷新后重试。
+Could not load fulfilment tasks. Refresh to retry.,履约单据加载失败，请刷新后重试。
 My Pending Tasks,待我处理
 Waiting for Previous Step,等待上游
 Needs Attention,异常
@@ -2463,8 +2463,8 @@ Document,单据
 Stage,环节
 Item and Quantity,物料与数量
 Action,操作
-No fulfilment tasks on this page.,本页没有履约待办。
-Select a company to view fulfilment tasks.,请选择公司以查看履约待办。
+No fulfilment tasks on this page.,没有符合条件的单据。
+Select a company to view fulfilment tasks.,请选择公司后查询。
 Page {0},第 {0} 页
 Previous,上一页
 Next,下一页
@@ -2502,5 +2502,32 @@ Inspection to Create,待创建质检单
 Take Over Purchase Draft,接续采购草稿
 Assign a buyer who can access the supplier and submit purchase orders for this request.,请为该申请指定有权查看供应商并提交采购订单的采购员。
 The buyer cannot access or submit this purchase draft.,该采购员没有查看或提交此采购草稿的权限。
-No generated purchase draft is available for this buyer. Refresh the fulfilment tasks.,当前没有可由此采购员接续的自动采购草稿，请刷新履约待办。
+No generated purchase draft is available for this buyer. Refresh the fulfilment tasks.,当前没有可由此采购员接续的自动采购草稿，请刷新采购申请。
 The responsible buyer took ownership of the generated purchase draft.,负责采购人员已接续此系统生成的采购草稿。
+Automatically Prepare Production Transfer and Receipt Drafts,自动生成生产领料及入库草稿
+Generated Production Draft,系统生成的生产草稿
+Manually Edited Production Draft,人工修改过的生产草稿
+Production Draft Issue,生产草稿异常
+Production draft automation is awaiting site synchronization.,自动生成生产草稿功能等待站点同步。
+"Enable sales supply planning, layered manufacturing and quarantine receiving first.",请先启用销售备料计划、分层组装和待检入库。
+The fulfilment service user needs permission to create and update production drafts.,履约服务账号需要创建和更新生产草稿的权限。
+Service user can prepare production drafts,履约服务账号可创建和更新生产草稿
+Prepare batches from available materials and transferred quantities. Operators confirm before posting.,按可齐套数量起草领料单，按已领料可完工数量起草入库单。岗位核实并提交后才过账。
+Select an available production material warehouse outside sample storage.,请选择可用的生产原料仓，不能使用样品仓。
+The source of a generated production draft cannot be changed.,系统生成的生产草稿不能更换来源工单、公司或用途。
+A manual or edited production draft exists. Review it before preparing another batch.,已有人工创建或修改的生产草稿，请先核对并处理原单。
+Insufficient materials for the existing draft. Review the batch before submitting.,当前物料不足以执行原草稿，请核实本批用量后再提交。
+Fulfilment Exceptions,履约异常查询
+Production Material Issue,生产领料
+Automatic fulfilment is paused. Review the sales order.,自动履约已暂停，请检查销售订单。
+Start Inspection,开始检验
+Save your changes before starting the inspection.,开始检验前请先保存当前修改。
+Submitted. Follow-up documents are processed in the background.,已提交，系统正在后台处理后续单据。
+All Documents,全部单据
+Available stock and the stock ledger disagree. Check the posting time and retry.,可用库存与库存流水暂不一致，请检查过账时间后重试。
+Check the component quantities and source warehouses for this production batch.,本批原料用量或来源仓库与生产数量不符，请重新核对明细。
+Transfer the production materials to this work order's available WIP warehouse.,领料目标仓库必须是本工单指定的可用车间仓。
+An earlier order is blocked by a stock balance discrepancy.,优先订单的库存余额仍有差异，本次分配已停止。
+Open the draft for review,打开草稿核对
+The purchase order preview is ready. Review and save it to create a draft.,已准备好采购订单预览。请核对并保存为草稿。
+Return the materials from this work order's WIP warehouse.,请从本工单指定的车间仓退料。

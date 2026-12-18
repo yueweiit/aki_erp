@@ -2,66 +2,116 @@
 	frappe.provide("aki");
 	if (aki.purchase_receiving_drafts_loaded) return;
 	aki.purchase_receiving_drafts_loaded = true;
-	const api = "client_akivision.utils.purchase_receiving_automation.";
-	const issueField = "custom_aki_purchase_receiving_issue";
-	const generatedField = "custom_aki_purchase_receiving_draft";
+	const utils = "client_akivision.utils.";
+	const receiving = utils + "purchase_receiving_automation.";
+	const plans = ["Sales Order", "Material Request", "Work Order"];
+	const generated = "custom_aki_purchase_receiving_draft";
+	const formTypes = [...plans, "Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"];
 
-	for (const doctype of ["Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"]) {
+	function current(frm, doc) {
+		return frm.doc === doc && frappe.get_route()[0] === "Form" && window.cur_frm === frm;
+	}
+
+	function applicable(doc) {
+		return doc.docstatus === 1 && (doc.__onload?.aki_batch_progress || (plans.includes(doc.doctype)
+			? doc.__onload?.aki_has_supply_plan : doc.__onload?.aki_auto_receiving));
+	}
+
+	for (const doctype of formTypes) {
 		frappe.ui.form.on(doctype, {
-			async refresh(frm) {
-				if (doctype === "Purchase Receiving Notice") {
-					frm.toggle_reqd("posting_date", !frm.doc[generatedField]);
-				}
+			refresh(frm) {
+				const doc = frm.doc;
+				frm._akiProgress?.remove();
+				frm._akiProgress = null;
+				if (doctype === "Purchase Receiving Notice") frm.toggle_reqd("posting_date", !doc[generated]);
 				if (doctype === "Quality Inspection") {
 					frm.toggle_reqd("inspected_by", true);
-					if (frm.doc.docstatus === 0 && frm.doc[generatedField] && frappe.model.can_write(doctype)) {
-						const label = frm.doc.reference_type === "Stock Entry" ? __("Claim Finished Goods Inspection") : __("Claim Incoming Inspection");
-						frm.add_custom_button(label, async () => {
-							await frappe.call({
-								method: api + "claim_inspection", type: "POST", args: { name: frm.doc.name }, freeze: true,
-							});
-							await frm.reload_doc();
+					if (doc.docstatus === 0 && doc.__onload?.aki_can_start_inspection) {
+						frm.add_custom_button(__("Start Inspection"), async () => {
+							if (frm.is_dirty()) return frappe.msgprint(__("Save your changes before starting the inspection."));
+							await frappe.call({ method: receiving + "claim_inspection", type: "POST",
+								args: {name: doc.name}, freeze: true });
+							if (current(frm, doc)) await frm.reload_doc();
 						});
 					}
 				}
-				if (frm.doc.docstatus !== 1 || !frm.fields_dict[issueField]) return;
-				if (doctype === "Stock Entry" && (frm.doc.purpose !== "Manufacture" || !frm.doc.work_order || !frm.doc.custom_aki_quarantine_receipt)) return;
-				const name = frm.doc.name;
-				const args = { doctype, name };
-				const { message } = await frappe.call({ method: api + "get_next_step", type: "GET", args });
-				if (frm.doc.name !== name || !message) return;
-				const { doctype: target, drafts, issue, can_retry: canRetry } = message;
-				if (issue) frm.dashboard.add_comment(frappe.utils.escape_html(issue), "orange", true);
-				if (drafts.length) {
-					frm.add_custom_button(__("Open Next Drafts"), () => openDrafts(target, drafts));
-				}
-				if (canRetry && (!drafts.length || issue)) {
-					frm.add_custom_button(__("Prepare Next Draft Again"), async () => {
-						await frappe.call({ method: api + "retry_next_step", type: "POST", args, freeze: true });
-						frappe.show_alert(__("Next fulfilment draft preparation queued."));
-					}, __("Create"));
+				if (!applicable(doc)) return;
+				if (doctype === "Material Request") frm.remove_custom_button(__("Purchase Order"), __("Create"));
+				frm._akiProgress = $("<div>", {class: "aki-step-info", "aria-live": "polite"})
+					.prependTo(frm.layout.wrapper).hide();
+				update(frm);
+			},
+			on_submit(frm) {
+				const doc = frm.doc;
+				if (applicable(doc) || doc.custom_aki_production_draft || doc.custom_quality_inspection) {
+					frappe.show_alert(__("Submitted. Follow-up documents are processed in the background."));
+					schedule(frm, doc);
 				}
 			},
 		});
 	}
 
-	function openDrafts(doctype, names) {
-		if (names.length === 1) {
-			frappe.set_route("Form", doctype, names[0]);
-			return;
-		}
-		const dialog = new frappe.ui.Dialog({
-			title: __("Open Next Drafts"),
-			fields: [{ fieldname: "drafts", fieldtype: "HTML" }],
+	function schedule(frm, doc) {
+		// The original form may have been refreshed, edited or replaced while the worker was running.
+		clearTimeout(frm._akiProgressTimer);
+		let retries = 2;
+		const poll = async () => {
+			if (!current(frm, doc) || !frm._akiProgress) return;
+			await update(frm);
+			if (--retries && current(frm, doc)) frm._akiProgressTimer = setTimeout(poll, 4000);
+		};
+		frm._akiProgressTimer = setTimeout(poll, 1200);
+	}
+
+	$(document).on("aki-unread-drafts-refresh", frappe.utils.debounce(() => {
+		const frm = window.cur_frm;
+		if (frm?._akiProgress && current(frm, frm.doc)) update(frm);
+	}, 500));
+
+	async function update(frm) {
+		const panel = frm._akiProgress;
+		const doc = frm.doc;
+		if (!panel || !applicable(doc)) return;
+		const batch = doc.__onload?.aki_batch_progress;
+		const plan = batch || plans.includes(doc.doctype);
+		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
+		const token = frm._akiProgressToken = {};
+		const active = () => current(frm, doc) && panel === frm._akiProgress && token === frm._akiProgressToken;
+		const {message: data} = await frappe.call({
+			method: plan ? utils + "fulfilment_tasks.get_progress" : receiving + "get_next_step", type: "GET", args,
 		});
-		const list = $('<ul class="list-unstyled"></ul>').appendTo(dialog.fields_dict.drafts.$wrapper);
-		for (const name of names) {
-			const row = $("<li></li>").appendTo(list);
-			$('<button type="button" class="btn btn-link"></button>').text(name).appendTo(row).on("click", () => {
-				dialog.hide();
-				frappe.set_route("Form", doctype, name);
-			});
+		if (!active()) return;
+		panel.empty().hide();
+		if (!data) return;
+		const links = plan ? data.links : data.drafts.map(name => ({doctype: data.doctype, name}));
+		if (batch) links.unshift(args);
+		const issues = plan ? data.issues : [data.issue].filter(Boolean);
+		const button = (label, method, values) => {
+			$("<button>", {type: "button", class: "btn btn-xs btn-default", text: label}).appendTo(panel)
+				.on("click", async function () {
+					if (!active()) return;
+					await frappe.call({method, args: values, type: "POST", btn: $(this), freeze: true});
+					if (!current(frm, doc)) return;
+					if (data.claim_purchase) await update(frm);
+					else {
+						frappe.show_alert(__("Next fulfilment draft preparation queued."));
+						schedule(frm, doc);
+					}
+				});
+		};
+		for (const issue of issues.slice(0, 2)) $("<span>", {class: "text-warning", text: __(issue)}).appendTo(panel);
+		for (const step of (data.steps || []).slice(0, 3)) $("<span>").text(__(step)).appendTo(panel);
+		for (const link of links) {
+			$("<a>", {href: frappe.utils.get_form_link(link.doctype, link.name)})
+				.text(__(link.doctype) + " " + link.name).appendTo(panel);
 		}
-		dialog.show();
+		if (data.claim_purchase) button(__("Take Over Purchase Draft"), utils + "supply_buying.claim_purchase_draft",
+			{material_request: doc.name});
+		if (data.retry_production) button(__("Prepare Next Draft Again"), utils + "production_drafts.retry",
+			{work_order: args.name});
+		if (data.can_retry && (!links.length || issues.length)) {
+			button(__("Prepare Next Draft Again"), receiving + "retry_next_step", args);
+		}
+		if (panel.children().length) panel.show();
 	}
 })();

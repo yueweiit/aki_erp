@@ -2,6 +2,11 @@
 	for (const doctype of ["Purchase Order", "Purchase Receiving Notice"]) frappe.ui.form.on(doctype, {
 		async refresh(frm) {
 			if (frm.doc.docstatus !== 1 || !frm.doc.company) return;
+			if (frm.doc.__onload?.aki_auto_receiving) {
+				frm.remove_custom_button(__("创建质量检验"), __("创建"));
+				frm.remove_custom_button(__("Purchase Receipt"), __("Create"));
+				return;
+			}
 			const {message} = await frappe.call({method: "client_akivision.utils.quality_release.company_quality_mode", args: {company: frm.doc.company}});
 			if (!message.quarantine || frm.doc.docstatus !== 1) return;
 			if (doctype === "Purchase Receiving Notice") frm.remove_custom_button(__("创建质量检验"), __("创建"));
@@ -20,7 +25,7 @@
 	}
 	for (const doctype of ["Purchase Receipt", "Stock Entry"]) frappe.ui.form.on(doctype, {
 		refresh(frm) {
-			if (frm.doc.docstatus !== 1 || !frm.doc.custom_aki_quarantine_receipt || !frappe.model.can_create("Quality Inspection")) return;
+			if (frm.doc.__onload?.aki_auto_receiving || frm.doc.docstatus !== 1 || !frm.doc.custom_aki_quarantine_receipt || !frappe.model.can_create("Quality Inspection")) return;
 			frm.add_custom_button(__("Inspect Quarantine Stock"), () => {
 				const rows = (frm.doc.items || []).filter(r => doctype === "Purchase Receipt" ? r.warehouse : r.t_warehouse);
 				frappe.prompt({fieldname: "row", fieldtype: "Select", label: __("Receipt Item"), reqd: 1,
@@ -32,7 +37,7 @@
 		}
 	});
 	frappe.ui.form.on("Quality Inspection", {refresh(frm) {
-		if (frm.doc.docstatus !== 1 || !frm.doc.custom_aki_source_row || !frappe.model.can_create("Stock Entry")) return;
+		if (frm.doc.__onload?.aki_auto_receiving || frm.doc.docstatus !== 1 || !frm.doc.custom_aki_source_row || !frappe.model.can_create("Stock Entry")) return;
 		frm.add_custom_button(__("Release Inspected Stock"), async () => {
 			const defaults = frm.doc.reference_type === "Stock Entry"
 				? await frappe.xcall(quality + "sample_release_defaults", {inspection: frm.doc.name}) : {};

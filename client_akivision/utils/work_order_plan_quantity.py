@@ -34,7 +34,18 @@ def _check_unstarted(work):
 		"produced_qty", "material_transferred_for_manufacturing", "additional_transferred_qty",
 	)):
 		frappe.throw(_("Resolve this work order's existing stock documents or job cards before adjusting its plan."))
+	from client_akivision.utils import production_drafts
+
 	for doctype in ("Stock Entry", "Job Card", "Pick List"):
+		if doctype == "Stock Entry" and production_drafts.managed(work):
+			entries = frappe.db.get_values(doctype, {"work_order": work.name, "docstatus": ["<", 2]},
+				["name", "docstatus", production_drafts.GENERATED, production_drafts.EDITED],
+				as_dict=True, for_update=True, limit=2)
+			if not entries or (len(entries) == 1 and entries[0].docstatus == 0
+				and entries[0][production_drafts.GENERATED] and not entries[0][production_drafts.EDITED]
+				and not frappe.db.exists("Stock Entry Detail", {"parent": entries[0].name,
+					"serial_and_batch_bundle": ["is", "set"]})):
+				continue
 		if frappe.db.get_value(
 			doctype, {"work_order": work.name, "docstatus": ["<", 2]}, for_update=True, order_by=None,
 		):
@@ -203,6 +214,9 @@ def adjust(work_order: str, quantity: float, modified: str):
 	work.update_reserved_qty_for_production()
 	work.update_planned_qty()
 	supply_events.enqueue_order(work.sales_order)
+	from client_akivision.utils.production_drafts import enqueue
+
+	enqueue(work)
 	work.add_comment(
 		"Info",
 		_("Planned production changed from {0} to {1}. Sales allocation {2}, stock build {3}.").format(

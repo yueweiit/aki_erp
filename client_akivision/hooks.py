@@ -53,7 +53,7 @@ app_include_js = [
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
 	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
-	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026120801",
+	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026121702",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
 	"/assets/client_akivision/js/item_quick_entry.js",
@@ -77,7 +77,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
-	"/assets/client_akivision/css/desk_layout.css?v=2026121701",
+	"/assets/client_akivision/css/desk_layout.css?v=2026121702",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
@@ -1034,3 +1034,21 @@ for _dt in ("Sales Order", "Work Order", "Material Request"):
 	_aki_add_event(_dt, "onload", "client_akivision.utils.supply_view.show_plan_on_form")
 	_scripts = doctype_js.get(_dt, [])
 	doctype_js[_dt] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + ["public/js/sales_supply_plan.js"]
+
+_production_drafts = "client_akivision.utils.production_drafts"
+after_install.append(_production_drafts + ".ensure_schema")
+after_migrate.append(_production_drafts + ".ensure_schema")
+_aki_add_event("Company", "validate", _production_drafts + ".validate_company")
+_aki_add_event("Work Order", "before_validate", _production_drafts + ".protect_issue")
+_aki_add_event("Stock Entry", "before_validate", _production_drafts + ".validate_entry")
+for _dt, _event in (("Work Order", "on_submit"), ("Stock Entry", "on_submit"), ("Stock Entry", "on_cancel")):
+	_aki_add_event(_dt, _event, _production_drafts + ".changed")
+
+for _dt in ("Sales Order", "Work Order", "Material Request", "Purchase Order", "Purchase Receiving Notice",
+	"Purchase Receipt", "Quality Inspection", "Stock Entry", "Delivery Note"):
+	if _dt not in ("Sales Order", "Material Request", "Delivery Note"):
+		_aki_add_event(_dt, "onload", "client_akivision.utils.fulfilment_tasks.onload")
+	_scripts = doctype_list_js.get(_dt, [])
+	doctype_list_js[_dt] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + ["public/js/fulfilment_list.js"]
+	if _dt in ("Sales Order", "Work Order", "Material Request"):
+		doctype_js[_dt].append("public/js/purchase_receiving_drafts.js")

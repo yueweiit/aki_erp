@@ -26,7 +26,11 @@ class QuarantineStockEntry(StockEntry):
 		if self.is_new() and self.work_order and is_work_order_return(self):
 			# ERPNext's Return Components factory starts with the user's default company.
 			# Generate the rows, accounts and any serial/batch bundles in the work order's company.
-			self.company = frappe.get_cached_value("Work Order", self.work_order, "company")
+			# Native return rows come from the original issue, so keep the same
+			# BOM depth even if the site default is to expand subassemblies.
+			self.company, self.use_multi_level_bom = frappe.get_cached_value(
+				"Work Order", self.work_order, ["company", "use_multi_level_bom"]
+			)
 			set_classification(self)
 		return super().add_transfered_raw_materials_in_items()
 

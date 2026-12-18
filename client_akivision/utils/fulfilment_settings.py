@@ -4,7 +4,7 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr
 
-from client_akivision.utils import automatic_delivery, purchase_receiving_automation, supply_setup
+from client_akivision.utils import automatic_delivery, production_drafts, purchase_receiving_automation, supply_setup
 from client_akivision.utils.quality_release import warehouse_allowed
 
 
@@ -30,6 +30,7 @@ COMPANY_SWITCHES = (
 COMPANY_FIELDS = (
 	*COMPANY_SWITCHES,
 	AUTO_PRODUCTION_QUALITY,
+	production_drafts.SWITCH,
 	*WAREHOUSE_STATES,
 	SERVICE_USER,
 )
@@ -171,6 +172,8 @@ def _available_fields(doc):
 		fields.pop(AUTO_RECEIVING)
 	if AUTO_PRODUCTION_QUALITY in fields and not purchase_receiving_automation.production_schema_ready():
 		fields.pop(AUTO_PRODUCTION_QUALITY)
+	if production_drafts.SWITCH in fields and not production_drafts.schema_ready():
+		fields.pop(production_drafts.SWITCH)
 	return fields
 
 
@@ -233,6 +236,11 @@ def _settings_snapshot(doc):
 			company_checks.append((
 				_("Service user has purchase receiving draft permissions"),
 				purchase_receiving_automation.service_ready(user, doc),
+			))
+		if production_drafts.SWITCH in fields:
+			company_checks.append((
+				_("Service user can prepare production drafts"),
+				production_drafts.service_ready(user, doc),
 			))
 		if AUTO_PRODUCTION_QUALITY in fields:
 			company_checks.append((

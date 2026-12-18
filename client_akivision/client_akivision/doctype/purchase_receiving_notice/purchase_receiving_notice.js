@@ -1,6 +1,6 @@
 frappe.ui.form.on("Purchase Receiving Notice", {
 	refresh(frm) {
-		if (frm.doc.docstatus === 1 && frm.doc.status !== "Received") {
+		if (!frm.doc.__onload?.aki_auto_receiving && frm.doc.docstatus === 1 && frm.doc.status !== "Received") {
 			frm.add_custom_button(__("创建质量检验"), () => {
 				frappe.call({
 					method: "client_akivision.utils.purchase_quality_flow.create_quality_inspections_from_notice",

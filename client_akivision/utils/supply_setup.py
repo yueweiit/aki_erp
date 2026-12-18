@@ -103,8 +103,20 @@ def sales_production_qty(work):
 	return flt(work.qty) - flt(work.get(STOCK_BUILD_QTY))
 
 
+def remaining_stock_build(work):
+	approved = flt(work.get(STOCK_BUILD_QTY))
+	if not approved:
+		return 0
+	# A sales reduction can put a batch into the stock build before the original
+	# sales quantity is reached. Count each posted batch once, including losses.
+	basis = frappe.parse_json(work.get(PLAN_QUANTITY_BASIS)) or {}
+	used = sum(flt(qty) for qty in basis.get("stock_build_batches", {}).values())
+	remaining = flt(work.qty) - flt(work.produced_qty) - flt(work.process_loss_qty)
+	return max(min(approved - used, remaining), 0)
+
+
 def remaining_sales_production_qty(work):
-	return max(sales_production_qty(work) - flt(work.produced_qty) - flt(work.process_loss_qty), 0)
+	return max(flt(work.qty) - flt(work.produced_qty) - flt(work.process_loss_qty) - remaining_stock_build(work), 0)
 
 
 def schema_ready():

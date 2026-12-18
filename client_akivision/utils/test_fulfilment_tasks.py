@@ -6,7 +6,7 @@ import frappe
 from erpnext.stock.utils import get_stock_balance
 from frappe.utils import today
 
-from client_akivision.utils import access_policy, automatic_delivery, fulfilment_tasks, supply_buying
+from client_akivision.utils import access_policy, automatic_delivery, fulfilment_tasks, production_drafts, supply_buying
 from client_akivision.utils import purchase_receiving_automation as receiving
 from client_akivision.utils import test_sales_supply_plan as supply_tests
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
@@ -93,7 +93,7 @@ class TestFulfilmentTasks(unittest.TestCase):
 		if check_revocation:
 			self.check_claimed_inspection_scope(inspection, inspector)
 		inspection.reload()
-		inspection.inspected_by = inspector
+		self.assertEqual(inspection.inspected_by, inspector)
 		inspection.custom_accepted_qty = accepted
 		inspection.custom_rejected_qty = inspection.custom_inspection_qty - accepted
 		if inspection.custom_rejected_qty:
@@ -146,7 +146,32 @@ class TestFulfilmentTasks(unittest.TestCase):
 		work.material_transferred_for_manufacturing = 6
 		self.assertEqual(fulfilment_tasks._batch_step(work), (fulfilment_tasks.MAKE, 2))
 
+	def enable_entries(self):
+		settings = get_settings(self.company)
+		save_settings(self.company, settings["modified"], {production_drafts.SWITCH: 1})
+
+	def auto_batch(self, work, purpose, expected):
+		production_drafts.process(work.name)
+		self.assertFalse(work.reload().get(production_drafts.ISSUE), work.get(production_drafts.ISSUE))
+		(name,) = production_drafts._drafts(work)
+		doc = frappe.get_doc("Stock Entry", name)
+		self.assertEqual((doc.purpose, doc.fg_completed_qty), (purpose, expected))
+		self.assertTrue(doc.get(production_drafts.GENERATED))
+		self.assertTrue(doc.get(DRAFT_REVISION))
+		self.assertFalse(frappe.db.exists("Stock Ledger Entry", {"voucher_no": name}))
+		production_drafts.process(work.name)
+		self.assertEqual(production_drafts._drafts(work), [name])
+		self.assertEqual(frappe.db.get_value("Stock Entry", name, "modified"), doc.modified)
+		return doc
+
+	def test_automatic_partial_batches_by_role(self):
+		self.enable_entries()
+		self.run_fulfilment(auto=True)
+
 	def test_purchase_production_and_dispatch_by_responsible_role(self):
+		self.run_fulfilment(auto=False)
+
+	def run_fulfilment(self, auto):
 		frappe.db.set_single_value(access_policy.SETTINGS, "procurement_scope", "Creator")
 		frappe.clear_document_cache(access_policy.SETTINGS, access_policy.SETTINGS)
 		stock_warehouses = (*self.warehouses.values(), self.wip)
@@ -202,6 +227,11 @@ class TestFulfilmentTasks(unittest.TestCase):
 		self.task("production", request, "review_request")
 		work.update(dict(source_warehouse=self.plan.wh, wip_warehouse=self.wip, skip_transfer=0))
 		work.submit()
+		if auto:
+			frappe.enqueue.assert_any_call(production_drafts.process, queue="short", work_order=work.name,
+				enqueue_after_commit=True)
+			production_drafts.process(work.name)
+			self.assertFalse(production_drafts._drafts(work))
 		request.custom_preferred_supplier = self.plan.supplier
 		request.submit()
 		self.task("production", work, "await_material", "waiting")
@@ -225,8 +255,16 @@ class TestFulfilmentTasks(unittest.TestCase):
 		frappe.set_user(buyer)
 		self.assertFalse(purchase.reload().has_permission("read"))
 		self.assertEqual(self.task("buying", request, "confirm_purchase")["action"], "claim_purchase")
+		info = fulfilment_tasks.get_progress(request.doctype, request.name)
+		self.assertTrue(info.claim_purchase)
+		self.assertFalse(info.links)
+		with self.assertRaises(frappe.PermissionError):
+			fulfilment_tasks.get_fulfilment_exceptions(self.company)
+		frappe.clear_messages()
 		self.assertEqual(supply_buying.claim_purchase_draft(request.name), name)
 		purchase.reload()
+		self.assertIn({"doctype": purchase.doctype, "name": purchase.name},
+			fulfilment_tasks.get_progress(request.doctype, request.name).links)
 		self.assertEqual(purchase.owner, buyer)
 		self.task("buying", purchase, "review_purchase_order")
 		purchase.submit()
@@ -242,6 +280,7 @@ class TestFulfilmentTasks(unittest.TestCase):
 			frappe.set_user(warehouse)
 			receipt = self.next_document(notice)
 			self.task("warehouse", receipt, "review_receipt")
+			self.assertEqual(receipt.items[0].qty, raw_quantity)
 			receipt.submit()
 			self.assertEqual(get_stock_balance(raw.name, self.plan.wh), 0)
 			self.inspect_and_release(receipt, raw_quantity, inspector, inspector)
@@ -250,13 +289,19 @@ class TestFulfilmentTasks(unittest.TestCase):
 			frappe.set_user("Administrator")
 			automatic_delivery.process(order.name)
 			frappe.set_user(production)
-			task = self.task("production", work, "production_batch")
-			args = (work.name, fulfilment_tasks.TRANSFER, made, task["version"])
-			transfer = fulfilment_tasks.prepare_production_entry(*args)
-			self.assertEqual(fulfilment_tasks.prepare_production_entry(*args), transfer)
-			frappe.get_doc("Stock Entry", transfer).submit()
-			task = self.task("production", work, "production_batch")
-			make = fulfilment_tasks.prepare_production_entry(work.name, fulfilment_tasks.MAKE, made, task["version"])
+			if auto:
+				transfer = self.auto_batch(work, fulfilment_tasks.TRANSFER, made)
+				transfer.submit()
+				make = self.auto_batch(work, fulfilment_tasks.MAKE, made).name
+			else:
+				task = self.task("production", work, "production_batch")
+				self.assertEqual(task["max_qty"], made)
+				args = (work.name, fulfilment_tasks.TRANSFER, made, task["version"])
+				transfer = fulfilment_tasks.prepare_production_entry(*args)
+				self.assertEqual(fulfilment_tasks.prepare_production_entry(*args), transfer)
+				frappe.get_doc("Stock Entry", transfer).submit()
+				task = self.task("production", work, "production_batch")
+				make = fulfilment_tasks.prepare_production_entry(work.name, fulfilment_tasks.MAKE, made, task["version"])
 			manufacture = frappe.get_doc("Stock Entry", make).submit()
 			self.assertEqual(get_stock_balance(self.plan.item, self.plan.wh), 0)
 			if made == 1:
@@ -307,3 +352,376 @@ class TestFulfilmentTasks(unittest.TestCase):
 		self.assertIsNone(receiving.get_next_step(receipt.doctype, receipt.name))
 		self.assertFalse(fulfilment_tasks.get_fulfilment_tasks(self.company, "quality", query=inspection.name)["tasks"])
 		self.assertEqual(inspection.reload().docstatus, 0)
+
+	def production_fixture(self, stock=6):
+		raw = self.plan.component()
+		self.plan.make_bom(self.plan.item, raw.name, 2)
+		self.plan.set_mode(self.plan.item, "自制")
+		self.plan.set_mode(raw.name, "外购")
+		self.plan.stock(raw.name, stock)
+		return self.plan.submit_sales_work(3, self.wip)
+
+	def test_replan_reuses_draft_but_preserves_operator_edits(self):
+		from client_akivision.utils import work_order_plan_quantity
+
+		self.enable_entries()
+		order, work = self.production_fixture(stock=12)
+		first = self.auto_batch(work, fulfilment_tasks.TRANSFER, 3)
+		work_order_plan_quantity.adjust(work.name, 5, str(work.modified))
+		second = self.auto_batch(work, fulfilment_tasks.TRANSFER, 5)
+		self.assertEqual(second.name, first.name)
+		self.assertEqual(second.items[0].qty, 10)
+		self.assertNotEqual(first.get(DRAFT_REVISION), second.get(DRAFT_REVISION))
+		second.remarks = "QA operator"
+		second.set(production_drafts.GENERATED, 0)
+		second.save()
+		self.assertTrue(second.get(production_drafts.EDITED))
+		production_drafts.process(work.name)
+		self.assertEqual(second.reload().remarks, "QA operator")
+		self.assertTrue(work.reload().get(production_drafts.ISSUE))
+		self.assertIn(work.name, [t["name"] for t in fulfilment_tasks.get_fulfilment_exceptions(
+			self.company, "production", work.name)["tasks"]])
+		with self.assertRaises(frappe.ValidationError):
+			work_order_plan_quantity.adjust(work.name, 6, str(work.modified))
+		frappe.clear_messages()
+		from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
+
+		self.assertIn(second.name, get_unread_auto_draft_names("Stock Entry", [second.name]))
+		frappe.db.set_value("Sales Order", order.name, "custom_aki_fulfilment_paused", 1)
+		self.assertNotIn(second.name, get_unread_auto_draft_names("Stock Entry", [second.name]))
+		self.assertFalse(fulfilment_tasks.get_list_steps("Stock Entry", "actionable", self.company, second.name)["tasks"])
+		with self.assertRaises(frappe.ValidationError):
+			second.submit()
+
+	def test_manual_draft_prevents_automatic_duplicate(self):
+		_, work = self.production_fixture()
+		name = fulfilment_tasks.prepare_production_entry(work.name, fulfilment_tasks.TRANSFER, 1, str(work.modified))
+		self.enable_entries()
+		production_drafts.process(work.name)
+		self.assertEqual(production_drafts._drafts(work), [name])
+		self.assertEqual(frappe.db.get_value("Stock Entry", name, "fg_completed_qty"), 1)
+		self.assertTrue(work.reload().get(production_drafts.ISSUE))
+		self.assertTrue(fulfilment_tasks.get_list_steps("Stock Entry", "actionable", self.company, name,
+			purpose=fulfilment_tasks.TRANSFER)["tasks"])
+		self.assertFalse(fulfilment_tasks.get_list_steps("Stock Entry", "actionable", self.company, name,
+			purpose=fulfilment_tasks.MAKE)["tasks"])
+		self.assertIn({"doctype": "Stock Entry", "name": name},
+			fulfilment_tasks.get_progress("Work Order", work.name).links)
+
+	def test_paused_and_short_orders_do_not_issue(self):
+		self.enable_entries()
+		order, work = self.production_fixture(stock=1)
+		production_drafts.process(work.name)
+		self.assertFalse(production_drafts._drafts(work))
+		frappe.db.set_value("Sales Order", order.name, "custom_aki_fulfilment_paused", 1)
+		self.plan.stock(work.required_items[0].item_code, 5)
+		production_drafts.process(work.name)
+		self.assertFalse(production_drafts._drafts(work))
+
+	def test_resolved_note_only_closes_after_full_coverage(self):
+		from client_akivision.utils import supply_planning
+
+		self.plan.quote()
+		order, request = self.plan.purchase_request(3)
+		request.submit()
+		demand = self.plan.demand(order)
+		supply_buying.record_buying_note(demand, "QA unresolved price")
+		supply_planning.clear_resolved_note(demand)
+		self.assertTrue(demand.buying_note)
+		self.assertTrue(fulfilment_tasks.get_list_steps("Material Request", "blocked",
+			self.company, request.name)["tasks"])
+		supply_buying.process_request(request.name)
+		supply_buying.record_buying_note(demand.reload(), "QA stale note")
+		automatic_delivery.process(order.name)
+		self.assertFalse(demand.reload().buying_note)
+		self.assertFalse(frappe.db.exists("ToDo", {"custom_aki_supply_demand": demand.name, "status": "Open"}))
+
+	def test_reservation_discrepancy_retries_once_without_duplicate_supply(self):
+		from unittest.mock import patch
+
+		self.plan.stock(self.plan.item, 2)
+		order = self.plan.fixture.order(2)
+		path = "erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry.get_available_qty_to_reserve"
+		with patch(path, return_value=0):
+			result = automatic_delivery.process(order.name)
+			self.assertTrue(result["queued"])
+			frappe.enqueue.assert_any_call(automatic_delivery.process, sales_order=order.name, balance_retry=True,
+				enqueue_after_commit=True, queue="short")
+			self.assertFalse(result["work_orders"])
+			self.assertFalse(order.reload().custom_aki_fulfilment_paused)
+		retry = automatic_delivery.process(order.name, balance_retry=True)
+		self.assertEqual(retry["delivery_note"], result["draft"])
+		self.assertEqual(order.reload().items[0].delivered_qty, 2)
+
+	def test_partial_confirmation_and_return_to_transfer(self):
+		self.enable_entries()
+		_, work = self.production_fixture()
+		issue = self.auto_batch(work, fulfilment_tasks.TRANSFER, 3)
+		issue.fg_completed_qty = 1
+		with self.assertRaisesRegex(frappe.ValidationError, "component quantities"):
+			issue.submit()
+		frappe.clear_messages()
+		issue.reload()
+		issue.fg_completed_qty = 1
+		issue.items[0].qty = 2
+		issue.submit()
+		fulfilment_tasks.onload(issue)
+		self.assertTrue(issue.get_onload().aki_batch_progress)
+		self.auto_batch(work, fulfilment_tasks.MAKE, 1).submit()
+		next_issue = self.auto_batch(work, fulfilment_tasks.TRANSFER, 2)
+		self.assertEqual(next_issue.items[0].qty, 4)
+
+	def test_partial_sales_delivery_reduces_existing_draft_and_blocks_stale_issue(self):
+		self.enable_entries()
+		order, work = self.production_fixture()
+		old = self.auto_batch(work, production_drafts.TRANSFER, 3)
+		self.plan.stock(work.production_item, 2)
+		automatic_delivery.process(order.name)
+		self.assertEqual(order.reload().items[0].delivered_qty, 2)
+		with self.assertRaisesRegex(frappe.ValidationError, "production batch has changed"):
+			old.submit()
+		frappe.clear_messages()
+		issue = self.auto_batch(work, production_drafts.TRANSFER, 1)
+		self.assertEqual((issue.name, issue.items[0].qty), (old.name, 2))
+		issue.submit()
+		self.auto_batch(work, production_drafts.MAKE, 1).submit()
+		production_drafts.process(work.name)
+		self.assertFalse(production_drafts._drafts(work))
+
+	def test_sales_reduction_keeps_explicit_stock_build_only_once(self):
+		from client_akivision.utils import supply_setup, work_order_plan_quantity
+
+		self.enable_entries()
+		order, work = self.production_fixture(stock=12)
+		work_order_plan_quantity.adjust(work.name, 5, str(work.modified))
+		self.plan.stock(work.production_item, 2)
+		automatic_delivery.process(order.name)
+		self.assertEqual(order.reload().items[0].delivered_qty, 2)
+		self.auto_batch(work, production_drafts.TRANSFER, 3).submit()
+		receipt = self.auto_batch(work, production_drafts.MAKE, 3)
+		receipt.submit()
+		self.assertEqual(supply_setup.remaining_stock_build(work.reload()), 0)
+		automatic_delivery.process(order.name)
+		production_drafts.process(work.name)
+		self.assertFalse(production_drafts._drafts(work))
+		self.assertEqual(work.reload().get(supply_setup.STOCK_BUILD_QTY), 2)
+		receipt.cancel()
+		self.assertEqual(supply_setup.remaining_stock_build(work.reload()), 2)
+		self.auto_batch(work, production_drafts.MAKE, 3)
+
+	def test_partial_manufacture_cannot_consume_the_full_batch(self):
+		self.enable_entries()
+		_, work = self.production_fixture()
+		self.auto_batch(work, production_drafts.TRANSFER, 3).submit()
+		receipt = self.auto_batch(work, production_drafts.MAKE, 3)
+		receipt.fg_completed_qty = 1
+		next(r for r in receipt.items if r.is_finished_item).qty = 1
+		with self.assertRaisesRegex(frappe.ValidationError, "component quantities"):
+			receipt.submit()
+		frappe.clear_messages()
+		self.assertFalse(frappe.db.exists("Stock Ledger Entry", {"voucher_no": receipt.name}))
+		receipt.reload()
+		receipt.fg_completed_qty = 1
+		receipt.get_items()
+		receipt.submit()
+		self.assertEqual(work.reload().required_items[0].consumed_qty, 2)
+		self.auto_batch(work, production_drafts.MAKE, 2).submit()
+		self.assertEqual(work.reload().produced_qty, 3)
+
+	def test_transfer_requires_the_actual_wip_warehouse(self):
+		self.enable_entries()
+		_, work = self.production_fixture()
+		issue = self.auto_batch(work, production_drafts.TRANSFER, 3)
+		for target in (self.warehouses["Quarantine"], self.warehouses["Rejected"], self.plan.wh):
+			issue.items[0].t_warehouse = target
+			with self.assertRaisesRegex(frappe.ValidationError, "WIP warehouse"):
+				issue.submit()
+			frappe.clear_messages()
+			issue.reload()
+		self.assertEqual(work.reload().material_transferred_for_manufacturing, 0)
+		issue.submit()
+		self.assertEqual(work.reload().material_transferred_for_manufacturing, 3)
+
+	def test_skip_transfer_uses_wip_stock_when_selected(self):
+		self.enable_entries()
+		raw = self.plan.component()
+		self.plan.make_bom(self.plan.item, raw.name, 2)
+		self.plan.set_mode(self.plan.item, "自制")
+		self.plan.set_mode(raw.name, "外购")
+		self.plan.stock(raw.name, 6)
+		order = self.plan.fixture.order(3)
+		work = frappe.get_doc("Work Order", automatic_delivery.process(order.name)["work_orders"][0])
+		work.update(dict(wip_warehouse=self.wip, skip_transfer=1, from_wip_warehouse=1))
+		work.submit()
+		production_drafts.process(work.name)
+		self.assertFalse(production_drafts._drafts(work))
+		self.assertFalse(fulfilment_tasks.get_progress("Work Order", work.name).retry_production)
+		move = frappe.new_doc("Stock Entry")
+		move.update(dict(company=self.company, stock_entry_type="Material Transfer", purpose="Material Transfer"))
+		move.append("items", dict(item_code=raw.name, qty=2, s_warehouse=self.plan.wh, t_warehouse=self.wip))
+		move.insert().submit()
+		automatic_delivery.process(order.name)
+		self.assertEqual(self.plan.demand(order, raw.name).warehouse, self.wip)
+		receipt = self.auto_batch(work, production_drafts.MAKE, 1)
+		self.assertEqual(next(r.s_warehouse for r in receipt.items if r.s_warehouse), self.wip)
+		receipt.submit()
+
+	def test_manual_return_reverses_only_an_issued_batch(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_return_entry
+
+		self.enable_entries()
+		_, work = self.production_fixture()
+		issue = self.auto_batch(work, production_drafts.TRANSFER, 3)
+		for flag in ("is_return", "is_additional_transfer_entry"):
+			issue.set(flag, 1)
+			with self.assertRaisesRegex(frappe.ValidationError, "cannot be changed"):
+				issue.submit()
+			frappe.clear_messages()
+			issue.reload()
+		issue.submit()
+		returned = make_stock_return_entry(work.name)
+		returned.insert()
+		self.assertEqual(returned.items[0].s_warehouse, self.wip)
+		returned.submit()
+		self.assertEqual(get_stock_balance(work.required_items[0].item_code, self.wip), 0)
+
+	def test_additional_transfer_is_not_a_new_production_batch(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+		self.enable_entries()
+		frappe.db.set_single_value("Manufacturing Settings", "transfer_extra_materials_percentage", 40)
+		_, work = self.production_fixture(stock=8)
+		self.auto_batch(work, production_drafts.TRANSFER, 3).submit()
+		extra = frappe.get_doc(make_stock_entry(work.name, production_drafts.TRANSFER, 1,
+			is_additional_transfer_entry=True))
+		extra.insert().submit()
+		self.assertEqual(work.reload().additional_transferred_qty, 1)
+		self.assertEqual(production_drafts.batch_step(work), (production_drafts.MAKE, 3))
+
+	def test_integral_components_use_largest_compatible_batch(self):
+		self.enable_entries()
+		raw = self.plan.component()
+		self.plan.make_bom(self.plan.item, raw.name, 3, output_qty=2)
+		self.plan.set_mode(self.plan.item, "自制")
+		self.plan.set_mode(raw.name, "外购")
+		self.plan.stock(raw.name, 5)
+		_, work = self.plan.submit_sales_work(4, self.wip)
+		issue = self.auto_batch(work, production_drafts.TRANSFER, 2)
+		self.assertEqual(issue.items[0].qty, 3)
+		issue.submit()
+		self.auto_batch(work, production_drafts.MAKE, 2).submit()
+		production_drafts.process(work.name)
+		self.assertFalse(production_drafts._drafts(work))
+
+	def child_production_fixture(self):
+		self.enable_entries()
+		raw, semi = self.plan.component(), self.plan.component()
+		self.plan.make_bom(semi.name, raw.name, 3)
+		self.plan.make_bom(self.plan.item, semi.name, 2)
+		self.plan.set_mode(self.plan.item, "自制")
+		self.plan.set_mode(semi.name, "自制")
+		self.plan.set_mode(raw.name, "外购")
+		self.plan.stock(raw.name, 12)
+		order = self.plan.fixture.order(2)
+		parent, child = automatic_delivery.process(order.name)["work_orders"]
+		return order, parent, child
+
+	def test_child_work_appears_in_pending_and_exception_views(self):
+		_, parent, child = self.child_production_fixture()
+		tasks = fulfilment_tasks.get_list_steps("Work Order", "actionable", self.company)["tasks"]
+		self.assertEqual({parent, child}, {t["name"] for t in tasks})
+		work = frappe.get_doc("Work Order", child)
+		work.wip_warehouse = self.wip
+		work.submit()
+		issue = self.auto_batch(work, production_drafts.TRANSFER, 4)
+		issue.remarks = "QA"
+		issue.save()
+		production_drafts.process(child)
+		tasks = fulfilment_tasks.get_fulfilment_exceptions(self.company, "production", child)["tasks"]
+		self.assertEqual([t["name"] for t in tasks], [child])
+
+	def test_child_issue_waits_for_replan_after_sales_reduction(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		order, _, child = self.child_production_fixture()
+		work = frappe.get_doc("Work Order", child)
+		work.wip_warehouse = self.wip
+		work.submit()
+		issue = self.auto_batch(work, production_drafts.TRANSFER, 4)
+		row = order.items[0].as_dict()
+		row.update(docname=row.name, qty=1)
+		update_child_qty_rate("Sales Order", frappe.as_json([row]), order.name)
+		self.assertEqual(production_drafts.preview(work), (None, 0))
+		with self.assertRaisesRegex(frappe.ValidationError, "Recalculate supply"):
+			issue.submit()
+		frappe.clear_messages()
+		automatic_delivery.process(order.name)
+		reduced = self.auto_batch(work, production_drafts.TRANSFER, 2)
+		self.assertEqual(reduced.name, issue.name)
+		reduced.submit()
+
+	def test_incomplete_kit_and_paused_source_do_not_offer_retry(self):
+		self.enable_entries()
+		order, work = self.production_fixture(stock=1)
+		automatic_delivery.process(order.name)
+		self.task("production", work, "await_material", "waiting")
+		for paused in (False, True):
+			if paused:
+				frappe.db.set_value("Sales Order", order.name, "custom_aki_fulfilment_paused", 1)
+				self.assertFalse(fulfilment_tasks.get_list_steps("Work Order", "waiting", self.company, work.name)["tasks"])
+			self.assertFalse(fulfilment_tasks.get_list_steps("Work Order", "actionable", self.company, work.name)["tasks"])
+			self.assertFalse(fulfilment_tasks.get_progress("Work Order", work.name).retry_production)
+			with self.assertRaises(frappe.ValidationError):
+				production_drafts.retry(work.name)
+			frappe.clear_messages()
+
+	def test_reservation_retry_respects_earlier_order_priority(self):
+		from unittest.mock import patch
+
+		self.plan.stock(self.plan.item, 2)
+		first, later = self.plan.fixture.order(2), self.plan.fixture.order(2)
+		path = "erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry.get_available_qty_to_reserve"
+		with patch(path, return_value=0) as reserve:
+			self.assertTrue(automatic_delivery.process(later.name)["queued"])
+			reserve.assert_called_once()
+		frappe.enqueue.assert_any_call(automatic_delivery.process, sales_order=later.name,
+			balance_retry=True, enqueue_after_commit=True, queue="short")
+		self.assertFalse(first.reload().custom_aki_fulfilment_paused)
+		self.assertFalse(later.reload().items[0].delivered_qty)
+		automatic_delivery.process(later.name, balance_retry=True)
+		self.assertEqual(first.reload().items[0].delivered_qty, 2)
+		self.assertFalse(later.reload().items[0].delivered_qty)
+
+	def test_persistent_discrepancy_blocks_the_priority_pass_after_one_retry(self):
+		from unittest.mock import patch
+
+		self.plan.stock(self.plan.item, 2)
+		first, later = self.plan.fixture.order(2), self.plan.fixture.order(2)
+		path = "erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry.get_available_qty_to_reserve"
+		with patch(path, return_value=0) as reserve:
+			self.assertTrue(automatic_delivery.process(later.name)["queued"])
+			result = automatic_delivery.process(later.name, balance_retry=True)
+			self.assertEqual(reserve.call_count, 2)
+		self.assertTrue(result["issues"])
+		self.assertFalse(result.get("queued"))
+		self.assertTrue(first.reload().custom_aki_fulfilment_paused)
+		self.assertFalse(later.reload().items[0].delivered_qty)
+
+	def test_sidebar_roles_and_idempotent_links(self):
+		menus = {key: {"items": [{"link_to": fulfilment_tasks.PAGE}]} for key in (
+			"selling", "buying", "stock", "manufacturing", "quality",
+		)}
+		boot = {"page_info": {fulfilment_tasks.PAGE: {}}, "workspace_sidebar_item": menus}
+		menus["deeplinkerp settings"] = {"items": [], "label": "AKI Setting"}
+		for _i in range(2):
+			fulfilment_tasks.configure_sidebar(boot)
+		for key, sidebar in menus.items():
+			self.assertEqual(sum(i["link_to"] == fulfilment_tasks.PAGE for i in sidebar["items"]),
+				int(key == "deeplinkerp settings"))
+		self.assertEqual({frappe.parse_json(i["route_options"])["purpose"] for i in menus["manufacturing"]["items"]},
+			set(fulfilment_tasks.PRODUCTION_PURPOSES))
+		frappe.set_user(self.user("Sales User"))
+		menus["deeplinkerp settings"]["items"] = []
+		fulfilment_tasks.configure_sidebar(boot)
+		self.assertFalse(menus["deeplinkerp settings"]["items"])
+		self.assertNotIn("Quality Inspection", boot["aki_fulfilment_views"])

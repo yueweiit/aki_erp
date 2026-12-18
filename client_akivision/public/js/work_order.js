@@ -295,7 +295,10 @@ function setup_production_completion_flow(frm) {
 		frm.add_custom_button(__("重新计算生产进度"), () => recompute_production_progress(frm), __("生产"));
 	}
 
-	if (!["Closed", "Completed"].includes(frm.doc.status)) {
+	if (frm.doc.__onload?.aki_auto_entries) {
+		frm.remove_custom_button(__("Start"));
+		frm.remove_custom_button(__("Create Pick List"));
+	} else if (!["Closed", "Completed"].includes(frm.doc.status)) {
 		const finish_button = frm.add_custom_button(__("完成"), () => handle_production_completion(frm));
 		finish_button.removeClass("btn-default").addClass("btn-primary");
 		finish_button.prependTo(frm.page.inner_toolbar);

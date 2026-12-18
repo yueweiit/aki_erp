@@ -180,9 +180,21 @@ function open_merged_purchase_order(listview, context, supplier) {
 		freeze_message: __("正在生成采购订单..."),
 		callback: function(r) {
 			if (r.exc || !r.message) return;
-			const purchase_order = frappe.model.sync(r.message)[0];
-			purchase_order.__run_link_triggers = 1;
-			frappe.set_route("Form", "Purchase Order", purchase_order.name);
+			if (window.cur_list !== listview || frappe.get_route()[0] !== "List") return;
+			// The mapper returns an unsaved document. Open it only on an explicit action.
+			frappe.msgprint({
+				title: __("Purchase Order"),
+				message: __("The purchase order preview is ready. Review and save it to create a draft."),
+				primary_action: {
+					label: __("Open the draft for review"),
+					action() {
+						frappe.hide_msgprint();
+						const purchase_order = frappe.model.sync(r.message)[0];
+						purchase_order.__run_link_triggers = 1;
+						frappe.set_route("Form", "Purchase Order", purchase_order.name);
+					},
+				},
+			});
 		},
 	});
 }

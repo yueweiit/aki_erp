@@ -465,3 +465,27 @@
 	text-align: center;
 	color: var(--text-muted);
 }
+
+.aki-step-info, .aki-step-controls {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: .5rem .85rem;
+	padding: .5rem var(--padding-md);
+	border-bottom: 1px solid var(--border-color);
+}
+.aki-step-info a, .aki-step-results a { color: var(--text-link, var(--text-color)); text-decoration: underline; }
+.aki-step-search { display: flex; align-items: center; max-width: 100%; }
+.aki-step-search .frappe-control { margin-bottom: 0; }
+.aki-step-search input[type="search"] { width: 13rem; min-width: 5rem; }
+.aki-step-controls .btn { white-space: nowrap; }
+.aki-step-results { padding: var(--padding-md); }
+.aki-step-results td { overflow-wrap: anywhere; }
+.aki-step-filtered .layout-main-list > .page-form,
+.aki-step-filtered .layout-main-list > .frappe-list,
+.aki-step-filtered .aki-order-register-tools,
+.aki-step-filtered .aki-order-register-panel,
+.aki-step-filtered .page-actions > .filters,
+.aki-step-filtered .page-actions > .actions-btn-group {
+	display: none !important;
+}

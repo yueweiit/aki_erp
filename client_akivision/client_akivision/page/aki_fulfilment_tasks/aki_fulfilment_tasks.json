@@ -3,19 +3,10 @@
  "name": "aki-fulfilment-tasks",
  "page_name": "aki-fulfilment-tasks",
  "module": "Client Akivision",
- "title": "Fulfilment Tasks",
+ "title": "Fulfilment Exceptions",
  "standard": "Yes",
  "roles": [
-  {"role": "System Manager"},
-  {"role": "Sales User"},
-  {"role": "Sales Manager"},
-  {"role": "Purchase User"},
-  {"role": "Purchase Manager"},
-  {"role": "Manufacturing User"},
-  {"role": "Manufacturing Manager"},
-  {"role": "Quality Manager"},
-  {"role": "Stock User"},
-  {"role": "Stock Manager"}
+  {"role": "System Manager"}
  ],
  "system_page": 0
 }

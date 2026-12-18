@@ -58,7 +58,24 @@ def mark_review(d, reason):
 	d.reason = reason
 
 
+def clear_resolved_note(d):
+	if not d.buying_note:
+		return
+	from client_akivision.utils.supply_buying import orders_by_request
+
+	rows = frappe.db.sql("""SELECT i.name, i.stock_qty FROM `tabMaterial Request Item` i
+		JOIN `tabMaterial Request` mr ON mr.name=i.parent
+		WHERE mr.custom_aki_supply_demand=%s AND mr.company=%s AND mr.docstatus=1
+		AND mr.status NOT IN ('Stopped','Cancelled') FOR UPDATE""", (d.name, d.company), as_dict=True)
+	ordered = defaultdict(float)
+	for order in orders_by_request([row.name for row in rows], lock=True):
+		ordered[order.request_row] += flt(order.stock_qty)
+	if all(flt(row.stock_qty) - ordered[row.name] <= EPSILON for row in rows):
+		d.buying_note = ""
+
+
 def save_demand(d):
+	clear_resolved_note(d)
 	# Only internal planning metadata is maintained with elevated access. Business documents use native permissions.
 	d.save(ignore_permissions=True)
 	sync_review(d)
@@ -205,6 +222,8 @@ def work_references(order, row, parent, d, ambiguous):
 	fields = ["name", "qty", "produced_qty", "process_loss_qty", "status", "sales_order_item"]
 	if not parent and supply_setup.has_stock_build_field():
 		fields.append(supply_setup.STOCK_BUILD_QTY)
+		if frappe.db.has_column("Work Order", supply_setup.PLAN_QUANTITY_BASIS):
+			fields.append(supply_setup.PLAN_QUANTITY_BASIS)
 	works = frappe.qb.get_query(
 		"Work Order",
 		filters={**filters, "docstatus": ["<", 2]},
@@ -360,6 +379,18 @@ def arrange(d, order, row, work, ancestors, result):
 	d.shortage_qty = 0
 
 
+def production_shares(required, on_hand, refs):
+	"""Distribute the uncovered sales/component quantity in work order creation order."""
+	budget = max(required - on_hand - sum(
+		flt(r.held_qty) + (0 if r.kind == "Production" else flt(r.qty)) for r in refs
+	), 0)
+	for ref in refs:
+		if ref.kind == "Production" and ref.qty > EPSILON:
+			needed = min(ref.qty, budget)
+			budget -= needed
+			yield ref, needed
+
+
 def plan_line(
 	order,
 	row,
@@ -434,19 +465,7 @@ def plan_line(
 	except (frappe.ValidationError, frappe.PermissionError) as exc:
 		mark_review(d, frappe.utils.strip_html(str(exc)))
 	save_demand(d)
-	production_budget = max(
-		d.required_qty
-		- d.stock_qty
-		- d.held_qty
-		- d.incoming_qty
-		- sum(r.qty for r in d.supplies if r.kind != "Production" and r.kind != "Incoming"),
-		0,
-	)
-	for ref in d.supplies:
-		if ref.kind != "Production" or ref.qty <= EPSILON:
-			continue
-		needed_work = min(ref.qty, production_budget)
-		production_budget -= needed_work
+	for ref, needed_work in production_shares(d.required_qty, d.stock_qty, d.supplies):
 		if needed_work <= EPSILON:
 			continue
 		child = frappe.get_doc("Work Order", ref.reference_name)
@@ -482,12 +501,17 @@ def plan_components(order, row, work, date, seen, result, ancestors=(), unused_o
 		):
 			continue
 		remaining = stock.component_remaining(work, component, unused_output=unused_output)
-		grouped[(component.item_code, component.source_warehouse or work.source_warehouse)] += remaining
+		grouped[(component.item_code, stock.component_source(work, component))] += remaining
 	for (code, warehouse), qty in grouped.items():
 		if qty > EPSILON:
 			plan_line(
 				order, row, work, code, warehouse, qty, material_date, seen, result, (*ancestors, work.bom_no),
 			)
+
+	# Re-evaluate only after the complete allocation transaction commits.
+	from client_akivision.utils.production_drafts import enqueue
+
+	enqueue(work)
 
 
 def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None):

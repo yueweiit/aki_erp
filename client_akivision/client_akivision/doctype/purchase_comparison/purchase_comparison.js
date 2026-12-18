@@ -112,13 +112,11 @@ function create_po_drafts(frm) {
 			freeze: true,
 			callback(r) {
 				const purchase_orders = r.message || [];
-				if (purchase_orders.length === 1) {
-					frappe.set_route("Form", "Purchase Order", purchase_orders[0]);
-				} else if (purchase_orders.length > 1) {
+				if (purchase_orders.length) {
 					frappe.msgprint({
 						title: __("Generated Purchase Orders"),
 						message: purchase_orders
-							.map((po) => `<a href="/app/purchase-order/${po}">${po}</a>`)
+							.map((po) => frappe.utils.get_form_link("Purchase Order", po, true, frappe.utils.escape_html(po)))
 							.join("<br>"),
 					});
 					frm.reload_doc();

@@ -29,13 +29,6 @@ frappe.ui.form.on("Sales Order", {
 		hide_sales_order_import_status(frm);
 		if (frm.is_new()) await set_current_sales_person(frm);
 	},
-	after_submit() {
-		frappe.show_alert({
-			message: __("销售订单已提交，正在根据库存生成草稿拣货单和生产工单，请稍候…"),
-			indicator: "blue",
-		}, 8);
-	},
-
 	transaction_date(frm) {
 		set_sales_order_period(frm);
 	},

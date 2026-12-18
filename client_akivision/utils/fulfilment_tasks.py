@@ -1,4 +1,4 @@
-"""The Desk queue for the operational steps of sales fulfilment."""
+"""Permission-scoped list filters and the administrator fulfilment exception view."""
 
 from math import isfinite
 
@@ -9,11 +9,12 @@ from frappe.utils import cstr, flt
 from pypika.functions import Abs, Sum
 from pypika.terms import ExistsCriterion, ValueWrapper
 
-from client_akivision.utils import auto_draft_origin, quality_release, supply_setup
+from client_akivision.utils import production_drafts, quality_release, supply_setup
 from client_akivision.utils import purchase_receiving_automation as receiving
 from client_akivision.utils.auto_draft_read import _apply_document_read
 from client_akivision.utils.rollout_selling import order_fulfilment
-from client_akivision.utils.stock_entry_types import STOCK_ENTRY_REASON_MAP
+from client_akivision.utils.production_drafts import ACTIVE_WORK, MAKE, PRODUCTION_PURPOSES, TRANSFER
+from client_akivision.utils.production_drafts import batch_step as _batch_step
 from client_akivision.utils.supply_stock import lock_company
 
 PAGE = "aki-fulfilment-tasks"
@@ -25,15 +26,7 @@ ROLES = {
 	"quality": ("Quality Manager",),
 	"warehouse": ("Stock User", "Stock Manager"),
 }
-SIDEBARS = {
-	"sales": "selling", "buying": "buying", "production": "manufacturing",
-	"quality": "quality", "warehouse": "stock",
-}
-TRANSFER = "Material Transfer for Manufacture"
-MAKE = "Manufacture"
-PRODUCTION_PURPOSES = (TRANSFER, MAKE)
 OPEN_ORDER = ("Cancelled", "Closed", "On Hold")
-ACTIVE_WORK = ("Not Started", "In Process", "Stock Reserved", "Stock Partially Reserved")
 ISSUE = receiving.ISSUE
 QUALITY_SOURCE = "custom_aki_quarantine_receipt"
 RELEASE_SOURCE = "custom_quality_inspection"
@@ -47,15 +40,32 @@ def available_roles():
 
 
 def configure_sidebar(bootinfo):
-	if PAGE not in bootinfo.get("page_info", {}):
-		return
 	sidebars = bootinfo.get("workspace_sidebar_item", {})
+	views = {}
 	for role in available_roles():
-		if sidebar := sidebars.get(SIDEBARS[role]):
-			items = sidebar.setdefault("items", [])
-			if not any(item.get("link_type") == "Page" and item.get("link_to") == PAGE for item in items):
-				items.insert(0, dict(type="Link", link_type="Page", link_to=PAGE, child=0,
-					label=_("Fulfilment Tasks"), icon="list"))
+		for view in ("actionable", "waiting", "blocked"):
+			for _stage, dt, _filters in _sources(role, view):
+				views.setdefault(dt, {})[view] = True
+	bootinfo["aki_fulfilment_views"] = views
+	for key in ("selling", "buying", "stock", "manufacturing", "quality"):
+		if sidebar := sidebars.get(key):
+			sidebar["items"] = [item for item in sidebar.get("items", []) if item.get("link_to") != PAGE]
+	settings = sidebars.get("deeplinkerp settings")
+	if settings and PAGE in bootinfo.get("page_info", {}) and "System Manager" in frappe.get_roles():
+		items = settings.setdefault("items", [])
+		if not any(item.get("link_to") == PAGE for item in items):
+			items.insert(1, dict(type="Link", link_type="Page", link_to=PAGE, child=0,
+				label=_("Fulfilment Exceptions"), icon="list"))
+	production = sidebars.get("manufacturing")
+	if not production or not frappe.has_permission("Stock Entry", "read"):
+		return
+	items = production.setdefault("items", [])
+	index = next((i for i, item in enumerate(items) if item.get("link_to") == "Stock Entry"), 0)
+	for purpose, label in ((TRANSFER, _("Production Material Issue")), (MAKE, _("Production Receipt"))):
+		route = frappe.as_json({"purpose": purpose})
+		if not any(item.get("link_to") == "Stock Entry" and item.get("route_options") == route for item in items):
+			index += 1
+			items.insert(index, dict(type="Link", link_type="DocType", link_to="Stock Entry", route_options=route, label=label, child=0, icon="list"))
 
 
 def _check_company(company):
@@ -89,7 +99,10 @@ def _sources(role, view):
 	if view == "blocked":
 		return {
 			"sales": [("sales_exception", "Sales Order", {"docstatus": 1})],
-			"buying": [("retry", "Purchase Order", {**purchase_order, ISSUE: ["is", "set"]})],
+			"buying": [
+				("retry", "Purchase Order", {**purchase_order, ISSUE: ["is", "set"]}),
+				("purchase_exception", "Material Request", {**_shortage_request(), "docstatus": 1}),
+			],
 			"production": [("production_exception", "Work Order", active_work)],
 			"quality": [
 				("retry", "Purchase Receipt", {**receipt, ISSUE: ["is", "set"]}),
@@ -172,22 +185,11 @@ def _review_needed(doctype):
 	condition = ExistsCriterion(frappe.qb.from_(demand).select(demand.name).where(
 		(field == table.name) & (demand.company == table.company) & demand.status.isin(("Review", "Choose Source"))
 	))
+	if doctype == "Work Order" and frappe.get_meta(doctype).has_field(production_drafts.ISSUE):
+		condition |= Coalesce(table[production_drafts.ISSUE], "") != ""
 	if doctype == "Sales Order":
 		condition |= (table.status == "On Hold") | (table.custom_aki_fulfilment_paused == 1)
 	return condition
-
-
-def _awaiting_material(work):
-	demand = frappe.qb.DocType("AKI Supply Demand")
-	finished = Coalesce(work.produced_qty, 0) + Coalesce(work.process_loss_qty, 0)
-	return (work.material_transferred_for_manufacturing <= finished) & ExistsCriterion(
-		frappe.qb.from_(demand).select(demand.name).where(
-			(demand.work_order == work.name) & (demand.company == work.company)
-			& demand.status.notin(("Released", "Review", "Choose Source"))
-			& (demand.required_qty > 0) & (demand.stock_qty <= 0)
-			& ((demand.incoming_qty > 0) | (demand.held_qty > 0) | (demand.arranged_qty > 0))
-		)
-	)
 
 
 def _awaiting_draft(stage, doctype, table):
@@ -250,6 +252,9 @@ def _candidate_query(stage, doctype, filters, company, query):
 		managed = table.sales_order.isnotnull() & (table.sales_order != "")
 		if meta.has_field(MANAGED):
 			managed |= table[MANAGED] == 1
+		# Semi-finished work is linked through its parent component demand.
+		if meta.has_field(SUPPLY_DEMAND):
+			managed |= Coalesce(table[SUPPLY_DEMAND], "") != ""
 		rows = rows.where(managed)
 	if doctype == "Material Request":
 		shortage = (table.docstatus < 0)
@@ -262,17 +267,19 @@ def _candidate_query(stage, doctype, filters, company, query):
 		if not frappe.db.table_exists("AKI Supply Demand"):
 			return None
 		rows = rows.where(_review_needed(doctype))
-	if stage == "production_batch":
+	if stage == "purchase_exception":
+		if not meta.has_field(SUPPLY_DEMAND) or not frappe.db.table_exists("AKI Supply Demand"):
+			return None
+		demand = frappe.qb.DocType("AKI Supply Demand")
+		rows = rows.where(ExistsCriterion(frappe.qb.from_(demand).select(demand.name).where(
+			(demand.name == table[SUPPLY_DEMAND]) & (demand.company == table.company)
+			& (Coalesce(demand.buying_note, "") != "") & (demand.status != "Released")
+		)))
+	if doctype == "Work Order" and stage in ("production_batch", "await_material"):
 		entry = frappe.qb.DocType("Stock Entry")
 		rows = rows.where(~ExistsCriterion(frappe.qb.from_(entry).select(entry.name).where(
 			(entry.work_order == table.name) & (entry.docstatus == 0) & entry.purpose.isin(PRODUCTION_PURPOSES)
 		)))
-		if frappe.db.table_exists("AKI Supply Demand"):
-			rows = rows.where(~_awaiting_material(table))
-	if stage == "await_material" and doctype == "Work Order":
-		if not frappe.db.table_exists("AKI Supply Demand"):
-			return None
-		rows = rows.where(_awaiting_material(table))
 	if stage in ("await_inspection_draft", "await_receipt_draft", "await_release_draft"):
 		if stage == "await_inspection_draft":
 			if not (frappe.has_permission("Warehouse", "read") and frappe.has_permission("Quality Inspection", "create")):
@@ -283,10 +290,13 @@ def _candidate_query(stage, doctype, filters, company, query):
 	return rows.select(ValueWrapper(doctype).as_("doctype"), ValueWrapper(stage).as_("stage"))
 
 
-def _candidates(company, role, view, query, page):
+def _candidates(company, roles, view, query, page, target=None, purpose=None):
 	queries = [
-		rows for stage, doctype, filters in _sources(role, view)
-		if (rows := _candidate_query(stage, doctype, filters, company, query)) is not None
+		rows for role in roles for stage, doctype, filters in _sources(role, view)
+		if (not target or doctype == target) and (not purpose or stage in ("review_stock_entry", "await_inspection_draft", "retry"))
+		if not purpose or stage == "review_stock_entry" or purpose == MAKE
+		if (rows := _candidate_query(stage, doctype, {**filters, **({"purpose": purpose} if purpose else {})},
+			company, query)) is not None
 	]
 	if not queries:
 		return []
@@ -296,20 +306,6 @@ def _candidates(company, role, view, query, page):
 	return (frappe.qb.from_(result).select("name", "doctype", "stage")
 		.orderby("modified", order=frappe.qb.desc).orderby("doctype", "name")
 		.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE + 1).run(as_dict=True))
-
-
-def _batch_step(work):
-	finished = flt(work.produced_qty) + flt(work.process_loss_qty)
-	remaining = flt(work.qty) - finished
-	if work.docstatus != 1 or work.status not in ACTIVE_WORK or remaining <= 0:
-		return None, 0
-	if work.track_semi_finished_goods or (work.operations and work.transfer_material_against == "Job Card"):
-		return None, 0
-	transferred = flt(work.material_transferred_for_manufacturing)
-	ready = remaining if work.skip_transfer else min(remaining, transferred - finished)
-	if ready > quality_release.EPSILON:
-		return MAKE, ready
-	return TRANSFER, max(flt(work.qty) - transferred, 0)
 
 
 def _inspection_receipt_visible(doc):
@@ -346,11 +342,29 @@ def _task(candidate, company, view):
 	if doc.company != company or not doc.has_permission("read"):
 		return None
 	stage = candidate.stage
-	status = doc.get("custom_aki_dispatch_status") or doc.get("status")
+	if doc.doctype == "Work Order" and doc.get(SUPPLY_DEMAND) and not production_drafts.active_source(doc, lock=False):
+		return None
+	status = doc.get("custom_aki_dispatch_status") or doc.get("status") or ("Draft" if doc.docstatus == 0 else "Submitted")
 	task = dict(doctype=doc.doctype, name=doc.name, stage=stage, status=status,
 		action="open", issue=None)
 	if doc.docstatus == 0 and stage != "inspect" and view == "actionable" and not doc.has_permission("submit"):
 		return None
+	if stage == "purchase_exception":
+		task["issue"] = frappe.db.get_value("AKI Supply Demand", {
+			"name": doc.get(SUPPLY_DEMAND), "company": company,
+		}, "buying_note")
+	if stage in ("sales_exception", "production_exception"):
+		if stage == "production_exception" and doc.get(production_drafts.ISSUE):
+			task["issue"] = doc.get(production_drafts.ISSUE)
+			if (production_drafts.managed(doc) and frappe.has_permission("Stock Entry", "create")
+				and not frappe.db.exists("Stock Entry", {"work_order": doc.name, "docstatus": 0,
+					"purpose": ["in", PRODUCTION_PURPOSES]}) and production_drafts.preview(doc)[1] > quality_release.EPSILON):
+				task["action"] = "retry_production"
+		else:
+			task["issue"] = frappe.db.get_value("AKI Supply Demand", {
+				"sales_order" if stage == "sales_exception" else "work_order": doc.name,
+				"company": company, "status": ["in", ("Review", "Choose Source")],
+			}, "reason") or _("Automatic fulfilment is paused. Review the sales order.")
 	if stage == "confirm_purchase":
 		from client_akivision.utils import supply_buying
 
@@ -379,15 +393,17 @@ def _task(candidate, company, view):
 		if not info or (stage != "retry" and (info["issue"] or info["drafts"])):
 			return None
 		if stage == "retry":
-			task["issue"] = _("Open the source document for the draft preparation error.")
+			task["issue"] = info["issue"] or _("Open the source document for the draft preparation error.")
 			task["action"] = "retry" if info["can_retry"] else "open"
 	elif stage == "review_release":
 		inspection = frappe.get_doc("Quality Inspection", doc.get(RELEASE_SOURCE))
 		if inspection.docstatus != 1 or not inspection.has_permission("read"):
 			return None
-	elif stage == "production_batch":
-		purpose, maximum = _batch_step(doc)
-		if purpose and maximum > 0 and frappe.has_permission("Stock Entry", "create"):
+	elif doc.doctype == "Work Order" and stage in ("production_batch", "await_material"):
+		purpose, maximum = production_drafts.preview(doc)
+		if not purpose or (stage == "production_batch") != (maximum > quality_release.EPSILON):
+			return None
+		if stage == "production_batch" and not production_drafts.managed(doc) and frappe.has_permission("Stock Entry", "create"):
 			task.update(action="production_batch", purpose=purpose, max_qty=maximum, version=cstr(doc.modified))
 	task["items"] = _item_preview(doc)
 	return task
@@ -398,6 +414,25 @@ def get_fulfilment_tasks(
 	company: str | None = None, role: str | None = None, view: str = "actionable",
 	query: str = "", page: int = 1,
 ):
+	return _results(company, role, view, query, page)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_fulfilment_exceptions(company: str | None = None, role: str | None = None, query: str = "", page: int = 1):
+	frappe.only_for("System Manager")
+	return _results(company, role, "blocked", query, page)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_list_steps(doctype: str, view: str, company: str | None = None, query: str = "", page: int = 1,
+	purpose: str | None = None):
+	if not doctype or (purpose and (doctype != "Stock Entry" or purpose not in PRODUCTION_PURPOSES)):
+		frappe.throw(_("Invalid fulfilment task filters."))
+	frappe.has_permission(doctype, "read", throw=True)
+	return _results(company, None, view, query, page, doctype, purpose)
+
+
+def _results(company, role, view, query, page, target=None, purpose=None):
 	roles = available_roles()
 	if not roles or (role and role not in roles):
 		frappe.throw(_("You do not have access to this fulfilment role."), frappe.PermissionError)
@@ -409,7 +444,7 @@ def get_fulfilment_tasks(
 	result = dict(company=company, role=role, roles=roles, tasks=[], next_page=None)
 	if company:
 		_check_company(company)
-		rows = _candidates(company, role, view, query.strip(), page)
+		rows = _candidates(company, roles if target else [role], view, query.strip(), page, target, purpose)
 		for row in rows[:PAGE_SIZE]:
 			try:
 				if task := _task(row, company, view):
@@ -447,17 +482,91 @@ def prepare_production_entry(work_order: str, purpose: str, qty: float, version:
 		or qty <= 0 or qty > maximum + quality_release.EPSILON
 	):
 		frappe.throw(_("The production batch has changed. Refresh and confirm the quantity again."))
-	values = auto_draft_origin.make_work_order_stock_entry(work.name, purpose, qty)
-	entry = frappe.get_doc(values)
-	if not entry.stock_entry_type:
-		reason = "生产入库" if purpose == MAKE else "生产领料"
-		configured = STOCK_ENTRY_REASON_MAP[reason]["stock_entry_type"]
-		entry.stock_entry_type = frappe.db.get_value("Stock Entry Type", {
-			"name": ["in", [configured, purpose]], "purpose": purpose,
-		}, "name", order_by="is_standard desc, name asc")
-		if not entry.stock_entry_type:
-			frappe.throw(_("Configure a Stock Entry Type for {0} first.").format(_(purpose)))
-	for warehouse in {row.get(field) for row in entry.items for field in ("s_warehouse", "t_warehouse")} - {None, ""}:
-		quality_release.warehouse_allowed(warehouse, work.company)
+	if production_drafts.managed(work) and not production_drafts.active_source(work):
+		frappe.throw(_("The source demand is inactive. Review its linked documents."))
+	entry = production_drafts.build_entry(work, purpose, qty)
 	entry.insert()
 	return entry.name
+
+
+def onload(doc, method=None):
+	if doc.doctype == "Work Order":
+		doc.set_onload("aki_auto_entries", production_drafts.managed(doc))
+	elif doc.doctype in receiving.STAGES:
+		doc.set_onload("aki_auto_receiving", bool(receiving._applies(doc)))
+		if doc.doctype == "Stock Entry" and doc.work_order:
+			if doc.purpose == MAKE:
+				doc.set_onload("aki_post_receipt_inspection", quality_release.enabled(doc.company))
+			if (doc.purpose == TRANSFER and doc.docstatus == 1 and production_drafts.enabled(doc.company)
+				and frappe.has_permission("Work Order", "read", doc=doc.work_order)):
+				doc.set_onload("aki_batch_progress", production_drafts.managed(frappe.get_doc("Work Order", doc.work_order)))
+		if doc.doctype == "Quality Inspection" and doc.docstatus == 0 and doc.get(receiving.GENERATED):
+			doc.set_onload("aki_can_start_inspection", bool(
+				frappe.has_permission(doc.doctype, "write") and _inspection_receipt_visible(doc)
+				and not frappe.db.exists("ToDo", {
+					"reference_type": doc.doctype, "reference_name": doc.name, "status": "Open",
+				})
+			))
+
+
+@frappe.whitelist(methods=["GET"])
+def get_progress(doctype: str, name: str):
+	"""Compact form summary. Cross-document references require independent read access."""
+	from client_akivision.utils import supply_buying, supply_view
+
+	doc, _filters = supply_view.scope(doctype, name)
+	if doc.docstatus != 1 or not supply_setup.enabled(doc.company):
+		return None
+	if not (doc.get("custom_aki_plan_supply") or doc.get(SUPPLY_DEMAND)):
+		return None
+	result = frappe._dict(links=[], steps=[], issues=[], claim_purchase=False, retry_production=False)
+	seen = set()
+
+	def add_link(dt, number):
+		key = (dt, number)
+		if key in seen or len(result.links) >= 10:
+			return
+		seen.add(key)
+		if frappe.has_permission(dt, "read", doc=number):
+			result.links.append({"doctype": dt, "name": number})
+
+	if doctype == "Material Request":
+		result.claim_purchase = supply_buying.can_claim_purchase_draft(doc)
+		for order in supply_buying.orders_by_request([row.name for row in doc.items]):
+			add_link("Purchase Order", order.name)
+	elif doctype == "Work Order":
+		if not production_drafts.active_source(doc, lock=False):
+			if doc.status in ACTIVE_WORK:
+				result.issues.append(_("The source demand is inactive. Review its linked documents."))
+			return result
+		entries = frappe.get_all("Stock Entry", filters={"work_order": name, "company": doc.company,
+			"docstatus": 0, "purpose": ["in", PRODUCTION_PURPOSES]}, pluck="name", limit=10)
+		for entry in entries:
+			add_link("Stock Entry", entry)
+		if doc.get(production_drafts.ISSUE) and production_drafts.managed(doc):
+			result.issues.append(doc.get(production_drafts.ISSUE))
+		result.retry_production = bool(production_drafts.managed(doc) and "production" in available_roles()
+			and frappe.has_permission("Stock Entry", "create") and not entries
+			and production_drafts.preview(doc)[1] > quality_release.EPSILON)
+	elif doctype == "Sales Order":
+		for entry in frappe.get_all("Delivery Note Item", filters={"against_sales_order": name,
+			"docstatus": ["<", 2]}, pluck="parent", distinct=True, order_by="parent", limit=10):
+			add_link("Delivery Note", entry)
+		if doc.get("custom_aki_fulfilment_paused"):
+			result.issues.append(_("Automatic fulfilment is paused. Review the sales order."))
+	for row in supply_view.get_plan(doctype, name):
+		if row.status == "Released":
+			continue
+		for reason in (row.reason, row.buying_note):
+			if reason and reason not in result.issues:
+				result.issues.append(reason)
+		for action in row.next_actions:
+			if action not in result.steps:
+				result.steps.append(action)
+		for ref in row.references:
+			if ref["doctype"] != doctype or ref["name"] != name:
+				add_link(ref["doctype"], ref["name"])
+	if doctype == "Work Order" and production_drafts.managed(doc) and not entries and not result.issues:
+		if not result.steps and not result.retry_production:
+			result.steps.append("Awaiting Materials")
+	return result

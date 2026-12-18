@@ -103,6 +103,10 @@ def reserved(doc, row):
 		(doc.name, row.name), as_dict=True)
 
 
+class ReservationBalanceChanged(frappe.ValidationError):
+	"""Bin includes quantities the stock ledger cannot yet reserve."""
+
+
 def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=()):
 	from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import get_available_qty_to_reserve
 	planned = {} if planned is None else planned
@@ -123,6 +127,11 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=()):
 			free, _own_reserved = supply_stock.available_stock(row.item_code, warehouse)
 			other = supply_stock.soft_claims(doc.company, row.item_code, warehouse, sales_rows=sales_rows or (row.name,))
 			available = max(free - other, 0)
+			# Never plan replacement production from a temporary ledger discrepancy.
+			if reserve and available > EPSILON and flt(get_available_qty_to_reserve(
+				row.item_code, warehouse
+			)) + EPSILON < min(available, left):
+				raise ReservationBalanceChanged(_("Available stock and the stock ledger disagree. Check the posting time and retry."))
 		else:
 			available = max(flt(get_available_qty_to_reserve(row.item_code, warehouse)), 0)
 		key = (row.item_code, warehouse)
@@ -241,16 +250,16 @@ def finish(doc, result):
 	return result
 
 
-def process(sales_order, notify_user=None, priority_after=None):
+def process(sales_order, notify_user=None, priority_after=None, *, balance_retry=False):
 	try:
-		return _process(sales_order, notify_user, priority_after=priority_after)
+		return _process(sales_order, notify_user, priority_after=priority_after, balance_retry=balance_retry)
 	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as error:
 		# Frappe converts driver errors; RQ retries RetryBackgroundJobError explicitly.
 		frappe.db.rollback()
 		raise frappe.RetryBackgroundJobError from error
 
 
-def process_earlier_lines(order, result, after):
+def process_earlier_lines(order, result, after, balance_retry):
 	from client_akivision.utils.supply_events import earlier_lines
 
 	rows = earlier_lines(order, after)
@@ -275,7 +284,15 @@ def process_earlier_lines(order, result, after):
 				name=row.name, sales_order=order.name, idx=row.idx, need_date=key[0]
 			))
 	for name, group in groupby(sorted(contenders, key=priority), key=lambda r: r.sales_order):
-		partial = _process(name, sales_rows={r.name for r in group})
+		partial = _process(name, sales_rows={r.name for r in group}, balance_retry=balance_retry)
+		if partial and partial.get("balance_changed"):
+			# Stop the whole priority pass. A later line must not take this stock.
+			if not balance_retry:
+				queue_balance_retry(order.name, after)
+				result["queued"] = True
+			else:
+				result["issues"].append(_("An earlier order is blocked by a stock balance discrepancy."))
+			return True
 		if name == order.name and partial:
 			result["work_orders"].extend(partial.get("work_orders", []))
 			result["issues"].extend(partial.get("issues", []))
@@ -286,11 +303,17 @@ def process_earlier_lines(order, result, after):
 			process, sales_order=order.name, priority_after=priority(page[-1]),
 			enqueue_after_commit=True, queue="short",
 		)
+		result["queued"] = True
 		return True
 	return False
 
 
-def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=None):
+def queue_balance_retry(sales_order, after):
+	frappe.enqueue(process, sales_order=sales_order, balance_retry=True, enqueue_after_commit=True,
+		queue="short", **({"priority_after": after} if after else {}))
+
+
+def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=None, balance_retry=False):
 	company = frappe.db.get_value("Sales Order", sales_order, "company")
 	if not enabled(company): return None
 	with service_user(company):
@@ -306,8 +329,8 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			return {"skipped": True}
 		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
 		if sales_rows is None and managed:
-			if process_earlier_lines(doc, result, priority_after):
-				return {**result, "queued": True}
+			if process_earlier_lines(doc, result, priority_after, balance_retry):
+				return result
 			doc.reload()
 			if doc.get("custom_aki_fulfilment_paused"):
 				return result
@@ -380,6 +403,14 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			raise
 		except Exception as error:
 			frappe.db.rollback(save_point="aki_delivery_allocation")
+			if isinstance(error, ReservationBalanceChanged):
+				if sales_rows is not None:
+					result["balance_changed"] = True
+					if not balance_retry:
+						return result
+				elif not balance_retry:
+					queue_balance_retry(sales_order, priority_after)
+					return {**result, "queued": True}
 			block_delivery(doc, baseline, result, error)
 			return finish(doc, result)
 		if allocations and not delivery_blocked:

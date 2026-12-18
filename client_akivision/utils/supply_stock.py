@@ -29,25 +29,25 @@ def reference(kind, doctype, name, row="", qty=0, held=0, batch=""):
 	)
 
 
-def soft_claims(company, item, warehouse, *, demand="", sales_rows=()):
+def soft_claims(company, item, warehouse, *, demand="", sales_rows=(), lock=True):
 	return flt(
 		frappe.db.sql(
 			f"""SELECT SUM(soft_qty) FROM `tabAKI Supply Demand` d
 		WHERE company=%s AND item_code=%s AND warehouse=%s AND status!='Released' AND name!=%s
-		AND NOT (sales_order_item IN %s AND COALESCE(work_order,'')='') AND {ACTIVE_CLAIM} FOR UPDATE""",
+		AND NOT (sales_order_item IN %s AND COALESCE(work_order,'')='') AND {ACTIVE_CLAIM} {"FOR UPDATE" if lock else ""}""",
 			(company, item, warehouse, demand, tuple(sales_rows) or ("",)),
 		)[0][0]
 	)
 
 
-def available_stock(item, warehouse, work=None, sales_row=None):
+def available_stock(item, warehouse, work=None, sales_row=None, *, lock=True):
 	actual = frappe.db.get_value(
-		"Bin", {"item_code": item, "warehouse": warehouse}, "actual_qty", for_update=True
+		"Bin", {"item_code": item, "warehouse": warehouse}, "actual_qty", for_update=lock
 	)
 	reservations = frappe.db.sql(
 		"""SELECT voucher_type,voucher_no,voucher_detail_no,
 		GREATEST(reserved_qty-delivered_qty-transferred_qty-consumed_qty,0) qty
-		FROM `tabStock Reservation Entry` WHERE docstatus=1 AND item_code=%s AND warehouse=%s FOR UPDATE""",
+		FROM `tabStock Reservation Entry` WHERE docstatus=1 AND item_code=%s AND warehouse=%s""" + (" FOR UPDATE" if lock else ""),
 		(item, warehouse),
 		as_dict=True,
 	)
@@ -60,9 +60,9 @@ def available_stock(item, warehouse, work=None, sales_row=None):
 	return flt(actual) - sum(flt(r.qty) for r in reservations), own
 
 
-def component_stock(demand, required=None):
-	free, own = available_stock(demand.item_code, demand.warehouse, demand.work_order)
-	other = soft_claims(demand.company, demand.item_code, demand.warehouse, demand=demand.name)
+def component_stock(demand, required=None, *, lock=True):
+	free, own = available_stock(demand.item_code, demand.warehouse, demand.work_order, lock=lock)
+	other = soft_claims(demand.company, demand.item_code, demand.warehouse, demand=demand.name, lock=lock)
 	stock = min(demand.required_qty if required is None else required, own + max(free - other, 0))
 	return stock, max(stock - own, 0)
 
@@ -78,6 +78,12 @@ def available_bins(company, item):
 		(item, company, excluded),
 		pluck=True,
 	)
+
+
+def component_source(work, row):
+	if work.skip_transfer and work.from_wip_warehouse:
+		return work.wip_warehouse
+	return row.source_warehouse or work.source_warehouse
 
 
 def component_remaining(work, row, unused_output=0):
@@ -108,27 +114,22 @@ def current_demand_stock(demand, required, order):
 	return min(required, available)
 
 
-def excess_supply(demand):
-	"""Guard approvals between an order change and its after-commit planning job."""
+def live_required_qty(demand, row, work, *, lock=True):
+	"""Check the root line before approving a supply document or using a child work order."""
 	from client_akivision.utils.sales_order_auto_fulfilment import _get_pending_stock_qty
-	from client_akivision.utils.supply_planning import OPEN_WORK, work_references
-	from client_akivision.utils.supply_setup import PLAN_QUANTITY_BASIS, STOCK_BUILD_QTY
+	from client_akivision.utils.supply_planning import OPEN_WORK
+	from client_akivision.utils.supply_setup import PLAN_QUANTITY_BASIS, remaining_stock_build
 
-	order = frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
-	row = next((r for r in order.items if r.name == demand.sales_order_item), None)
-	if not row:
-		frappe.throw(_("The source demand is inactive. Review its linked documents."))
 	pending = _get_pending_stock_qty(row)
-	work = frappe.get_doc("Work Order", demand.work_order, for_update=True) if demand.work_order else None
 	if work:
 		root_name = work.get("custom_root_work_order")
-		root = frappe.get_doc("Work Order", root_name, for_update=True) if root_name else work
+		root = frappe.get_doc("Work Order", root_name, for_update=lock) if root_name else work
 		same_sales_line = (
-			root.company == demand.company and root.sales_order == order.name and root.sales_order_item == row.name
+			root.company == demand.company and root.sales_order == demand.sales_order and root.sales_order_item == row.name
 		)
 		stock_build = (
 			same_sales_line and root.docstatus == 1 and root.status not in OPEN_WORK
-			and flt(root.get(STOCK_BUILD_QTY)) > EPSILON
+			and remaining_stock_build(root) > EPSILON
 		)
 		# A child work order can still supply an approved stock build after sales delivery ends.
 		basis = frappe.parse_json(root.get(PLAN_QUANTITY_BASIS)) if same_sales_line else None
@@ -141,13 +142,13 @@ def excess_supply(demand):
 			root_required = frappe.db.get_value(
 				"AKI Supply Demand",
 				{
-					"sales_order": order.name,
+					"sales_order": demand.sales_order,
 					"sales_order_item": demand.sales_order_item,
 					"work_order": ["is", "not set"],
 					"status": ["!=", "Released"],
 				},
 				"required_qty",
-				for_update=True,
+				for_update=lock,
 			)
 			if pending + EPSILON < flt(root_required) or (root_required is None and pending > EPSILON):
 				frappe.throw(recalculate)
@@ -156,12 +157,24 @@ def excess_supply(demand):
 				component_remaining(work, r)
 				for r in work.required_items
 				if r.item_code == demand.item_code
-				and (r.source_warehouse or work.source_warehouse) == demand.warehouse
+				and component_source(work, r) == demand.warehouse
 			)
 			if (pending > EPSILON or stock_build) and work.docstatus < 2 and work.status not in OPEN_WORK
 			else 0
 		)
-	live_required = min(flt(demand.required_qty), pending)
+	return min(flt(demand.required_qty), pending)
+
+
+def excess_supply(demand):
+	"""Guard approvals between an order change and its after-commit planning job."""
+	from client_akivision.utils.supply_planning import work_references
+
+	order = frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
+	row = next((r for r in order.items if r.name == demand.sales_order_item), None)
+	if not row:
+		frappe.throw(_("The source demand is inactive. Review its linked documents."))
+	work = frappe.get_doc("Work Order", demand.work_order, for_update=True) if demand.work_order else None
+	live_required = live_required_qty(demand, row, work)
 
 	on_hand = current_demand_stock(demand, live_required, order)
 	ambiguous = sum(r.item_code == row.item_code for r in order.items) > 1

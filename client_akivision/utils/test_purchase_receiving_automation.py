@@ -446,6 +446,7 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 		with self.assertRaises(frappe.PermissionError):
 			receiving.claim_inspection(inspection.name)
 		frappe.set_user(inspector)
+		self.assertEqual(inspection.reload().inspected_by, inspector)
 		self.complete_inspection(inspection, 10)
 		frappe.set_user(stranger)
 		self.assertNotIn(inspection.name, get_unread_auto_draft_names(inspection.doctype, [inspection.name]))

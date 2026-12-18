@@ -408,6 +408,12 @@ def handle_request(name, selected_supplier=None, requested_stock_qty=None, compa
 	)
 	remaining = flt(source.stock_qty) - sum(flt(r.stock_qty) for r in existing)
 	if remaining <= EPSILON:
+		if d.buying_note:
+			from client_akivision.utils.supply_planning import clear_resolved_note
+
+			clear_resolved_note(d)
+			if not d.buying_note:
+				record_buying_note(d, "")
 		return names
 	previous = frappe.flags.aki_buying_supply
 	frappe.flags.aki_buying_supply = True

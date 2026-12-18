@@ -61,7 +61,7 @@ function openTasksPage() {
 	vm.runInNewContext(source, { frappe, $: element, __: (value) => value });
 	frappe.pages["aki-fulfilment-tasks"].on_page_load(wrapper);
 	wrapper.on_page_show();
-	const [, , list] = body.children[0].children;
+	const [, list] = body.children[0].children;
 
 	function find(node, label) {
 		if (node.label === label) return node;
@@ -89,7 +89,7 @@ function openTasksPage() {
 		},
 		async respond(call, name, taskName = "REQUEST-A") {
 			calls[call].resolve({ message: { company: name, role: "buying", roles: ["buying"], tasks: [{
-				name: taskName, doctype: "Material Request", stage: "confirm_purchase", action: "claim_purchase", items: [],
+				name: taskName, doctype: "Purchase Order", stage: "retry", action: "retry", items: [],
 			}] } });
 			await new Promise(setImmediate);
 		},
@@ -100,7 +100,7 @@ test("clearing or typing a company removes tasks and discards a stale response",
 	const page = openTasksPage();
 	assert.equal(Object.hasOwn(page.calls[0].request.args, "company"), false);
 	await page.respond(0, "Company A");
-	const oldAction = page.find("Take Over Purchase Draft");
+	const oldAction = page.find("Prepare Next Draft Again");
 	assert.ok(oldAction);
 
 	page.refresh();
@@ -121,12 +121,12 @@ test("clearing or typing a company removes tasks and discards a stale response",
 	assert.ok(page.find("REQUEST-B"));
 });
 
-test("a purchase draft response cannot navigate after company selection is invalidated", async () => {
+test("a retry response cannot navigate after company selection is invalidated", async () => {
 	const page = openTasksPage();
 	await page.respond(0, "Company A");
-	const action = page.find("Take Over Purchase Draft");
+	const action = page.find("Prepare Next Draft Again");
 	const pending = action.events.click.call(action);
-	assert.equal(page.calls[1].request.args.material_request, "REQUEST-A");
+	assert.equal(page.calls[1].request.args.name, "REQUEST-A");
 	page.type("Company B");
 	page.confirm("Company A");
 	await page.respond(2, "Company A");
