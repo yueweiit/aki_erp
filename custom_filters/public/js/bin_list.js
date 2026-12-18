@@ -269,8 +269,10 @@
 			return call;
 		};
 
+		let show_warehouse_number = !company_value(listview);
 		const render_header = listview.render_header.bind(listview);
 		listview.render_header = function (...args) {
+			show_warehouse_number = !company_value(this);
 			render_header(...args);
 			// The location is derived from the warehouse tree and has no Bin sort field.
 			this.$result.find(`[data-sort-by="${stock_location_fieldname}"]`).removeAttr("data-sort-by title");
@@ -292,8 +294,17 @@
 				...formatters,
 				warehouse(value, df, row) {
 					const group = row.inventory_warehouse_group;
-					if (group) return `<span class="ellipsis">${frappe.utils.escape_html(group)}</span>`;
-					if (row.inventory_stock_location) return empty_cell;
+					if (!group && row.inventory_stock_location) return empty_cell;
+					const warehouse = group || value;
+					let label = row.inventory_warehouse_label;
+					if (show_warehouse_number && warehouse && label && label !== warehouse) {
+						label = warehouse.startsWith(`${label} - `) ? warehouse : `${label} · ${warehouse}`;
+					}
+					if (group) {
+						const text = frappe.utils.escape_html(label || group);
+						return `<span class="ellipsis" title="${text}">${text}</span>`;
+					}
+					if (label) return warehouse_link(value, label);
 					return formatters?.warehouse ? formatters.warehouse(value, df, row) : warehouse_link(value);
 				},
 				[stock_location_fieldname](value, df, row) {
@@ -320,7 +331,8 @@
 	function warehouse_link(warehouse, label = warehouse) {
 		if (!warehouse) return empty_cell;
 		const escape = frappe.utils.escape_html;
-		return `<a class="filterable ellipsis" data-filter="${escape(`warehouse,=,${warehouse}`)}">${escape(label)}</a>`;
+		const text = escape(label);
+		return `<a class="filterable ellipsis" title="${text}" data-filter="${escape(`warehouse,=,${warehouse}`)}">${text}</a>`;
 	}
 
 	function install_inventory_list_settings(listview) {
@@ -409,7 +421,13 @@
 				label: __("仓库"),
 				options: "Warehouse",
 				placeholder: __("仓库"),
-				get_query: () => ({filters: company_value(listview) ? {company: company_value(listview)} : {}}),
+				get_query: () => {
+					const company = company_value(listview);
+					return {
+						query: "custom_filters.custom_filters.warehouse.search_inventory_warehouses",
+						filters: company ? {company} : {},
+					};
+				},
 				onchange() {
 					return apply_warehouse_scope_filter(listview, this.get_value());
 				},

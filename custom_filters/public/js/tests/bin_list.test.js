@@ -395,12 +395,17 @@ test("Bin displays location beneath its actual warehouse and keeps the stored lo
 	const row = {
 		warehouse: "AC-01-07 - AKI",
 		inventory_warehouse_group: "成品仓 - AKI",
+		inventory_warehouse_label: "成品仓库",
 		inventory_stock_location: "AC-01-07",
 	};
 
-	assert.match(warehouse(row.warehouse, {}, row), /成品仓 - AKI/);
+	assert.equal(warehouse(row.warehouse, {}, row), '<span class="ellipsis" title="成品仓库">成品仓库</span>');
 	assert.match(inventory_stock_location("AC-01-07", {}, row), /data-filter="warehouse,=,AC-01-07 - AKI">AC-01-07/);
 	assert.match(warehouse("成品 - AKI", {}, {}), /data-filter="warehouse,=,成品 - AKI"/);
+	assert.match(
+		warehouse("成品 - AKI", {}, {inventory_warehouse_label: "成品仓库"}),
+		/data-filter="warehouse,=,成品 - AKI">成品仓库<\/a>/
+	);
 	assert.match(inventory_stock_location(null, {}, {}), /—/);
 	assert.deepEqual(structuredClone(listview.get_call_args()), {
 		method: "custom_filters.custom_filters.warehouse.get_inventory_detail_rows",
@@ -410,6 +415,32 @@ test("Bin displays location beneath its actual warehouse and keeps the stored lo
 			fields: ["name", "warehouse", "actual_qty", "reserved_qty", "ordered_qty"].map(fieldname => full_column(fieldname)),
 		},
 	});
+});
+
+test("Bin distinguishes warehouses with the same business name until a company is selected", () => {
+	const {listview, filter_area} = make_bin_list();
+	const {warehouse} = listview.settings.formatters;
+	const standard_filters = filter_area.get_standard_filters;
+	filter_area.get_standard_filters = () => [];
+	listview.render_header();
+
+	const row = {
+		warehouse: "A01 - AKI",
+		inventory_warehouse_group: "成品 - AKI",
+		inventory_warehouse_label: "成品仓库",
+		inventory_stock_location: "A01",
+	};
+	assert.match(warehouse(row.warehouse, {}, row), />成品仓库 · 成品 - AKI<\/span>/);
+	assert.match(warehouse("A01 - TEST", {}, {...row, inventory_warehouse_group: "成品仓库 - TEST"}),
+		/>成品仓库 - TEST<\/span>/);
+	assert.match(
+		warehouse("成品 - TEST", {}, {inventory_warehouse_label: "成品仓库"}),
+		/data-filter="warehouse,=,成品 - TEST">成品仓库 · 成品 - TEST<\/a>/
+	);
+
+	filter_area.get_standard_filters = standard_filters;
+	listview.render_header();
+	assert.match(warehouse(row.warehouse, {}, row), />成品仓库<\/span>/);
 });
 
 test("Bin leaves an inaccessible warehouse blank and still shows its authorized location", () => {
