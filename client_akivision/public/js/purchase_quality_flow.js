@@ -1,6 +1,7 @@
 frappe.ui.form.on("Purchase Order", {
 	refresh(frm) {
-		if (frm.doc.__onload?.aki_auto_receiving || frm.doc.docstatus !== 1 || ["Closed", "Cancelled"].includes(frm.doc.status)) return;
+		if (frm.doc.custom_aki_direct_purchase_receipt || frm.doc.__onload?.aki_auto_receiving
+			|| frm.doc.docstatus !== 1 || ["Closed", "Cancelled", "On Hold"].includes(frm.doc.status)) return;
 
 		frm.add_custom_button(__("创建收料通知单"), () => {
 			frappe.call({

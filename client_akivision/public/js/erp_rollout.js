@@ -2,7 +2,7 @@
 	for (const doctype of ["Purchase Order", "Purchase Receiving Notice"]) frappe.ui.form.on(doctype, {
 		async refresh(frm) {
 			if (frm.doc.docstatus !== 1 || !frm.doc.company) return;
-			if (frm.doc.__onload?.aki_auto_receiving) {
+			if (frm.doc.custom_aki_direct_purchase_receipt || frm.doc.__onload?.aki_auto_receiving) {
 				frm.remove_custom_button(__("创建质量检验"), __("创建"));
 				frm.remove_custom_button(__("Purchase Receipt"), __("Create"));
 				return;

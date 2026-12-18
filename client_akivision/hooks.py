@@ -978,9 +978,14 @@ for _dt in ("Purchase Order", "Purchase Receiving Notice"):
 	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + ["public/js/erp_rollout.js"]
 
 _purchase_receiving = "client_akivision.utils.purchase_receiving_automation"
+has_permission["Purchase Receipt"] = _purchase_receiving + ".receipt_permission"
 after_install.append(_purchase_receiving + ".ensure_schema")
 after_migrate.append(_purchase_receiving + ".ensure_schema")
 _aki_add_event("Company", "validate", _purchase_receiving + ".validate_company")
+_aki_add_event("Purchase Order", "before_validate", _purchase_receiving + ".set_receiving_route")
+_aki_add_event("Purchase Order", "on_change", _purchase_receiving + ".refresh_order_drafts")
+_aki_add_event("Purchase Order", "on_update_after_submit", _purchase_receiving + ".queue_order_refresh")
+_aki_add_event("Purchase Receipt", "on_cancel", _purchase_receiving + ".queue_order_refresh")
 _aki_add_event("Purchase Receipt", "before_submit", _purchase_receiving + ".validate_receipt_batch")
 _aki_add_event("Stock Entry", "on_submit", _purchase_receiving + ".enqueue_remaining_release")
 for _dt in ("Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"):

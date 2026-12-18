@@ -19,10 +19,36 @@
 
 	for (const doctype of formTypes) {
 		frappe.ui.form.on(doctype, {
+			setup(frm) {
+				if (doctype !== "Purchase Order") return;
+				// ERPNext adds Create → Purchase Receipt in its controller, after form refresh handlers.
+				const previous = frm.cscript.custom_refresh;
+				frm.cscript.custom_refresh = async function (doc, ...args) {
+					if (previous) await previous.call(this, doc, ...args);
+					if (frm.doc === doc && doc.docstatus === 1 && doc.custom_aki_direct_purchase_receipt) {
+						frm.remove_custom_button(__("Purchase Receipt"), __("Create"));
+					}
+				};
+			},
 			refresh(frm) {
 				const doc = frm.doc;
 				frm._akiProgress?.remove();
 				frm._akiProgress = null;
+				if (doctype === "Purchase Order" && doc.docstatus === 1 && doc.custom_aki_direct_purchase_receipt
+					&& doc.__onload?.aki_pending_services && frappe.model.can_create("Purchase Receipt")) {
+					frm.add_custom_button(__("Accept Service Items"), () => {
+						frappe.model.open_mapped_doc({method: receiving + "make_service_receipt", frm});
+					}, __("Create"));
+				}
+				if (doctype === "Purchase Order" && doc.docstatus === 1 && doc.custom_aki_direct_purchase_receipt
+					&& frappe.model.can_read("Purchase Receipt")) {
+					const percent = frappe.format(doc.per_received || 0, {fieldtype: "Percent", precision: 2}, {inline: true});
+					frm.add_custom_button(__("View Receipts ({0} received)", [percent]), () => {
+						frappe.set_route("List", "Purchase Receipt", {
+							custom_purchase_order: doc.name, is_return: 0, docstatus: ["<", 2],
+						});
+					});
+				}
 				if (doctype === "Purchase Receiving Notice") frm.toggle_reqd("posting_date", !doc[generated]);
 				if (doctype === "Quality Inspection") {
 					frm.toggle_reqd("inspected_by", true);

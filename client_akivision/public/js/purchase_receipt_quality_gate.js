@@ -5,6 +5,9 @@ frappe.ui.form.on("Purchase Receipt", {
 		configure_purchase_receipt_scan_entry(frm);
 		hide_purchase_receipt_finance_fields(frm);
 		update_purchase_return_display(frm);
+		const direct = Boolean(frm.doc.custom_aki_purchase_receiving_draft
+			&& !frm.doc.custom_receiving_notice && !frm.doc.is_return);
+		configure_direct_receiving(frm, direct);
 		frm.toggle_display("custom_rejected_source_receipt", false);
 		if (!frm.doc.is_return && frm.doc.custom_rejected_source_receipt && frm.doc.docstatus === 0) {
 			frm.set_intro("此草稿来自已停用的补录流程，请勿提交。请到质量不合格列表创建采购退货单。", "orange");
@@ -21,12 +24,20 @@ frappe.ui.form.on("Purchase Receipt", {
 			}
 			return;
 		}
-		if (frm.is_new()) {
+		if (frm.doc.docstatus === 0 && frm.doc.__onload?.aki_service_receipt && !direct) {
+			frm.set_intro(__("Confirm the actual service quantities. Service acceptance does not post stock."), "blue");
+			return;
+		}
+		if (frm.is_new() && !direct) {
 			frm.set_intro(__("采购收货请从已提交采购订单创建；必检物料须先完成质检。"), "blue");
 		}
 
 		const purchaseOrder = frm.doc.custom_purchase_order;
 		if (purchaseOrder && frm.doc.docstatus === 0) {
+			if (direct) {
+				frm.set_intro(__("Check the actual arrival date and quantity. Remove undelivered lines. Submit to receive into quarantine and prepare inspection."), "blue");
+				return;
+			}
 			frm.set_intro(
 				__("来源采购订单：{0}。提交前请确认关联明细的质检单已提交且结果合格。", [purchaseOrder]),
 				"orange",
@@ -42,6 +53,23 @@ frappe.ui.form.on("Purchase Receipt", {
 		if (frm.doc.is_return || frm.doc.docstatus !== 1 || !frm.doc.items?.length) return;
 	},
 });
+
+function configure_direct_receiving(frm, direct) {
+	const grid = frm.fields_dict.items?.grid;
+	const columns = ["custom_aki_ordered_qty", "custom_aki_pending_receipt_qty"];
+	const fields = columns.map(key => grid?.docfields?.find(df => df.fieldname === key));
+	if (!fields.every(Boolean)) return;
+	if (direct) {
+		frm.set_df_property("posting_date", "label", __("Actual Arrival Date"));
+		grid.update_docfield_property("qty", "label", __("Actual Receipt Quantity"));
+	}
+	// Desk reuses the grid but loads fresh docfields when switching between receipts.
+	if (Boolean(grid._aki_direct_receiving) === direct && fields.every(df => Boolean(df.in_list_view) === direct)) return;
+	grid._aki_direct_receiving = direct;
+	for (const key of columns) grid.update_docfield_property(key, "in_list_view", Number(direct));
+	if (grid.set_column_disp_in_list_view) grid.set_column_disp_in_list_view("rejected_qty", !direct);
+	else grid.reset_grid();
+}
 
 function configure_purchase_receipt_scan_entry(frm) {
 	const field = frm.fields_dict.scan_barcode;

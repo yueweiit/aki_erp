@@ -10,7 +10,7 @@ from client_akivision.utils import purchase_receiving_automation as receiving
 from client_akivision.utils import access_policy, fulfilment_tasks
 from client_akivision.utils import quality_release as quality
 from client_akivision.utils import test_rollout_workflow as rollout
-from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names
+from client_akivision.utils.auto_draft_read import get_unread_auto_draft_names, mark_auto_draft_read
 from client_akivision.utils.auto_draft_origin import make_purchase_receipt
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 from client_akivision.utils.fulfilment_settings import get_settings, save_settings
@@ -43,6 +43,11 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 		settings = get_settings(self.company)
 		settings = save_settings(self.company, settings["modified"], {receiving.AUTO_RECEIVING: 1})
 		self.assertEqual(settings["fields"][receiving.AUTO_RECEIVING]["value"], 1)
+
+	def direct(self, value=1):
+		return save_settings(self.company, get_settings(self.company)["modified"], {
+			receiving.AUTO_RECEIVING: 1, receiving.DIRECT_RECEIPT: value,
+		})
 
 	def order(self, quantities=(10,), warehouse=None, item=None):
 		supplier = self.fixture.supplier()
@@ -92,6 +97,448 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 
 	def ledger_count(self, voucher):
 		return frappe.db.count("Stock Ledger Entry", {"voucher_type": voucher.doctype, "voucher_no": voucher.name})
+
+	def update_items(self, order, changes):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		rows = [dict(row.as_dict(), docname=row.name, qty=qty, rate=rate)
+			for row, (qty, rate) in zip(order.reload().items, changes, strict=True)]
+		update_child_qty_rate(order.doctype, frappe.as_json(rows), order.name)
+		order.reload()
+
+	def queued_receipt(self, order):
+		self.run_queued_receiving()
+		step = receiving.get_next_step(order.doctype, order.name)
+		self.assertFalse(step["issue"], step["issue"])
+		(name,) = step["drafts"]
+		return frappe.get_doc(receiving.RECEIPT, name)
+
+	def test_direct_order_change_refreshes_draft_and_valuation(self):
+		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import make_purchase_invoice
+
+		self.direct()
+		order = self.order(warehouse="")
+		initial = self.queued_receipt(order)
+		self.update_items(order, [(6, 28)])
+		receipt = self.queued_receipt(order)
+		self.assertEqual(initial.name, receipt.name)
+		self.assertNotEqual(initial.get(DRAFT_REVISION), receipt.get(DRAFT_REVISION))
+		row = receipt.items[0]
+		self.assertEqual((row.qty, row.received_qty, row.get(receiving.ORDERED_QTY),
+			row.get(receiving.PENDING_QTY), row.rate, receipt.grand_total), (6, 6, 6, 6, 28, 168))
+		self.assertEqual(self.ledger_count(receipt), 0)
+		self.assertEqual(self.drafts(order)[0].get(DRAFT_REVISION), receipt.get(DRAFT_REVISION))
+		self.submit_receipt(receipt)
+		self.assertEqual(frappe.db.get_value("Stock Ledger Entry", {"voucher_no": receipt.name},
+			"stock_value_difference"), 168)
+		self.assertEqual(make_purchase_invoice(receipt.name).grand_total, 168)
+
+	def test_direct_submission_uses_current_order_even_before_worker(self):
+		self.direct()
+		order = self.order()
+		receipt = self.queued_receipt(order)
+		self.update_items(order, [(10, 30)])
+		receipt.items[0].rate = 1
+		self.submit_receipt(receipt)
+		self.assertEqual(receipt.reload().grand_total, 300)
+		self.run_queued_receiving()
+		self.assertFalse(frappe.db.exists(receiving.RECEIPT, {"custom_purchase_order": order.name, "docstatus": 0}))
+
+	def test_direct_changes_keep_actuals_and_omitted_lines(self):
+		self.direct()
+		order = self.order((10, 5))
+		receipt = self.queued_receipt(order)
+		receipt.supplier_delivery_note = "ARRIVED-3"
+		receipt.remove(receipt.items[1])
+		receipt.items[0].qty = 3
+		receipt.save()
+		self.update_items(order, [(8, 24), (5, 20)])
+		refreshed = self.queued_receipt(order)
+		self.assertEqual(refreshed.supplier_delivery_note, "ARRIVED-3")
+		self.assertEqual([(r.qty, r.rate, r.get(receiving.PENDING_QTY)) for r in refreshed.items], [(3, 24, 8)])
+		self.submit_receipt(refreshed)
+		self.assertEqual([r.qty for r in self.queued_receipt(order).items], [5, 5])
+
+	def test_direct_edited_order_reconciles_added_and_removed_lines(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		self.direct()
+		order = self.order((10, 7))
+		receipt = self.queued_receipt(order)
+		first = order.items[0]
+		changes = [
+			dict(first.as_dict(), docname=first.name),
+			{"item_code": first.item_code, "qty": 8, "rate": 22, "uom": first.uom,
+				"conversion_factor": first.conversion_factor, "schedule_date": first.schedule_date},
+		]
+		update_child_qty_rate(order.doctype, frappe.as_json(changes), order.name)
+		refreshed = self.queued_receipt(order)
+		self.assertEqual(refreshed.name, receipt.name)
+		self.assertEqual([r.purchase_order_item for r in refreshed.items], [r.name for r in order.reload().items])
+		self.assertEqual([(r.qty, r.rate) for r in refreshed.items], [(10, 20), (8, 22)])
+		self.submit_receipt(refreshed)
+		self.assertEqual(order.reload().per_received, 100)
+
+	def test_direct_confirmed_delivery_is_not_increased_by_order_change(self):
+		self.direct()
+		order = self.order()
+		receipt = self.queued_receipt(order)
+		receipt.supplier_delivery_note = "ARRIVED-10"
+		receipt.save()
+		self.update_items(order, [(12, 25)])
+		refreshed = self.queued_receipt(order)
+		self.assertEqual(refreshed.items[0].get(receiving.PENDING_QTY), 12)
+		self.assertEqual(refreshed.items[0].qty, 10)
+		self.assertEqual(refreshed.grand_total, 250)
+		self.submit_receipt(refreshed)
+		self.assertEqual(self.queued_receipt(order).items[0].qty, 2)
+
+	def test_direct_reduction_below_actual_requires_review_and_allows_retry(self):
+		self.direct()
+		order = self.order()
+		receipt = self.queued_receipt(order)
+		receipt.items[0].qty = 8
+		receipt.save()
+		self.update_items(order, [(6, 25)])
+		self.run_queued_receiving()
+		step = receiving.get_next_step(order.doctype, order.name)
+		self.assertTrue(step["issue"])
+		self.assertTrue(step["can_retry"])
+		self.assertEqual(step["drafts"], [receipt.name])
+		self.assertEqual(receipt.reload().items[0].qty, 8)
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot exceed"):
+			self.submit_receipt(receipt)
+		self.assertEqual(self.ledger_count(receipt), 0)
+		receipt.reload()
+		receipt.items[0].qty = 5
+		receipt.save()
+		receiving.retry_next_step(order.doctype, order.name)
+		checked = self.queued_receipt(order)
+		self.assertEqual((checked.name, checked.items[0].qty, checked.grand_total), (receipt.name, 5, 125))
+		self.submit_receipt(checked)
+		self.assertEqual(self.queued_receipt(order).items[0].qty, 1)
+
+	def test_direct_increase_and_cancel_replenish_unread_draft(self):
+		self.direct()
+		order = self.order()
+		first = self.queued_receipt(order)
+		self.submit_receipt(first)
+		self.run_queued_receiving()
+		self.update_items(order, [(20, 20)])
+		second = self.queued_receipt(order)
+		self.assertEqual(second.items[0].qty, 10)
+		revision = second.get(DRAFT_REVISION)
+		mark_auto_draft_read(second.doctype, second.name, revision)
+		self.assertFalse(get_unread_auto_draft_names(second.doctype, [second.name]))
+		first.reload().cancel()
+		remaining = self.queued_receipt(order)
+		self.assertEqual(second.name, remaining.name)
+		self.assertEqual(remaining.items[0].qty, 20)
+		self.assertNotEqual(revision, remaining.get(DRAFT_REVISION))
+		self.assertFalse(mark_auto_draft_read(second.doctype, second.name, revision)["read"])
+		self.assertEqual(get_unread_auto_draft_names(second.doctype, [second.name]), [second.name])
+		self.assertEqual(self.drafts(order)[0].get(DRAFT_REVISION), remaining.get(DRAFT_REVISION))
+		self.submit_receipt(remaining)
+		self.run_queued_receiving()
+		remaining.reload().cancel()
+		replacement = self.queued_receipt(order)
+		self.assertNotEqual(replacement.name, remaining.name)
+		self.assertEqual(replacement.items[0].qty, 20)
+
+	def test_direct_route_survives_switches_for_receiving_and_inspection(self):
+		self.direct()
+		order = self.order()
+		receipt = self.queued_receipt(order)
+		save_settings(self.company, get_settings(self.company)["modified"], {
+			receiving.AUTO_RECEIVING: 0, receiving.DIRECT_RECEIPT: 0,
+		})
+		self.assertEqual(make_purchase_receipt(order.name).name, receipt.name)
+		receipt.items[0].qty = 6
+		self.submit_receipt(receipt)
+		self.assertEqual(self.queued_receipt(order).items[0].qty, 4)
+		inspection = self.drafts(receipt)[0]
+		self.complete_inspection(inspection, 6)
+		self.assertEqual(self.drafts(inspection)[0].doctype, receiving.TRANSFER)
+		new_order = self.order()
+		self.assertFalse(receiving.direct_order(new_order))
+		self.assertIsNone(receiving.get_next_step(new_order.doctype, new_order.name))
+		with self.assertRaises(frappe.ValidationError):
+			save_settings(self.company, get_settings(self.company)["modified"], {
+				"custom_aki_quarantine_warehouse": None,
+			})
+		with self.assertRaisesRegex(frappe.ValidationError, "outstanding direct"):
+			save_settings(self.company, get_settings(self.company)["modified"], {
+				"custom_aki_auto_delivery": 0, "custom_aki_quality_hold": 0,
+				"custom_aki_auto_production_quality": 0, "custom_aki_plan_supply": 0,
+			})
+
+	def test_direct_mixed_order_keeps_service_acceptance(self):
+		from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt as native_receipt
+		from frappe.model.mapper import make_mapped_doc
+
+		self.direct()
+		service = frappe.get_doc({
+			"doctype": "Item", "item_code": "QA-FEE-" + frappe.generate_hash(length=6),
+			"item_name": "QA fee", "item_group": self.fixture.item.item_group,
+			"stock_uom": "Nos", "is_stock_item": 0, "is_purchase_item": 1,
+		}).insert()
+		date = add_days(today(), 7)
+		order = frappe.get_doc({
+			"doctype": receiving.ORDER, "company": self.company, "supplier": self.fixture.supplier().name,
+			"currency": "CNY", "transaction_date": today(), "schedule_date": date,
+			"items": [{"item_code": code, "qty": 10, "rate": 20, "schedule_date": date}
+				for code in (self.fixture.item.name, service.name)],
+		}).insert().submit()
+		stock = self.queued_receipt(order)
+		self.assertEqual([r.item_code for r in stock.items], [self.fixture.item.name])
+		with self.assertRaisesRegex(frappe.ValidationError, "direct receiving"):
+			native_receipt(order.name).insert()
+		fulfilment_tasks.onload(order)
+		self.assertTrue(order.get_onload("aki_pending_services"))
+		self.submit_receipt(stock)
+		self.run_queued_receiving()
+		self.assertEqual(order.reload().per_received, 50)
+		manual = make_mapped_doc(receiving.make_service_receipt.__module__ + ".make_service_receipt", order.name)
+		self.assertTrue(manual.as_dict()["__onload"]["aki_service_receipt"])
+		self.assertEqual([r.item_code for r in manual.items], [service.name])
+		manual.insert()
+		self.submit_receipt(manual)
+		self.assertEqual(order.reload().per_received, 100)
+		self.assertEqual(self.ledger_count(manual), 0)
+		fulfilment_tasks.onload(order)
+		self.assertFalse(order.get_onload("aki_pending_services"))
+		with self.assertRaises(frappe.ValidationError):
+			receiving.make_service_receipt(order.name)
+
+	def test_direct_unread_and_tasks_require_source_order_access(self):
+		self.direct()
+		assigned = self.order()
+		blocked = self.queued_receipt(assigned)
+		unassigned = self.order(warehouse="")
+		allowed = self.queued_receipt(unassigned)
+		self.update_items(unassigned, [(10, 30)])
+		warehouse = self.make_user("Stock User", "AKI Warehouse Scoped User", "AKI Warehouse Operator")
+		for dt, value in (("Company", self.company), ("Warehouse", self.quarantine),
+			("Warehouse", self.fixture.warehouses["Rejected"])):
+			frappe.get_doc({"doctype": "User Permission", "user": warehouse, "allow": dt,
+				"for_value": value, "apply_to_all_doctypes": 1}).insert()
+		frappe.set_user(warehouse)
+		self.assertFalse(assigned.has_permission("read"))
+		self.assertTrue(unassigned.has_permission("read"))
+		self.assertEqual(get_unread_auto_draft_names(receiving.RECEIPT, [blocked.name, allowed.name]), [allowed.name])
+		self.assertFalse(fulfilment_tasks.get_list_steps(receiving.RECEIPT, "actionable", self.company, blocked.name)["tasks"])
+		self.assertFalse(blocked.has_permission("submit"))
+		with self.assertRaises(frappe.PermissionError):
+			self.submit_receipt(blocked)
+		self.submit_receipt(allowed)
+		self.assertEqual(self.ledger_count(allowed), 1)
+		frappe.set_user("Administrator")
+		self.assertEqual(allowed.reload().grand_total, 300)
+
+	def test_direct_receipt_partial_quantities_and_inspection(self):
+		self.direct()
+		order = self.order((100, 5), warehouse="")
+		self.assertFalse(order.items[0].warehouse)
+		self.assertTrue(order.get(receiving.DIRECT_RECEIPT))
+		self.run_queued_receiving()
+		(first_name,) = receiving.get_next_step(order.doctype, order.name)["drafts"]
+		receipt = self.drafts(order)[0]
+		self.assertEqual(receipt.name, first_name)
+		self.assertEqual(receipt.doctype, receiving.RECEIPT)
+		self.assertEqual(receipt.custom_purchase_order, order.name)
+		self.assertFalse(receipt.custom_receiving_notice)
+		self.assertEqual(make_purchase_receipt(order.name).name, receipt.name)
+		self.assertEqual(quality.make_quarantine_receipt(purchase_order=order.name)["name"], receipt.name)
+		self.assertFalse(frappe.db.exists(receiving.NOTICE, {"purchase_order": order.name}))
+		self.assertEqual(self.ledger_count(receipt), 0)
+		self.assertEqual(order.reload().per_received, 0)
+		receipt.posting_date = add_days(today(), -5)
+		fulfilment_tasks.onload(receipt)
+		self.assertEqual(str(receipt.posting_date), today())
+		receipt.set_posting_time = 1
+		receipt.posting_date = add_days(today(), -1)
+		fulfilment_tasks.onload(receipt)
+		self.assertEqual(str(receipt.posting_date), str(add_days(today(), -1)))
+		receipt.posting_date = today()
+		self.assertTrue(all(row.warehouse == self.quarantine for row in receipt.items))
+		receipt.remove(receipt.items[1])
+		receipt.items[0].qty = 60
+		receipt.supplier_delivery_note = "FIRST"
+		self.submit_receipt(receipt)
+		self.run_queued_receiving()
+		(next_name,) = receiving.get_next_step(order.doctype, order.name)["drafts"]
+		self.assertEqual(len(receiving.get_next_step(receipt.doctype, receipt.name)["drafts"]), 1)
+		self.assertEqual(self.ledger_count(receipt), 1)
+		self.assertEqual([r.received_qty for r in order.reload().items], [60, 0])
+		inspection = self.drafts(receipt)[0]
+		self.assertEqual(inspection.custom_inspection_qty, 60)
+		self.complete_inspection(inspection, 60)
+		self.assertTrue(receiving.get_next_step(inspection.doctype, inspection.name)["needs_destination"])
+		second = self.drafts(order)[0]
+		self.assertEqual(second.name, next_name)
+		self.assertNotEqual(receipt.name, second.name)
+		self.assertEqual([(r.get(receiving.ORDERED_QTY), r.get(receiving.PENDING_QTY), r.qty)
+			for r in second.items], [(100, 40, 40), (5, 5, 5)])
+		second.supplier_delivery_note = "FIRST"
+		with self.assertRaisesRegex(frappe.ValidationError, "has a submitted receipt"):
+			self.submit_receipt(second)
+		self.assertEqual(self.ledger_count(second), 0)
+		second.reload()
+		second.supplier_delivery_note = "SECOND"
+		self.submit_receipt(second)
+		self.run_queued_receiving()
+		self.assertEqual(order.reload().per_received, 100)
+		self.assertIsNone(receiving.get_next_step(order.doctype, order.name))
+		self.assertEqual(len(self.drafts(second, expected=2)), 2)
+		self.assertFalse(frappe.db.exists(receiving.RECEIPT, {"custom_purchase_order": order.name, "docstatus": 0}))
+
+	def test_direct_receipt_inspection_release_and_invoice_links(self):
+		from erpnext.stock.doctype.purchase_receipt.purchase_receipt import make_purchase_invoice
+
+		self.direct()
+		order = self.order(warehouse="")
+		receipt = self.submit_receipt(self.drafts(order)[0])
+		inspection = self.complete_inspection(self.drafts(receipt)[0], 8)
+		name = receiving.prepare_putaway(inspection.name, self.available, 8)
+		release = frappe.get_doc("Stock Entry", name)
+		self.assertEqual(
+			[(row.custom_aki_release_kind, row.qty, row.t_warehouse) for row in release.items],
+			[("Accepted", 8, self.available), ("Rejected", 2, self.fixture.warehouses["Rejected"])],
+		)
+		release.update(dict(set_posting_time=1, posting_time="11:00:00"))
+		release.submit()
+		self.assertGreater(self.ledger_count(release), 0)
+		self.assertFalse(order.reload().items[0].warehouse)
+		(line,) = make_purchase_invoice(receipt.name).items
+		self.assertEqual((line.purchase_order, line.purchase_receipt), (order.name, receipt.name))
+		self.assertEqual((line.po_detail, line.pr_detail), (order.items[0].name, receipt.items[0].name))
+
+	def test_direct_shortage_order_keeps_purchase_units_for_partial_receipts(self):
+		from client_akivision.utils.material_request_workflow import make_merged_purchase_order
+
+		self.direct()
+		unit = self.fixture.purchase_box()
+		request = self.fixture.shortage_request(10)
+		supplier = self.fixture.supplier().name
+		self.fixture.shortage_comparison(request, supplier)
+		order = make_merged_purchase_order([request.name], supplier)
+		order.items[0].update(dict(qty=2, uom=unit, conversion_factor=5, rate=100))
+		order.insert().submit()
+		self.run_queued_receiving()
+		receipt = self.drafts(order)[0]
+		receipt.items[0].qty = 1
+		self.submit_receipt(receipt)
+		self.run_queued_receiving()
+		self.assertEqual(order.reload().per_received, 50)
+		self.assertEqual(self.drafts(receipt)[0].custom_inspection_qty, 5)
+		second = self.drafts(order)[0]
+		(row,) = second.items
+		self.assertEqual((row.uom, row.qty, row.get(receiving.PENDING_QTY), row.stock_qty), (unit, 1, 1, 5))
+		self.submit_receipt(second)
+		self.assertEqual(order.reload().per_received, 100)
+		self.assertEqual(order.custom_procurement_flow_status, "待对账")
+
+	def test_direct_receipt_keeps_legacy_notices_and_rejects_parallel_sources(self):
+		self.enable()
+		old = self.order()
+		notice = self.drafts(old)[0]
+		self.direct()
+		order = self.order()
+		self.assertEqual(self.drafts(old)[0].name, notice.name)
+		self.confirm_notice(notice, (10,))
+		self.assertEqual(self.drafts(notice)[0].custom_receiving_notice, notice.name)
+		self.direct(0)
+		receipt = self.drafts(order)[0]
+		with self.assertRaisesRegex(frappe.ValidationError, "direct receiving"):
+			create_receiving_notice(order.name)
+		copied = frappe.copy_doc(receipt, ignore_no_copy=False)
+		self.assertFalse(copied.items[0].purchase_order)
+		self.assertFalse(copied.get(receiving.GENERATED))
+		with self.assertRaisesRegex(frappe.ValidationError, "direct receiving"):
+			quality.build_quarantine_receipt(purchase_order=order.name).insert()
+		receipt.items[0].qty = 11
+		with self.assertRaisesRegex(frappe.ValidationError, "cannot exceed"):
+			self.submit_receipt(receipt)
+		receipt.reload()
+		receipt.items[0].purchase_order_item = old.items[0].name
+		with self.assertRaisesRegex(frappe.ValidationError, "source order line"):
+			receipt.save()
+		self.assertEqual(order.reload().per_received, 0)
+		self.assertEqual(self.ledger_count(receipt), 0)
+		self.assertEqual(self.drafts(self.order())[0].doctype, receiving.NOTICE)
+
+	def test_direct_sidebar_preserves_outstanding_notices(self):
+		self.enable()
+		old = self.order()
+		self.direct()
+		buyer = self.make_user("Purchase User")
+		frappe.get_doc({"doctype": "User Permission", "user": buyer, "allow": "Company",
+			"for_value": self.company, "apply_to_all_doctypes": 1}).insert()
+		frappe.db.set_value("Purchase Order", old.name, "owner", buyer)
+		frappe.db.set_value("Supplier", old.supplier, "custom_responsible_buyer", buyer)
+		frappe.set_user(buyer)
+		self.assertTrue(fulfilment_tasks._use_direct_receiving_sidebar())
+		self.drafts(old)
+		self.assertFalse(fulfilment_tasks._use_direct_receiving_sidebar())
+
+	def test_direct_receipt_requires_auto_receiving_and_stops_with_order(self):
+		with self.assertRaisesRegex(frappe.ValidationError, "requires automatic"):
+			save_settings(self.company, get_settings(self.company)["modified"], {
+				receiving.AUTO_RECEIVING: 0, receiving.DIRECT_RECEIPT: 1,
+			})
+		self.direct()
+		order = self.order()
+		receipt = self.drafts(order)[0]
+		for state in ("On Hold", "Closed", "Cancelled"):
+			if state == "Cancelled":
+				order.reload().cancel()
+			else:
+				order.reload().update_status(state)
+			self.assertFalse(get_unread_auto_draft_names(receipt.doctype, [receipt.name]))
+			self.assertIsNone(receiving.get_next_step(order.doctype, order.name))
+			with self.assertRaises(frappe.ValidationError):
+				self.submit_receipt(receipt.reload())
+			self.assertEqual(self.ledger_count(receipt), 0)
+			if state != "Cancelled":
+				order.reload().update_status("To Receive and Bill")
+				self.assertEqual(self.drafts(order)[0].name, receipt.name)
+
+	def test_direct_receipt_warehouse_task_and_scoped_unread(self):
+		self.direct()
+		order = self.order(warehouse="")
+		receipt = self.drafts(order)[0]
+		buyer = self.make_user("Purchase User")
+		other_buyer = self.make_user("Purchase User")
+		frappe.db.set_value("Supplier", order.supplier, "custom_responsible_buyer", buyer)
+		frappe.db.set_value("Purchase Order", order.name, "owner", buyer)
+		warehouse, other = [self.make_user("Stock User", "AKI Warehouse Scoped User", "AKI Warehouse Operator")
+			for _ in range(2)]
+		for user, locations in ((warehouse, self.fixture.warehouses.values()), (other, [self.available])):
+			for dt, value in [("Company", self.company), *(("Warehouse", wh) for wh in locations)]:
+				frappe.get_doc({
+					"doctype": "User Permission", "user": user, "allow": dt, "for_value": value,
+					"apply_to_all_doctypes": 1,
+				}).insert()
+		frappe.set_user(buyer)
+		self.assertIn(receipt.name, receiving.get_next_step(order.doctype, order.name)["drafts"])
+		self.assertEqual(frappe.get_list(receipt.doctype, filters={"custom_purchase_order": order.name},
+			pluck="name"), [receipt.name])
+		self.assertFalse(receipt.has_permission("write"))
+		self.assertFalse(receipt.has_permission("submit"))
+		self.assertFalse(get_unread_auto_draft_names(receipt.doctype, [receipt.name]))
+		frappe.set_user(other_buyer)
+		self.assertFalse(receipt.has_permission("read"))
+		self.assertFalse(frappe.get_list(receipt.doctype, filters={"custom_purchase_order": order.name}, limit=1))
+		frappe.set_user(other)
+		self.assertFalse(get_unread_auto_draft_names(receipt.doctype, [receipt.name]))
+		frappe.set_user(warehouse)
+		self.assertEqual(get_unread_auto_draft_names(receipt.doctype, [receipt.name]), [receipt.name])
+		tasks = fulfilment_tasks.get_list_steps(receipt.doctype, "actionable", self.company, receipt.name)["tasks"]
+		self.assertEqual([r["stage"] for r in tasks], ["review_receipt"])
+		self.assertTrue(mark_auto_draft_read(receipt.doctype, receipt.name, receipt.get(DRAFT_REVISION))["read"])
+		self.assertFalse(get_unread_auto_draft_names(receipt.doctype, [receipt.name]))
+		self.submit_receipt(receipt)
+		self.assertEqual(self.ledger_count(receipt), 1)
 
 	def test_partial_arrival_and_release_reuse_existing_drafts(self):
 		self.enable()

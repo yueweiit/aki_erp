@@ -287,6 +287,17 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 				purchase = f"""({purchase} OR ({a}.{GENERATED}=1 AND EXISTS
 					(SELECT 1 FROM `tabPurchase Order` notice_order WHERE notice_order.name={a}.purchase_order
 					AND notice_order.owner={u} AND notice_order.company={a}.company AND notice_order.supplier={a}.supplier)))"""
+		if (doctype == "Purchase Receipt" and ptype in READ and settings().get("procurement_scope") == "Creator"
+			and roles(user) & {"Purchase User", "Purchase Manager"}):
+			from client_akivision.utils.purchase_receiving_automation import DIRECT_RECEIPT, GENERATED, direct_schema_ready
+
+			if direct_schema_ready() and frappe.db.has_column(doctype, GENERATED):
+				# The service creates the receipt. The creator of its one source order may track it.
+				purchase = f"""({purchase} OR ({a}.{GENERATED}=1 AND {a}.is_return=0
+					AND IFNULL({a}.custom_receiving_notice,'')='' AND EXISTS (
+						SELECT 1 FROM `tabPurchase Order` receipt_order WHERE receipt_order.name={a}.custom_purchase_order
+						AND receipt_order.{DIRECT_RECEIPT}=1 AND receipt_order.owner={u}
+						AND receipt_order.company={a}.company AND receipt_order.supplier={a}.supplier)))"""
 		if operational is not None:
 			if is_warehouse_operator(user) and roles(user) & {"Purchase User", "Purchase Manager", PRICE_ENTRY}:
 				return f"({purchase} OR ({operational}))"
@@ -566,6 +577,9 @@ def preserve_receipt_prices(doc, method=None):
 	if not enabled() or is_admin() or not is_warehouse_operator() or can_view_purchase_prices():
 		return
 	validate_warehouse_purchase_receipt(doc, frappe.session.user)
+	if doc.flags.pop("aki_receipt_prices_applied", False):
+		return
+	original = None
 	if doc.get("is_return"):
 		if not doc.get("return_against"):
 			frappe.throw(_("Receipt items must belong to an accessible purchase order."), frappe.PermissionError)
@@ -575,6 +589,11 @@ def preserve_receipt_prices(doc, method=None):
 		original.check_permission("read")
 	else:
 		financial = frappe.get_doc("Purchase Order", doc.items[0].purchase_order)
+	apply_receipt_prices(doc, financial, original=original)
+
+
+def apply_receipt_prices(doc, financial, *, original=None):
+	"""Copy pricing inputs before the native receipt controller recomputes quantities and totals."""
 	for field in ("currency", "conversion_rate", "buying_price_list", "price_list_currency", "plc_conversion_rate",
 		"apply_discount_on", "additional_discount_percentage", "discount_amount", "taxes_and_charges",
 		"tax_category", "shipping_rule"):
@@ -582,12 +601,14 @@ def preserve_receipt_prices(doc, method=None):
 			doc.set(field, financial.get(field))
 	doc.set("taxes", [{df.fieldname: tax.get(df.fieldname) for df in tax.meta.fields
 		if df.fieldtype not in {"Section Break", "Column Break", "Tab Break"}} for tax in financial.get("taxes", [])])
+	sources = {r.name: r for r in financial.items}
 	for row in doc.items:
-		source = frappe.get_doc("Purchase Order Item", row.purchase_order_item)
-		if doc.get("is_return"):
+		if original:
 			source = next((r for r in original.items if r.name == row.get("purchase_receipt_item") and r.item_code == row.item_code), None)
 			if not source:
 				frappe.throw(_("Receipt items must belong to an accessible purchase order."), frappe.PermissionError)
+		else:
+			source = sources.get(row.purchase_order_item) or frappe.get_doc("Purchase Order Item", row.purchase_order_item)
 		for field in ("rate", "price_list_rate", "base_price_list_rate", "discount_percentage", "discount_amount", "margin_type", "margin_rate_or_amount", "rate_with_margin"):
 			if row.meta.has_field(field):
 				row.set(field, source.get(field))

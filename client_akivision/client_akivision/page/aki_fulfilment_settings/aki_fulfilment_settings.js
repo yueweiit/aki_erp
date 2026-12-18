@@ -10,6 +10,7 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 	const autoDelivery = "custom_aki_auto_delivery";
 	const supplyPlanning = "custom_aki_plan_supply";
 	const autoReceiving = "custom_aki_auto_purchase_receiving";
+	const directReceipt = "custom_aki_direct_purchase_receipt";
 	const autoEntries = "custom_aki_auto_production_entries";
 	const autoProductionQuality = "custom_aki_auto_production_quality";
 	const sections = [
@@ -18,6 +19,7 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 		[__("Quality and Execution"), [
 			"custom_aki_quality_hold",
 			autoReceiving,
+			directReceipt,
 			autoProductionQuality,
 			"custom_aki_quarantine_warehouse",
 			"custom_aki_rejected_warehouse",
@@ -168,6 +170,9 @@ frappe.pages["aki-fulfilment-settings"].on_page_load = function (wrapper) {
 				}
 				if (key === autoReceiving) {
 					appendHint(section, __("After each confirmation the system prepares the next purchase receiving draft."));
+				}
+				if (key === directReceipt) {
+					appendHint(section, __("For newly submitted orders, warehouse staff confirm actual quantities on the receipt without a receiving notice. Requires automatic receiving and quarantine."));
 				}
 				if (key === autoEntries) {
 					appendHint(section, __("Prepare batches from available materials and transferred quantities. Operators confirm before posting."));

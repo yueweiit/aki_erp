@@ -41,6 +41,13 @@ def available_roles():
 
 def configure_sidebar(bootinfo):
 	sidebars = bootinfo.get("workspace_sidebar_item", {})
+	if sidebars.get("buying") and _use_direct_receiving_sidebar():
+		from client_akivision.utils.workspace_sidebar import is_plain_link
+
+		buying = sidebars["buying"]
+		buying["items"] = [row for row in buying.get("items", [])
+			if not is_plain_link(row, "DocType", receiving.NOTICE)]
+		bootinfo["aki_receiving_notice_history"] = True
 	views = {}
 	for role in available_roles():
 		for view in ("actionable", "waiting", "blocked"):
@@ -86,6 +93,21 @@ def _shortage_request():
 		"material_request_type": "Purchase",
 		"status": ["not in", ("Stopped", "Cancelled")],
 	}
+
+
+def _use_direct_receiving_sidebar():
+	"""Keep the normal link for mixed companies and for buyers with open legacy arrivals."""
+	if not receiving.direct_schema_ready() or not frappe.has_permission("Company", "read"):
+		return False
+	companies = frappe.get_list("Company", pluck="name", limit=0)
+	if not companies or frappe.db.exists("Company", {
+		"name": ["in", companies], receiving.DIRECT_RECEIPT: 0,
+	}):
+		return False
+	return not (frappe.has_permission(receiving.NOTICE, "read") and frappe.get_list(
+		receiving.NOTICE, filters={"company": ["in", companies], "docstatus": ["<", 2],
+			"status": ["!=", "Received"]}, limit=1,
+	))
 
 
 def _sources(role, view):
@@ -521,6 +543,17 @@ def onload(doc, method=None):
 		doc.set_onload("aki_auto_entries", production_drafts.managed(doc))
 	elif doc.doctype in receiving.STAGES:
 		doc.set_onload("aki_auto_receiving", bool(receiving._applies(doc)))
+		if receiving.direct_order(doc):
+			doc.set_onload("aki_pending_services", bool(
+				frappe.has_permission(receiving.RECEIPT, "create") and receiving.pending_services(doc)
+			))
+		if (doc.doctype == receiving.RECEIPT and doc.docstatus == 0 and not doc.get(receiving.GENERATED)
+			and not doc.is_return and receiving.pinned_order(doc.get("custom_purchase_order"))):
+			doc.set_onload("aki_service_receipt", True)
+		if (doc.doctype == receiving.RECEIPT and doc.docstatus == 0 and doc.get(receiving.GENERATED)
+			and not doc.is_return and not doc.get("custom_receiving_notice") and not doc.set_posting_time):
+			# Drafts may be prepared days before delivery. Show the same site date the submit path will use.
+			doc.validate_posting_time()
 		if doc.doctype == "Stock Entry" and doc.work_order:
 			if doc.purpose == MAKE:
 				doc.set_onload("aki_post_receipt_inspection", quality_release.enabled(doc.company))

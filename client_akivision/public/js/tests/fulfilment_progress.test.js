@@ -22,22 +22,27 @@ function setup(doctype, values) {
 		};
 	}
 	const frm = {
-		doc: {name: "SOURCE", doctype, ...values}, layout: {},
-		is_dirty: () => false, toggle_reqd() {}, remove_custom_button() {},
+		doc: {name: "SOURCE", doctype, ...values}, layout: {}, cscript: {},
+		is_dirty: () => false, toggle_reqd() {}, remove_custom_button(label) { delete actions[label]; },
 		add_custom_button(label, cb) { actions[label] = cb; },
 		async reload_doc() { this.reloaded = true; },
 	};
 	const frappe = {
 		provide() {}, show_alert() {}, ui: {form: {on: (type, opts) => { handlers[type] = opts; }}},
+		model: {can_read: dt => dt === "Purchase Receipt", can_create: dt => dt === "Purchase Receipt",
+			open_mapped_doc: request => routes.push(request)},
+		format: value => value + "%",
 		get_route: () => ["Form", doctype, frm.doc.name],
 		set_route: (...args) => routes.push(args),
 		utils: {debounce: cb => cb, get_form_link: (dt, name) => dt + "/" + name},
 		call: request => new Promise(resolve => calls.push({request, resolve})),
 	};
 	vm.runInNewContext(source, {
-		aki: {}, document: {}, window: {cur_frm: frm}, frappe, $: element, __: key => key,
+		aki: {}, document: {}, window: {cur_frm: frm}, frappe, $: element,
+		__: (key, values) => values ? key.replace("{0}", values[0]) : key,
 		setTimeout: cb => timers.push(cb), clearTimeout() {},
 	});
+	handlers[doctype].setup(frm);
 	const refresh = () => handlers[doctype].refresh(frm);
 	refresh();
 	return {
@@ -48,6 +53,76 @@ function setup(doctype, values) {
 		},
 	};
 }
+
+test("a direct order links its current draft and receipt history after partial and full delivery", async () => {
+	const flow = setup("Purchase Order", {docstatus: 1, per_received: 60, custom_aki_direct_purchase_receipt: 1,
+		__onload: {aki_auto_receiving: true}});
+	flow.actions["Purchase Receipt"] = true;
+	await flow.frm.cscript.custom_refresh(flow.frm.doc);
+	assert.equal(flow.actions["Purchase Receipt"], undefined);
+	const legacy = setup("Purchase Order", {docstatus: 1});
+	legacy.actions["Purchase Receipt"] = true;
+	await legacy.frm.cscript.custom_refresh(legacy.frm.doc);
+	assert.equal(legacy.actions["Purchase Receipt"], true);
+	await flow.respond(0, {doctype: "Purchase Receipt", drafts: ["REC-2"]});
+	assert.deepEqual(flow.frm._akiProgress.content.map(link => link.attrs.href), ["Purchase Receipt/REC-2"]);
+	flow.actions["View Receipts (60% received)"]();
+	assert.equal(flow.routes[0][0], "List");
+	assert.equal(flow.routes[0][1], "Purchase Receipt");
+	assert.equal(flow.routes[0][2].custom_purchase_order, "SOURCE");
+	assert.equal(flow.routes[0][2].is_return, 0);
+	const full = setup("Purchase Order", {docstatus: 1, per_received: 100, custom_aki_direct_purchase_receipt: 1});
+	assert.ok(full.actions["View Receipts (100% received)"]);
+	assert.equal(full.calls.length, 0);
+});
+
+test("receipt quantity columns follow the current document on a reused grid", () => {
+	const context = {frappe: {ui: {form: {on() {}}}}, __: key => key};
+	vm.runInNewContext(fs.readFileSync(require.resolve("../purchase_receipt_quality_gate.js"), "utf8"), context);
+	const grid = {
+		update_docfield_property(key, prop, value) {
+			this.docfields.find(df => df.fieldname === key)[prop] = value;
+		},
+		set_column_disp_in_list_view(key, show) { this.rejectedVisible = show; },
+	};
+	const frm = {fields_dict: {items: {grid}}, set_df_property() {}};
+	for (const direct of [true, true, false]) {
+		grid.docfields = ["qty", "custom_aki_ordered_qty", "custom_aki_pending_receipt_qty"]
+			.map(fieldname => ({fieldname, in_list_view: 0}));
+		context.configure_direct_receiving(frm, direct);
+		assert.deepEqual(grid.docfields.slice(1).map(df => df.in_list_view), [Number(direct), Number(direct)]);
+		assert.equal(grid.rejectedVisible, !direct);
+	}
+});
+
+test("a mixed direct order offers service acceptance even after the last stock receipt", async () => {
+	const flow = setup("Purchase Order", {docstatus: 1, per_received: 50, custom_aki_direct_purchase_receipt: 1,
+		__onload: {aki_pending_services: true, aki_auto_receiving: false}});
+	flow.actions["Purchase Receipt"] = true;
+	await flow.frm.cscript.custom_refresh(flow.frm.doc);
+	assert.equal(flow.actions["Purchase Receipt"], undefined);
+	flow.actions["Accept Service Items"]();
+	assert.equal(flow.routes[0].method, "client_akivision.utils.purchase_receiving_automation.make_service_receipt");
+	assert.equal(flow.routes[0].frm, flow.frm);
+	assert.equal(flow.calls.length, 0);
+	const stock = setup("Purchase Order", {docstatus: 1, custom_aki_direct_purchase_receipt: 1});
+	assert.equal(stock.actions["Accept Service Items"], undefined);
+});
+
+test("a service acceptance displays only the service confirmation, without a stock inspection instruction", () => {
+	let refresh;
+	const context = {frappe: {ui: {form: {on: (dt, handlers) => { refresh = handlers.refresh; }}}}, __: key => key};
+	vm.runInNewContext(fs.readFileSync(require.resolve("../purchase_receipt_quality_gate.js"), "utf8"), context);
+	for (const isNew of [true, false]) {
+		const messages = [];
+		refresh({
+			doc: {docstatus: 0, custom_purchase_order: "PO-1", __onload: {aki_service_receipt: true}},
+			is_new: () => isNew, fields_dict: {}, set_df_property() {}, toggle_display() {},
+			toolbar: {set_title() {}}, set_intro(text) { if (text) messages.push(text); },
+		});
+		assert.deepEqual(messages, ["Confirm the actual service quantities. Service acceptance does not post stock."]);
+	}
+});
 
 test("request handoff attaches an authorized purchase link without navigating, even after submission", async () => {
 	const flow = setup("Material Request", {docstatus: 1, __onload: {aki_has_supply_plan: true}});

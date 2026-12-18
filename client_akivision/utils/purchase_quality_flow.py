@@ -136,11 +136,12 @@ def validate_purchase_order_source(doc, method=None):
 
 @frappe.whitelist()
 def create_receiving_notice(purchase_order):
-	from client_akivision.utils.purchase_receiving_automation import existing_draft
+	from client_akivision.utils.purchase_receiving_automation import existing_draft, require_notice_route
 
 	po = frappe.get_doc("Purchase Order", purchase_order, for_update=True)
 	po.check_permission("read")
 	frappe.has_permission("Purchase Receiving Notice", ptype="create", throw=True)
+	require_notice_route(po)
 	if po.docstatus != 1 or po.status in ("Closed", "Cancelled"):
 		frappe.throw(_("采购订单必须已提交且未关闭"))
 	if existing := existing_draft(po):

@@ -2552,3 +2552,25 @@ This transfer is no longer available.,该调拨任务已失效或您无权办理
 Transfer quantity exceeds the outstanding demand.,调拨数量必须大于零且不能超过待调拨数量。
 "Transfer must match the pending item, warehouses and remaining quantity.",请核对待调拨的物料、来源仓、目标仓和剩余数量。
 Cancel the linked warehouse transfer or remove its draft first.,请先取消关联的调拨单或移除其草稿。
+Prepare Purchase Receipts Directly from Purchase Orders,采购订单直接生成收货单
+Receive Directly Against Purchase Order,按采购订单直接收货
+Ordered Quantity,订单数量
+Actual Arrival Date,实际到货日期
+Actual Receipt Quantity,本次实收数量
+Historical Receiving Notices,历史收料通知单
+View Receipts ({0} received),查看收货单（已收 {0}）
+"For newly submitted orders, warehouse staff confirm actual quantities on the receipt without a receiving notice. Requires automatic receiving and quarantine.",新提交的采购订单由仓管直接确认实收数量，省去收料通知。需同时开启自动生成采购收货与质检草稿、待检流程。
+Direct receiving requires automatic purchase receiving and quarantine.,请先开启自动生成采购收货与质检草稿及待检流程。
+This order uses direct receiving. Open the receipt from the purchase order.,此订单由仓管直接收货，请从采购订单打开采购收货单。
+This purchase order is no longer available for direct receiving.,当前采购订单无法继续直接收货，请核对订单状态和收货设置。
+"Check the source order line, item and unit on row {0}.",请核对第 {0} 行的采购订单明细、物料和单位，订单明细不能重复。
+Actual quantity on row {0} must be positive and cannot exceed {1}.,第 {0} 行实收数量必须大于零且不超过 {1}，本批未到货的明细请移除。
+No direct receipt draft is available. Check the purchase order and retry preparation there.,没有可用的采购收货草稿，请在采购订单核对状态后重试生成。
+Check the actual arrival date and quantity. Remove undelivered lines. Submit to receive into quarantine and prepare inspection.,请核对实际到货日期和本次实收数量，移除本批未到货的明细。提交后进入待检仓并生成质检草稿。
+Only warehouse staff can confirm direct receipts.,直接收货单只能由仓管确认。
+Accept Service Items,验收服务项目
+Confirm the actual service quantities. Service acceptance does not post stock.,请核对本次实际验收的服务数量。服务验收不产生库存流水。
+This order has no outstanding service items.,此订单没有待验收的服务项目。
+The order has changed. Review the quantities and units on the existing receipt.,采购订单已变更，请核对现有采购收货单的实收数量和单位。
+Keep quarantine enabled until outstanding direct orders have been received.,还有直接收货的采购订单未收齐，请先保留待检流程。
+The fulfilment service user needs a warehouse role and permission to update purchase receipts.,履约服务用户需要仓管角色和采购收货单的写入权限。

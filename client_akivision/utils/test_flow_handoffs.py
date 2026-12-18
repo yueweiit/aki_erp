@@ -89,11 +89,14 @@ class TestFlowHandoffs(unittest.TestCase):
 		for number in (1, 2):
 			name = self.receipt(number)
 			record("Quality Inspection", PREFIX+f"QI{number}", company=PREFIX+"COMPANY", docstatus=1,
-				reference_type="Purchase Receipt", reference_name=name, custom_aki_source_row=PREFIX+f"PRI{number}", owner=self.users["quality"])
+				reference_type="Purchase Receipt", reference_name=name, custom_aki_source_row=PREFIX+f"PRI{number}",
+				item_code=PREFIX+"ITEM", owner=self.users["quality"])
 		frappe.set_user(self.users["warehouse"])
 		self.assertTrue(frappe.has_permission("Quality Inspection", "read", doc=PREFIX+"QI1"))
 		self.assertFalse(frappe.has_permission("Quality Inspection", "read", doc=PREFIX+"QI2"))
 		self.assertFalse(frappe.has_permission("Quality Inspection", "write", doc=PREFIX+"QI1"))
+		frappe.db.set_value("Quality Inspection", PREFIX+"QI1", "item_code", PREFIX+"OTHER")
+		self.assertFalse(frappe.has_permission("Quality Inspection", "read", doc=PREFIX+"QI1"))
 
 	def test_unlinked_work_order_gets_scoped_production_assignment_once(self):
 		from client_akivision.utils.automatic_delivery import assign_production

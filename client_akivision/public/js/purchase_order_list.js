@@ -25,6 +25,10 @@ settings.add_fields = [
 		if (native_onload) {
 			native_onload(listview);
 		}
+		if (frappe.boot.aki_receiving_notice_history && frappe.model.can_read("Purchase Receiving Notice")) {
+			listview.page.add_menu_item(__("Historical Receiving Notices"), () =>
+				frappe.set_route("List", "Purchase Receiving Notice"));
+		}
 
 		if (!listview._client_akivision_setup_columns) {
 			listview._client_akivision_setup_columns = listview.setup_columns.bind(listview);

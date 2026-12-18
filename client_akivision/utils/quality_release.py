@@ -516,6 +516,11 @@ def make_quarantine_receipt(purchase_order=None, receiving_notice=None):
 	if purchase_order and not receiving_notice:
 		order = frappe.get_doc("Purchase Order", purchase_order)
 		order.check_permission("read")
+		if automation.direct_order(order):
+			if draft := automation.existing_draft(order):
+				draft.apply_fieldlevel_read_permissions()
+				return draft.as_dict()
+			frappe.throw(_("No direct receipt draft is available. Check the purchase order and retry preparation there."))
 		if automation.enabled(order.company):
 			receiving_notice = automation.open_notice_for_order(order)
 
@@ -541,7 +546,7 @@ def build_quarantine_receipt(purchase_order=None, receiving_notice=None):
 	if notice:
 		purchase_order = notice.purchase_order
 	po = frappe.get_doc("Purchase Order", purchase_order)
-	automated = automation.enabled(po.company)
+	automated = automation.enabled(po.company) or automation.direct_order(po)
 	if automated:
 		po = frappe.get_doc("Purchase Order", purchase_order, for_update=True)
 		if notice:
@@ -551,6 +556,7 @@ def build_quarantine_receipt(purchase_order=None, receiving_notice=None):
 	po.check_permission("read")
 	if notice:
 		notice.check_permission("read")
+		automation.require_notice_route(po)
 		if notice.docstatus != 1:
 			frappe.throw(_("Submit the receiving notice first."))
 	if not enabled(po.company):
@@ -578,11 +584,17 @@ def build_quarantine_receipt(purchase_order=None, receiving_notice=None):
 				row.received_qty = row.qty
 	elif automated:
 		noticed = automation.noticed_order_items({po.name})
+		stock_rows = automation.stock_order_rows(po) if automation.direct_order(po) else None
+		if stock_rows is not None:
+			doc.set_warehouse = get_quarantine_warehouse(po.company)
 		for row in list(doc.items):
-			if row.purchase_order_item in noticed or flt(row.qty) <= 0:
+			if (row.purchase_order_item in noticed or flt(row.qty) <= 0
+				or (stock_rows is not None and row.purchase_order_item not in stock_rows)):
 				doc.remove(row)
 			else:
 				row.received_qty = row.qty
+				if stock_rows is not None:
+					row.warehouse = doc.set_warehouse
 		if noticed and not doc.items:
 			frappe.throw(_("These purchase order items already receive against notices. Open the notice for this arrival."))
 	if doc.items:

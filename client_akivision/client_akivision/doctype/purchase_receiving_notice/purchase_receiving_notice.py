@@ -8,6 +8,7 @@ from client_akivision.utils.purchase_receiving_automation import (
 	PENDING_QTY,
 	enabled as auto_receiving,
 	lock_before_document_save,
+	require_notice_route,
 )
 from client_akivision.utils.quality_release import enabled, outstanding_notice_qty
 
@@ -28,6 +29,7 @@ class PurchaseReceivingNotice(Document):
 					self.remove(row)
 		serialise = bool(automatic or auto_receiving(self.company))
 		po = frappe.get_doc("Purchase Order", self.purchase_order, for_update=serialise)
+		require_notice_route(po)
 		if po.docstatus != 1 or po.status in ("Closed", "Cancelled"):
 			frappe.throw(_("采购订单必须已提交且未关闭"))
 		if self.company != po.company or self.supplier != po.supplier:
