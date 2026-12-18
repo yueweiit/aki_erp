@@ -242,10 +242,10 @@ def validate_inspection(doc, method=None):
 	doc.status = "Pending" if accepted + rejected < inspected else "Accepted" if accepted else "Rejected"
 
 
-def used_release(qi, kind, exclude=""):
-	return flt(frappe.db.sql("""SELECT COALESCE(SUM(i.transfer_qty),0) FROM `tabStock Entry Detail` i
+def used_release(qi, kind, exclude="", *, lock=True):
+	return flt(frappe.db.sql(f"""SELECT COALESCE(SUM(i.transfer_qty),0) FROM `tabStock Entry Detail` i
 		JOIN `tabStock Entry` s ON s.name=i.parent WHERE s.docstatus=1 AND s.custom_quality_inspection=%s
-		AND i.custom_aki_release_kind=%s AND s.name!=%s FOR UPDATE""", (qi, kind, exclude))[0][0])
+		AND i.custom_aki_release_kind=%s AND s.name!=%s {"FOR UPDATE" if lock else ""}""", (qi, kind, exclude))[0][0])
 
 
 def validate_transfer(doc, method=None):
@@ -287,6 +287,9 @@ def validate_transfer(doc, method=None):
 			row.custom_aki_sample_body_no = source_row.get("custom_aki_sample_body_no")
 			if row.custom_aki_sample_body_no and abs(flt(row.transfer_qty) - 1) > EPSILON:
 				frappe.throw(_("Enter each numbered sample once, with a quantity of one."))
+			if source.doctype == "Purchase Receipt" and kind == "Accepted":
+				from client_akivision.utils.sample_loan_settings import check_sales_warehouse
+				check_sales_warehouse(doc.company, row.t_warehouse)
 			warehouse_allowed(row.s_warehouse, doc.company, "Quarantine")
 			warehouse_allowed(row.t_warehouse, doc.company, "Available" if kind == "Accepted" else "Rejected")
 			from client_akivision.utils.purchase_receiving_automation import GENERATED

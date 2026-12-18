@@ -35,6 +35,36 @@
 						});
 					}
 				}
+				const transfers = doc.__onload?.aki_pending_transfers;
+				if (doc.docstatus === 1 && transfers?.length) {
+					frm.add_custom_button(__("Transfer to Demand Warehouse"), () => {
+						let dialog;
+						dialog = new frappe.ui.Dialog({
+							title: __("Transfer to Demand Warehouse"),
+							fields: [
+								{fieldname: "name", fieldtype: "Select", label: __("Pending Supply Transfer"),
+									options: transfers.map((row, i) => ({
+										label: [i + 1, row.item_code, row.source + " → " + row.target, row.qty].join(" · "),
+										value: row.name,
+									})), default: transfers[0].name, reqd: 1,
+									onchange() {
+										const row = transfers.find(t => t.name === this.get_value());
+										if (row) dialog?.set_value("qty", row.qty);
+									}},
+								{fieldname: "qty", fieldtype: "Float", label: __("Stock Qty"), reqd: 1, default: transfers[0].qty},
+							],
+							primary_action_label: __("Create Transfer Draft"),
+							async primary_action(values) {
+								if (!current(frm, doc)) return;
+								const {message} = await frappe.call({method: utils + "supply_transfer.prepare_transfer",
+									args: {...values, company: doc.company}, type: "POST", freeze: true});
+								dialog.hide();
+								if (message && current(frm, doc)) frappe.set_route("Form", "Stock Entry", message);
+							},
+						});
+						dialog.show();
+					});
+				}
 				if (!applicable(doc)) return;
 				if (doctype === "Material Request") frm.remove_custom_button(__("Purchase Order"), __("Create"));
 				frm._akiProgress = $("<div>", {class: "aki-step-info", "aria-live": "polite"})
@@ -109,6 +139,26 @@
 			{material_request: doc.name});
 		if (data.retry_production) button(__("Prepare Next Draft Again"), utils + "production_drafts.retry",
 			{work_order: args.name});
+		if (data.needs_destination) {
+			$("<button>", {type: "button", class: "btn btn-xs btn-primary", text: __("Choose Putaway Location")})
+				.appendTo(panel).on("click", () => {
+					if (!active()) return;
+					frappe.prompt([
+						{fieldname: "warehouse", fieldtype: "Link", options: "Warehouse", reqd: 1,
+							label: __("Actual Putaway Location"), only_select: true,
+							get_query: () => ({filters: {company: doc.company, is_group: 0, disabled: 0,
+								custom_aki_stock_state: "Available"}})},
+						{fieldname: "qty", fieldtype: "Float", reqd: 1, label: __("Accepted Qty"), default: data.accepted_qty},
+						{fieldname: "rejected_qty", fieldtype: "Float", label: __("Rejected Qty"), read_only: 1,
+							default: data.rejected_qty, hidden: !data.rejected_qty},
+					], async values => {
+						if (!current(frm, doc)) return;
+						const {message} = await frappe.call({method: receiving + "prepare_putaway", type: "POST",
+							args: {inspection: doc.name, warehouse: values.warehouse, qty: values.qty}, freeze: true});
+						if (current(frm, doc) && message) frappe.set_route("Form", "Stock Entry", message);
+					}, __("Choose Putaway Location"), __("Prepare Release Draft"));
+				});
+		}
 		if (data.can_retry && (!links.length || issues.length)) {
 			button(__("Prepare Next Draft Again"), receiving + "retry_next_step", args);
 		}

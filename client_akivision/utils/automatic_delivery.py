@@ -271,10 +271,11 @@ def process_earlier_lines(order, result, after, balance_retry):
 		return (str(r.need_date), r.sales_order, r.idx)
 
 	# Include our own earlier rows if this order has two dates on opposite sides of a competitor.
-	last_by_item = {(r.item_code, r.warehouse): priority(r) for r in page}
+	# Match earlier_lines: an unassigned PO lot is shared by item across the company.
+	last_by_item = {r.item_code: priority(r) for r in page}
 	contenders = list(page)
 	for row in order.items:
-		last = last_by_item.get((row.item_code, row.warehouse or order.set_warehouse))
+		last = last_by_item.get(row.item_code)
 		key = (str(row.delivery_date or order.delivery_date), order.name, row.idx)
 		if (
 			last and key < last and (not after or key > tuple(after))

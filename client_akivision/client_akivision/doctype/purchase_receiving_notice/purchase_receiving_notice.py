@@ -41,6 +41,9 @@ class PurchaseReceivingNotice(Document):
 			source = po_rows.get(row.purchase_order_item)
 			if not source or source.item_code != row.item_code:
 				frappe.throw(_("第 {0} 行采购订单明细无效").format(row.idx))
+			if row.is_new():
+				# The read-only destination mirrors the PO, including an unassigned destination.
+				row.warehouse = source.warehouse
 			if serialise and row.purchase_order_item in seen:
 				frappe.throw(_("Enter the purchase order item only once on this notice."))
 			seen.add(row.purchase_order_item)

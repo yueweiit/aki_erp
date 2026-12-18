@@ -6,6 +6,7 @@ from frappe.utils import flt
 
 from client_akivision.utils import supply_setup
 from client_akivision.utils.supply_planning import DEMAND, release_unused
+from client_akivision.utils.purchase_destination import matches_demand
 from client_akivision.utils.supply_stock import ACTIVE_CLAIM, EPSILON, excess_supply, lock_company
 
 
@@ -91,7 +92,7 @@ def enqueue_order(order):
 
 
 def earlier_lines(order, after=None):
-	"""Only lines competing for the same item and warehouse may precede this order's lines."""
+	"""Unassigned purchase lots are shared across warehouses of the same company."""
 	return frappe.db.sql(
 		"""SELECT si.name, so.name sales_order, si.idx, si.item_code,
 			COALESCE(NULLIF(si.warehouse,''),so.set_warehouse) warehouse,
@@ -104,7 +105,6 @@ def earlier_lines(order, after=None):
 		AND NOT EXISTS (SELECT 1 FROM `tabProduct Bundle` pb WHERE pb.name=si.item_code AND pb.disabled=0)
 		AND EXISTS (SELECT 1 FROM `tabSales Order Item` t WHERE t.parent=%(order)s
 			AND t.item_code=si.item_code AND t.qty>t.delivered_qty AND t.delivered_by_supplier=0
-			AND COALESCE(NULLIF(t.warehouse,''),%(warehouse)s)=COALESCE(NULLIF(si.warehouse,''),so.set_warehouse)
 			AND (COALESCE(si.delivery_date,so.delivery_date),so.name,si.idx)
 				<(COALESCE(t.delivery_date,%(date)s),%(order)s,t.idx))
 		AND (COALESCE(si.delivery_date,so.delivery_date),so.name,si.idx)>(%(after_date)s,%(after_order)s,%(after_idx)s)
@@ -112,7 +112,6 @@ def earlier_lines(order, after=None):
 		dict(
 			company=order.company,
 			order=order.name,
-			warehouse=order.set_warehouse,
 			date=order.delivery_date,
 			after_date=after[0] if after else "1000-01-01",
 			after_order=after[1] if after else "",
@@ -177,18 +176,11 @@ def credit_release(doc, method):
 		["reference_type", "reference_name", "custom_aki_source_row"],
 		as_dict=True,
 	)
-	if not inspection:
+	# Purchase receipts also need cross-warehouse tracking in supply_transfer.record_putaway.
+	if not inspection or inspection.reference_type != "Stock Entry":
 		return
-	if inspection.reference_type == "Purchase Receipt":
-		target = frappe.db.get_value(
-			"Purchase Receipt Item", inspection.custom_aki_source_row, "purchase_order_item"
-		)
-		field, types = "reference_row", ("Incoming", "Dedicated")
-	elif inspection.reference_type == "Stock Entry":
-		target = frappe.db.get_value("Stock Entry", inspection.reference_name, "work_order")
-		field, types = "reference_name", ("Production",)
-	else:
-		return
+	target = frappe.db.get_value("Stock Entry", inspection.reference_name, "work_order")
+	field, types = "reference_name", ("Production",)
 	if not target:
 		return
 	lock_company(doc.company)
@@ -242,11 +234,7 @@ def validate_source(doc, method=None):
 	):
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
 	if doc.doctype == "Material Request":
-		if (
-			len(doc.items) != 1
-			or doc.items[0].item_code != d.item_code
-			or doc.items[0].warehouse != d.warehouse
-		):
+		if not matches_demand(doc, d):
 			frappe.throw(_("The request no longer matches its source material and warehouse."))
 		qty = flt(doc.items[0].stock_qty)
 	else:

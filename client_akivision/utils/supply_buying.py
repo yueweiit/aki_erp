@@ -11,6 +11,7 @@ from client_akivision.utils import purchase_comparison as comparison
 from client_akivision.utils.auto_draft_origin import register_generated_draft
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 from client_akivision.utils.purchase_order_payment_flow import sync_purchase_order_flow
+from client_akivision.utils.purchase_destination import matches_demand
 from client_akivision.utils.supply_stock import EPSILON, excess_supply, lock_company
 
 
@@ -200,12 +201,7 @@ def active_request(mr, *, skip_inactive=False):
 			if skip_inactive:
 				return None
 			frappe.throw(_("The source demand is inactive. Review its linked documents."))
-	if (
-		len(mr.items) != 1
-		or mr.company != d.company
-		or mr.items[0].item_code != d.item_code
-		or mr.items[0].warehouse != d.warehouse
-	):
+	if not matches_demand(mr, d):
 		frappe.throw(_("The request no longer matches its source material and warehouse."))
 	return d
 

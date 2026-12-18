@@ -13,6 +13,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, cint, flt, nowdate
 
+from client_akivision.utils.safety_stock_reorder import pending_replenishment, reorder_quantity
 
 PRODUCTION_PURPOSES = {"Manufacture", "Material Transfer for Manufacture"}
 
@@ -51,6 +52,13 @@ def check_reorder_for_stock_entry(stock_entry_name):
 	if not pairs:
 		return []
 
+	candidates = {pair: _get_reorder_candidate(*pair) for pair in pairs}
+	groups = {
+		pair: row.warehouse_group for pair, row in candidates.items()
+		if row and row.material_request_type == "Purchase" and row.warehouse_group and row.warehouse_group != pair[1]
+	}
+	pending_stock = pending_replenishment(pairs, groups)
+	group_stock = _group_projected_qty(groups)
 	requests = defaultdict(list)
 	for item_code, warehouse in sorted(pairs):
 		if frappe.db.get_value("Work Order", stock_entry.work_order, "custom_layered_mode"):
@@ -58,11 +66,12 @@ def check_reorder_for_stock_entry(stock_entry_name):
 			pending, _ = _pending(stock_entry.work_order, item_code, warehouse)
 			if pending > 0:
 				continue
-		candidate = _get_reorder_candidate(item_code, warehouse)
+		candidate = candidates[item_code, warehouse]
 		if not candidate:
 			continue
 
-		projected_qty = _get_projected_qty(item_code, warehouse)
+		group = groups.get((item_code, warehouse))
+		projected_qty = group_stock.get((item_code, group), 0) if group else _get_projected_qty(item_code, warehouse)
 		threshold = flt(candidate.reorder_level)
 		if not threshold or projected_qty > threshold:
 			continue
@@ -70,7 +79,8 @@ def check_reorder_for_stock_entry(stock_entry_name):
 		if _has_open_request(item_code, warehouse, candidate.material_request_type):
 			continue
 
-		qty = max(flt(candidate.reorder_qty), threshold - projected_qty)
+		held = pending_stock.get((item_code, warehouse), 0) if candidate.material_request_type == "Purchase" else 0
+		qty = reorder_quantity(threshold, flt(candidate.reorder_qty), projected_qty, held)
 		if qty <= 0:
 			continue
 
@@ -80,6 +90,9 @@ def check_reorder_for_stock_entry(stock_entry_name):
 				"item_code": item_code,
 				"warehouse": warehouse,
 				"qty": qty,
+				"projected_on_hand": projected_qty + held,
+				"reorder_level": threshold,
+				"reorder_qty": candidate.reorder_qty,
 				"schedule_date": add_days(nowdate(), cint(candidate.lead_time_days)),
 				"item_name": candidate.item_name,
 				"item_group": candidate.item_group,
@@ -126,7 +139,7 @@ def _get_reorder_candidate(item_code, warehouse):
 	rows = frappe.get_all(
 		"Item Reorder",
 		filters={"parent": item_code, "warehouse": warehouse},
-		fields=["warehouse_reorder_level", "warehouse_reorder_qty", "material_request_type"],
+		fields=["warehouse_reorder_level", "warehouse_reorder_qty", "material_request_type", "warehouse_group"],
 		limit=1,
 	)
 	row = rows[0] if rows else None
@@ -137,6 +150,7 @@ def _get_reorder_candidate(item_code, warehouse):
 	return frappe._dict(
 		{
 			"reorder_level": max(safety_stock, flt(row.warehouse_reorder_level) if row else 0),
+			"warehouse_group": row.warehouse_group if row else None,
 			"reorder_qty": max(
 				flt(row.warehouse_reorder_qty) if row else 0,
 				flt(item.min_order_qty) if row is None else 0,
@@ -150,6 +164,21 @@ def _get_reorder_candidate(item_code, warehouse):
 			"purchase_uom": item.purchase_uom,
 		}
 	)
+
+
+def _group_projected_qty(groups):
+	if not groups:
+		return {}
+	return {
+		(item, group): flt(qty)
+		for item, group, qty in frappe.db.sql(
+			"""SELECT b.item_code,g.name,SUM(b.projected_qty) FROM tabWarehouse g
+			JOIN tabWarehouse w ON w.company=g.company AND w.lft>=g.lft AND w.rgt<=g.rgt
+			JOIN tabBin b ON b.warehouse=w.name
+			WHERE (b.item_code,g.name) IN %s GROUP BY b.item_code,g.name""",
+			(tuple({(item, group) for (item, _), group in groups.items()}),),
+		)
+	}
 
 
 def _get_projected_qty(item_code, warehouse):
@@ -168,7 +197,7 @@ def _has_open_request(item_code, warehouse, request_type):
 			  AND mr.material_request_type = %(request_type)s
 			  AND COALESCE(mr.status, '') NOT IN ('Stopped', 'Cancelled', 'Completed', 'Received')
 			  AND mri.item_code = %(item_code)s
-			  AND mri.warehouse = %(warehouse)s
+			  AND COALESCE(NULLIF(mri.warehouse,''), mri.custom_aki_demand_warehouse) = %(warehouse)s
 			LIMIT 1
 			""",
 			{"item_code": item_code, "warehouse": warehouse, "request_type": request_type},
@@ -196,6 +225,9 @@ def _create_material_request(company, request_type, rows, stock_entry):
 				"item_code": row["item_code"],
 				"warehouse": row["warehouse"],
 				"qty": row["qty"],
+				"projected_on_hand": row.get("projected_on_hand"),
+				"reorder_level": row.get("reorder_level"),
+				"reorder_qty": row.get("reorder_qty"),
 				"schedule_date": row["schedule_date"],
 				"uom": row.get("purchase_uom") or row.get("stock_uom"),
 				"conversion_factor": 1,

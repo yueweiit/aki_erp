@@ -52,7 +52,7 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 			"currency": "CNY", "conversion_rate": 1, "transaction_date": today(), "schedule_date": date,
 			"items": [{
 				"item_code": item or self.fixture.item.name, "qty": qty, "rate": 20,
-				"schedule_date": date, "warehouse": warehouse or self.available,
+				"schedule_date": date, "warehouse": self.available if warehouse is None else warehouse,
 			} for qty in quantities],
 		}).insert().submit()
 
@@ -207,6 +207,43 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 			self.confirm_notice(notice, (10,))
 		self.assertEqual(notice.reload().docstatus, 0)
 		self.assertFalse(frappe.db.exists(receiving.RECEIPT, {"custom_receiving_notice": notice.name}))
+
+	def test_unassigned_purchase_waits_for_warehouse_and_can_be_split(self):
+		self.enable()
+		order = self.order(warehouse="")
+		self.assertFalse(order.reload().items[0].warehouse)
+		notice = self.drafts(order)[0]
+		self.assertFalse(notice.items[0].warehouse)
+		self.confirm_notice(notice, (10,))
+		receipt = self.submit_receipt(self.drafts(notice)[0])
+		self.assertEqual(receipt.items[0].warehouse, self.quarantine)
+		qi = self.complete_inspection(self.drafts(receipt)[0], 8)
+		self.drafts(qi, expected=0)
+		step = receiving.get_next_step(qi.doctype, qi.name)
+		self.assertTrue(step["needs_destination"])
+		self.assertFalse(step["can_retry"])
+		self.assertEqual((step["accepted_qty"], step["rejected_qty"]), (8, 2))
+		with self.assertRaises(frappe.ValidationError):
+			receiving.prepare_putaway(qi.name, self.available, 9)
+		with self.assertRaises(frappe.ValidationError):
+			receiving.prepare_putaway(qi.name, self.quarantine, 4)
+		first = receiving.prepare_putaway(qi.name, self.available, 3)
+		self.assertEqual(receiving.prepare_putaway(qi.name, self.available, 3), first)
+		release = frappe.get_doc("Stock Entry", first)
+		self.assertEqual(self.ledger_count(release), 0)
+		self.assertEqual([r.qty for r in release.items], [3, 2])
+		release.update(dict(set_posting_time=1, posting_time="11:00:00"))
+		release.submit()
+		self.drafts(qi, expected=0)
+		self.assertEqual(receiving.get_next_step(qi.doctype, qi.name)["accepted_qty"], 5)
+		second = receiving.prepare_putaway(qi.name, self.available, 5)
+		last = frappe.get_doc("Stock Entry", second)
+		last.update(dict(set_posting_time=1, posting_time="11:05:00"))
+		last.submit()
+		self.assertFalse(receiving.get_next_step(qi.doctype, qi.name).get("needs_destination"))
+		self.assertFalse(order.reload().items[0].warehouse)
+		last.cancel()
+		self.assertEqual(receiving.get_next_step(qi.doctype, qi.name)["accepted_qty"], 5)
 
 	def test_missing_release_destination_keeps_submitted_inspection(self):
 		self.enable()

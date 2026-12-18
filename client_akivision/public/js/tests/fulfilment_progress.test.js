@@ -41,7 +41,7 @@ function setup(doctype, values) {
 	const refresh = () => handlers[doctype].refresh(frm);
 	refresh();
 	return {
-		frm, calls, routes, actions, timers, refresh, submit: () => handlers[doctype].on_submit(frm),
+		frappe, frm, calls, routes, actions, timers, refresh, submit: () => handlers[doctype].on_submit(frm),
 		async respond(index, message) {
 			calls[index].resolve({message});
 			await new Promise(setImmediate);
@@ -94,4 +94,55 @@ test("transfer links to the work order and generated manufacture draft in place"
 	await flow.respond(0, {links: [{doctype: "Stock Entry", name: "PROD"}], issues: []});
 	assert.deepEqual(flow.frm._akiProgress.content.map(row => row.attrs.href), ["Work Order/WO", "Stock Entry/PROD"]);
 	assert.deepEqual(flow.routes, []);
+});
+
+test("putaway prompts for the actual warehouse and sends only the chosen quantity", async () => {
+	const flow = setup("Quality Inspection", {company: "A", docstatus: 1, __onload: {aki_auto_receiving: true}});
+	await flow.respond(0, {drafts: [], needs_destination: true, accepted_qty: 8, rejected_qty: 2});
+	const [button] = flow.frm._akiProgress.content;
+	assert.equal(button.attrs.text, "Choose Putaway Location");
+	let callback;
+	flow.frappe.prompt = (fields, action) => {
+		assert.equal(fields[0].get_query().filters.company, "A");
+		assert.equal(fields[0].get_query().filters.is_group, 0);
+		assert.equal(fields[1].default, 8);
+		assert.equal(fields[2].default, 2);
+		assert.equal(fields[2].read_only, 1);
+		callback = action;
+	};
+	button.click();
+	const pending = callback({warehouse: "RAW", qty: 3, rejected_qty: 99});
+	const {request} = flow.calls[1];
+	assert.equal(request.type, "POST");
+	assert.match(request.method, /\.prepare_putaway$/);
+	assert.deepEqual({...request.args}, {inspection: "SOURCE", warehouse: "RAW", qty: 3});
+	await flow.respond(1, "RELEASE");
+	await pending;
+	assert.deepEqual(flow.routes, [["Form", "Stock Entry", "RELEASE"]]);
+});
+
+test("the transfer prompt tracks the chosen allocation and ignores a stale form", async () => {
+	const transfers = [
+		{name: "A", item_code: "LENS", source: "RAW", target: "WO-1", qty: 5},
+		{name: "B", item_code: "LENS", source: "RAW", target: "WO-2", qty: 2},
+	];
+	const flow = setup("Stock Entry", {company: "A", docstatus: 1, __onload: {aki_pending_transfers: transfers}});
+	let dialog;
+	flow.frappe.ui.Dialog = class {
+		constructor(options) { Object.assign(this, options); }
+		show() { dialog = this; }
+		set_value(key, value) { this[key] = value; }
+		hide() { this.hidden = true; }
+	};
+	flow.actions["Transfer to Demand Warehouse"]();
+	dialog.fields[0].onchange.call({get_value: () => "B"});
+	assert.equal(dialog.qty, 2);
+	const pending = dialog.primary_action({name: "B", qty: 1});
+	assert.deepEqual({...flow.calls[0].request.args}, {name: "B", qty: 1, company: "A"});
+	await flow.respond(0, "MOVE");
+	await pending;
+	assert.deepEqual(flow.routes, [["Form", "Stock Entry", "MOVE"]]);
+	flow.frm.doc = {...flow.frm.doc, name: "OTHER"};
+	await dialog.primary_action({name: "A", qty: 1});
+	assert.equal(flow.calls.length, 1);
 });

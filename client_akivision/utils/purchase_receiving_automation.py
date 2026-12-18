@@ -593,6 +593,9 @@ def _prepare_release(inspection):
 		target = frappe.db.get_value(
 			"Purchase Order Item", {"name": row.purchase_order_item, "parent": row.purchase_order}, "warehouse"
 		)
+	if accepted > quality.EPSILON and receipt.doctype == RECEIPT and not target:
+		# The inspector confirms quantities. The warehouse operator chooses the actual bin.
+		return
 	if accepted > quality.EPSILON and (not target or quality.state(target) != "Available"):
 		frappe.throw(_("Select an available destination warehouse from the inspection to prepare the release."))
 	reject_warehouse = frappe.get_cached_value("Company", receipt.company, "custom_aki_rejected_warehouse")
@@ -685,6 +688,45 @@ def _read_source(doctype, name):
 	return doc
 
 
+def _putaway(doc):
+	"""Called only for a readable, submitted inspection. Never infer a destination from item defaults."""
+	if doc.doctype != INSPECTION or doc.reference_type != RECEIPT or not quality.enabled(doc.company):
+		return None
+	if not (set(frappe.get_roles()) & {"Stock User", "Stock Manager", "System Manager"}
+		and frappe.has_permission(TRANSFER, "create") and frappe.has_permission(RECEIPT, "read", doc=doc.reference_name)
+		and frappe.has_permission("Company", "read", doc=doc.company)):
+		return None
+	receipt, row, source, _ = quality.source_details(doc)
+	if not (frappe.has_permission("Warehouse", "read", doc=source) and access_policy.matches("Warehouse", source)):
+		return None
+	if not row.purchase_order_item or frappe.db.get_value(
+		"Purchase Order Item", {"name": row.purchase_order_item, "parent": row.purchase_order}, "warehouse"
+	):
+		return None
+	accepted = flt(doc.custom_accepted_qty) - quality.used_release(doc.name, "Accepted", lock=False)
+	if accepted <= quality.EPSILON:
+		return None
+	rejected = max(flt(doc.custom_rejected_qty) - quality.used_release(doc.name, "Rejected", lock=False), 0)
+	return dict(needs_destination=True, accepted_qty=accepted, rejected_qty=rejected, can_retry=False)
+
+
+@frappe.whitelist(methods=["POST"])
+def prepare_putaway(inspection: str, warehouse: str, qty: float):
+	_read_source(INSPECTION, inspection)
+	doc = _lock_source(INSPECTION, inspection)
+	doc.check_permission("read")
+	if not _applies(doc) or not (remaining := _putaway(doc)):
+		frappe.throw(_("This inspection has no accepted stock awaiting putaway."))
+	quality.warehouse_allowed(warehouse, doc.company, "Available")
+	if not 0 < flt(qty) <= remaining["accepted_qty"]:
+		frappe.throw(_("Enter a positive quantity within the remaining accepted quantity."))
+	if draft := existing_draft(doc):
+		return draft.name
+	rejected = frappe.get_cached_value("Company", doc.company, "custom_aki_rejected_warehouse")
+	entry = quality.build_release(doc.name, flt(qty), remaining["rejected_qty"], warehouse, rejected)
+	return _save_draft(entry)
+
+
 @frappe.whitelist(methods=["GET"])
 def get_next_step(doctype: str, name: str):
 	doc = _read_source(doctype, name)
@@ -694,14 +736,18 @@ def get_next_step(doctype: str, name: str):
 	drafts = []
 	can_read = frappe.has_permission(target, "read")
 	can_retry = frappe.has_permission(target, "create")
+	names = _draft_names(doctype, name) if can_read or can_retry else []
 	if can_read:
-		for draft_name in _draft_names(doctype, name):
+		for draft_name in names:
 			if frappe.has_permission(target, "read", doc=draft_name):
 				drafts.append(draft_name)
-	return {
+	result = {
 		"doctype": target, "drafts": drafts, "issue": doc.get(ISSUE) if can_read or can_retry else None,
-		"can_retry": can_retry,
+		"can_retry": can_retry and not names,
 	}
+	if not names and can_retry and (putaway := _putaway(doc)):
+		result.update(putaway)
+	return result
 
 
 @frappe.whitelist(methods=["POST"])

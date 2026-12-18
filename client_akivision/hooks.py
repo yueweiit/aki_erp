@@ -1052,3 +1052,25 @@ for _dt in ("Sales Order", "Work Order", "Material Request", "Purchase Order", "
 	doctype_list_js[_dt] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + ["public/js/fulfilment_list.js"]
 	if _dt in ("Sales Order", "Work Order", "Material Request"):
 		doctype_js[_dt].append("public/js/purchase_receiving_drafts.js")
+
+# Destination selection is deferred only for AKI purchasing, never for stock posting.
+defer_purchase_warehouse = ["client_akivision.utils.purchase_destination.deferred"]
+after_install.append("client_akivision.utils.purchase_destination.ensure_schema")
+after_migrate.append("client_akivision.utils.purchase_destination.ensure_schema")
+_aki_add_event("Material Request", "before_validate", "client_akivision.utils.purchase_destination.prepare_request")
+for _dt in ("Material Request", "Request for Quotation", "Supplier Quotation", "Purchase Comparison", "Purchase Order"):
+	for _event in ("after_mapping", "before_validate"):
+		_aki_add_event(_dt, _event, "client_akivision.utils.purchase_destination.clear_warehouse_defaults")
+for _dt in ("Material Request", "Request for Quotation", "Supplier Quotation", "Purchase Comparison",
+	"Purchase Order", "Purchase Receiving Notice"):
+	_scripts = doctype_js.get(_dt, [])
+	doctype_js[_dt] = ([_scripts] if isinstance(_scripts, str) else list(_scripts)) + ["public/js/purchase_destination.js"]
+
+_supply_transfer = "client_akivision.utils.supply_transfer"
+for _dt in ("Stock Entry", "Purchase Receipt"):
+	_aki_add_event(_dt, "onload", _supply_transfer + ".onload")
+	_aki_add_event(_dt, "on_submit", _supply_transfer + ".record_putaway")
+	_aki_add_event(_dt, "on_cancel", _supply_transfer + ".apply_move")
+for _event in ("validate", "before_submit"):
+	_aki_add_event("Stock Entry", _event, _supply_transfer + ".validate_move")
+_aki_add_event("Stock Entry", "on_submit", _supply_transfer + ".apply_move")

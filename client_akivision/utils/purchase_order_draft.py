@@ -4,9 +4,6 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate
 
-from client_akivision.client_akivision.doctype.supplier_quote_import.supplier_quote_import import (
-	_default_warehouse,
-)
 from client_akivision.utils.auto_draft_origin import register_generated_draft
 
 
@@ -81,7 +78,7 @@ def _add_item_to_supplier_po_draft(
 	reused, otherwise a fresh draft is created. Optional MR line references are
 	carried onto the PO item so the Material Request tracks ordering natively,
 	and the PO links back to the originating Purchase Comparison. An explicit
-	warehouse wins over the default warehouse chain.
+	warehouse is preserved for compatibility. New demand has no planned destination.
 	"""
 	if not frappe.has_permission("Purchase Order", "create"):
 		frappe.throw(_("没有创建采购订单的权限"), frappe.PermissionError)
@@ -180,7 +177,7 @@ def _make_item(
 		"qty": qty,
 		"rate": rate,
 		"uom": uom or frappe.db.get_value("Item", item_code, "stock_uom"),
-		"warehouse": warehouse or _default_warehouse(item_code, company),
+		"warehouse": warehouse,
 		"schedule_date": getdate(),
 	}
 	if conversion_factor is not None:

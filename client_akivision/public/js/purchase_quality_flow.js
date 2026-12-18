@@ -49,18 +49,28 @@ frappe.ui.form.on("Quality Inspection", {
 		);
 
 		if (frm.doc.docstatus === 1 && ["Accepted", "Rejected"].includes(frm.doc.status) && !frm.doc.reference_name) {
-			frm.add_custom_button(__("创建采购入库单"), () => {
-				frappe.call({
+			const doc = frm.doc;
+			const createReceipt = (warehouse) => {
+				if (frm.doc !== doc) return;
+				return frappe.call({
 					method: "client_akivision.utils.purchase_quality_flow.create_purchase_receipt_from_quality",
-					args: { receiving_notice: frm.doc.custom_receiving_notice },
+					args: { receiving_notice: doc.custom_receiving_notice, purchase_order: doc.custom_purchase_order, warehouse },
 					freeze: true,
 					freeze_message: __("正在创建采购入库单..."),
 				}).then(({ message }) => {
-					if (message?.purchase_receipt) {
+					if (message?.needs_destination && frm.doc === doc) {
+						frappe.prompt([{
+							fieldname: "warehouse", fieldtype: "Link", options: "Warehouse",
+							label: __("Actual Putaway Location"), only_select: true, reqd: 1,
+							get_query: () => ({filters: {company: doc.company, is_group: 0,
+								disabled: 0, custom_aki_stock_state: "Available"}}),
+						}], values => createReceipt(values.warehouse), __("Choose Putaway Location"));
+					} else if (message?.purchase_receipt) {
 						frappe.msgprint(frappe.utils.get_form_link("Purchase Receipt", message.purchase_receipt, true, frappe.utils.escape_html(message.purchase_receipt)));
 					}
 				});
-			}, __("创建"));
+			};
+			frm.add_custom_button(__("创建采购入库单"), () => createReceipt(), __("创建"));
 		}
 		if (frm.doc.docstatus === 1 && frm.doc.reference_type === "Purchase Receipt"
 			&& frm.doc.reference_name && (frm.doc.custom_purchase_quality_items || []).some(row => flt(row.rejected_qty) > 0)) {

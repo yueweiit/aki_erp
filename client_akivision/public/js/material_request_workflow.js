@@ -1012,6 +1012,7 @@ function toggle_injection_molding_weight_fields(frm) {
 	}
 
 	rebuild_material_request_item_grid(grid);
+	globalThis.aki?.purchaseDestination?.(frm);
 }
 
 

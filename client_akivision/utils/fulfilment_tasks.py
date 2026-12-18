@@ -155,7 +155,11 @@ def _sources(role, view):
 		],
 		"warehouse": [
 			("review_receipt", "Purchase Receipt", {"docstatus": 0, "is_return": 0, QUALITY_SOURCE: 1}),
+			("putaway", "Quality Inspection", {"docstatus": 1, "reference_type": "Purchase Receipt",
+				"custom_aki_source_row": ["is", "set"], "custom_accepted_qty": [">", 0]}),
 			("review_release", "Stock Entry", release),
+			("warehouse_transfer", "Stock Entry", {"docstatus": 1, "purpose": "Material Transfer"}),
+			("warehouse_transfer", "Purchase Receipt", {"docstatus": 1, "is_return": 0}),
 			("dispatch", "Delivery Note", {
 				"is_return": 0, "docstatus": 1, MANAGED: 1, "custom_aki_dispatch_status": "Awaiting Dispatch",
 			}),
@@ -226,14 +230,22 @@ def _awaiting_draft(stage, doctype, table):
 			receipt_row & (warehouses.company == table.company) & (quantity - Coalesce(inspected, 0) > quality_release.EPSILON)
 			& ~ExistsCriterion(frappe.qb.from_(target).select(target.name).where(inspection_row))
 		))
-	if stage == "await_release_draft":
+	if stage in ("await_release_draft", "putaway"):
 		detail = frappe.qb.DocType("Stock Entry Detail")
 		posted = (frappe.qb.from_(target).join(detail).on(detail.parent == target.name)
 			.select(Sum(detail.transfer_qty)).where((target[RELEASE_SOURCE] == table.name) & (target.docstatus == 1)))
-		unreleased = (table.custom_accepted_qty > Coalesce(posted.where(detail.custom_aki_release_kind == "Accepted"), 0)) | (
+		accepted = table.custom_accepted_qty > Coalesce(posted.where(detail.custom_aki_release_kind == "Accepted"), 0)
+		receipt = frappe.qb.DocType("Purchase Receipt Item")
+		order = frappe.qb.DocType("Purchase Order Item")
+		pending = accepted & (table.reference_type == "Purchase Receipt") & ExistsCriterion(
+			frappe.qb.from_(receipt).join(order).on(order.name == receipt.purchase_order_item)
+			.select(receipt.name).where((receipt.name == table.custom_aki_source_row)
+				& (receipt.parent == table.reference_name) & (Coalesce(order.warehouse, "") == ""))
+		)
+		unreleased = accepted | (
 			table.custom_rejected_qty > Coalesce(posted.where(detail.custom_aki_release_kind == "Rejected"), 0)
 		)
-		return unreleased & ~ExistsCriterion(frappe.qb.from_(target).select(target.name).where(drafts))
+		return (pending if stage == "putaway" else (unreleased & ~pending)) & ~ExistsCriterion(frappe.qb.from_(target).select(target.name).where(drafts))
 	return ~ExistsCriterion(frappe.qb.from_(target).select(target.name).where(drafts))
 
 
@@ -263,6 +275,12 @@ def _candidate_query(stage, doctype, filters, company, query):
 		if meta.has_field("custom_production_shortage_request"):
 			shortage |= table.custom_production_shortage_request == 1
 		rows = rows.where(shortage)
+	if stage == "warehouse_transfer":
+		transfer = frappe.qb.DocType("AKI Supply Transfer")
+		rows = rows.where(ExistsCriterion(frappe.qb.from_(transfer).select(transfer.name).where(
+			(transfer.company == table.company) & (transfer.source_type == doctype)
+			& (transfer.source_document == table.name) & (transfer.remaining_qty > 0)
+		)))
 	if stage in ("sales_exception", "production_exception"):
 		if not frappe.db.table_exists("AKI Supply Demand"):
 			return None
@@ -280,7 +298,7 @@ def _candidate_query(stage, doctype, filters, company, query):
 		rows = rows.where(~ExistsCriterion(frappe.qb.from_(entry).select(entry.name).where(
 			(entry.work_order == table.name) & (entry.docstatus == 0) & entry.purpose.isin(PRODUCTION_PURPOSES)
 		)))
-	if stage in ("await_inspection_draft", "await_receipt_draft", "await_release_draft"):
+	if stage in ("await_inspection_draft", "await_receipt_draft", "await_release_draft", "putaway"):
 		if stage == "await_inspection_draft":
 			if not (frappe.has_permission("Warehouse", "read") and frappe.has_permission("Quality Inspection", "create")):
 				return None
@@ -395,6 +413,15 @@ def _task(candidate, company, view):
 		if stage == "retry":
 			task["issue"] = info["issue"] or _("Open the source document for the draft preparation error.")
 			task["action"] = "retry" if info["can_retry"] else "open"
+	elif stage == "warehouse_transfer":
+		from client_akivision.utils.supply_transfer import pending
+
+		if not pending(doc):
+			return None
+	elif stage == "putaway":
+		info = receiving.get_next_step(doc.doctype, doc.name)
+		if not info or not info.get("needs_destination"):
+			return None
 	elif stage == "review_release":
 		inspection = frappe.get_doc("Quality Inspection", doc.get(RELEASE_SOURCE))
 		if inspection.docstatus != 1 or not inspection.has_permission("read"):

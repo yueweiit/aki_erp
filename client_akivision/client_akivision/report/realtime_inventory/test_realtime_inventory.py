@@ -29,6 +29,7 @@ class TestRealtimeInventory(IntegrationTestCase):
 			patch.object(report, "visible_item_groups", return_value=["成品"]),
 			patch.object(report, "execute_stock_balance", return_value=([], [stock])) as balance,
 			patch.object(report, "get_purchase_in_transit", return_value={}),
+			patch.object(report, "unassigned_purchase", return_value=({}, {})),
 			patch.object(report, "get_historical_locations", return_value={}),
 			patch.object(report, "get_finished_goods_bins", return_value=bins) as finished_bins,
 			patch.object(frappe, "get_list", return_value=[
@@ -62,6 +63,7 @@ class TestRealtimeInventory(IntegrationTestCase):
 			patch.object(access_policy_inventory, "get_finished_goods_bins", return_value=bins) as finished_bins,
 			patch.object(frappe, "get_list", return_value=items),
 			patch.object(frappe.db, "sql", return_value=[]),
+			patch.object(report, "unassigned_purchase", return_value=({"hidden": 3}, {"hidden": 8})),
 		):
 			columns, rows = access_policy_inventory.execute(frappe._dict(
 				company="one", to_date=nowdate(), show_zero_finished_goods=1,

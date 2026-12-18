@@ -148,7 +148,7 @@ def get_plan(doctype, name):
 	refs = frappe.get_all(
 		"AKI Supply Allocation",
 		filters={"parent": ["in", list(rows)]},
-		fields=["parent", "reference_type", "reference_name", "qty", "held_qty"],
+		fields=["parent", "reference_type", "reference_name", "qty", "held_qty", "kind"],
 		order_by="idx",
 	)
 	refs.extend(delivery_refs)
@@ -167,8 +167,12 @@ def get_plan(doctype, name):
 	actions = {name: set() for name in rows}
 	seen = set()
 	for r in refs:
+		if r.get("kind") == "Incoming" and flt(r.qty) + flt(r.held_qty) <= EPSILON:
+			continue
 		key = (r.parent, r.reference_type, r.reference_name)
-		if flt(r.qty) > 0:
+		if r.get("kind") == "Transfer":
+			actions[r.parent].add("Awaiting Warehouse Transfer")
+		elif flt(r.qty) > 0:
 			action = {
 				("Work Order", 0): "Production to release work order",
 				("Work Order", 1): "Production in progress",

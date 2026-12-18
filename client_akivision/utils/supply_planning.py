@@ -289,7 +289,6 @@ def create_request(d, order, info):
 			uom=info.stock_uom,
 			stock_uom=info.stock_uom,
 			conversion_factor=1,
-			warehouse=d.warehouse,
 			schedule_date=date,
 			project=order.project,
 		),
@@ -391,6 +390,30 @@ def production_shares(required, on_hand, refs):
 			yield ref, needed
 
 
+def _reassign_incoming(displaced):
+	"""Apply the other side of a priority change under the same company lock as the new plan."""
+	from client_akivision.utils.supply_events import enqueue_order
+
+	allocations, demands, orders = {}, {}, set()
+	for r, released, posted in displaced:
+		a = allocations.setdefault(r.allocation, dict(qty=flt(r.qty), held_qty=flt(r.held_qty)))
+		a["qty"] = max(a["qty"] - released - posted, 0)
+		a["held_qty"] += posted
+		d = demands.setdefault(r.name, dict(incoming_qty=flt(r.incoming_qty), held_qty=flt(r.held_total)))
+		d["incoming_qty"] = max(d["incoming_qty"] - released - posted, 0)
+		d["held_qty"] += posted
+		d["shortage_qty"] = max(
+			flt(r.required_qty) - flt(r.stock_qty) - flt(r.arranged_qty) - d["incoming_qty"] - d["held_qty"], 0
+		)
+		if r.status == "Covered" and d["shortage_qty"] > EPSILON:
+			d["status"] = "Open"
+		orders.add(r.sales_order)
+	frappe.db.bulk_update("AKI Supply Allocation", allocations, update_modified=False)
+	frappe.db.bulk_update(DEMAND, demands, update_modified=False)
+	for name in sorted(orders):
+		enqueue_order(name)
+
+
 def plan_line(
 	order,
 	row,
@@ -428,6 +451,7 @@ def plan_line(
 		mark_review(d, _("Set the source warehouse on the demand before planning."))
 		save_demand(d)
 		return
+	displaced = []
 	try:
 		warehouse_allowed(wh, order.company, "Available")
 		if work:
@@ -437,7 +461,7 @@ def plan_line(
 			d.soft_qty = min(d.stock_qty, root_soft)
 		production = work_references(order, row, work, d, ambiguous)
 		net = required - d.stock_qty - sum(r.qty + r.held_qty for r in production)
-		refs = production + stock.purchase_coverage(d, net)
+		refs = production + stock.purchase_coverage(d, net, sales_idx=row.idx, displaced=displaced)
 		for ref in refs:
 			d.append("supplies", ref)
 			d.held_qty += ref.held_qty
@@ -465,6 +489,8 @@ def plan_line(
 	except (frappe.ValidationError, frappe.PermissionError) as exc:
 		mark_review(d, frappe.utils.strip_html(str(exc)))
 	save_demand(d)
+	if displaced:
+		_reassign_incoming(displaced)
 	for ref, needed_work in production_shares(d.required_qty, d.stock_qty, d.supplies):
 		if needed_work <= EPSILON:
 			continue

@@ -11,6 +11,7 @@ EPSILON = 0.000001
 # Ignore obsolete claims immediately, including records paused before the release hook existed.
 ACTIVE_CLAIM = """NOT EXISTS (SELECT 1 FROM `tabSales Order` so WHERE so.name=d.sales_order
 	AND (so.docstatus!=1 OR so.status IN ('Closed','On Hold','Cancelled') OR so.custom_aki_fulfilment_paused=1))"""
+RESERVED_QTY = "GREATEST(reserved_qty-delivered_qty-transferred_qty-consumed_qty,0)"
 
 
 def lock_company(company):
@@ -30,7 +31,9 @@ def reference(kind, doctype, name, row="", qty=0, held=0, batch=""):
 
 
 def soft_claims(company, item, warehouse, *, demand="", sales_rows=(), lock=True):
-	return flt(
+	from client_akivision.utils.supply_transfer import outstanding
+
+	return outstanding(company, item, warehouse, lock=lock) + flt(
 		frappe.db.sql(
 			f"""SELECT SUM(soft_qty) FROM `tabAKI Supply Demand` d
 		WHERE company=%s AND item_code=%s AND warehouse=%s AND status!='Released' AND name!=%s
@@ -45,8 +48,7 @@ def available_stock(item, warehouse, work=None, sales_row=None, *, lock=True):
 		"Bin", {"item_code": item, "warehouse": warehouse}, "actual_qty", for_update=lock
 	)
 	reservations = frappe.db.sql(
-		"""SELECT voucher_type,voucher_no,voucher_detail_no,
-		GREATEST(reserved_qty-delivered_qty-transferred_qty-consumed_qty,0) qty
+		f"""SELECT voucher_type,voucher_no,voucher_detail_no, {RESERVED_QTY} qty
 		FROM `tabStock Reservation Entry` WHERE docstatus=1 AND item_code=%s AND warehouse=%s""" + (" FOR UPDATE" if lock else ""),
 		(item, warehouse),
 		as_dict=True,
@@ -187,7 +189,14 @@ def excess_supply(demand):
 
 def pending_quarantine_qty(source_type, qty):
 	# r is the receipt detail, p its parent. Both inspection and release quantities are stock units.
-	return f"""GREATEST({qty}
+	# A return from quarantine reduces the uninspected balance. Returns after release
+	# come from a different warehouse and have already left this pool.
+	returned = ""
+	if source_type == "Purchase Receipt":
+		returned = """-COALESCE((SELECT SUM(ABS(ret.stock_qty)) FROM `tabPurchase Receipt Item` ret
+			JOIN `tabPurchase Receipt` pr ON pr.name=ret.parent WHERE pr.docstatus=1 AND pr.is_return=1
+			AND pr.return_against=p.name AND ret.purchase_receipt_item=r.name AND ret.warehouse=r.warehouse),0)"""
+	return f"""GREATEST({qty} {returned}
 		-COALESCE((SELECT SUM(q.custom_rejected_qty) FROM `tabQuality Inspection` q
 			WHERE q.docstatus=1 AND q.reference_type='{source_type}' AND q.reference_name=p.name
 			AND q.custom_aki_source_row=r.name),0)
@@ -200,7 +209,8 @@ def purchase_rows(demand):
 	requests = frappe.db.sql(
 		"""SELECT i.name, i.parent FROM `tabMaterial Request Item` i
 		JOIN `tabMaterial Request` m ON m.name=i.parent
-		WHERE m.company=%s AND i.item_code=%s AND i.warehouse=%s AND (m.custom_aki_supply_demand=%s
+		WHERE m.company=%s AND i.item_code=%s AND (i.warehouse=%s OR COALESCE(i.warehouse,'')='')
+			AND m.material_request_type='Purchase' AND (m.custom_aki_supply_demand=%s
 			OR i.sales_order=%s OR i.sales_order_item=%s OR m.custom_shortage_source_sales_order=%s
 			OR %s IN (m.work_order,m.custom_shortage_source_work_order,m.custom_layered_work_order))
 			ORDER BY m.name,i.name FOR UPDATE""",
@@ -232,7 +242,8 @@ def purchase_rows(demand):
 		i.material_request_item, i.material_request, i.project, po.project AS header_project,
 		po.docstatus, po.status, po.supplier
 		FROM `tabPurchase Order Item` i JOIN `tabPurchase Order` po ON po.name=i.parent
-		WHERE po.company=%(company)s AND po.docstatus<2 AND i.item_code=%(item)s AND i.warehouse=%(warehouse)s
+		WHERE po.company=%(company)s AND po.docstatus<2 AND i.item_code=%(item)s
+		AND (i.warehouse=%(warehouse)s OR COALESCE(i.warehouse,'')='')
 		AND COALESCE(i.delivered_by_supplier,0)=0 AND COALESCE(po.is_subcontracted,0)=0
 		AND (i.sales_order=%(so)s OR i.sales_order_item=%(line)s OR i.material_request IN %(requests)s
 			OR i.material_request_item IN %(rows)s OR EXISTS (SELECT 1 FROM `tabPurchase Order Source Allocation` a
@@ -291,7 +302,7 @@ def delivery_lots(row, plans, held):
 		yield date, key, open_qty, posted - done
 
 
-def purchase_coverage(demand, net_need):
+def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None):
 	"""Dedicated requests and their POs form one chain. Only unbound, submitted PO lots are shared."""
 	po_rows = purchase_rows(demand)
 	po_names = tuple(p.name for p in po_rows) or ("",)
@@ -300,9 +311,12 @@ def purchase_coverage(demand, net_need):
 		"""SELECT i.name, i.parent, i.stock_qty, i.sales_order, i.sales_order_item,
 		mr.work_order, mr.custom_shortage_source_work_order AS source_work, mr.custom_layered_work_order AS layered_work,
 		mr.custom_aki_supply_demand AS demand, mr.custom_shortage_source_sales_order AS source_order,
-		mr.status, mr.docstatus, i.project
+		mr.status, mr.docstatus, i.project, i.custom_aki_demand_warehouse AS reorder_source,
+		(SELECT MIN(src.warehouse) FROM `tabMaterial Request Source Detail` src
+			WHERE src.parent=i.parent AND src.item_code=i.item_code) AS shortage_warehouse
 		FROM `tabMaterial Request Item` i JOIN `tabMaterial Request` mr ON mr.name=i.parent
-		WHERE mr.company=%s AND mr.material_request_type='Purchase' AND i.item_code=%s AND i.warehouse=%s
+		WHERE mr.company=%s AND mr.material_request_type='Purchase' AND i.item_code=%s
+		AND (i.warehouse=%s OR COALESCE(i.warehouse,'')='')
 		AND (mr.custom_aki_supply_demand=%s OR i.sales_order=%s OR i.sales_order_item=%s OR mr.custom_shortage_source_sales_order=%s
 			OR %s IN (mr.work_order,mr.custom_shortage_source_work_order,mr.custom_layered_work_order)
 			OR i.name IN (SELECT material_request_item FROM `tabPurchase Order Item` WHERE name IN %s)
@@ -346,6 +360,8 @@ def purchase_coverage(demand, net_need):
 	def belongs(row):
 		if row.demand:
 			return row.demand == demand.name
+		if row.shortage_warehouse and row.shortage_warehouse != demand.warehouse:
+			return False
 		if demand.work_order:
 			return demand.work_order in (row.work_order, row.source_work, row.layered_work)
 		return row.sales_order_item == demand.sales_order_item or (
@@ -363,6 +379,8 @@ def purchase_coverage(demand, net_need):
 		or r.source_work
 		or r.layered_work
 		or r.project
+		or r.sales_order_item
+		or r.reorder_source
 	}
 	shares = defaultdict(dict)
 	plans = defaultdict(list)
@@ -383,7 +401,9 @@ def purchase_coverage(demand, net_need):
 		):
 			plans[r.purchase_order_item].append(r)
 	ordered = defaultdict(float)
-	refs, lots = [], []
+	from client_akivision.utils.supply_transfer import coverage
+
+	refs, lots = coverage(demand, net_need), []
 	for p in po_rows:
 		sources = shares[p.name]
 		if p.material_request_item and not (set(sources) - {p.material_request_item}):
@@ -417,7 +437,8 @@ def purchase_coverage(demand, net_need):
 				)
 			)
 		elif p.docstatus == 1 and not (
-			p.sales_order or p.project or p.header_project or bound.intersection(sources)
+			p.sales_order or p.sales_order_item or p.project or p.header_project or bound.intersection(sources)
+			or (set(sources) - {r.name for r in requests})
 		):
 			for date, batch, qty, quarantined in delivery_lots(p, plans[p.name], held):
 				if qty > EPSILON or quarantined > EPSILON:
@@ -442,36 +463,66 @@ def purchase_coverage(demand, net_need):
 	remaining = max(net_need - sum(r.qty + r.held_qty for r in refs if r.kind != "Request"), 0)
 	if remaining <= EPSILON or not lots:
 		return refs
-	claimed = defaultdict(float)
-	earlier = defaultdict(float)
+	shared = {p.name for p in po_rows if not p.warehouse}
+	claims = defaultdict(list)
 	for r in frappe.db.sql(
-		f"""SELECT a.reference_row, a.batch_key, a.qty+a.held_qty qty,d.need_date,d.creation,d.name
+		f"""SELECT a.name allocation,a.reference_row,a.batch_key,a.qty,a.held_qty,d.name,d.need_date,
+			d.sales_order,si.idx,d.incoming_qty,d.held_qty held_total,d.status,d.required_qty,d.arranged_qty,d.stock_qty
 		FROM `tabAKI Supply Allocation` a JOIN `tabAKI Supply Demand` d ON d.name=a.parent
-		WHERE a.kind='Incoming' AND a.reference_row IN %s AND a.parent!=%s AND d.status!='Released' AND {ACTIVE_CLAIM}
-		ORDER BY d.need_date,d.creation,d.name FOR UPDATE""",
-		(po_names, demand.name),
+		LEFT JOIN `tabSales Order Item` si ON si.name=d.sales_order_item AND si.parent=d.sales_order
+		WHERE a.kind='Incoming' AND a.reference_row IN %s AND d.company=%s AND d.item_code=%s
+			AND d.status!='Released' AND {ACTIVE_CLAIM}
+		ORDER BY d.need_date,d.sales_order,si.idx,d.creation,d.name,a.idx FOR UPDATE""",
+		(po_names, demand.company, demand.item_code),
 		as_dict=True,
 	):
-		key = (r.reference_row, r.batch_key or "")
-		claimed[key] += flt(r.qty)
-		if (getdate(r.need_date), str(r.creation), r.name) < (
-			getdate(demand.need_date),
-			str(demand.creation),
-			demand.name,
-		):
-			earlier[key] += flt(r.qty)
+		claims[r.reference_row, r.batch_key or ""].append(r)
 	for date, row, batch, parent, qty, held in sorted(lots):
 		if date > getdate(demand.need_date) or date < getdate(today()):
 			qty = 0
-		other = claimed[(row, batch)]
-		free = max(qty + held - other, 0)
-		available_held = min(free, max(held - earlier[(row, batch)], 0))
-		available_incoming = free - available_held
-		take_held = min(remaining, available_held)
-		take = min(remaining - take_held, available_incoming)
+		take, take_held = _allocate_lot(
+			demand, remaining, qty, held, claims[row, batch], sales_idx, displaced if row in shared else None
+		)
 		if take + take_held > EPSILON:
 			refs.append(reference("Incoming", "Purchase Order", parent, row, take, take_held, batch))
 			remaining -= take + take_held
 		if remaining <= EPSILON:
 			break
 	return refs
+
+
+def _allocate_lot(demand, remaining, qty, held, claims, sales_idx, displaced):
+	"""A posted receipt stays with its holder. Only planning may move unreceived units."""
+	# A receipt can post before its planning job runs. Respect existing held allocations first,
+	# then credit newly posted units to the original claimants in sales-line order.
+	unassigned = max(held - sum(flt(r.held_qty) for r in claims), 0)
+	free, available_held = qty, held
+	later = []
+	for r in claims:
+		posted = min(unassigned, flt(r.qty))
+		unassigned -= posted
+		if r.name == demand.name:
+			continue
+		unreceived = flt(r.qty) - posted
+		available_held -= flt(r.held_qty) + posted
+		free -= unreceived
+		# Persist the receipt even when there is enough free stock for the new order.
+		# Otherwise its earlier delivery date would claim the receipt on the next run.
+		if displaced is not None and posted > EPSILON:
+			displaced.append((r, 0, posted))
+		if (
+			displaced is not None and sales_idx and r.idx and unreceived > EPSILON
+			and (getdate(r.need_date), r.sales_order, r.idx) > (getdate(demand.need_date), demand.sales_order, sales_idx)
+		):
+			later.append((r, unreceived))
+	take_held = min(remaining, max(available_held, 0))
+	take = min(remaining - take_held, max(free + sum(q for _, q in later), 0))
+	if take > EPSILON and take > free + EPSILON:
+		replace = take - free
+		for claim, unreceived in reversed(later):
+			released = min(replace, unreceived)
+			displaced.append((claim, released, 0))
+			replace -= released
+			if replace <= EPSILON:
+				break
+	return take, take_held

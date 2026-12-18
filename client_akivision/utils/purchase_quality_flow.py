@@ -288,7 +288,7 @@ def _accepted_inspections(purchase_order):
 
 
 @frappe.whitelist()
-def create_purchase_receipt_from_quality(purchase_order=None, receiving_notice=None):
+def create_purchase_receipt_from_quality(purchase_order=None, receiving_notice=None, warehouse: str | None = None):
 	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
 
 	if receiving_notice:
@@ -354,6 +354,22 @@ def create_purchase_receipt_from_quality(purchase_order=None, receiving_notice=N
 		frappe.throw(_("该收料通知单没有可入库的合格数量"))
 
 	receipt = make_purchase_receipt(po.name, args={"filtered_children": [row.name for row in accepted_rows]})
+	# In the inspect-before-receipt workflow the receipt itself is the first stock posting.
+	from client_akivision.utils import quality_release
+
+	# Mapping may populate both destination fields from the operator's single Warehouse permission.
+	# Only the original PO can tell us which rows actually had an agreed destination.
+	destinations = {r.name: r.warehouse for r in accepted_rows}
+	unassigned = [r for r in receipt.items if not destinations.get(r.purchase_order_item) and frappe.get_cached_value(
+		"Item", r.item_code, "is_stock_item"
+	)]
+	if unassigned and not quality_release.enabled(po.company):
+		if not warehouse:
+			return {"needs_destination": True}
+		quality_release.warehouse_allowed(warehouse, po.company, "Available")
+		receipt.set_warehouse = ""
+		for row in unassigned:
+			row.warehouse = warehouse
 	receipt.custom_purchase_order = po.name
 	if notice:
 		receipt.custom_receiving_notice = notice.name
@@ -363,8 +379,7 @@ def create_purchase_receipt_from_quality(purchase_order=None, receiving_notice=N
 		row.qty = accepted_by_order_item[row.purchase_order_item]
 		row.rejected_qty = rejected_by_order_item.get(row.purchase_order_item, 0)
 		row.received_qty = flt(row.qty) + flt(row.rejected_qty)
-		if row.rejected_qty:
-			row.rejected_warehouse = receipt.rejected_warehouse
+		row.rejected_warehouse = receipt.rejected_warehouse if row.rejected_qty else ""
 	receipt.flags.ignore_mandatory = False
 	register_generated_draft(receipt)
 	receipt.insert()

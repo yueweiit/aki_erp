@@ -48,7 +48,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		finally:
 			self.fixture.item = original
 
-	def purchase(self, item, qty, when=None, batches=()):
+	def purchase(self, item, qty, when=None, batches=(), warehouse=None):
 		date = when or add_days(today(), 2)
 		po = frappe.get_doc(
 			dict(
@@ -57,7 +57,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 				supplier=self.supplier,
 				transaction_date=today(),
 				schedule_date=date,
-				items=[dict(item_code=item, qty=qty, rate=12, warehouse=self.wh, schedule_date=date)],
+				items=[dict(item_code=item, qty=qty, rate=12, warehouse=self.wh if warehouse is None else warehouse, schedule_date=date)],
 			)
 		)
 		po.insert()
@@ -172,6 +172,508 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.assertIn(po.name, [r.reference_name for r in d.supplies])
 		self.assertEqual(auto.process(order.name)["work_orders"], [])
 		self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 1)
+
+	def _cross_warehouse_putaway(self):
+		from client_akivision.utils import quality_release as quality
+		from client_akivision.utils import supply_transfer
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "外购")
+		other = self.make_adjustment_wip()
+		po = self.purchase(raw.name, 4, warehouse="")
+		self.assertFalse(po.reload().items[0].warehouse)
+		order = self.fixture.order(2)
+		auto.process(order.name)
+		d = self.demand(order, raw.name)
+		self.assertEqual(d.incoming_qty, 4)
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po.name))
+		receipt.insert().submit()
+		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		qi.custom_accepted_qty = 4
+		qi.insert().submit()
+		auto.process(order.name)
+		self.assertEqual(d.reload().held_qty, 4)
+		release = frappe.get_doc(quality.make_release(qi.name, 4, accepted_warehouse=other))
+		release.insert().submit()
+		auto.process(order.name)
+		d.reload()
+		self.assertEqual((d.stock_qty, d.arranged_qty, d.shortage_qty), (0, 4, 0))
+		self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 0)
+		self.assertEqual(supply_stock.soft_claims(self.company.name, raw.name, other), 4)
+		transfers = supply_transfer.pending(release)
+		self.assertEqual(len(transfers), 1)
+		return raw, other, order, d, release, transfers[0]["name"]
+
+	def test_unassigned_purchase_putaway_to_different_warehouse(self):
+		from erpnext.stock.utils import get_stock_balance
+
+		from client_akivision.utils import supply_transfer
+
+		raw, _other, order, d, release, key = self._cross_warehouse_putaway()
+		name = supply_transfer.prepare_transfer(key, self.company.name, 2)
+		self.assertEqual(supply_transfer.prepare_transfer(key, self.company.name, 2), name)
+		self.assertFalse(get_stock_balance(raw.name, self.wh))
+		move = frappe.get_doc("Stock Entry", name).submit()
+		auto.process(order.name)
+		d.reload()
+		self.assertEqual((d.stock_qty, d.arranged_qty, d.shortage_qty), (2, 2, 0))
+		self.assertEqual(supply_transfer.pending(release)[0]["qty"], 2)
+		with self.assertRaises(frappe.ValidationError):
+			supply_transfer.prepare_transfer(key, self.company.name, 3)
+		move.cancel()
+		self.assertEqual(supply_transfer.pending(release)[0]["qty"], 4)
+		self.assertFalse(get_stock_balance(raw.name, self.wh))
+
+	def test_transfer_coverage_requires_available_stock(self):
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+
+		from client_akivision.utils import supply_transfer
+
+		raw, other, order, d, release, key = self._cross_warehouse_putaway()
+		company = self.company.name
+		for remaining in (2, 0):
+			issue = make_stock_entry(
+				item_code=raw.name, qty=2, from_warehouse=other, company=company, do_not_save=True
+			)
+			issue.stock_entry_type = "Material Issue"
+			issue.insert().submit()
+			self.assertEqual(supply_stock.soft_claims(company, raw.name, other), remaining)
+			self.assertEqual(sum(t["qty"] for t in supply_transfer.pending(release)), remaining)
+			with self.assertRaises(frappe.ValidationError):
+				supply_transfer.prepare_transfer(key, company, remaining + 1)
+		for _ in range(2):
+			auto.process(order.name)
+			self.assertEqual([(r.kind, r.qty) for r in d.reload().supplies], [("Request", 4)])
+			self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 1)
+		self.assertEqual(d.stock_qty, 0)
+		raw_plan = next(r for r in supply_view.get_plan("Sales Order", order.name) if r.name == d.name)
+		self.assertIn("Approve purchase request", raw_plan.next_actions)
+
+	def test_competing_transfers_share_source_stock_in_due_order(self):
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+
+		from client_akivision.utils import quality_release as quality
+		from client_akivision.utils import supply_transfer
+
+		raw, other, _, _, first, _ = self._cross_warehouse_putaway()
+		company = self.company.name
+		po = self.purchase(raw.name, 4, warehouse="")
+		order = self.fixture.order(
+			2, delivery_date=add_days(today(), 10), items=[self.sales_line(self.item, 2, 10)]
+		)
+		auto.process(order.name)
+		self.assertEqual(self.demand(order, raw.name).incoming_qty, 4)
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po.name)).insert().submit()
+		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		qi.custom_accepted_qty = 4
+		qi.insert().submit()
+		second = frappe.get_doc(quality.make_release(qi.name, 4, accepted_warehouse=other)).insert().submit()
+		auto.process(order.name)
+
+		def check(earlier, later):
+			for release, expected in ((first, earlier), (second, later)):
+				self.assertEqual(sum(t["qty"] for t in supply_transfer.pending(release)), expected)
+			self.assertEqual(supply_stock.soft_claims(company, raw.name, other), earlier + later)
+
+		check(4, 4)
+		issues = []
+		for qty, expected in ((3, (4, 1)), (2, (3, 0))):
+			issue = make_stock_entry(
+				item_code=raw.name, qty=qty, from_warehouse=other, company=company, do_not_save=True
+			)
+			issue.stock_entry_type = "Material Issue"
+			issues.append(issue.insert().submit())
+			check(*expected)
+		issues[1].cancel()
+		check(4, 1)
+		issues[0].cancel()
+		check(4, 4)
+
+	def test_reduced_demand_limits_pending_claim_and_existing_transfer_draft(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+		from erpnext.stock.utils import get_stock_balance
+
+		from client_akivision.utils import supply_transfer
+
+		raw, other, order, d, release, key = self._cross_warehouse_putaway()
+		company = self.company.name
+		draft = supply_transfer.prepare_transfer(key, company, 4)
+		row = order.items[0].as_dict()
+		row.update(docname=row.name, qty=1)
+		update_child_qty_rate("Sales Order", frappe.as_json([row]), order.name)
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc("Stock Entry", draft).submit()
+		auto.process(order.name)
+		self.assertEqual(d.reload().required_qty, 2)
+		self.assertEqual(supply_stock.soft_claims(company, raw.name, other), 2)
+		self.assertEqual(supply_transfer.pending(release)[0]["qty"], 2)
+		with self.assertRaises(frappe.ValidationError):
+			supply_transfer.prepare_transfer(key, company, 4)
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc("Stock Entry", draft).submit()
+		move = frappe.get_doc("Stock Entry", draft)
+		move.items[0].qty = 2
+		move.save().submit()
+		self.assertEqual(get_stock_balance(raw.name, self.wh), 2)
+		self.assertFalse(supply_transfer.pending(release))
+		move.cancel()
+		self.assertEqual(supply_transfer.pending(release)[0]["qty"], 2)
+		release.reload().cancel()
+		self.assertFalse(frappe.db.exists("AKI Supply Transfer", key))
+
+	def test_dedicated_unassigned_order_credited_before_replan(self):
+		from client_akivision.utils import layered_manufacturing, supply_transfer
+		from client_akivision.utils import quality_release as quality
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "外购")
+		self.quote(raw.name)
+		other = self.make_adjustment_wip()
+		order = self.fixture.order(2)
+		(work,) = auto.process(order.name)["work_orders"]
+		d = self.demand(order, raw.name)
+		mr = frappe.get_doc("Material Request", next(r.reference_name for r in d.supplies if r.kind == "Request"))
+		mr.custom_preferred_supplier = self.supplier
+		mr.submit()
+		self.assertFalse(mr.items[0].warehouse)
+		self.assertEqual(mr.custom_shortage_source_allocations[0].warehouse, self.wh)
+		(po_name,) = supply_buying.process_request(mr.name)
+		po = frappe.get_doc("Purchase Order", po_name).submit()
+		self.assertFalse(po.items[0].warehouse)
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po_name))
+		receipt.insert().submit()
+
+		def settled():
+			return layered_manufacturing._settled_purchase_qty(mr.name, raw.name, work, self.wh)
+
+		self.assertEqual(settled(), 0)
+		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		qi.custom_accepted_qty = 4
+		qi.insert().submit()
+		release = frappe.get_doc(quality.make_release(qi.name, 4, accepted_warehouse=other)).insert().submit()
+		self.assertEqual(settled(), 0)
+		t, = supply_transfer.pending(release)
+		self.assertEqual((t["source"], t["target"], t["qty"]), (other, self.wh, 4))
+		auto.process(order.name)
+		d.reload()
+		self.assertEqual((d.stock_qty, d.arranged_qty, d.held_qty, d.shortage_qty), (0, 4, 0, 0))
+		self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 1)
+		move = frappe.get_doc("Stock Entry", supply_transfer.prepare_transfer(t["name"], self.company.name, 4))
+		move.submit()
+		self.assertEqual(settled(), 4)
+		self.assertFalse(supply_transfer.pending(release))
+		move.cancel()
+		self.assertEqual(settled(), 0)
+		release.reload().cancel()
+		self.assertFalse(frappe.db.exists("AKI Supply Transfer", t["name"]))
+
+	def test_purchase_only_deferral_and_receipt_without_quarantine(self):
+		from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+		from erpnext.buying.utils import defer_purchase_warehouse
+
+		from client_akivision.utils.production_reorder import _has_open_request
+
+		raw = self.component()
+		company = self.company.name
+		for dt in ("Purchase Receipt", "Purchase Invoice", "Stock Entry", "Sales Order"):
+			self.assertFalse(defer_purchase_warehouse(dict(doctype=dt)))
+		self.assertFalse(defer_purchase_warehouse(dict(doctype="Purchase Order", is_subcontracted=1)))
+		self.assertFalse(defer_purchase_warehouse(dict(doctype="Material Request", material_request_type="Material Transfer")))
+		mr = frappe.get_doc(dict(doctype="Material Request", company=company, material_request_type="Purchase",
+			auto_created_via_reorder=1, transaction_date=today(), schedule_date=today(),
+			items=[dict(item_code=raw.name, qty=8, schedule_date=today(), warehouse=self.wh)]))
+		mr.insert().submit()
+		mr.reload()
+		self.assertFalse(mr.items[0].warehouse)
+		self.assertEqual(mr.items[0].custom_aki_demand_warehouse, self.wh)
+		self.assertTrue(_has_open_request(raw.name, self.wh, "Purchase"))
+		frappe.db.set_value("Company", company, "custom_aki_quality_hold", 0)
+		frappe.clear_document_cache("Company", company)
+		po = self.purchase(raw.name, 5, warehouse="")
+		receipt = make_purchase_receipt(po.name)
+		self.assertFalse(receipt.items[0].warehouse)
+		with self.assertRaises(frappe.ValidationError):
+			receipt.insert()
+		frappe.clear_messages()
+		from client_akivision.utils import purchase_quality_flow as flow
+
+		notice = frappe.get_doc("Purchase Receiving Notice", flow.create_receiving_notice(po.name)["receiving_notice"])
+		notice.submit()
+		qi = frappe.get_doc("Quality Inspection", flow.create_quality_inspections_from_notice(notice.name)["created"][0])
+		qi.custom_purchase_quality_items[0].accepted_qty = 5
+		qi.submit()
+		choice = flow.create_purchase_receipt_from_quality(receiving_notice=notice.name)
+		self.assertTrue(choice["needs_destination"])
+		result = flow.create_purchase_receipt_from_quality(receiving_notice=notice.name, warehouse=self.wh)
+		receipt = frappe.get_doc("Purchase Receipt", result["purchase_receipt"])
+		receipt.submit()
+		self.assertEqual(receipt.items[0].warehouse, self.wh)
+		self.assertFalse(receipt.custom_aki_quarantine_receipt)
+
+	def _run_reorder(self, item):
+		from erpnext.stock import reorder_item
+
+		candidates = {item: reorder_item.get_items_for_reorder()[item]}
+		with (
+			patch.object(reorder_item, "get_items_for_reorder", return_value=candidates),
+			patch.object(reorder_item, "send_email_notification"),
+			patch.object(reorder_item, "notify_errors") as errors,
+		):
+			created = reorder_item._reorder_item()
+			errors.assert_not_called()
+			return created
+
+	def _putaway_reorder(self, mr, warehouse):
+		from client_akivision.utils import quality_release as quality
+
+		line = mr.items[0]
+		po = frappe.get_doc(dict(
+			doctype="Purchase Order", company=self.company.name, supplier=self.supplier,
+			transaction_date=today(), schedule_date=today(),
+			items=[dict(item_code=line.item_code, qty=line.qty, rate=12, material_request=mr.name,
+				material_request_item=line.name, schedule_date=today())],
+		)).insert().submit()
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po.name)).insert().submit()
+		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		qi.custom_accepted_qty = line.stock_qty
+		qi.insert().submit()
+		return frappe.get_doc(quality.make_release(qi.name, line.stock_qty, accepted_warehouse=warehouse)).insert().submit()
+
+	def _issue(self, item, wh, qty):
+		from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+
+		issue = make_stock_entry(
+			item_code=item, qty=qty, from_warehouse=wh, company=self.company.name, do_not_save=True
+		)
+		issue.stock_entry_type = "Material Issue"
+		return issue.insert().submit()
+
+	def test_group_reorder_counts_sibling_inventory_only_once(self):
+		from client_akivision.utils import production_reorder, safety_stock_reorder, supply_transfer
+		from client_akivision.utils import quality_release as quality
+
+		def warehouse(label, parent=None):
+			return frappe.get_doc(dict(
+				doctype="Warehouse", company=self.company.name, warehouse_name="Reorder " + label,
+				is_group=int(not parent), parent_warehouse=parent, custom_aki_stock_state="Available",
+			)).insert().name
+
+		group = warehouse("group")
+		target, sibling = warehouse("target", group), warehouse("sibling", group)
+		raw = self.component()
+		raw.append("reorder_levels", dict(
+			warehouse=target, warehouse_group=group, warehouse_reorder_level=15,
+			warehouse_reorder_qty=5, material_request_type="Purchase",
+		))
+		raw.save()
+		key = (raw.name, target)
+		receipt = self.fixture.receive(5, item_code=raw.name)
+		qi = self.fixture.inspect(receipt, 5, 5)
+		frappe.get_doc(quality.make_release(qi.name, 5, accepted_warehouse=target)).insert().submit()
+		(mr,) = self._run_reorder(raw.name)
+		self.assertEqual(mr.items[0].stock_qty, 10)
+		self._issue(raw.name, target, 5)
+		release = self._putaway_reorder(mr, sibling)
+		scope = {key: group}
+		self.assertEqual(production_reorder._group_projected_qty(scope)[raw.name, group], 10)
+		self.assertEqual(safety_stock_reorder.pending_replenishment({key})[key], 10)
+		self.assertFalse(safety_stock_reorder.pending_replenishment({key}, scope).get(key))
+		(supplement,) = self._run_reorder(raw.name)
+		self.assertEqual(supplement.items[0].stock_qty, 5)
+		(task,) = supply_transfer.pending(release)
+		move = supply_transfer.prepare_transfer(task["name"], self.company.name, 10)
+		frappe.get_doc("Stock Entry", move).submit()
+		self.assertFalse(self._run_reorder(raw.name))
+		supplement.cancel()
+		(after,) = self._run_reorder(raw.name)
+		self.assertEqual(after.items[0].stock_qty, 5)
+
+	def test_obsolete_reorder_does_not_claim_a_later_receipt(self):
+		from client_akivision.utils import quality_release as quality
+		from client_akivision.utils import supply_transfer
+
+		raw, other = self.component(), self.make_adjustment_wip()
+		raw.append("reorder_levels", dict(
+			warehouse=self.wh, warehouse_reorder_level=5, warehouse_reorder_qty=10,
+			material_request_type="Purchase",
+		))
+		raw.save()
+		(mr,) = self._run_reorder(raw.name)
+		release = self._putaway_reorder(mr, other)
+		(task,) = supply_transfer.pending(release)
+		draft = supply_transfer.prepare_transfer(task["name"], self.company.name, 10)
+		# A separate putaway to the target reduces the need without consuming any source stock.
+		extra = self.fixture.receive(4, item_code=raw.name)
+		inspection = self.fixture.inspect(extra, 4, 4)
+		putaway = frappe.get_doc(quality.make_release(inspection.name, 4, accepted_warehouse=self.wh))
+		putaway.insert().submit()
+		self.assertEqual(supply_transfer.pending(release)[0]["qty"], 6)
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc("Stock Entry", draft).submit()
+		putaway.cancel()
+		self.assertEqual(supply_transfer.pending(release)[0]["qty"], 10)
+		self._issue(raw.name, other, 10)
+		self.assertFalse(supply_transfer.pending(release))
+		(replacement,) = self._run_reorder(raw.name)
+		self._putaway_reorder(replacement, self.wh)
+		receipt = self.fixture.receive(10, item_code=raw.name)
+		qi = self.fixture.inspect(receipt, 10, 10)
+		frappe.get_doc(quality.make_release(qi.name, 10, accepted_warehouse=other)).insert().submit()
+		self.assertFalse(supply_transfer.pending(release))
+		self.assertFalse(supply_stock.soft_claims(self.company.name, raw.name, other))
+		with self.assertRaises(frappe.ValidationError):
+			frappe.get_doc("Stock Entry", draft).submit()
+		# A new need cannot revive an exhausted source, even if the warehouse has stock again.
+		self._issue(raw.name, self.wh, 10)
+		with self.assertRaises(frappe.ValidationError):
+			supply_transfer.prepare_transfer(task["name"], self.company.name, 1)
+		self.assertFalse(supply_transfer.pending(release))
+
+	def test_reorder_counts_held_and_transfer_units_once_until_actual_putaway(self):
+		from erpnext.stock import reorder_item
+
+		from client_akivision.utils import quality_release as quality
+		from client_akivision.utils import safety_stock_reorder, supply_transfer
+
+		raw = self.component()
+		other = self.make_adjustment_wip()
+		company = self.company.name
+		candidate = frappe._dict(raw.as_dict())
+		candidate.update(dict(
+			warehouse=self.wh, warehouse_group=None, warehouse_reorder_level=5,
+			warehouse_reorder_qty=10, material_request_type="Purchase",
+		))
+
+		def run():
+			with (
+				patch.object(reorder_item, "get_items_for_reorder", return_value={raw.name: [candidate]}),
+				patch.object(reorder_item, "send_email_notification"),
+				patch.object(reorder_item, "notify_errors") as errors,
+			):
+				created = reorder_item._reorder_item()
+				errors.assert_not_called()
+				return created
+
+		def check_pending(qty):
+			key = (raw.name, self.wh)
+			pending = safety_stock_reorder.pending_replenishment({key, (raw.name, other)})
+			self.assertEqual(pending.get(key, 0), qty)
+			self.assertFalse(pending.get((raw.name, other)))
+			self.assertFalse(run())
+
+		mr, = run()
+		self.assertEqual(mr.docstatus, 1)
+		po = frappe.get_doc(dict(
+			doctype="Purchase Order", company=company, supplier=self.supplier,
+			transaction_date=today(), schedule_date=today(),
+			items=[dict(item_code=raw.name, qty=10, rate=12, material_request=mr.name,
+				material_request_item=mr.items[0].name, schedule_date=today())],
+		)).insert().submit()
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po.name)).insert().submit()
+		self.assertEqual(mr.reload().status, "Received")
+		check_pending(10)
+		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		qi.custom_accepted_qty = 10
+		qi.insert().submit()
+		release = frappe.get_doc(quality.make_release(qi.name, 10, accepted_warehouse=other)).insert().submit()
+		check_pending(10)
+		task, = supply_transfer.pending(release)
+		move = frappe.get_doc("Stock Entry", supply_transfer.prepare_transfer(task["name"], company, 4)).submit()
+		check_pending(6)
+		move.cancel()
+		check_pending(10)
+		release.reload().cancel()
+		check_pending(10)
+		qi.reload().cancel()
+		partial = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		partial.custom_accepted_qty = 4
+		partial.custom_rejected_qty = 6
+		partial.custom_rejection_reason = "QA rejected sample"
+		partial.insert().submit()
+		key = (raw.name, self.wh)
+		self.assertEqual(safety_stock_reorder.pending_replenishment({key})[key], 4)
+		supplement, = run()
+		self.assertEqual(supplement.items[0].stock_qty, 6)
+		self.assertFalse(run())
+		supplement.cancel()
+		partial.reload().cancel()
+		receipt.reload().cancel()
+		check_pending(0)
+
+	def test_production_reorder_waits_for_quarantine_receipt(self):
+		from client_akivision.utils import production_reorder
+		from client_akivision.utils import quality_release as quality
+		from client_akivision.utils.auto_draft_origin import make_work_order_stock_entry
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "外购")
+		self.stock(raw.name, 2)
+		_, work = self.submit_sales_work(1)
+		issue = frappe.get_doc(make_work_order_stock_entry(work.name, "Material Transfer for Manufacture", 1))
+		issue.stock_entry_type = "Material Transfer for Manufacture"
+		issue.insert().submit()
+		frappe.db.set_value("Item", raw.name, "safety_stock", 5)
+		reorder = production_reorder.check_reorder_for_stock_entry
+		request, = reorder(issue.name)
+		mr = frappe.get_doc("Material Request", request)
+		self.assertEqual(mr.items[0].stock_qty, 5)
+		self.assertEqual(mr.items[0].custom_aki_demand_warehouse, self.wh)
+		po = frappe.get_doc(dict(
+			doctype="Purchase Order", company=self.company.name, supplier=self.supplier,
+			transaction_date=today(), schedule_date=today(),
+			items=[dict(item_code=raw.name, qty=5, rate=12, material_request=mr.name,
+				material_request_item=mr.items[0].name, schedule_date=today())],
+		)).insert().submit()
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po.name)).insert().submit()
+		self.assertEqual(mr.reload().status, "Received")
+		self.assertFalse(reorder(issue.name))
+		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		qi.custom_accepted_qty = 3
+		qi.custom_rejected_qty = 2
+		qi.custom_rejection_reason = "QA rejected sample"
+		qi.insert().submit()
+		supplement, = reorder(issue.name)
+		self.assertEqual(frappe.get_doc("Material Request", supplement).items[0].stock_qty, 2)
+		self.assertFalse(reorder(issue.name))
+
+	def test_unassigned_request_and_in_transit_totals(self):
+		from client_akivision.client_akivision.report.realtime_inventory import realtime_inventory as report
+
+		raw = self.component()
+		company = self.company.name
+		mr = frappe.get_doc(dict(doctype="Material Request", company=company, material_request_type="Purchase",
+			transaction_date=today(), schedule_date=today(), items=[dict(item_code=raw.name, qty=100, schedule_date=today())]))
+		mr.insert().submit()
+		self.assertFalse(mr.reload().items[0].warehouse)
+
+		def totals():
+			pending, transit = report.unassigned_purchase(company, today())
+			return pending.get(raw.name, 0), transit.get(raw.name, 0)
+
+		self.assertEqual(totals(), (100, 0))
+		po = frappe.get_doc(dict(doctype="Purchase Order", company=company, supplier=self.supplier,
+			transaction_date=today(), schedule_date=today(), items=[dict(item_code=raw.name, qty=80, rate=12,
+				material_request=mr.name, material_request_item=mr.items[0].name, schedule_date=today())]))
+		po.insert().submit()
+		self.assertFalse(po.reload().items[0].warehouse)
+		self.assertEqual(totals(), (20, 80))
+		self.assertNotIn(raw.name, report.get_purchase_in_transit(company, today(), [self.wh]))
+		from client_akivision.utils import quality_release as quality
+
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po.name))
+		receipt.items[0].qty = receipt.items[0].received_qty = 50
+		receipt.insert().submit()
+		self.assertEqual(totals(), (20, 30))
+		receipt.cancel()
+		self.assertEqual(totals(), (20, 80))
+		po.reload().cancel()
+		self.assertEqual(totals(), (100, 0))
 
 	def make_adjustment_wip(self):
 		return frappe.get_doc(dict(
@@ -803,6 +1305,86 @@ class TestSalesSupplyPlan(unittest.TestCase):
 	def test_return_releases_incoming(self):
 		self.check_delivery_pause(True)
 
+	def _order_due_in(self, days, warehouse, qty=5):
+		line = self.sales_line(self.item, qty, days)
+		line["warehouse"] = warehouse
+		return self.fixture.order(qty, items=[line], set_warehouse=warehouse, delivery_date=line["delivery_date"])
+
+	def test_late_arriving_urgent_order_reassigns_only_unassigned_incoming(self):
+		other = self.make_adjustment_wip()
+		self.set_mode(self.item, "外购")
+		po = self.purchase(self.item, 5, warehouse="")
+		late = self._order_due_in(12, self.wh)
+		auto.process(late.name)
+		self.assertEqual(self.demand(late).incoming_qty, 5)
+		urgent = self._order_due_in(5, other)
+		frappe.enqueue.reset_mock()
+		auto.process(urgent.name)
+		frappe.enqueue.assert_any_call(
+			"client_akivision.utils.automatic_delivery.process", sales_order=late.name,
+			enqueue_after_commit=True, queue="short",
+		)
+		d = self.demand(late)
+		self.assertEqual((d.incoming_qty, d.shortage_qty, d.status), (0, 5, "Open"))
+		view = supply_view.get_plan("Sales Order", late.name)[0]
+		self.assertNotIn(po.name, [r["name"] for r in view.references])
+		self.assertEqual(self.demand(urgent).incoming_qty, 5)
+		for order in (late, urgent, late):
+			auto.process(order.name)
+			self.assertEqual(self.demand(urgent).incoming_qty, 5)
+			self.assertEqual(d.reload().incoming_qty, 0)
+			self.assertEqual(d.arranged_qty, 5)
+			self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 1)
+			self.assertFalse(frappe.db.exists("Material Request", {"custom_aki_supply_demand": self.demand(urgent).name}))
+
+	def test_urgent_order_preserves_already_received_units_through_quality_release(self):
+		self._verify_receipt_priority(5, expected_incoming=0)
+
+	def test_urgent_order_with_spare_supply_preserves_receipt_on_replan(self):
+		self._verify_receipt_priority(10, expected_incoming=3)
+
+	def _verify_receipt_priority(self, purchased, expected_incoming):
+		from client_akivision.utils import quality_release as quality
+
+		other = self.make_adjustment_wip()
+		po = self.purchase(self.item, purchased, warehouse="")
+		late = self._order_due_in(12, self.wh)
+		auto.process(late.name)
+		receipt = frappe.get_doc(quality.make_quarantine_receipt(purchase_order=po.name))
+		receipt.items[0].qty = receipt.items[0].received_qty = 2
+		receipt.insert().submit()
+		urgent = self._order_due_in(5, other, 3)
+		# The receipt is posted but its after-commit worker hasn't refreshed the late order yet.
+		for order in (urgent, urgent, late, urgent):
+			auto.process(order.name)
+			d, earlier = self.demand(late), self.demand(urgent)
+			self.assertEqual((d.held_qty, d.incoming_qty, d.shortage_qty), (2, expected_incoming, 3 - expected_incoming))
+			self.assertEqual((earlier.held_qty, earlier.incoming_qty), (0, 3))
+		qi = frappe.get_doc(quality.make_inspection("Purchase Receipt", receipt.name, receipt.items[0].name))
+		qi.custom_accepted_qty = 2
+		qi.insert().submit()
+		frappe.get_doc(quality.make_release(qi.name, 2, accepted_warehouse=self.wh)).insert().submit()
+		self.assertEqual(d.reload().soft_qty, 2)
+		self.assertEqual(sum(r.qty for r in earlier.reload().supplies if r.kind == "Incoming"), 3)
+
+	def test_interleaved_warehouse_dates_share_unassigned_lots_in_due_order(self):
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+		other = self.make_adjustment_wip()
+		self.purchase(self.item, 5, warehouse="")
+		mixed = self.fixture.order(
+			10, items=[self.sales_line(self.item, 5, 12), self.sales_line(self.item, 5, 5)],
+			delivery_date=add_days(today(), 12),
+		)
+		line = self.sales_line(self.item, 5, 7)
+		line["warehouse"] = other
+		middle = self.fixture.order(5, items=[line], set_warehouse=other)
+		for order in (mixed, middle, mixed):
+			auto.process(order.name)
+			self.assertEqual(frappe.get_all(
+				"AKI Supply Demand", filters={"company": self.company.name, "item_code": self.item},
+				pluck="incoming_qty", order_by="need_date",
+			), [5, 0, 0])
+
 	def test_competing_lines_follow_their_own_due_dates(self):
 		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
 		other = self.component()
@@ -882,6 +1464,20 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		current = self.fixture.order(4)
 		auto.process(current.name)
 		self.assertEqual(self.demand(current).incoming_qty, 0)
+
+	def test_unassigned_incoming_shared_once_across_demand_warehouses(self):
+		other = self.make_adjustment_wip()
+		self.purchase(self.item, 5, warehouse="")
+		line = self.sales_line(self.item, 5, 12)
+		line["warehouse"] = other
+		later = self.fixture.order(
+			5, delivery_date=line["delivery_date"], items=[line], set_warehouse=other
+		)
+		early = self.fixture.order(3)
+		auto.process(later.name)
+		self.assertEqual(self.demand(later).warehouse, other)
+		self.assertEqual(self.demand(early).incoming_qty, 3)
+		self.assertEqual(self.demand(later).incoming_qty, 2)
 
 	def test_delayed_worker_respects_earlier_delivery_and_partial_quality_release(self):
 		from client_akivision.utils import quality_release

@@ -122,6 +122,39 @@ def before_submit_stock_entry(doc, method=None):
         frappe.throw("库存不足，请在缺料列表安排补料或调整本批领料数量", title="库存不足")
 
 
+def _settled_purchase_qty(request, item, work_order, warehouse):
+    """Keep held and pending-transfer units assigned to the original work order."""
+    from client_akivision.utils.supply_stock import pending_quarantine_qty
+
+    held = pending_quarantine_qty("Purchase Receipt", "r.stock_qty")
+    # A consolidated order can carry both a native link and multiple allocation rows.
+    # Use the allocation share once, falling back to the native link on ordinary orders.
+    received = frappe.db.sql(f"""
+        SELECT SUM((r.stock_qty - CASE WHEN p.custom_aki_quarantine_receipt=1 AND p.is_return=0
+                    THEN {held} ELSE 0 END) *
+            CASE WHEN a.total_qty>0 THEN a.request_qty/a.total_qty
+                 WHEN r.material_request=%(request)s THEN 1 ELSE 0 END)
+        FROM `tabPurchase Receipt Item` r JOIN `tabPurchase Receipt` p ON p.name=r.parent
+        LEFT JOIN (
+            SELECT purchase_order_item, SUM(qty) total_qty,
+                SUM(CASE WHEN material_request=%(request)s THEN qty ELSE 0 END) request_qty
+            FROM `tabPurchase Order Source Allocation`
+            WHERE purchase_order_item IN (SELECT purchase_order_item FROM `tabPurchase Order Source Allocation`
+                WHERE material_request=%(request)s)
+            GROUP BY purchase_order_item
+        ) a ON a.purchase_order_item=r.purchase_order_item
+        WHERE p.docstatus=1 AND r.item_code=%(item)s
+            AND (r.material_request=%(request)s OR a.request_qty>0)
+        """, {"request": request, "item": item})[0][0]
+    from client_akivision.utils.supply_transfer import transferable
+
+    company = frappe.db.get_value("Work Order", work_order, "company")
+    in_transfer = sum(t.available_qty for t in transferable(company, [item])
+                      if t.material_request == request and t.work_order == work_order
+                      and t.target_warehouse == warehouse)
+    return max(flt(received) - flt(in_transfer), 0)
+
+
 def _pending(work_order, item, warehouse):
     pending, links = 0.0, []
     for row in frappe.get_all("Layered Supply Allocation", filters=dict(work_order=work_order, item_code=item, warehouse=warehouse), fields=["qty", "reference_doctype", "reference_name"]):
@@ -131,29 +164,9 @@ def _pending(work_order, item, warehouse):
         if ref.doctype == "Work Order":
             remaining = 0 if ref.status in ("Closed", "Stopped", "Completed") else max(min(row.qty, flt(ref.qty)) - flt(ref.produced_qty) - flt(ref.process_loss_qty), 0)
         else:
-            # Ordered is not received: outstanding purchased quantity remains
-            # allocated until a submitted receipt is posted or the request closes.
-            received = frappe.db.sql("""select coalesce(sum(pri.stock_qty),0)
-                from `tabPurchase Receipt Item` pri join `tabPurchase Receipt` pr on pr.name=pri.parent
-                where pr.docstatus=1 and pri.material_request=%s and pri.item_code=%s""", (ref.name, item))[0][0]
-            # Consolidated purchasing can retain MR provenance in allocations
-            # instead of the native receipt row link. Apportion received stock
-            # by its PO source share without counting native-linked rows twice.
-            if frappe.db.exists("DocType", "Purchase Order Source Allocation"):
-                sources = frappe.db.sql("""select a.parent, a.qty, a.purchase_order_item,
-                    (select sum(b.qty) from `tabPurchase Order Source Allocation` b
-                        where b.parent=a.parent and b.purchase_order_item=a.purchase_order_item) total
-                    from `tabPurchase Order Source Allocation` a join `tabPurchase Order` po on po.name=a.parent
-                    join `tabPurchase Order Item` poi on poi.name=a.purchase_order_item
-                    where po.docstatus=1 and a.material_request=%s and poi.item_code=%s""", (ref.name, item), as_dict=True)
-                for source in sources:
-                    consolidated = frappe.db.sql("""select coalesce(sum(pri.stock_qty),0)
-                        from `tabPurchase Receipt Item` pri join `tabPurchase Receipt` pr on pr.name=pri.parent
-                        where pr.docstatus=1 and pri.purchase_order_item=%s and pri.item_code=%s
-                        and ifnull(pri.material_request,'')=''""", (source.purchase_order_item, item))[0][0]
-                    if flt(source.total):
-                        received += flt(consolidated) * flt(source.qty) / flt(source.total)
-            remaining = 0 if ref.status in ("Stopped", "Cancelled") else max(min(row.qty, sum(flt(x.stock_qty) for x in ref.items if x.item_code == item)) - flt(received), 0)
+            requested = min(row.qty, sum(flt(x.stock_qty) for x in ref.items if x.item_code == item))
+            received = _settled_purchase_qty(ref.name, item, work_order, warehouse)
+            remaining = 0 if ref.status in ("Stopped", "Cancelled") else max(requested - received, 0)
         pending += remaining
         links.append(dict(doctype=ref.doctype, name=ref.name, pending_qty=remaining))
     return pending, links
@@ -177,7 +190,7 @@ def _entry(entry):
 
 def _shortages(doc, wo):
     from erpnext.stock.utils import get_stock_balance
-    from client_akivision.utils.supply_stock import component_stock
+    from client_akivision.utils.supply_stock import component_stock, soft_claims
     from client_akivision.utils.supply_view import planned_components
     planned = planned_components(wo)
     grouped = {}
@@ -209,6 +222,8 @@ def _shortages(doc, wo):
             available_now, _ = component_stock(frappe._dict(name=supply.name, company=wo.company,
                 item_code=item, warehouse=warehouse, work_order=wo.name, required_qty=required))
             available = min(available, available_now)
+        else:
+            available = max(available - soft_claims(wo.company, item, warehouse, lock=False), 0)
         shortage = max(required - available, 0)
         if shortage <= 1e-6:
             continue
@@ -306,7 +321,7 @@ def _allocate_shortage(doc, wo, selections, enforce_supply_mode=True):
             }.items():
                 if mr.meta.has_field(fieldname):
                     mr.set(fieldname, value)
-            mr.append("items", dict(item_code=key[0], qty=purchase, uom=row["stock_uom"], stock_uom=row["stock_uom"], conversion_factor=1, warehouse=key[1], schedule_date=nowdate()))
+            mr.append("items", dict(item_code=key[0], qty=purchase, uom=row["stock_uom"], stock_uom=row["stock_uom"], conversion_factor=1, schedule_date=nowdate()))
             if mr.meta.has_field("custom_shortage_source_allocations"):
                 mr.append("custom_shortage_source_allocations", dict(source_doctype="Work Order", source_name=wo.name,
                     work_order=wo.name, item_code=key[0], warehouse=key[1], qty=purchase))

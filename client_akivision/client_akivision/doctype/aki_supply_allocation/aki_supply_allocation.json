@@ -19,7 +19,7 @@
    "fieldname": "kind",
    "label": "Allocation Type",
    "fieldtype": "Select",
-   "options": "Incoming\nDedicated\nProduction\nRequest\nUnassigned",
+   "options": "Incoming\nDedicated\nProduction\nRequest\nUnassigned\nTransfer",
    "read_only": 1
   },
   {

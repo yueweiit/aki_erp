@@ -10,9 +10,6 @@ from frappe.utils import cint, flt, getdate, today
 
 from custom_filters.pricing_formula import evaluate_supplier_rule, get_active_rule
 
-from client_akivision.client_akivision.doctype.supplier_quote_import.supplier_quote_import import (
-	_default_warehouse,
-)
 from client_akivision.client_akivision.report.purchase_recommendation import (
 	purchase_recommendation as engine,
 )
@@ -365,8 +362,6 @@ def _fetch_source_items(doc):
 
 	doc.set("items", [])
 	for item in items:
-		if not item.get("warehouse"):
-			item["warehouse"] = _default_warehouse(item["item_code"], doc.company)
 		doc.append("items", item)
 	doc.set("rows", [])
 	doc.status = "Draft"

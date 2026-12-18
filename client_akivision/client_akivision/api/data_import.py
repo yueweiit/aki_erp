@@ -1217,7 +1217,6 @@ def _normalize_import_doc(doctype, doc, filename="", *, resolve_sales_warehouses
 			doc.supplier = _resolve_reference("Supplier", doc.supplier)
 		for item in doc.get("items") or []:
 			item.uom = item.get("uom") or "Nos"
-			item.warehouse = item.get("warehouse") or _default_warehouse(doc.get("company"))
 			if item.get("item_code") and not frappe.db.exists("Item", item.item_code):
 				item.item_code = frappe.db.get_value("Item", {"item_name": item.item_code}, "name")
 			if item.get("schedule_date") and not isinstance(item.schedule_date, (date, datetime)):
@@ -1229,8 +1228,6 @@ def _normalize_import_doc(doctype, doc, filename="", *, resolve_sales_warehouses
 			doc.supplier = _resolve_reference("Supplier", doc.supplier)
 		for item in doc.get("items") or []:
 			item.uom = item.get("uom") or "Nos"
-			if item.get("warehouse") and not frappe.db.exists("Warehouse", item.warehouse):
-				item.warehouse = _default_warehouse(doc.get("company"))
 	if doctype == "Payment Entry":
 		is_purchase_payment = "采购付款" in (filename or "")
 		doc.payment_type = doc.get("payment_type") or ("Pay" if is_purchase_payment else "Receive")
@@ -4506,7 +4503,11 @@ def _field_group(
 			"read_only": is_read_only,
 			"writable": writable,
 			"import_hint": _get_import_hint(field, is_read_only, key),
-			"default_selected": writable and (
+			"default_selected": writable and not (
+				import_type == "Insert New Records"
+				and (parenttype or meta.name) in {"Material Request", "Purchase Order", "Request for Quotation", "Supplier Quotation"}
+				and field.fieldname in {"warehouse", "set_warehouse"} and not locked
+			) and (
 				locked
 				or field.fieldname in configured_defaults
 				or (use_legacy_defaults and bool(field.in_list_view))

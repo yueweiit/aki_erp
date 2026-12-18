@@ -104,9 +104,56 @@ def warehouse_rows_condition(child, alias, user, columns=("warehouse",)):
 		f"AND NOT EXISTS (SELECT 1 FROM `tab{child}` wi WHERE wi.parent={alias}.name AND NOT ({' AND '.join(checks)}))")
 
 
+def _direct_receiving_condition(doctype, alias, user):
+	"""Without quarantine, scope unassigned receipts to the operator's available company warehouses."""
+	if "AKI Warehouse Operator" not in roles(user) or not frappe.has_permission(
+		"Purchase Receipt", "create", user=user
+	):
+		return "1=0"
+	warehouses = frappe.qb.get_query("Warehouse", fields=["name", "company", "custom_aki_stock_state"],
+		filters={"is_group": 0, "disabled": 0}, user=user, ignore_permissions=False)
+	order = f"{alias}.name" if doctype == "Purchase Order" else f"{alias}.purchase_order"
+	return f"""(COALESCE(receiving_company.custom_aki_quality_hold,0)=0 AND {alias}.docstatus=1
+		AND EXISTS (SELECT 1 FROM ({warehouses.get_sql()}) dest
+			WHERE dest.company={alias}.company AND COALESCE(NULLIF(dest.custom_aki_stock_state,''),'Available')='Available'
+			AND ({warehouse_condition('dest', user)}))
+		AND EXISTS (SELECT 1 FROM `tabPurchase Order` direct_po
+			JOIN `tabPurchase Order Item` line ON line.parent=direct_po.name
+			JOIN tabItem stock_item ON stock_item.name=line.item_code AND stock_item.is_stock_item=1
+			WHERE direct_po.name={order} AND direct_po.company={alias}.company AND direct_po.supplier={alias}.supplier
+			AND direct_po.docstatus=1 AND direct_po.status NOT IN ('Closed','On Hold','Cancelled')
+			AND COALESCE(direct_po.is_subcontracted,0)=0 AND COALESCE(line.delivered_by_supplier,0)=0
+			AND line.qty>COALESCE(line.received_qty,0)
+			AND NOT EXISTS (SELECT 1 FROM `tabPurchase Order Item` fixed
+				WHERE fixed.parent=direct_po.name AND IFNULL(fixed.warehouse,'')!='')))"""
+
+
+def receiving_source_condition(doctype, alias, user, ptype="read"):
+	"""Keep explicitly assigned sources scoped, even when the company permits direct receipt."""
+	child = doctype + " Item"
+	legacy = warehouse_rows_condition(child, alias, user)
+	if not frappe.has_permission("Warehouse", "read", user=user):
+		return legacy
+	warehouses = frappe.qb.get_query("Warehouse", fields=["name", "company"], user=user,
+		filters={"is_group": 0, "disabled": 0, "custom_aki_stock_state": "Quarantine"}, ignore_permissions=False)
+	status = f"{alias}.docstatus=1" if doctype == "Purchase Order" else f"{alias}.docstatus<2"
+	direct = _direct_receiving_condition(doctype, alias, user) if ptype in {None, "read", "select"} else "1=0"
+	return f"""(({legacy}) OR ({status}
+		AND EXISTS (SELECT 1 FROM `tab{child}` wi WHERE wi.parent={alias}.name AND wi.parenttype='{doctype}')
+		AND NOT EXISTS (SELECT 1 FROM `tab{child}` wi WHERE wi.parent={alias}.name AND IFNULL(wi.warehouse,'')!='')
+		AND EXISTS (SELECT 1 FROM tabCompany receiving_company WHERE receiving_company.name={alias}.company
+			AND ((receiving_company.custom_aki_quality_hold=1
+				AND EXISTS (SELECT 1 FROM ({warehouses.get_sql()}) permitted
+					WHERE permitted.name=receiving_company.custom_aki_quarantine_warehouse
+					AND permitted.company=receiving_company.name))
+			OR {direct}))))"""
+
+
 def operational_purchase_condition(doctype, alias, user, ptype):
 	if is_warehouse_operator(user):
-		if (doctype in {"Purchase Order", "Purchase Receiving Notice"} and ptype in READ) or doctype == "Purchase Receipt":
+		if doctype in {"Purchase Order", "Purchase Receiving Notice"} and ptype in READ:
+			return receiving_source_condition(doctype, alias, user, ptype)
+		if doctype == "Purchase Receipt":
 			return warehouse_rows_condition(doctype + " Item", alias, user)
 	if "AKI Quality Operator" in roles(user) and doctype == "Purchase Receipt" and ptype in READ:
 		return f"{alias}.docstatus=1 AND {alias}.custom_aki_quarantine_receipt=1"
@@ -163,6 +210,22 @@ def _quality_stock_receipts(alias, user):
 		AND ({warehouse_condition('receipt_row', user, 't_warehouse')})))"""
 
 
+def _direct_receiving_inspection(alias, user):
+	# The direct-receipt button is on the submitted inspection, before a receipt exists.
+	from client_akivision.utils.auto_draft_read import _apply_document_read
+
+	if not frappe.has_permission("Purchase Order", "read", user=user):
+		return "1=0"
+	orders = frappe.qb.get_query("Purchase Order", fields=["name", "company", "supplier", "docstatus"], filters={"docstatus": 1},
+		user=user, ignore_permissions=False)
+	orders = _apply_document_read(orders, "Purchase Order", user)
+	return f"""({alias}.inspection_type='Incoming' AND IFNULL({alias}.reference_name,'')=''
+		AND EXISTS (SELECT 1 FROM ({orders.get_sql()}) src_po
+			JOIN tabCompany receiving_company ON receiving_company.name=src_po.company
+			WHERE src_po.name={alias}.custom_purchase_order AND src_po.company={alias}.company
+			AND {_direct_receiving_condition('Purchase Order', 'src_po', user)}))"""
+
+
 def condition(doctype, user=None, alias=None, ptype="read"):
 	user = user or frappe.session.user
 	if not enabled() or user == "Administrator":
@@ -183,7 +246,7 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		return customer_condition(a, user)
 	if doctype == "Supplier":
 		if ptype in READ and is_warehouse_operator(user):
-			return f"({supplier_condition(a, user)} OR EXISTS (SELECT 1 FROM `tabPurchase Order` po WHERE po.supplier={a}.name AND po.docstatus=1 AND ({warehouse_rows_condition('Purchase Order Item', 'po', user)})))"
+			return f"({supplier_condition(a, user)} OR EXISTS (SELECT 1 FROM `tabPurchase Order` po WHERE po.supplier={a}.name AND po.docstatus=1 AND ({receiving_source_condition('Purchase Order', 'po', user, ptype)})))"
 		return supplier_condition(a, user)
 	if doctype == "Item Supplier":
 		return f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
@@ -247,6 +310,16 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		child, columns = STOCK[doctype]
 		checks = [f"(IFNULL(st.{field},'')='' OR ({warehouse_condition('st', user, field)}))" for field in columns]
 		stock_scope = f"NOT EXISTS (SELECT 1 FROM `tab{child}` st WHERE st.parent={a}.name AND NOT ({' AND '.join(checks)}))"
+		if doctype == "Material Request" and not roles(user) & {"Purchase User", "Purchase Manager"}:
+			# Empty destinations must not silently give every scoped warehouse user access.
+			stock_scope += f""" AND ({a}.material_request_type!='Purchase' OR {a}.owner={u}
+				OR EXISTS (SELECT 1 FROM `tabMaterial Request Item` mi WHERE mi.parent={a}.name AND IFNULL(mi.warehouse,'')!='')
+				OR (EXISTS (SELECT 1 FROM `tabMaterial Request Source Detail` src WHERE src.parent={a}.name
+					AND src.parenttype='Material Request' AND src.parentfield='custom_shortage_source_allocations')
+					AND NOT EXISTS (SELECT 1 FROM `tabMaterial Request Source Detail` src WHERE src.parent={a}.name
+						AND NOT ({warehouse_condition('src', user, 'warehouse')})))
+				OR EXISTS (SELECT 1 FROM tabToDo todo WHERE todo.reference_type='Material Request'
+					AND todo.reference_name={a}.name AND todo.allocated_to={u} AND todo.status='Open'))"""
 		if quality_stock_reader:
 			return f"({stock_scope} OR ({_quality_stock_receipts(a, user)}))"
 		return stock_scope
@@ -274,6 +347,8 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		quality = f"(({assignment} AND NOT {linked}) OR ({source_scope} AND ({assignment} OR {unclaimed})))"
 		if is_warehouse_operator(user) and ptype in READ:
 			warehouse_scope = _inspection_receipt_scope(a, user, require_receipt_read=False)
+			if ptype in {None, "read", "select"} and "AKI Warehouse Operator" in roles(user):
+				warehouse_scope = f"({warehouse_scope} OR {_direct_receiving_inspection(a, user)})"
 			return f"({quality} OR ({a}.docstatus=1 AND {warehouse_scope}))"
 		return quality
 	return ""
@@ -352,6 +427,10 @@ def validate(doc, method=None):
 		if not name or not matches(dt, name, user, "write"):
 			frappe.throw(_("The linked party or project is outside your responsibility scope."), frappe.PermissionError)
 	if doc.doctype in STOCK and WAREHOUSE_SCOPE in roles(user):
+		if doc.doctype == "Material Request":
+			for row in doc.get("custom_shortage_source_allocations") or []:
+				if row.warehouse and not matches("Warehouse", row.warehouse, user):
+					frappe.throw(_("You do not have permission to operate in this warehouse."), frappe.PermissionError)
 		for row in doc.get("items") or []:
 			for field in STOCK[doc.doctype][1]:
 				if row.get(field) and not matches("Warehouse", row.get(field), user):

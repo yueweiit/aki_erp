@@ -123,7 +123,7 @@ def create_purchase_requests_for_shortages(source_doctype, source_name, shortage
 				"title": _("生产缺料采购申请-{0}").format(frappe.get_cached_value("Item", item_code, "item_name") or item_code)[:100]})
 			mr.append("items", {"item_code": item_code, "qty": qty, "uom": shortage.get("uom") or frappe.db.get_value("Item", item_code, "stock_uom"),
 				"stock_uom": shortage.get("stock_uom") or frappe.db.get_value("Item", item_code, "stock_uom"), "conversion_factor": flt(shortage.get("conversion_factor")) or 1,
-				"warehouse": warehouse, "schedule_date": mr.schedule_date, "description": _("生产缺料，来源 {0}").format(source_name)})
+				"schedule_date": mr.schedule_date, "description": _("生产缺料，来源 {0}").format(source_name)})
 			mr.insert()
 			if mr.meta.has_field("custom_shortage_source_allocations"):
 				mr.append("custom_shortage_source_allocations", {"source_doctype": source_doctype, "source_name": source_name, "source_row": row_id,
@@ -143,8 +143,10 @@ def _find_open_shortage_request(source_name, item_code, warehouse, source_row):
 		where mr.docstatus<2 and mr.custom_production_shortage_request=1
 		and (mr.docstatus=0 or coalesce(mri.ordered_qty,0)<mri.stock_qty)
 		and coalesce(mr.custom_shortage_source_stock_entry, mr.custom_shortage_source_work_order)=%s
-		and mri.item_code=%s and mri.warehouse=%s
-		and coalesce(mr.custom_shortage_source_item_row,'')=%s limit 1""", (source_name, item_code, warehouse, source_row), as_dict=True)
+		and mri.item_code=%s and (mri.warehouse=%s or (ifnull(mri.warehouse,'')='' and exists (
+			select 1 from `tabMaterial Request Source Detail` src where src.parent=mr.name
+			and src.item_code=mri.item_code and src.warehouse=%s)))
+		and coalesce(mr.custom_shortage_source_item_row,'')=%s limit 1""", (source_name, item_code, warehouse, warehouse, source_row), as_dict=True)
 	return rows[0].name if rows else None
 
 

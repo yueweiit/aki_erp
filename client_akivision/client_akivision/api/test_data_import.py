@@ -438,6 +438,22 @@ class TestDataImportWizard(IntegrationTestCase):
 					frappe.db.delete("Delivery Note", {"name": number})
 					frappe.db.commit()
 
+	def test_unassigned_purchase_template_and_receipt_do_not_guess_a_location(self):
+		groups = {g["key"]: {f["fieldname"]: f for f in g["fields"]}
+			for g in data_import.get_import_fields("purchase_order")}
+		self.assertFalse(groups["Purchase Order"]["set_warehouse"]["default_selected"])
+		self.assertFalse(groups["items"]["warehouse"]["default_selected"])
+		self.assertTrue(groups["items"]["rate"]["default_selected"])
+		with patch.object(data_import, "_default_warehouse", side_effect=AssertionError("unexpected fallback")):
+			for dt in ("Purchase Order", "Purchase Receipt"):
+				row = frappe._dict(qty=1)
+				doc = frappe._dict(doctype=dt, items=[row])
+				data_import._normalize_import_doc(dt, doc)
+				self.assertFalse(row.warehouse)
+				row.warehouse = "Explicit destination"
+				data_import._normalize_import_doc(dt, doc)
+				self.assertEqual(row.warehouse, "Explicit destination")
+
 	def test_purchase_receipt_defaults_keep_stock_values(self):
 		groups = {group["key"]: group for group in data_import.get_import_fields("purchase_receipt")}
 		head_fields = {field["fieldname"]: field for field in groups["Purchase Receipt"]["fields"]}

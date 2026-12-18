@@ -2531,3 +2531,24 @@ An earlier order is blocked by a stock balance discrepancy.,优先订单的库�
 Open the draft for review,打开草稿核对
 The purchase order preview is ready. Review and save it to create a draft.,已准备好采购订单预览。请核对并保存为草稿。
 Return the materials from this work order's WIP warehouse.,请从本工单指定的车间仓退料。
+Unassigned Qty to Purchase,待采购数量（未定仓）
+Unassigned Qty in Transit,采购在途数量（未定仓）
+Awaiting Warehouse Transfer,待调拨
+Awaiting Putaway Location,待选库位
+Transfer to Demand Warehouse,调拨到需求仓
+Pending Supply Transfer,待调拨明细
+Create Transfer Draft,创建调拨草稿
+Choose Putaway Location,选择入库库位
+Actual Putaway Location,实际入库库位
+Prepare Release Draft,创建放行草稿
+This inspection has no accepted stock awaiting putaway.,这张质检单没有待入库的合格品。
+Enter a positive quantity within the remaining accepted quantity.,请填写大于零且不超过剩余合格数量的入库数量。
+Select a warehouse belonging to the company.,请选择本公司的仓库。
+Demand Source Warehouse,需求来源仓库
+AKI Supply Transfer,备料待调拨记录
+Supply Demand,备料需求
+Remaining Qty,剩余数量
+This transfer is no longer available.,该调拨任务已失效或您无权办理。
+Transfer quantity exceeds the outstanding demand.,调拨数量必须大于零且不能超过待调拨数量。
+"Transfer must match the pending item, warehouses and remaining quantity.",请核对待调拨的物料、来源仓、目标仓和剩余数量。
+Cancel the linked warehouse transfer or remove its draft first.,请先取消关联的调拨单或移除其草稿。

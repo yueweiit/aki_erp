@@ -100,7 +100,13 @@ class TestFulfilmentTasks(unittest.TestCase):
 			inspection.custom_rejection_reason = "QA dimensional test"
 		inspection.submit()
 		frappe.set_user(warehouse)
-		release = self.next_document(inspection)
+		if receipt.doctype == "Purchase Receipt":
+			receiving.process(inspection.doctype, inspection.name)
+			self.task("warehouse", inspection, "putaway")
+			target = self.warehouses["Available"]
+			release = frappe.get_doc("Stock Entry", receiving.prepare_putaway(inspection.name, target, accepted))
+		else:
+			release = self.next_document(inspection)
 		self.task("warehouse", release, "review_release")
 		self.assertEqual(release.items[0].t_warehouse, self.warehouses["Available"])
 		release.submit()
@@ -121,6 +127,125 @@ class TestFulfilmentTasks(unittest.TestCase):
 		restriction.delete()
 		frappe.set_user(inspector)
 		self.assertTrue(inspection.has_permission("read"))
+
+	def test_purchase_ignores_single_permitted_warehouse_only_on_new_rows(self):
+		frappe.db.set_single_value(access_policy.SETTINGS, "procurement_scope", "Creator")
+		frappe.clear_document_cache(access_policy.SETTINGS, access_policy.SETTINGS)
+		wh = self.plan.wh
+		buyer = self.user("Stock User", "Purchase Manager", "Purchase User", warehouses=(wh,))
+		raw = self.plan.component()
+		supplier = self.plan.supplier
+		frappe.db.set_value("Supplier", supplier, "owner", buyer)
+		frappe.set_user(buyer)
+		try:
+			for dt in ("Material Request", "Purchase Order"):
+				doc = frappe.new_doc(dt)
+				self.assertEqual(doc.set_warehouse, wh)
+				doc.update(dict(company=self.company, transaction_date=today(), schedule_date=today()))
+				if dt == "Material Request":
+					doc.material_request_type = "Purchase"
+				else:
+					doc.supplier = supplier
+				doc.append("items", dict(item_code=raw.name, qty=2, rate=5, schedule_date=today()))
+				doc.insert().reload()
+				self.assertFalse(doc.set_warehouse)
+				self.assertFalse(doc.items[0].warehouse)
+				# An existing, explicitly assigned warehouse survives the next save.
+				doc.set_warehouse = doc.items[0].warehouse = wh
+				doc.save().reload()
+				self.assertEqual(doc.items[0].warehouse, wh)
+				doc.save().reload()
+				self.assertEqual(doc.set_warehouse, wh)
+				self.assertEqual(doc.items[0].warehouse, wh)
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_mapped_purchases_follow_source_instead_of_single_warehouse_permission(self):
+		from erpnext.stock.doctype.material_request.material_request import (
+			make_purchase_order,
+			make_request_for_quotation,
+		)
+
+		from client_akivision.utils import purchase_comparison, purchase_quality_flow
+
+		frappe.db.set_single_value(access_policy.SETTINGS, "procurement_scope", "Creator")
+		frappe.clear_document_cache(access_policy.SETTINGS, access_policy.SETTINGS)
+		wh = self.plan.wh
+		buyer = self.user("Stock User", "Purchase Manager", "Purchase User", access_policy.COST, warehouses=(wh,))
+		raw = self.plan.component()
+		supplier = self.plan.supplier
+		frappe.db.set_value("Supplier", supplier, "owner", buyer)
+		frappe.set_user(buyer)
+		try:
+			for destination in (None, wh):
+				mr = frappe.new_doc("Material Request")
+				mr.update(dict(company=self.company, transaction_date=today(), schedule_date=today(),
+					material_request_type="Purchase"))
+				mr.append("items", dict(item_code=raw.name, qty=2, rate=5, schedule_date=today()))
+				mr.insert()
+				if destination:
+					mr.set_warehouse = mr.items[0].warehouse = destination
+					mr.save()
+				mr.submit().reload()
+				comparison = frappe.get_doc("Purchase Comparison", purchase_comparison.create_from_material_request(mr.name))
+				quotation = make_request_for_quotation(mr.name)
+				po = make_purchase_order(mr.name)
+				for doc in (mr, comparison, quotation, po):
+					self.assertEqual(doc.items[0].warehouse or None, destination, doc.doctype)
+				po.supplier = supplier
+				po.items[0].rate = 5
+				po.insert().submit().reload()
+				self.assertEqual(po.items[0].warehouse or None, destination)
+				notice = purchase_quality_flow.create_receiving_notice(po.name)["receiving_notice"]
+				doc = frappe.get_doc("Purchase Receiving Notice", notice)
+				self.assertEqual(doc.items[0].warehouse or None, destination)
+		finally:
+			frappe.set_user("Administrator")
+
+	def test_direct_receipt_scoped_to_available_warehouse_and_submitted_source(self):
+		from client_akivision.utils import purchase_quality_flow as flow
+
+		frappe.db.set_single_value(access_policy.SETTINGS, "procurement_scope", "Creator")
+		frappe.clear_document_cache(access_policy.SETTINGS, access_policy.SETTINGS)
+		frappe.db.set_value("Company", self.company, {
+			"custom_aki_quality_hold": 0, receiving.AUTO_RECEIVING: 0, "custom_aki_auto_delivery": 0,
+		})
+		frappe.clear_document_cache("Company", self.company)
+		roles = ("Stock User", "AKI Warehouse Operator", "AKI Warehouse Scoped User")
+		operator = self.user(*roles, warehouses=(self.plan.wh,))
+		restricted = self.user(*roles, warehouses=(self.warehouses["Quarantine"],))
+		raw = self.plan.component()
+		fixed = self.plan.purchase(raw.name, 2, warehouse=self.wip)
+		po = self.plan.purchase(raw.name, 5, warehouse="")
+		notice = frappe.get_doc(
+			"Purchase Receiving Notice", flow.create_receiving_notice(po.name)["receiving_notice"]
+		).submit()
+		qi = frappe.get_doc("Quality Inspection", flow.create_quality_inspections_from_notice(notice.name)["created"][0])
+		qi.custom_purchase_quality_items[0].accepted_qty = 5
+		qi.submit()
+		frappe.set_user(restricted)
+		for source in (po, notice, qi):
+			self.assertFalse(source.has_permission("read"))
+		with self.assertRaises(frappe.PermissionError):
+			flow.create_purchase_receipt_from_quality(receiving_notice=notice.name, warehouse=self.plan.wh)
+
+		frappe.set_user(operator)
+		self.assertFalse(fixed.has_permission("read"))
+		self.assertFalse(access_policy.can_view_purchase_prices())
+		for source in (po, notice, qi):
+			self.assertTrue(source.has_permission("read"))
+			self.assertIn(source.name, frappe.get_list(source.doctype, filters={"name": source.name}, pluck="name"))
+			self.assertFalse(source.has_permission("write"))
+			self.assertFalse(access_policy.matches(source.doctype, source.name, ptype="export"))
+		self.assertTrue(flow.create_purchase_receipt_from_quality(receiving_notice=notice.name)["needs_destination"])
+		with self.assertRaises(frappe.PermissionError):
+			flow.create_purchase_receipt_from_quality(receiving_notice=notice.name, warehouse=self.wip)
+		result = flow.create_purchase_receipt_from_quality(receiving_notice=notice.name, warehouse=self.plan.wh)
+		receipt = frappe.get_doc("Purchase Receipt", result["purchase_receipt"]).submit()
+		self.assertEqual(receipt.items[0].warehouse, self.plan.wh)
+		self.assertEqual(get_stock_balance(raw.name, self.plan.wh), 5)
+		for source in (po, notice, qi):
+			self.assertFalse(source.has_permission("read"))
 
 	def test_missing_responsible_buyer_leaves_request_open(self):
 		frappe.db.set_single_value(access_policy.SETTINGS, "procurement_scope", "Creator")
@@ -267,6 +392,7 @@ class TestFulfilmentTasks(unittest.TestCase):
 			fulfilment_tasks.get_progress(request.doctype, request.name).links)
 		self.assertEqual(purchase.owner, buyer)
 		self.task("buying", purchase, "review_purchase_order")
+		self.assertFalse(purchase.items[0].warehouse)
 		purchase.submit()
 
 		for raw_quantity, made, sales_delivered in ((2, 1, 1), (4, 2, 2)):

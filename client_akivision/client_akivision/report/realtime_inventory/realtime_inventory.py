@@ -1,6 +1,6 @@
 import frappe
 from frappe import _
-from frappe.utils import flt, nowdate
+from frappe.utils import flt, getdate, nowdate
 
 from erpnext.stock.report.stock_balance.stock_balance import execute as execute_stock_balance
 
@@ -69,9 +69,18 @@ def execute(filters=None):
                     item_code=row.item_code, warehouse=row.warehouse, item_group=FINISHED_GOODS_ITEM_GROUP,
                 ))
     in_transit = get_purchase_in_transit(company, to_date, warehouses, item_groups)
+    pending = {}
+    if not warehouse:
+        pending, unassigned = unassigned_purchase(company, to_date, item_groups)
+        columns.extend(purchase_columns(to_date, include_transit=False))
+        for code in pending.keys() | unassigned.keys():
+            in_transit[code] = in_transit.get(code, 0) + unassigned.get(code, 0)
     codes = {row.item_code for row in stock_rows} | in_transit.keys()
     historical_locations = get_historical_locations(company, from_date, warehouses, codes)
     rows = summarize_by_item(stock_rows, from_date, to_date, in_transit, historical_locations)
+    if pending:
+        for row in rows:
+            row.pending_purchase_qty = pending.get(row.item_code, 0.0)
     if show_zero:
         for row in rows:
             row.planned_qty = planned_qty.get(row.item_code, 0.0)
@@ -104,8 +113,65 @@ def get_columns(show_zero=False):
     return columns
 
 
-def get_purchase_in_transit(company, to_date, warehouses, item_groups=None):
-    if not warehouses:
+def purchase_columns(to_date, *, include_transit):
+    columns = []
+    if getdate(to_date) == getdate(nowdate()):
+        columns.append({"label": _("Unassigned Qty to Purchase"), "fieldname": "pending_purchase_qty",
+                        "fieldtype": "Float", "width": 155})
+    if include_transit:
+        columns.append({"label": _("Unassigned Qty in Transit"), "fieldname": "in_transit_qty",
+                        "fieldtype": "Float", "width": 155})
+    return columns
+
+
+def _permitted(doctype, company):
+    from client_akivision.utils.auto_draft_read import _apply_document_read
+
+    if not frappe.has_permission(doctype, "read"):
+        return None
+    query = frappe.qb.get_query(doctype, fields=["name"], filters={"company": company, "docstatus": 1},
+                                ignore_permissions=False, distinct=True)
+    # Additional named parameters in the containing SQL are bound by the driver.
+    return _apply_document_read(query, doctype, frappe.session.user).get_sql().replace("%", "%%")
+
+
+def unassigned_purchase(company, to_date, item_groups=None):
+    """Company-level only. Never post projected balances to a placeholder Bin."""
+    from collections import defaultdict
+    from client_akivision.utils.supply_buying import orders_by_request
+
+    pending = defaultdict(float)
+    transit = get_purchase_in_transit(company, to_date, (), item_groups, unassigned=True)
+    if getdate(to_date) != getdate(nowdate()) or not (allowed := _permitted("Material Request", company)):
+        return pending, transit
+    group = "AND i.item_group IN %(groups)s" if item_groups is not None else ""
+    requests = frappe.db.sql(f"""SELECT r.name, r.item_code, r.stock_qty
+        FROM `tabMaterial Request Item` r JOIN `tabMaterial Request` m ON m.name=r.parent
+        JOIN tabItem i ON i.name=r.item_code
+        WHERE m.company=%(company)s AND m.docstatus=1 AND m.material_request_type='Purchase'
+        AND m.name IN ({allowed}) AND m.status NOT IN ('Stopped','Cancelled','Received','Completed')
+        AND i.is_stock_item=1 AND COALESCE(r.warehouse,'')='' {group}""",
+        {"company": company, "groups": tuple(item_groups or ())}, as_dict=True)
+    ordered = defaultdict(float)
+    for row in orders_by_request([r.name for r in requests]):
+        if row.docstatus == 1:
+            ordered[row.request_row] += flt(row.stock_qty)
+    for r in requests:
+        remaining = flt(r.stock_qty) - ordered[r.name]
+        if remaining > 0:
+            pending[r.item_code] += remaining
+    return pending, transit
+
+
+def get_purchase_in_transit(company, to_date, warehouses, item_groups=None, *, unassigned=False):
+    if unassigned:
+        if not (allowed := _permitted("Purchase Order", company)):
+            return {}
+        location = f"""COALESCE(poi.warehouse,'')='' AND po.name IN ({allowed}) AND i.is_stock_item=1
+            AND COALESCE(poi.delivered_by_supplier,0)=0 AND COALESCE(po.is_subcontracted,0)=0"""
+    else:
+        location = "poi.warehouse IN %(warehouses)s"
+    if not warehouses and not unassigned:
         return {}
     params = {"company": company, "to_date": to_date, "warehouses": tuple(warehouses)}
     group_condition = ""
@@ -118,8 +184,8 @@ def get_purchase_in_transit(company, to_date, warehouses, item_groups=None):
             FROM `tabPurchase Order` po
             JOIN `tabPurchase Order Item` poi ON poi.parent = po.name
             JOIN `tabItem` i ON i.name = poi.item_code
-            WHERE po.docstatus = 1 AND po.status != 'Closed' AND po.company = %(company)s
-              AND po.transaction_date <= %(to_date)s AND poi.warehouse IN %(warehouses)s
+            WHERE po.docstatus = 1 AND po.status NOT IN ('Closed','Cancelled','On Hold') AND po.company = %(company)s
+              AND po.transaction_date <= %(to_date)s AND {location}
               {group_condition}
         ), receipt_quantities AS (
             SELECT ri.purchase_order_item AS order_line, SUM(COALESCE(ri.received_qty, 0)

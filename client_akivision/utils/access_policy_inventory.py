@@ -108,6 +108,17 @@ def execute(filters):
 	if show_zero:
 		for row in rows:
 			row.setdefault("planned_qty", 0.0)
+	if not filters.get("warehouse"):
+		from client_akivision.client_akivision.report.realtime_inventory.realtime_inventory import (
+			purchase_columns, unassigned_purchase,
+		)
+		pending, transit = unassigned_purchase(company, to_date, item_groups)
+		columns.extend(purchase_columns(to_date, include_transit=True))
+		# A scoped report has a row per physical position. Show the company total once, separately.
+		for code in sorted((pending.keys() | transit.keys()) & by_code.keys()):
+			rows.append(dict(item_code=code, item_name=by_code[code].item_name, stock_uom=by_code[code].stock_uom,
+				warehouse=None, actual_qty=0, planned_qty=0, pending_purchase_qty=pending.get(code, 0),
+				in_transit_qty=transit.get(code, 0)))
 	return columns, rows
 
 

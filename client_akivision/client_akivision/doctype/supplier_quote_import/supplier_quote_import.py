@@ -5,13 +5,8 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import getdate, today
 
-from erpnext.setup.doctype.brand.brand import get_brand_defaults
-from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
-from erpnext.stock.doctype.item.item import get_item_defaults
-
 from client_akivision.utils import quote_llm, quote_parser
 from custom_filters import quote_pricing
-from client_akivision.utils.deployment_defaults import SAMPLE_LOAN_WAREHOUSES
 
 
 class SupplierQuoteImport(Document):
@@ -142,7 +137,6 @@ class SupplierQuoteImport(Document):
 							"uom": row.uom,
 							"rate": row.rate,
 							"supplier_part_no": row.supplier_part_no,
-							"warehouse": _default_warehouse(row.item_code, self.company),
 						}
 						for row in rows
 					],
@@ -172,46 +166,3 @@ class SupplierQuoteImport(Document):
 			},
 		)
 		return sq.name
-
-
-def _default_warehouse(item_code, company):
-	"""Resolve the warehouse for a generated Supplier Quotation row.
-
-	Chain: Item Default -> Item Group Default -> Brand Default -> Buying
-	Settings' configured Supplier Quotation Warehouse -> Stock Settings default
-	warehouse. Falls back to the company's first non-group warehouse (excluding
-	loan warehouses) so a quote draft is never blocked by warehouse validation.
-	"""
-	warehouse = (
-		get_item_defaults(item_code, company).get("default_warehouse")
-		or get_item_group_defaults(item_code, company).get("default_warehouse")
-		or get_brand_defaults(item_code, company).get("default_warehouse")
-	)
-	if not warehouse:
-		configured = frappe.get_single_value("Buying Settings", "custom_supplier_quotation_warehouse")
-		if configured and frappe.get_cached_value("Warehouse", configured, "company") == company:
-			warehouse = configured
-	if not warehouse:
-		default = frappe.get_single_value("Stock Settings", "default_warehouse")
-		if default and frappe.get_cached_value("Warehouse", default, "company") == company:
-			warehouse = default
-	if not warehouse:
-		warehouse = next(
-			iter(
-				frappe.get_all(
-					"Warehouse",
-					filters={
-						"company": company,
-						"is_group": 0,
-						"disabled": 0,
-						# Loan warehouses are never a valid stock-in target.
-						"warehouse_name": ("not in", SAMPLE_LOAN_WAREHOUSES),
-					},
-					order_by="name",
-					pluck="name",
-					limit=1,
-				)
-			),
-			None,
-		)
-	return warehouse
