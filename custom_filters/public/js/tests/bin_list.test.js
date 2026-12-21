@@ -12,7 +12,7 @@ const full_column = (name, doctype = "Bin") => `\`tab${doctype}\`.\`${name}\``;
 
 function make_bin_list({
 	exact = "", saved = [], advanced = [], configured_columns = [], sort_by = "name", view = "List",
-	hidden_field = "",
+	hidden_field = "", values = true,
 } = {}) {
 	const listview_settings = {};
 	const meta = {fields: [...new Set(["item_code", "warehouse", "actual_qty", "company", "ordered_qty", ...configured_columns])]
@@ -47,6 +47,7 @@ function make_bin_list({
 		}
 	}
 	const frappe = {
+		boot: {aki_inventory: {values}},
 		listview_settings,
 		utils: {escape_html: value => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;")},
 		format: value => String(value),
@@ -253,6 +254,20 @@ test("Bin hides the company column and retains the saved position of in-transit 
 		"projected_qty", "ordered_qty", "planned_qty",
 	]);
 	assert.deepEqual(filter_area.get(), [company]);
+});
+
+test("warehouse users never request valuation columns from stale saved settings", () => {
+	const {listview, settings} = make_bin_list({
+		values: false, configured_columns: ["stock_value", "valuation_rate", "planned_qty"],
+	});
+	listview.setup_columns();
+	const names = listview.columns.map(column => column.df?.fieldname);
+	assert.ok(names.includes("actual_qty") && names.includes("planned_qty"));
+	for (const field of ["stock_value", "valuation_rate"]) {
+		assert.equal(names.includes(field), false);
+		assert.equal(settings.add_fields.includes(field), false);
+		assert.equal(listview.get_call_args().args.fields.includes(full_column(field)), false);
+	}
 });
 
 test("Bin list settings exclude company from options and previously selected fields", () => {

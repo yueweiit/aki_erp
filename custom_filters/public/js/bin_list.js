@@ -1,4 +1,6 @@
 (function () {
+	const visible_field = name => frappe.boot?.aki_inventory?.values !== false
+		|| !["stock_value", "valuation_rate"].includes(name);
 	const filter_fieldname = "warehouse";
 	const filter_wrapper_class = "custom-filters-warehouse";
 	const stock_location_fieldname = "inventory_stock_location";
@@ -29,7 +31,7 @@
 		const original_refresh = settings.refresh;
 		settings.add_fields = [...new Set([...(settings.add_fields || []),
 			"item_code", "warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value", "company",
-		])];
+		])].filter(visible_field);
 		settings.hide_name_column = true;
 		settings.hide_name_filter = true;
 		settings.onload = function (listview) {
@@ -148,9 +150,9 @@
 		listview.setup_columns = function () {
 			this.meta = {...this.meta, title_field: "item_code"};
 			this._inventory_setup_columns();
-			const fields = ["warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value"];
+			const fields = ["warehouse", "actual_qty", "reserved_qty", "stock_uom", "stock_value"].filter(visible_field);
 			const extra = this.columns
-				.filter(column => column.type === "Field"
+				.filter(column => column.type === "Field" && visible_field(column.df?.fieldname)
 					&& !["name", "item_code", "company", ...fields].includes(column.df?.fieldname))
 				.map(column => ({...column, df: label_inventory_field(column.df)}));
 			const stock_columns = fields.map(readable_inventory_field)
@@ -257,6 +259,10 @@
 			const call = get_call_args();
 			if (call.method === "frappe.desk.reportview.get") {
 				call.method = "custom_filters.custom_filters.warehouse.get_inventory_detail_rows";
+				if (Array.isArray(call.args.fields) && frappe.boot?.aki_inventory?.values === false) {
+					call.args.fields = call.args.fields.filter(field =>
+						visible_field(String(field).replaceAll("`", "").split(".").pop()));
+				}
 				const fields = call.args.fields;
 				if (Array.isArray(fields) && readable_inventory_field("actual_qty")
 					&& readable_inventory_field(in_transit_qty_fieldname)) {
@@ -341,7 +347,7 @@
 
 		listview.show_list_settings = function () {
 			return frappe.model.with_doctype("Bin", () => {
-				const without_company = field => field.fieldname !== "company";
+				const without_company = field => field.fieldname !== "company" && visible_field(field.fieldname);
 				const get_meta = frappe.get_meta;
 				const settings = this.list_view_settings;
 				const fields = (JSON.parse(settings?.fields || "null") || [])

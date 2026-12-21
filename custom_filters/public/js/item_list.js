@@ -87,11 +87,13 @@
 		}
 		show_master_columns(listview);
 		listview.render_header(true);
-		if (frappe.model.can_read("Bin") && !listview._item_inventory_button) {
+		const inventory = frappe.boot?.aki_inventory;
+		if ((inventory ? inventory.report : frappe.model.can_read("Bin")) && !listview._item_inventory_button) {
 			listview._item_inventory_button = true;
 			listview.page.add_inner_button(__("View Stock"), () => {
 				const names = listview.get_checked_items(true);
 				if (!names.length) return frappe.msgprint(__("Select at least one item to view stock."));
+				if (inventory) return frappe.set_route("query-report", "Realtime Inventory", {item_code: names});
 				frappe.set_route("List", "Bin", {
 					item_code: names.length === 1 ? names[0] : ["in", names],
 				});
