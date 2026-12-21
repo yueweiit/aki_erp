@@ -44,6 +44,17 @@ purchase_doctypes = [
 NOT_APPLICABLE_TAX = "N/A"
 
 
+def uses_manual_order_price(ctx):
+	"""An opted-in site's negotiated order rate follows the order through fulfilment."""
+	parent = ctx.get("parenttype") or ctx.get("doctype")
+	if parent in ("Delivery Note", "Delivery Note Item", "Sales Invoice", "Sales Invoice Item"):
+		if not any(ctx.get(k) for k in ("so_detail", "so_detail_name", "against_sales_order", "sales_order")):
+			return False
+	elif parent not in ("Sales Order", "Sales Order Item"):
+		return False
+	return any(frappe.get_hooks("manual_sales_order_pricing"))
+
+
 def _preprocess_ctx(ctx):
 	if not ctx.price_list:
 		ctx.price_list = ctx.selling_price_list or ctx.buying_price_list
@@ -125,10 +136,13 @@ def get_item_details(ctx, doc=None, for_validate=False, overwrite_warehouse=True
 	if ctx.doctype in ["Purchase Order", "Purchase Receipt", "Purchase Invoice"]:
 		ctx.customer = None
 
-	out.update(get_price_list_rate(ctx, item))
+	manual_rate = uses_manual_order_price(ctx)
+	if not manual_rate:
+		out.update(get_price_list_rate(ctx, item))
 
 	if (
-		not out.price_list_rate
+		not manual_rate
+		and not out.price_list_rate
 		and ctx.transaction_type == "selling"
 		and frappe.get_single_value("Selling Settings", "fallback_to_default_price_list")
 	):
@@ -149,9 +163,9 @@ def get_item_details(ctx, doc=None, for_validate=False, overwrite_warehouse=True
 		if ctx.get(key) is None:
 			ctx[key] = value
 
-	data = get_pricing_rule_for_item(ctx, doc=doc, for_validate=for_validate)
-
-	out.update(data)
+	if not manual_rate:
+		data = get_pricing_rule_for_item(ctx, doc=doc, for_validate=for_validate)
+		out.update(data)
 
 	if (
 		frappe.get_single_value("Stock Settings", "auto_create_serial_and_batch_bundle_for_outward")
@@ -242,7 +256,7 @@ def update_stock(ctx, out, doc=None):
 				filter_batches(batches, doc)
 
 			for batch_no, batch_qty in batches.items():
-				rate = get_batch_based_item_price(
+				rate = 0 if uses_manual_order_price(ctx) else get_batch_based_item_price(
 					{"price_list": doc.get("selling_price_list"), "uom": out.uom, "batch_no": batch_no},
 					out.item_code,
 				)
@@ -1035,6 +1049,9 @@ def get_price_list_rate(ctx: ItemDetailsCtx, item_doc, out: ItemDetails = None):
 	if out is None:
 		out = ItemDetails()
 
+	if uses_manual_order_price(ctx):
+		return out
+
 	meta = frappe.get_meta(ctx.parenttype or ctx.doctype)
 
 	if meta.get_field("currency") or ctx.get("currency"):
@@ -1077,6 +1094,8 @@ def get_price_list_rate(ctx: ItemDetailsCtx, item_doc, out: ItemDetails = None):
 
 def insert_item_price(ctx: ItemDetailsCtx):
 	"""Insert Item Price if Price List and Price List Rate are specified and currency is the same"""
+	if uses_manual_order_price(ctx):
+		return
 	# Supplier Quotation prices are synchronized by client_akivision after
 	# submission.  Do not let the generic buying price helper create a flat
 	# Item Price while the quotation form is being edited; quantity-tier quotes
@@ -1249,6 +1268,8 @@ def get_item_price(
 @frappe.whitelist()
 def get_batch_based_item_price(pctx: ItemPriceCtx | dict | str, item_code) -> float:
 	pctx = parse_json(pctx)
+	if uses_manual_order_price(pctx):
+		return 0.0
 
 	item_price = get_item_price(pctx, item_code, force_batch_no=True)
 	if not item_price:
@@ -1629,6 +1650,8 @@ def apply_price_list(ctx, as_doc=False, doc=None):
 
 
 def apply_price_list_on_item(ctx, doc=None):
+	if uses_manual_order_price(ctx):
+		return {}
 	item_doc = frappe.get_cached_doc("Item", ctx.item_code)
 	item_details = get_price_list_rate(ctx, item_doc)
 	item_details.update(get_pricing_rule_for_item(ctx, doc=doc))

@@ -555,6 +555,15 @@ def get_qty_amount_data_for_cumulative(pr_doc, doc, items=None):
 
 
 def apply_pricing_rule_on_transaction(doc):
+	from erpnext.stock.get_item_details import uses_manual_order_price
+
+	# A header promotion is distributed across every row. On mixed documents
+	# keep line rules for independent items, but never discount an order row.
+	if doc.doctype in ("Delivery Note", "Sales Invoice") and any(
+		uses_manual_order_price(row) for row in doc.items
+	):
+		return
+
 	conditions = "apply_on = 'Transaction'"
 
 	values = {}
@@ -707,11 +716,13 @@ def get_product_discount_rule(pricing_rule, item_details, args=None, doc=None):
 
 
 def apply_pricing_rule_for_free_items(doc, pricing_rule_args):
+	from erpnext.stock.get_item_details import uses_manual_order_price
+
 	if pricing_rule_args:
 		args = {(d["item_code"], d["pricing_rules"]): d for d in pricing_rule_args}
 
 		for item in doc.items:
-			if not item.is_free_item:
+			if not item.is_free_item or uses_manual_order_price(item):
 				continue
 
 			free_item_data = args.get((item.item_code, item.pricing_rules))

@@ -368,9 +368,13 @@ def apply_pricing_rule(args, doc=None):
 	for item_code, val in query_items:
 		serialized_items.setdefault(item_code, val)
 
+	from erpnext.stock.get_item_details import uses_manual_order_price
+
 	for item in item_list:
 		args_copy = copy.deepcopy(args)
 		args_copy.update(item)
+		if uses_manual_order_price(args_copy):
+			continue
 		data = get_pricing_rule_for_item(args_copy, doc=doc)
 		out.append(data)
 
