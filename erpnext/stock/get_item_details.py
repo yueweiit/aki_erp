@@ -1689,21 +1689,28 @@ def get_default_bom(item_code=None):
 	return bom_name
 
 
+def get_default_valuation_warehouse(item_code, company, item=None):
+	"""Resolve the same warehouse for valuation lookups and their permission checks."""
+	if item is None:
+		item = get_item_defaults(item_code, company)
+	if not item.get("is_stock_item"):
+		return None
+	return (
+		item.get("default_warehouse")
+		or get_item_group_defaults(item_code, company).get("default_warehouse")
+		or get_brand_defaults(item_code, company).get("default_warehouse")
+	)
+
+
 @frappe.whitelist()
 def get_valuation_rate(item_code, company, warehouse=None):
 	if frappe.get_cached_value("Warehouse", warehouse, "is_group"):
 		return {"valuation_rate": 0.0}
 
 	item = get_item_defaults(item_code, company)
-	item_group = get_item_group_defaults(item_code, company)
-	brand = get_brand_defaults(item_code, company)
 	if item.get("is_stock_item"):
 		if not warehouse:
-			warehouse = (
-				item.get("default_warehouse")
-				or item_group.get("default_warehouse")
-				or brand.get("default_warehouse")
-			)
+			warehouse = get_default_valuation_warehouse(item_code, company, item)
 
 		return frappe.db.get_value(
 			"Bin", {"item_code": item_code, "warehouse": warehouse}, ["valuation_rate"], as_dict=True

@@ -4,7 +4,7 @@
 
 import json
 from operator import itemgetter
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import frappe
 from frappe import _
@@ -31,6 +31,7 @@ class StockBalanceFilter(TypedDict):
 	item_group: str | None
 	item: list[str] | None
 	warehouse: list[str] | None
+	warehouse_leaves_only: NotRequired[bool]  # Caller has already resolved every permitted leaf.
 	warehouse_type: str | None
 	include_uom: str | None  # include extra info in converted UOM
 	show_stock_ageing_data: bool
@@ -257,14 +258,12 @@ class StockBalanceReport:
 			if isinstance(warehouses, str):
 				warehouses = [warehouses]
 
-			childrens = []
-			for warehouse in warehouses:
-				childrens.append(warehouse)
-				if warehouse_childrens := get_descendants_of("Warehouse", warehouse, ignore_permissions=True):
-					childrens.extend(warehouse_childrens)
+			locations = list(warehouses)
+			if not self.filters.get("warehouse_leaves_only"):
+				for warehouse in warehouses:
+					locations.extend(get_descendants_of("Warehouse", warehouse, ignore_permissions=True) or [])
 
-			if childrens:
-				query = query.where(doctype.warehouse.isin(childrens))
+			query = query.where(doctype.warehouse.isin(locations))
 
 		data = query.run(as_dict=True)
 		if not data:
@@ -431,6 +430,8 @@ class StockBalanceReport:
 		warehouse_table = frappe.qb.DocType("Warehouse")
 
 		if self.filters.get("warehouse"):
+			if self.filters.get("warehouse_leaves_only"):
+				return query.where(sle.warehouse.isin(self.filters.warehouse))
 			query = apply_warehouse_filter(query, sle, self.filters)
 
 		elif warehouse_type := self.filters.get("warehouse_type"):
