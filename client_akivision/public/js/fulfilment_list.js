@@ -25,7 +25,7 @@
 		const original = settings.onload;
 		settings.onload = function (listview) {
 			original?.call(this, listview);
-			if (listview.view_name === "List" && !listview._akiSteps) mount(listview, views);
+			if (listview.view_name === "List" && !listview._akiSteps && !listview._akiRegister) mount(listview, views);
 		};
 	}
 

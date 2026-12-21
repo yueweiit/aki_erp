@@ -92,8 +92,8 @@ def _sales_order_readers(order, previous=()):
 	return readers
 
 
-def _child_read_conditions(doctype, user):
-	"""A persisted document fails its user permissions if any child link falls outside the allowed values."""
+def document_link_conditions(doctype, user, *, include_parent=False):
+	"""Check stored links in bulk. Read queries already check parent links unless shared."""
 	allowed = {
 		target: values
 		for target, rules in get_user_permissions(user).items()
@@ -108,6 +108,14 @@ def _child_read_conditions(doctype, user):
 
 	parent = frappe.qb.DocType(doctype)
 	conditions = []
+	if include_parent:
+		if doctype in allowed:
+			conditions.append(parent.name.isin(allowed[doctype]))
+		conditions.extend(
+			Coalesce(parent[link.fieldname], "").isin(allowed[link.options])
+			for link in frappe.get_meta(doctype).get_link_fields()
+			if not link.ignore_user_permissions and not link.is_virtual and link.options in allowed
+		)
 	for field in frappe.get_meta(doctype).get_table_fields():
 		child = frappe.qb.DocType(field.options)
 		denied = [
@@ -136,7 +144,7 @@ def _apply_document_read(query, doctype, user):
 	if permissions.get("if_owner", {}).get("read"):
 		visible = parent.owner == user
 	elif permissions.get("read"):
-		conditions = _child_read_conditions(doctype, user)
+		conditions = document_link_conditions(doctype, user)
 		if not conditions:
 			return query
 		visible = Criterion.all(conditions)

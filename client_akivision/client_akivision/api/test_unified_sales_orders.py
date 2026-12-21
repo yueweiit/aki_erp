@@ -11,8 +11,67 @@ from frappe.query_builder.functions import Cast
 from openpyxl import Workbook
 
 from client_akivision.client_akivision.api import unified_sales_orders as orders
+from client_akivision.utils import fulfilment_tasks
 
 ARCHIVE_SOURCE = {"data_import": "Sales Order Archive", "archived": True, "can_archive": False}
+
+
+class TestSalesRegisterScope(TestCase):
+	def test_task_search_combines_parent_and_permitted_item_fields_as_alternatives(self):
+		for doctype in ("Sales Order", "Delivery Note"):
+			with (
+				patch.object(frappe, "has_permission", return_value=True),
+				patch.object(orders, "get_permitted_fields", return_value=["custom_internal_model"]),
+			):
+				filters = orders._keyword_matches(doctype, "LM-001", {"name"}, ("name",),
+					{"item_code", "item_name"})
+				self.assertEqual(len(filters), 1)
+				sql = filters[0].get_sql()
+				for key in (" OR ", "item_name", "item_code", "custom_internal_model", "parentfield", "parenttype"):
+					self.assertIn(key, sql)
+				for key in ("custom_external_model", "custom_excel_goods_name"):
+					self.assertNotIn(key, sql)
+				self.assertIsNone(orders._matching_item_parents(doctype, set(), "LM-001"))
+
+	def test_submit_scope_distinguishes_link_restrictions_ownership_and_submit_shares(self):
+		table = frappe.qb.DocType("Sales Order")
+		with (
+			patch.object(frappe.permissions, "get_role_permissions", return_value={"submit": 1}) as roles,
+			patch.object(fulfilment_tasks, "document_link_conditions", return_value=[table.customer == "AC1"]) as links,
+			patch.object(fulfilment_tasks, "permission_query_conditions", return_value="1=0") as scope,
+		):
+			sql = fulfilment_tasks._order_submit_condition(table, "user").get_sql()
+			scope.assert_called_once_with(user="user", doctype="Sales Order", ptype="submit")
+			links.assert_called_once_with("Sales Order", "user", include_parent=True)
+			for key in ("customer", "1=0", " OR ", "submit", "share_name"):
+				self.assertIn(key, sql)
+			roles.return_value = {"if_owner": {"submit": 1}}
+			self.assertIn("owner", fulfilment_tasks._order_submit_condition(table, "user").get_sql())
+			roles.return_value = {"read": 1}
+			only_share = fulfilment_tasks._order_submit_condition(table, "user").get_sql()
+			self.assertIn("submit", only_share)
+			self.assertNotIn("docstatus", only_share)
+
+	def test_completed_orders_leave_the_sales_waiting_queue(self):
+		(stage, doctype, filters), = fulfilment_tasks._sources("sales", "waiting")
+		self.assertEqual((stage, doctype), ("sales_progress", "Sales Order"))
+		self.assertEqual(filters["status"][0], "not in")
+		self.assertIn("Completed", filters["status"][1])
+
+	def test_calculated_status_respects_lifecycle_and_missing_fields(self):
+		today = date(2026, 12, 1)
+		state = dict(docstatus=1, per_delivered=10, per_billed=0, delivery_date="2026-11-30",
+			advance_payment_status="", skip_delivery_note=0)
+		row = dict(status="To Deliver and Bill", amount=100, indicator=state)
+		self.assertEqual(orders._display_status(row, today), "Overdue")
+		for terminal in ("Completed", "Closed", "On Hold", "Cancelled"):
+			self.assertEqual(orders._display_status(dict(row, status=terminal), today), terminal)
+		state["advance_payment_status"] = "Requested"
+		self.assertEqual(orders._display_status(row, today), "To Pay")
+		state.update(advance_payment_status="", per_delivered=100)
+		self.assertEqual(orders._display_status(row, today), "To Bill")
+		state.pop("per_billed")
+		self.assertEqual(orders._display_status(row, today), row["status"])
 
 
 def workbook_data(*, same_customer=False, rows=None, extra_headers=()):
@@ -67,6 +126,40 @@ class TestUnifiedSalesOrders(TestCase):
 		):
 			state = {"source_hash": "saved", "currency_confirmations": [{"currency": confirmed_currency}]}
 			return list(orders._archived_orders(book, state, True, read_prices=read_prices))
+
+	def test_order_due_date_ignores_line_dates_and_sales_person_is_a_separate_filter(self):
+		order = ["Test Company", "Buyer Alpha", "AC012", "PO-12", "2026-08-01", "OLD-001",
+			None, "CNY", "Stock A", 1, 10, None, "Anna", "2026-10-10", "2026-08-15", "2026-09-02"]
+		headers = ("业务员", "交货日期 (yyyy-mm-dd)", "交货日期\uff08明细\uff09", "交货日期 [items.delivery_date]")
+		record, = self.read_test_archive(rows=[order], extra_headers=headers)
+		self.assertEqual(record.summary["delivery_date"], date(2026, 10, 10))
+		def by_person(name):
+			return list(orders._select_archive([record], "alpha", "", None, None, po_no="12", sales_person=name))
+
+		self.assertEqual(by_person("nNA"), [record])
+		self.assertFalse(by_person("Alpha"))
+		order[13] = None
+		record, = self.read_test_archive(rows=[order], extra_headers=headers)
+		self.assertIsNone(record.summary["delivery_date"])
+
+	def test_task_scope_limits_order_count_and_uses_header_date(self):
+		row = frappe._dict(name="SO-1", delivery_date=date(2026, 8, 2))
+		condition = ["name", "=", "SO-1"]
+		with (
+			patch.object(orders, "_check_read"),
+			patch.object(orders, "get_permitted_fields", return_value={"name", "delivery_date"}),
+			patch.object(orders, "_readable_child_fields", return_value=set()),
+			patch.object(orders.archive, "get_list_history_source") as archive,
+			patch.object(orders.fulfilment_tasks, "sales_step_filter", return_value=("sales_exception", "Test", condition)),
+			patch.object(frappe, "get_all", return_value=[frappe._dict(sales_order="SO-1", reason="Check supply")]),
+			patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=21)], [row]]) as query,
+		):
+			page = orders.get_orders(start=20, task_view="blocked")
+		archive.assert_not_called()
+		for call in query.call_args_list:
+			self.assertIn(condition, call.kwargs["filters"])
+		self.assertEqual(page["rows"][0]["task_issue"], "Check supply")
+		self.assertEqual(page["rows"][0]["delivery_date"], row.delivery_date)
 
 	def test_archive_items_follow_workbook_order_and_keep_distinct_models(self):
 		rows = [
@@ -256,7 +349,7 @@ class TestUnifiedSalesOrders(TestCase):
 					customer_queries.append(kwargs)
 					return ["Customer-012"]
 				return [frappe._dict(name="Customer-012", custom_customer_code="AC012")]
-			self.assertIn(["customer", "in", ["Customer-012"]], kwargs["or_filters"])
+			self.assertIn("customer IN ('Customer-012')", kwargs["or_filters"][0].get_sql())
 			if kwargs["fields"] == [{"COUNT": "name", "as": "total"}]:
 				return [frappe._dict(total=1)]
 			return [frappe._dict(name="SO-legacy", customer="Customer-012")]

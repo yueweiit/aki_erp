@@ -90,9 +90,39 @@
 }
 
 .aki-order-register-modes .btn[aria-pressed="true"] {
-	background-color: var(--btn-default-hover-bg);
-	color: var(--text-color);
+	background-color: var(--text-color);
+	color: var(--card-bg);
 	font-weight: var(--weight-semibold);
+}
+
+.aki-order-register-modes {
+	max-width: 100%;
+	overflow-x: auto;
+	white-space: nowrap;
+}
+
+.aki-order-register-tools > .btn {
+	margin-inline-start: auto;
+}
+
+.aki-order-register-table .aki-order-column-select {
+	width: 2.75rem;
+	text-align: center;
+}
+
+.aki-order-register-table .aki-order-column-task {
+	min-width: 10rem;
+	max-width: 18rem;
+}
+
+.aki-register-history-tag {
+	font-size: var(--text-xs);
+	color: var(--text-muted);
+	white-space: nowrap;
+}
+
+.aki-order-register-table .aki-order-column-dispatch {
+	white-space: nowrap;
 }
 
 .aki-order-register-actions .btn {
@@ -124,7 +154,7 @@
 }
 
 .aki-order-register-keyword {
-	flex: 1 1 15rem;
+	flex: 1 1 12rem;
 }
 
 .aki-order-register-filters .form-control {
@@ -172,20 +202,23 @@
 .aki-order-register-table .aki-order-column-po,
 .aki-order-register-table .aki-order-column-system-order,
 .aki-order-register-table .aki-order-column-delivery-number {
-	min-width: 8.5rem;
+	min-width: 6rem;
 	white-space: nowrap;
 }
 
 .aki-order-register-table .aki-order-column-customer,
 .aki-order-register-table .aki-order-column-goods {
-	min-width: 9rem;
+	min-width: 7rem;
 	width: 14%;
 }
 
 .aki-order-register-table .aki-order-column-internal-model,
-.aki-order-register-table .aki-order-column-external-model,
-.aki-order-register-table .aki-order-column-sales-person {
+.aki-order-register-table .aki-order-column-external-model {
 	min-width: 6rem;
+}
+
+.aki-order-register-table .aki-order-column-sales-person {
+	min-width: 5rem;
 }
 
 .aki-order-register-table .aki-order-column-date,
@@ -276,6 +309,16 @@
 }
 
 @media (max-width: 600px) {
+	.aki-order-register-tools .aki-order-register-modes > .btn.btn-sm {
+		padding-inline: .25rem;
+		font-size: var(--text-xs);
+	}
+
+	.aki-order-register-tools .aki-order-register-actions {
+		margin-inline-start: 0;
+		justify-content: flex-start;
+	}
+
 	.aki-order-register-keyword {
 		flex-basis: 100%;
 	}

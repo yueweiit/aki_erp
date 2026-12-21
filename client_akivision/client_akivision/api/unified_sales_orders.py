@@ -7,12 +7,14 @@ from datetime import date
 import frappe
 from frappe import _
 from frappe.model import get_permitted_fields
-from frappe.query_builder.functions import Cast, Lower
-from frappe.utils import cint, getdate
+from frappe.query_builder.functions import Cast, Coalesce, Lower
+from frappe.utils import cint, flt, getdate
+from pypika.terms import Criterion
 
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api.sales_delivery_history import ITEM_HEADERS, ORDER_LINE_HEADERS
 from client_akivision.client_akivision.api.sales_import_staging import completed_documents
+from client_akivision.utils import fulfilment_tasks
 from client_akivision.utils import sales_dashboard_history as history
 
 DOCTYPE = "Sales Order"
@@ -39,6 +41,7 @@ ARCHIVE_DISPLAY_HEADERS = {
 	"goods_name": ("货物名称", "Goods Name", "items.custom_excel_goods_name"),
 	"item_name": ("物料名称", "商品名称", "产品名称", "Item Name", "Product Name", "items.item_name"),
 	"sales_person": ("业务员", "业务人员", "Sales Person", "custom_excel_sales_person", "custom_sales_person"),
+	"delivery_date": ("订单交货日期", "订单交期", "交货日期", "Delivery Date"),
 }
 
 
@@ -81,8 +84,38 @@ def _archive_groups(book, companies):
 	return history.sales_order_workbook_groups(book, companies, display_headers=ARCHIVE_DISPLAY_HEADERS)
 
 
-def _archive_po_columns(book):
-	return {index for index, field in archive.source_columns(DOCTYPE, book["columns"]) if field == "po_no"}
+def _restricted_columns(book, doctype, *, read_po_no, read_prices, read_amounts, read_sales_person=True,
+	read_delivery_date=True):
+	"""Use the same column mask for keyword search and the original-row dialog."""
+	extra = {**ARCHIVE_DISPLAY_HEADERS, "po_no": archive.ORDER_HEADERS["po_no"]}
+	columns = dict(archive.source_columns(doctype, book["columns"], extra_headers=extra))
+	hidden = set()
+	for index, title in enumerate(book["columns"]):
+		key = columns.get(index)
+		if ((key == "po_no" and not read_po_no) or (key == "sales_person" and not read_sales_person)
+			or (key == "delivery_date" and not read_delivery_date)):
+			hidden.add(index)
+		if not (read_prices and read_amounts):
+			# A source file can also include nonstandard financial columns without a field ID.
+			if key not in {"company", "customer", "customer_name", "customer_code", "po_no", "status",
+				"docstatus", "transaction_date", "posting_date", "delivery_date", "sales_person",
+				"item_code", "goods_name", "item_name", "internal_model", "external_model", "source_model",
+				"items.qty", "uom", "custom_excel_delivery_no", "currency"} and title.strip() not in {
+				"原表备注", "备注", "Remarks", "编号", "原订单编号",
+			}:
+				hidden.add(index)
+	return hidden
+
+
+def _display_rows(book, doctype, state, rows, permissions):
+	display = archive._display_archive_rows(book, doctype, state, rows)
+	hidden = _restricted_columns(book, doctype, **permissions)
+	if hidden:
+		for entry in display:
+			entry["values"] = ["" if i in hidden else value for i, value in enumerate(entry["values"])]
+			if "zero_rate_columns" in entry:
+				entry["zero_rate_columns"] = [i for i in entry["zero_rate_columns"] if i not in hidden]
+	return display
 
 
 def _customer_alias_fields():
@@ -128,7 +161,8 @@ def _archived_items(rows, read_prices, zero_rates):
 	return items
 
 
-def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True):
+def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True, read_sales_person=True,
+	read_delivery_date=True):
 	companies = {row.name: row.default_currency for row in frappe.get_all("Company", fields=["name", "default_currency"])}
 	groups = list(_archive_groups(book, list(companies)))
 	customers = _readable_customers({member.customer for group in groups for member in group if member.customer})
@@ -136,7 +170,9 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True)
 	confirmed_currency = archive.currency_confirmation(state)["currency"]
 	blank_rates = {row["row"] for row in book["rows"] if row.get("blank_rate_columns")}
 	# Search customer numbers separately, using only the visible number on the grouped order.
-	po_columns = _archive_po_columns(book)
+	hidden = _restricted_columns(book, DOCTYPE, read_po_no=False, read_prices=read_prices,
+		read_amounts=read_amounts, read_sales_person=read_sales_person, read_delivery_date=read_delivery_date)
+	allowed = {name for name in companies if history._can_use_archive(DOCTYPE, name)}
 	raw_values = {row["row"]: row["values"] for row in book["rows"]}
 	for members in groups:
 		rows = sorted((row for member in members for row in member.rows), key=lambda row: row[0])
@@ -144,6 +180,8 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True)
 		dates = {history._date(value) for _, row in rows for value in row["transaction_date"]}
 		day = next(iter(dates)) if len(dates) == 1 else None
 		company = next((member.company for member in members if member.company), "")
+		if company not in allowed and (company or frappe.session.user != "Administrator"):
+			continue
 		party = next((member.customer for member in members if member.customer), "")
 		customer = customers.get(party, {})
 		label = next((member.label for member in members if member.label), party)
@@ -176,19 +214,22 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True)
 			"amount": amount, "currency": currency, "amount_review": read_amounts and amount is None,
 			"unit_price_currency": price_currency,
 			"review": identity_review or status_conflict,
-			"sales_person": list(dict.fromkeys(value for _, row in rows for value in row["sales_person"])),
+			"sales_person": list(dict.fromkeys(value for _, row in rows for value in row["sales_person"])) if read_sales_person else [],
 			"items": _archived_items(rows, read_prices, zero_rates),
 			"history": [{"row": origins[0], "source_hash": state["source_hash"]}],
 		}
+		if read_delivery_date:
+			due = {history._date(value) for _, row in rows for value in row["delivery_date"]}
+			summary["delivery_date"] = next(iter(due)) if len(due) == 1 else None
 		search = tuple(value for index in origins for col, value in enumerate(raw_values[index])
-			if value and col not in po_columns)
+			if value and col not in hidden)
 		yield ArchivedOrder(
 			summary, origins, party, (*search, *(str(v) for v in customer.values() if v)),
 			tuple(rows), source_review=summary["review"],
 		)
 
 
-def _select_archive(orders, term, company, first_date, last_date, *, po_no=""):
+def _select_archive(orders, term, company, first_date, last_date, *, po_no="", sales_person=""):
 	po_no = history._identity(po_no, field="po_no")
 	term = term.strip().lower()
 	for order in orders:
@@ -200,6 +241,8 @@ def _select_archive(orders, term, company, first_date, last_date, *, po_no=""):
 			continue
 		number = history._identity(summary.get("po_no"), field="po_no")
 		if po_no and po_no not in number:
+			continue
+		if sales_person and not any(sales_person.lower() in v.lower() for v in summary.get("sales_person", [])):
 			continue
 		if term and term not in number and not any(term in str(value).lower() for value in order.search_values):
 			continue
@@ -219,7 +262,86 @@ def _text_filter(doctype, field, value):
 	return [field, "like", pattern]
 
 
-def _formal_filters(fields, term, company, first_date, last_date, *, po_no=""):
+def _contains(doctype, field, value):
+	column, _, pattern = _text_filter(doctype, field, value)
+	if isinstance(column, str):
+		return frappe.qb.DocType(doctype)[field].ilike(pattern)
+	return column.like(pattern)
+
+
+def _matching_item_parents(doctype, fields, term):
+	"""Match permitted line fields before pagination, without joining duplicate parent rows."""
+	child_type = doctype + " Item"
+	child = frappe.qb.DocType(child_type)
+	keys = ["item_code", "item_name", "custom_external_model"]
+	if doctype == DOCTYPE:
+		keys.append("custom_excel_goods_name")
+	matches = [_contains(child_type, key, term) for key in keys if key in fields]
+	if "item_code" in fields and frappe.has_permission("Item", "read"):
+		permitted = set(get_permitted_fields("Item"))
+		for field in ITEM_MODEL_FIELDS:
+			if field not in permitted:
+				continue
+			codes = frappe.qb.get_query("Item", fields=["name"], ignore_permissions=False).where(
+				_contains("Item", field, term)
+			)
+			match = child.item_code.isin(codes)
+			if field == "custom_external_model" and field in fields:
+				match &= Coalesce(child[field], "") == ""
+			matches.append(match)
+	if not matches:
+		return None
+	parents = frappe.qb.get_query(child_type, parent_doctype=doctype, fields=["parent"],
+		ignore_permissions=False, filters={"parenttype": doctype, "parentfield": "items"})
+	return frappe.qb.DocType(doctype).name.isin(parents.where(Criterion.any(matches)))
+
+
+def _owner_export_total(doctype, filters, search, formal_count, export_filters):
+	"""Only owner-limited exports need a separate count. The screen can include other people's records."""
+	if export_filters is not None or frappe.permissions.can_export(doctype):
+		return None
+	if not frappe.permissions.can_export(doctype, is_owner=True) or not formal_count:
+		return 0
+	from client_akivision.utils.access_policy_output import export_permission_filters
+
+	return frappe.get_list(doctype, fields=[{"COUNT": "name", "as": "total"}],
+		filters=[*filters, *export_permission_filters(doctype)], or_filters=search,
+		order_by="", page_length=1)[0].total
+
+
+def _sales_person_filter(fields, value, team_readable):
+	# Use the same precedence as the displayed value, without multiplying orders by team size.
+	table = frappe.qb.DocType(DOCTYPE)
+	conditions, missing = [], []
+	for key in ("custom_sales_person", "custom_excel_sales_person"):
+		if key in fields:
+			conditions.append(Criterion.all([*missing, _contains(DOCTYPE, key, value)]))
+			missing.append(table[key].isnull() | (table[key] == ""))
+	if team_readable:
+		team = frappe.get_list("Sales Team", parent_doctype=DOCTYPE, fields=["parent"], filters=[
+			["parenttype", "=", DOCTYPE], ["parentfield", "=", "sales_team"],
+			_text_filter("Sales Team", "sales_person", value),
+		], order_by="", page_length=0, run=False)
+		conditions.append(Criterion.all([*missing, table.name.isin(team)]))
+	return Criterion.any(conditions) if conditions else ["name", "=", ""]
+
+
+def _keyword_matches(doctype, term, fields, header_keys, item_fields, *, extra=()):
+	# Frappe applies a bare subquery criterion in or_filters as an AND. Group the whole
+	# expression explicitly so header, customer, item and linked matches are alternatives.
+	matches = [_contains(doctype, key, term) for key in header_keys if key in fields]
+	matches.extend(extra)
+	items = _matching_item_parents(doctype, item_fields, term)
+	if items is not None:
+		matches.append(items)
+	aliases = _customer_alias_fields() if "customer" in fields else []
+	if aliases and (customers := frappe.get_list("Customer", pluck="name", page_length=0,
+		or_filters=[_text_filter("Customer", field, term) for field in aliases])):
+		matches.append(frappe.qb.DocType(doctype).customer.isin(customers))
+	return [Criterion.any(matches)] if matches else [["name", "=", ""]]
+
+
+def _formal_filters(fields, term, company, first_date, last_date, *, po_no="", item_fields=()):
 	filters = []
 	for field, operation, value in (
 		("company", "=", company), ("transaction_date", ">=", first_date), ("transaction_date", "<=", last_date),
@@ -229,12 +351,7 @@ def _formal_filters(fields, term, company, first_date, last_date, *, po_no=""):
 			filters.append([field, operation, value] if field in fields else ["name", "=", ""])
 	if po_no:
 		filters.append(_text_filter(DOCTYPE, "po_no", po_no) if "po_no" in fields else ["name", "=", ""])
-	search = [_text_filter(DOCTYPE, field, term) for field in SEARCH_FIELDS if term and field in fields]
-	if term and "customer" in fields:
-		aliases = _customer_alias_fields()
-		if aliases and (linked_customers := frappe.get_list("Customer", pluck="name", page_length=0,
-			or_filters=[_text_filter("Customer", field, term) for field in aliases])):
-			search.append(["customer", "in", linked_customers])
+	search = _keyword_matches(DOCTYPE, term, fields, SEARCH_FIELDS, item_fields) if term else []
 	return filters, search
 
 
@@ -285,6 +402,30 @@ def _link_archive_orders(orders, task, fields, filters, search, *, collapse=True
 	return [order for order in orders if order.origins[0] not in collapsed], confirmed
 
 
+def _display_status(row, today):
+	"""Mirror ERPNext's Sales Order indicator using only fields visible to this reader."""
+	state, status = row.get("indicator") or {}, row.get("status")
+	if (not status or state.get("docstatus") != 1
+		or status in (*TERMINAL_ORDER_STATUSES, "On Hold")):
+		return status
+	if state.get("advance_payment_status") == "Requested":
+		return "To Pay"
+	if not {"advance_payment_status", "skip_delivery_note", "per_delivered", "delivery_date"} <= state.keys():
+		return status
+	skip = cint(state["skip_delivery_note"])
+	delivered = flt(state["per_delivered"])
+	if not skip and delivered < 100 and state["delivery_date"] and getdate(state["delivery_date"]) < today:
+		return "Overdue"
+	if row.get("amount") is None or "per_billed" not in state:
+		return status
+	to_bill = flt(state["per_billed"]) < 100
+	if not skip and delivered < 100:
+		return "To Deliver and Bill" if row["amount"] and to_bill else "To Deliver"
+	if to_bill and (skip or (delivered == 100 and row["amount"])):
+		return "To Bill"
+	return status
+
+
 def _formal_summary(row, confirmed, customers, read_amounts):
 	customer = customers.get(row.get("customer"), {})
 	sales_person = row.get("custom_sales_person") or row.get("custom_excel_sales_person")
@@ -293,6 +434,7 @@ def _formal_summary(row, confirmed, customers, read_amounts):
 		"company": row.get("company") or "", "customer_name": row.get("customer_name") or row.get("customer") or "",
 		"customer_code": row.get("custom_excel_customer_code") or customer.get("custom_customer_code") or "",
 		"date": row.get("transaction_date"),
+		"delivery_date": row.get("delivery_date"),
 		"status": row.get("status") or "",
 		"indicator": {field: row[field] for field in INDICATOR_FIELDS if field in row},
 		"amount": row.get("grand_total") if read_amounts else None,
@@ -389,8 +531,10 @@ def _add_formal_details(rows, item_fields, read_prices):
 	if not formal:
 		return
 	names = list(formal)
+	today = getdate()
 	for row in formal.values():
 		row["items"] = []
+		row["display_status"] = _display_status(row, today)
 	fields = [field for field in ITEM_FIELDS if field in item_fields]
 	if read_prices:
 		fields.append("rate")
@@ -427,25 +571,44 @@ def _sort_key(row):
 
 @frappe.whitelist(methods=["GET"])
 def get_orders(keyword: str = "", source: str = "all", company: str = "",
-	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0, po_no: str = ""):
+	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0, po_no: str = "",
+	sales_person: str = "", task_view: str = ""):
+	return _query_orders(keyword, source, company, from_date, to_date, start, pending_only, po_no,
+		sales_person, task_view)
+
+
+def _query_orders(keyword="", source="all", company="", from_date="", to_date="", start=0,
+	pending_only=0, po_no="", sales_person="", task_view="", *, export_filters=None):
 	_check_read()
+	limit = _page_size(export_filters)
 	if source not in ("all", "formal", "archive"):
 		frappe.throw(_("Invalid sales data source."))
 	pending_only = cint(pending_only)
-	if pending_only:
+	if pending_only or task_view:
 		source = "formal"
 	term, start = (keyword or "").strip(), max(0, cint(start))
 	po_no = (po_no or "").strip()
+	sales_person = (sales_person or "").strip()
 	first_date, last_date = _dates(from_date, to_date)
 	fields = set(get_permitted_fields(DOCTYPE))
 	read_po_no = "po_no" in fields
 	read_amounts = AMOUNT_FIELDS <= fields
 	item_fields = _readable_child_fields(ITEM_DOCTYPE, "items")
 	read_prices = read_amounts and "rate" in item_fields
+	team_readable = "sales_person" in _readable_child_fields("Sales Team", "sales_team")
+	read_sales_person = bool({"custom_sales_person", "custom_excel_sales_person"} & fields) or team_readable
+	stage = ""
 	filters, search = [], []
 	if source != "archive":
-		filters, search = _formal_filters(fields, term, company, first_date, last_date, po_no=po_no)
-	if pending_only:
+		filters, search = _formal_filters(fields, term, company, first_date, last_date,
+			po_no=po_no, item_fields=item_fields)
+		filters.extend(export_filters or [])
+		if sales_person:
+			filters.append(_sales_person_filter(fields, sales_person, team_readable))
+	if task_view:
+		stage, company, condition = fulfilment_tasks.sales_step_filter(DOCTYPE, task_view, company)
+		filters.append(condition)
+	elif pending_only:
 		if {"docstatus", "status"} <= fields:
 			filters.extend([["docstatus", "in", [0, 1]], ["status", "not in", TERMINAL_ORDER_STATUSES]])
 		else:
@@ -453,7 +616,7 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 	historical, confirmed, unavailable = [], {}, False
 	all_historical, task = [], None
 	history_source = None
-	if source != "formal" and (not po_no or read_po_no):
+	if source != "formal" and (not po_no or read_po_no) and (not sales_person or read_sales_person):
 		try:
 			history_source = archive.get_list_history_source(DOCTYPE)
 			task, state = _archive_task(history_source)
@@ -461,8 +624,10 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 				_file_name, content = archive._workbook(task, state)
 				book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=DOCTYPE)
 				all_historical = list(_archived_orders(book, state, read_amounts,
-					read_prices=read_prices, read_po_no=read_po_no))
-				historical = list(_select_archive(all_historical, term, company, first_date, last_date, po_no=po_no))
+					read_prices=read_prices, read_po_no=read_po_no, read_sales_person=read_sales_person,
+					read_delivery_date="delivery_date" in fields))
+				historical = list(_select_archive(all_historical, term, company, first_date, last_date,
+					po_no=po_no, sales_person=sales_person))
 				historical, confirmed = _link_archive_orders(historical, task, fields, filters, search,
 					collapse=source == "all")
 		except frappe.PermissionError:
@@ -485,21 +650,33 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 		if skipped < official_count:
 			formal = frappe.get_list(DOCTYPE, fields=fieldnames, filters=filters, or_filters=search,
 				order_by="transaction_date desc, name desc" if "transaction_date" in fields else "name desc",
-				start=skipped, page_length=start - skipped + PAGE_SIZE)
+				start=skipped, page_length=start - skipped + limit)
 			customers = _readable_customers({row.customer for row in formal
 				if row.get("customer") and not row.get("custom_excel_customer_code")})
 			rows.extend(_formal_summary(row, confirmed, customers, read_amounts) for row in formal)
 	rows.sort(key=_sort_key, reverse=True)
 	offset = start - skipped
-	page = rows[offset:offset + PAGE_SIZE]
+	page = rows[offset:offset + limit]
+	fulfilment_tasks.annotate_sales_steps(page, stage, company)
 	_add_formal_details(page, item_fields, read_prices)
 	if task and any(row["source"] == "archive" for row in page):
 		from client_akivision.client_akivision.api.unified_delivery_notes import add_archive_progress
 
 		add_archive_progress(page, all_historical, task)
 	return {"rows": page, "total": len(historical) + official_count,
-		"page_size": PAGE_SIZE, "history_source": history_source, "history_unavailable": unavailable,
+		"owner_export_total": _owner_export_total(DOCTYPE, filters, search, official_count, export_filters),
+		"page_size": limit, "history_source": history_source, "history_unavailable": unavailable,
+		"task_company": company if task_view else "", "read_sales_person": read_sales_person,
+		"can_reconcile": read_prices and "amount" in item_fields,
 		"read_amounts": read_amounts, "read_prices": read_prices, "read_po_no": read_po_no}
+
+
+def _page_size(export_filters):
+	if export_filters is None:
+		return PAGE_SIZE
+	from client_akivision.utils.document_export import MAX_DOCUMENTS
+
+	return MAX_DOCUMENTS
 
 
 @frappe.whitelist(methods=["GET"])
@@ -516,12 +693,17 @@ def get_archived_order(row: int, source_hash: str):
 	for members in groups:
 		origins = {index for member in members for index, _ in member.rows}
 		if min(origins) == row:
+			company = next((member.company for member in members if member.company), "")
+			if not history._can_use_archive(DOCTYPE, company) or (not company and frappe.session.user != "Administrator"):
+				frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
 			rows = [entry for entry in book["rows"] if entry["row"] in origins]
-			display = archive._display_archive_rows(book, DOCTYPE, state, rows)
-			if "po_no" not in get_permitted_fields(DOCTYPE):
-				hidden = _archive_po_columns(book)
-				for entry in display:
-					entry["values"] = ["" if i in hidden else value for i, value in enumerate(entry["values"])]
+			fields = set(get_permitted_fields(DOCTYPE))
+			display = _display_rows(book, DOCTYPE, state, rows, {
+				"read_po_no": "po_no" in fields, "read_delivery_date": "delivery_date" in fields,
+				"read_sales_person": bool({"custom_sales_person", "custom_excel_sales_person"} & fields)
+					or "sales_person" in _readable_child_fields("Sales Team", "sales_team"),
+				"read_amounts": AMOUNT_FIELDS <= fields, "read_prices": "rate" in _readable_child_fields(ITEM_DOCTYPE, "items"),
+			})
 			return {
 				"data_import": task.name, "file_name": file_name, "sheet": book["sheet"], "columns": book["columns"],
 				"rows": display,

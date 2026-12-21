@@ -67,7 +67,7 @@ app_include_js = [
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
 	"/assets/client_akivision/js/data_transfer_fields.js?v=2026121101",
-	"/assets/client_akivision/js/desk_data_export.js?v=2026121501",
+	"/assets/client_akivision/js/desk_data_export.js?v=2026122102",
 	"/assets/client_akivision/js/inline_data_import.js?v=2026121503",
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026121701",
 	"/assets/client_akivision/js/desk_amount_format.js?v=2026121102",
@@ -79,7 +79,7 @@ app_include_js = [
 ]
 app_include_css = [
 	"/assets/client_akivision/css/job_home.css?v=2026122101",
-	"/assets/client_akivision/css/desk_layout.css?v=2026121702",
+	"/assets/client_akivision/css/desk_layout.css?v=2026122102",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",

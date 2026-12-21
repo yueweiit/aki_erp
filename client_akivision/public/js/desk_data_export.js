@@ -16,12 +16,16 @@
 			for (const [value, title] of options) input.append(new Option(title, value));
 			return input;
 		}
-		const purpose = select(__("Export purpose"), "export-purpose", [["view", __("Business data")], ["update", __("Update template")]]);
+		const register = view?.register_update;
+		const purposes = [["update", __("Update template")]];
+		if (!register) purposes.unshift(["view", __("Business data")]);
+		const purpose = select(__("Export purpose"), "export-purpose", purposes);
 		const format = select(__("File Type"), "export-format", [["Excel", "Excel (.xlsx)"], ["CSV", "CSV"]]);
 		const scopes = [];
 		if (names.length) scopes.push(["selected", __("Selected records ({0})", [names.length])]);
 		if (list_filters.length) scopes.push(["filtered", __("Current filters (all pages)")]);
-		scopes.push(["all", product ? __("All permitted products") : __("All permitted records")]);
+		if (!register) scopes.push(["all", product ? __("All permitted products") : __("All permitted records")]);
+		else if (!names.length) scopes.push(["filtered", __("System records matching the current filters (all pages)")]);
 		const scope = select(__("Records to export"), "export-scope", scopes);
 		if (!view) {
 			const filter_area = $("<div>", {class: "aki-export-filters"}).appendTo(root);
@@ -77,13 +81,19 @@
 			set_enabled(true);
 		}
 		purpose.on("change", load_fields);
-		purpose.find('option[value="update"]').prop("disabled", true);
+		if (!register) purpose.find('option[value="update"]').prop("disabled", true);
 		load_fields();
 		return {
 			download() {
 				if (!picker) return;
 				const selected = picker.selected();
 				if (!selected[doctype]?.length) return frappe.msgprint(__("Select at least one main document field."));
+				if (register) {
+					return open_url_post("/api/method/client_akivision.client_akivision.api.sales_register_export.download_register", {
+						doctype, purpose: "update", fields: selected, file_type: format.val(),
+						filters: register.filters, ...(names.length ? {names} : {}),
+					});
+				}
 				const filters = filter_group ? filter_group.get_filters().map(f => f.slice(0, 4)) : list_filters;
 				const range = filter_group ? (filters.length ? "filtered" : "all") : scope.val();
 				open_url_post("/api/method/" + api + "download_desk_export", {

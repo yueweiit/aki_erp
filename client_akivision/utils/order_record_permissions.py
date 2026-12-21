@@ -83,11 +83,11 @@ def get_order_scope_condition(doctype, user=None, alias=None):
 	)"""
 
 
-def permission_query_conditions(user=None, doctype=None):
+def permission_query_conditions(user=None, doctype=None, *, ptype="read"):
 	"""Frappe list-query hook. Non-individual roles keep standard DocType scope."""
 	from client_akivision.utils import access_policy as policy
 	if policy.enabled():
-		return policy.condition(doctype, user)
+		return policy.condition(doctype, user, ptype=ptype)
 	user = _user(user)
 	if not is_scoped_user(doctype, user):
 		return None

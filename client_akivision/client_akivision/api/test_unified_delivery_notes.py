@@ -60,6 +60,70 @@ def order_workbook():
 
 
 class TestUnifiedDeliveryNotes(TestCase):
+	def test_archived_delivery_search_includes_visible_models_and_permitted_item_codes(self):
+		line = frappe._dict(order_number="", po_no="PO-7", item_code="CODE-7", internal_model="LM-22",
+			external_model="MODEL-09", goods_name="Optical lens")
+		record = frappe._dict(customer="AC1", summary={}, lines=[line])
+		for term in ("lm-2", "model-0", "Lens", "CODE-7"):
+			self.assertTrue(deliveries._matches_keyword(record, term, item_fields={"item_code"}))
+		for term in ("PO-7", "CODE-7"):
+			self.assertFalse(deliveries._matches_keyword(record, term, read_po_no=False))
+
+	def test_pending_dispatch_filters_ordinary_and_managed_documents(self):
+		condition = deliveries._pending_dispatch(set(deliveries.DELIVERY_FIELDS))
+		# Evaluate the actual query criterion on synthetic headers without writing stock documents.
+		for state, returned, status, managed, dispatch, expected in (
+			(0, 0, "Draft", 0, None, 1),
+			(0, 0, None, 1, "Awaiting Stock", 1),
+			(0, 0, "Draft", 1, "Blocked", 1),
+			(1, 0, "Completed", 1, "Awaiting Dispatch", 1),
+			(1, 0, "Completed", 1, "Dispatched", 0),
+			(0, 0, "Draft", 1, "Dispatched", 0),
+			(1, 0, "To Bill", 0, None, 0),
+			(1, 0, "Closed", 1, "Awaiting Dispatch", 0),
+			(0, 1, "Draft", 0, None, 0),
+			(2, 0, "Cancelled", 1, "Blocked", 0),
+		):
+			with self.subTest(state=state, status=status, dispatch=dispatch):
+				count = frappe.db.sql(
+					"select count(*) from (select %s as docstatus, %s as is_return, %s as status, "
+					"%s as custom_auto_fulfilment, %s as custom_aki_dispatch_status) records where "
+					+ condition.get_sql(quote_char="`" if frappe.db.db_type == "mariadb" else '"'),
+					(state, returned, status, managed, dispatch),
+				)[0][0]
+				self.assertEqual(count, expected)
+
+	def test_dispatch_and_task_scope_are_applied_before_delivery_pagination(self):
+		condition = ["name", "=", "DN-1"]
+		with (
+			patch.object(deliveries, "_check_delivery_read"),
+			patch.object(deliveries, "get_permitted_fields", return_value=deliveries.DELIVERY_FIELDS),
+			patch.object(orders, "_readable_child_fields", return_value=set()),
+			patch.object(deliveries, "_available_archive") as archive,
+			patch.object(deliveries.fulfilment_tasks, "sales_step_filter", return_value=("dispatch", COMPANY, condition)),
+			patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=21)], [frappe._dict(name="DN-1")]]) as query,
+		):
+			page = deliveries.get_deliveries(source="all", task_view="actionable", dispatch_status="Awaiting Dispatch", start=20)
+		archive.assert_not_called()
+		self.assertEqual(page["rows"][0]["task_stage"], "dispatch")
+		self.assertEqual(page["task_company"], COMPANY)
+		for call in query.call_args_list:
+			self.assertIn(condition, call.kwargs["filters"])
+			self.assertIn([deliveries.DISPATCH_FIELD, "=", "Awaiting Dispatch"], call.kwargs["filters"])
+
+	def test_restricted_delivery_po_cannot_filter_or_read_linked_order_numbers(self):
+		with (
+			patch.object(deliveries, "_check_delivery_read"),
+			patch.object(deliveries, "get_permitted_fields", return_value={"name"}),
+			patch.object(orders, "_readable_child_fields", return_value=set()),
+			patch.object(deliveries, "_available_archive") as archive,
+			patch.object(frappe, "get_list", return_value=[frappe._dict(total=0)]) as query,
+		):
+			page = deliveries.get_deliveries(source="all", po_no="HIDDEN-PO")
+		self.assertFalse(page["read_po_no"])
+		self.assertIn(["name", "=", ""], query.call_args.kwargs["filters"])
+		archive.assert_not_called()
+
 	def test_invalid_source_is_rejected_on_both_registers(self):
 		with patch.object(frappe, "has_permission", return_value=True):
 			for fetch in (deliveries.get_deliveries, orders.get_orders):
@@ -328,7 +392,7 @@ class TestUnifiedDeliveryNotes(TestCase):
 			self.assertEqual(doctype, "Delivery Note")
 			rows = formal
 			if kwargs["or_filters"]:
-				self.assertIn(["name", "in", ["DN-4"]], kwargs["or_filters"])
+				self.assertIn("name IN ('DN-4')", kwargs["or_filters"][0].get_sql())
 				rows = [row for row in rows if row.name == "DN-4"]
 			if isinstance(kwargs["fields"][0], dict):
 				return [frappe._dict(total=len(rows))]

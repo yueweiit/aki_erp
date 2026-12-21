@@ -1,6 +1,7 @@
 """Formal customer reconciliation PDF. It never writes accounting or stock data."""
 
 import base64
+from decimal import Decimal
 from pathlib import Path
 
 import frappe
@@ -9,7 +10,38 @@ from frappe.utils import flt, nowdate
 
 from client_akivision.utils.formal_pdf_export import parse_names, read_doc, render_pdf
 
-ALLOWED = {"Sales Order": ("transaction_date", "items"), "Delivery Note": ("posting_date", "items")}
+ALLOWED = {"Sales Order": "transaction_date", "Delivery Note": "posting_date"}
+
+
+def reconciliation_documents(doctype, names, *, spreadsheet=False):
+	from frappe.model import get_permitted_fields
+
+	from client_akivision.client_akivision.api.unified_sales_orders import (
+		AMOUNT_FIELDS,
+		_readable_child_fields,
+	)
+	from client_akivision.utils.access_policy_output import export_permission_filters
+
+	if doctype not in ALLOWED:
+		frappe.throw(_("Invalid export scope."))
+	owner_only = spreadsheet and export_permission_filters(doctype)
+	details = _readable_child_fields(doctype + " Item", "items", doctype)
+	if not AMOUNT_FIELDS <= set(get_permitted_fields(doctype)) or not {"rate", "amount"} <= details:
+		frappe.throw(_("You do not have permission to view reconciliation amounts."), frappe.PermissionError)
+	docs = []
+	for name in names:
+		doc = read_doc(doctype, name)
+		if owner_only and doc.owner != frappe.session.user:
+			frappe.throw(_("Invalid export scope."), frappe.PermissionError)
+		if not spreadsheet:
+			doc.check_permission("print")
+		if doc.docstatus != 1 or doc.status == "Cancelled":
+			frappe.throw(_("Only submitted documents can be reconciled."))
+		docs.append(doc)
+	company, customer, currency = docs[0].company, docs[0].customer, docs[0].currency
+	if any(doc.company != company or doc.customer != customer or doc.currency != currency for doc in docs):
+		frappe.throw(_("Only documents with the same company and customer in the same currency can be reconciled together."))
+	return docs
 
 
 def _customer_account_statement_logo_uri():
@@ -20,29 +52,54 @@ def _customer_account_statement_logo_uri():
 	return "data:image/png;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
+def reconciliation_lines(doc):
+	"""Keep the original selling UOM/rate. Do not allocate header charges across mixed tax rates."""
+	items = doc.get("items")
+	if not items or doc.get("grand_total") is None:
+		frappe.throw(_("Document {0} has incomplete reconciliation data.").format(doc.name))
+	subtotal = Decimal(0)
+	for item in items:
+		if item.get("amount") is None:
+			frappe.throw(_("Document {0} has incomplete reconciliation data.").format(doc.name))
+		amount = Decimal(str(item.amount))
+		subtotal += amount
+		yield {
+			"item_code": item.item_code or "", "item_name": item.item_name or item.item_code or "",
+			"uom": item.uom or item.stock_uom, "qty": item.qty, "rate": item.rate, "amount": amount,
+			"remarks": item.get("description") or "", "warehouse": item.get("warehouse"),
+		}
+	# The transaction currency grand total already includes tax and any document discount.
+	adjustment = Decimal(str(doc.grand_total)) - subtotal
+	if adjustment:
+		yield {
+			"item_code": "", "item_name": _("Taxes, discounts and other adjustments"),
+			"uom": "", "qty": "", "rate": "", "amount": adjustment, "remarks": "", "warehouse": "",
+		}
+
+
 def _build(source_doctype, document_names):
 	if source_doctype not in ALLOWED:
 		frappe.throw(_("仅支持销售订单或送货单生成客户对账单。"))
-	docs = [read_doc(source_doctype, name) for name in parse_names(document_names)]
-	docs = [doc for doc in docs if doc.docstatus == 1 and doc.status != "Cancelled"]
-	if not docs:
-		frappe.throw(_("没有符合条件的已提交单据。"))
+	docs = reconciliation_documents(source_doctype, parse_names(document_names))
 	company, customer, currency = docs[0].company, docs[0].customer, docs[0].currency
-	if any(doc.company != company or doc.customer != customer or doc.currency != currency for doc in docs):
-		frappe.throw(_("客户对账单只能选择同一公司、客户和币种的单据，请拆分生成。"))
-	date_field, child_field = ALLOWED[source_doctype]
-	rows, total, dates = [], 0, []
+	date_field = ALLOWED[source_doctype]
+	rows, total, dates = [], Decimal(0), []
 	for doc in docs:
 		dates.append(str(doc.get(date_field) or ""))
-		for item in doc.get(child_field) or []:
-			qty = item.qty if source_doctype == "Sales Order" else item.get("qty")
-			amount = flt(item.amount)
-			total += amount
-			rows.append({"date": doc.get(date_field), "document_no": doc.name, "item_code": item.item_code, "item_name": item.item_name or item.item_code, "uom": item.uom or item.stock_uom, "qty": qty, "rate": item.rate, "amount": amount, "delivery_note": doc.name if source_doctype == "Delivery Note" else "", "remarks": item.get("description") or ""})
-	if not rows:
-		frappe.throw(_("所选单据没有可对账的明细。"))
+		for line in reconciliation_lines(doc):
+			rows.append({
+				**line, "date": doc.get(date_field), "document_no": doc.name,
+				"delivery_note": doc.name if source_doctype == "Delivery Note" else "",
+			})
+		total += Decimal(str(doc.grand_total))
 	company_name = frappe.db.get_value("Company", company, "company_name") or company
-	return {"company": company, "company_name": company_name, "customer": frappe.db.get_value("Customer", customer, "customer_name") or customer, "currency": currency, "source_doctype": source_doctype, "rows": rows, "total": total, "start_date": min(dates), "end_date": max(dates), "payment_note": "已付款、未付款金额以财务确认为准"}
+	return {
+		"company": company, "company_name": company_name,
+		"customer": frappe.db.get_value("Customer", customer, "customer_name") or customer,
+		"currency": currency, "source_doctype": source_doctype, "rows": rows, "total": total,
+		"start_date": min(dates), "end_date": max(dates), "payment_note": "已付款、未付款金额以财务确认为准",
+		"rate_label": _("Transaction Rate"), "amount_label": _("Line Amount"),
+	}
 
 
 @frappe.whitelist()

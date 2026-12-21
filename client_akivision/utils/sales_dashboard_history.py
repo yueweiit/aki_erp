@@ -100,7 +100,7 @@ def _source_rows(doctype, book, *, columns=None):
 		values = defaultdict(list)
 		for index, key in columns:
 			if index < len(row["values"]) and (value := row["values"][index].strip()):
-				if key == date_field:
+				if key in (date_field, "delivery_date"):
 					day = _sales_excel_serial_date(row.get("numbers", {}).get(index), book["epoch"]) or _date(value)
 					if day:
 						value = day.isoformat()
@@ -234,10 +234,17 @@ def sales_order_workbook_groups(book, companies, *, display_headers=None):
 	if display_headers:
 		columns.extend((index, key) for index, key in archive.source_columns(
 			"Sales Order", headers, extra_headers=display_headers,
-		) if key in display_headers)
+		) if key in display_headers and (key != "delivery_date" or _is_order_date_header(headers[index])))
 	parsed = dict(_source_rows("Sales Order", book, columns=columns))
 	rows = [(row["row"], parsed.get(row["row"], defaultdict(list))) for row in book["rows"]]
 	return _group_rows("Sales Order", rows, companies, _customers(rows), original_number_field="original_order_no")
+
+
+def _is_order_date_header(title):
+	# A date format in parentheses is allowed on a header. Item delivery dates never set it.
+	title = normalize("NFKC", title).strip()
+	caption = archive.FIELD_SUFFIX.sub("", title)
+	return not archive.TABLE_SUFFIX.search(re.sub(r"\s*\(yyyy-mm-dd\)$", "", caption, flags=re.I))
 
 
 def _workbook_groups(doctype, book, companies):

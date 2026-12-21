@@ -4,6 +4,7 @@ from math import isfinite
 
 import frappe
 from frappe import _
+from frappe.database.query import RawCriterion
 from frappe.query_builder.functions import Coalesce
 from frappe.utils import cstr, flt
 from pypika.functions import Abs, Sum
@@ -11,7 +12,8 @@ from pypika.terms import ExistsCriterion, ValueWrapper
 
 from client_akivision.utils import production_drafts, quality_release, supply_setup
 from client_akivision.utils import purchase_receiving_automation as receiving
-from client_akivision.utils.auto_draft_read import _apply_document_read
+from client_akivision.utils.auto_draft_read import _apply_document_read, document_link_conditions
+from client_akivision.utils.order_record_permissions import permission_query_conditions
 from client_akivision.utils.rollout_selling import order_fulfilment
 from client_akivision.utils.production_drafts import ACTIVE_WORK, MAKE, PRODUCTION_PURPOSES, TRANSFER
 from client_akivision.utils.production_drafts import batch_step as _batch_step
@@ -126,7 +128,7 @@ def _sources(role, view):
 		}[role]
 	if view == "waiting":
 		return {
-			"sales": [("sales_progress", "Sales Order", {"docstatus": 1, "status": ["not in", OPEN_ORDER]})],
+			"sales": [("sales_progress", "Sales Order", {"docstatus": 1, "status": ["not in", (*OPEN_ORDER, "Completed")]})],
 			"buying": [("await_arrival", "Purchase Order", purchase_order)],
 			"production": [
 				("await_material", "Material Request", {**_shortage_request(), "docstatus": 1, "per_received": ["<", 100]}),
@@ -257,14 +259,40 @@ def _awaiting_draft(stage, doctype, table):
 	return ~ExistsCriterion(frappe.qb.from_(target).select(target.name).where(drafts))
 
 
-def _candidate_query(stage, doctype, filters, company, query):
+def _order_submit_condition(table, user):
+	"""Apply the submit scope before counting. A read share alone does not grant submission."""
+	doctype = "Sales Order"
+	share = frappe.qb.DocType("DocShare")
+	shared = ExistsCriterion(frappe.qb.from_(share).select(share.name).where(
+		(share.share_doctype == doctype) & (share.share_name == table.name)
+		& (share.submit == 1) & ((share.user == user) | (share.everyone == 1))
+	))
+	rights = frappe.permissions.get_role_permissions(doctype, user=user, is_owner=True)
+	if rights.get("submit"):
+		allowed = table.docstatus == 0
+		for condition in document_link_conditions(doctype, user, include_parent=True):
+			allowed &= condition
+	elif rights.get("if_owner", {}).get("submit"):
+		allowed = table.owner == user
+	else:
+		return shared
+	# Use the same controller scope as document submission, including sales leads with wider read access.
+	scope = permission_query_conditions(user=user, doctype=doctype, ptype="submit")
+	if scope:
+		allowed &= RawCriterion(f"({scope})")
+	return allowed | shared
+
+
+def _candidate_query(stage, doctype, filters, company, query, *, names_only=False):
 	meta = frappe.get_meta(doctype)
 	if not frappe.has_permission(doctype, "read") or not all(meta.has_field(key) or key == "docstatus" for key in filters):
 		return None
 	table = frappe.qb.DocType(doctype)
-	rows = frappe.qb.get_query(doctype, fields=["name", "modified"], ignore_permissions=False,
+	rows = frappe.qb.get_query(doctype, fields=["name"] if names_only else ["name", "modified"], ignore_permissions=False,
 		filters={"company": company, **filters}, distinct=True)
 	rows = _apply_document_read(rows, doctype, frappe.session.user)
+	if stage == "review_order" and frappe.session.user != "Administrator":
+		rows = rows.where(_order_submit_condition(table, frappe.session.user))
 	if filters.get("docstatus") == 0:
 		rows = receiving.filter_active_unread_drafts(rows, doctype, blocked_address=stage == "receipt_address")
 	if query:
@@ -314,7 +342,54 @@ def _candidate_query(stage, doctype, filters, company, query):
 		elif not meta.has_field(ISSUE):
 			return None
 		rows = rows.where(_awaiting_draft(stage, doctype, table))
+	if names_only:
+		return rows
 	return rows.select(ValueWrapper(doctype).as_("doctype"), ValueWrapper(stage).as_("stage"))
+
+
+def sales_step_filter(doctype, view, company):
+	"""Apply the same role, company and stage rules before register counting and pagination."""
+	if doctype not in ("Sales Order", "Delivery Note") or view not in ("actionable", "waiting", "blocked"):
+		frappe.throw(_("Invalid fulfilment task filters."))
+	source = next(((stage, filters) for role in available_roles()
+		for stage, dt, filters in _sources(role, view) if dt == doctype), None)
+	if not source:
+		frappe.throw(_("You do not have access to this fulfilment role."), frappe.PermissionError)
+	stage, filters = source
+	company = company or _default_company()
+	if not company:
+		frappe.throw(_("Select a company to view fulfilment tasks."))
+	_check_company(company)
+	rows = _candidate_query(stage, doctype, filters, company, "", names_only=True)
+	if rows is None:
+		return stage, company, ["name", "=", ""]
+	table = frappe.qb.DocType(doctype)
+	return stage, company, table.name.isin(rows)
+
+
+def annotate_sales_steps(page, stage, company):
+	if not stage:
+		return
+	labels = {
+		"review_order": _("Review Sales Order"), "sales_progress": _("Sales Fulfilment Progress"),
+		"sales_exception": _("Review Sales Fulfilment"), "dispatch": _("Confirm Physical Dispatch"),
+		"await_replenishment": _("Awaiting Stock"), "delivery_exception": _("Review Stock Issue"),
+	}
+	issues = {}
+	if stage == "sales_exception" and page:
+		for row in frappe.get_all("AKI Supply Demand", fields=["sales_order", "reason"], filters={
+			"company": company, "status": ["in", ("Review", "Choose Source")],
+			"sales_order": ["in", [entry["number"] for entry in page]],
+		}, order_by="modified desc, name desc"):
+			if row.reason:
+				issues.setdefault(row.sales_order, row.reason)
+	for entry in page:
+		entry["task_stage"] = stage
+		entry["task_label"] = labels[stage]
+		if stage == "delivery_exception":
+			entry["task_issue"] = _("Automatic delivery needs review")
+		if stage == "sales_exception":
+			entry["task_issue"] = issues.get(entry["number"]) or _("Automatic fulfilment is paused. Review the sales order.")
 
 
 def _candidates(company, roles, view, query, page, target=None, purpose=None):

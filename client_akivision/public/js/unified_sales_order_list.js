@@ -2,7 +2,10 @@ frappe.provide("client_akivision.unified_sales_orders");
 
 client_akivision.unified_sales_orders = (function () {
 	const api = "/api/method/client_akivision.client_akivision.api.";
-	const delivery_fields = ["advance_payment_status", "skip_delivery_note", "per_delivered", "delivery_date"];
+	const status_colors = {
+		Closed: "green", Completed: "green", "On Hold": "orange", Overdue: "red",
+		"To Deliver": "orange", "To Deliver and Bill": "orange", "To Bill": "orange",
+	};
 
 	async function query(method, args, signal, delivery = false) {
 		const module = delivery ? "unified_delivery_notes." : "unified_sales_orders.";
@@ -44,6 +47,7 @@ client_akivision.unified_sales_orders = (function () {
 		if (reference.source === "formal") {
 			$("<a>", {
 				class: "aki-order-register-link", href: frappe.utils.get_form_link(doctype, reference.number),
+				"data-doctype": doctype, "data-name": reference.number,
 				text: label || reference.number,
 			}).on("click", () => dialog?.hide()).appendTo(cell);
 			return;
@@ -193,22 +197,6 @@ client_akivision.unified_sales_orders = (function () {
 		}
 	}
 
-	function formal_indicator(row) {
-		const state = row.indicator;
-		if (state?.docstatus !== 1 || !row.status) return null;
-		const indicator = frappe.listview_settings["Sales Order"].get_indicator?.({
-			...state, status: row.status, grand_total: row.amount,
-		});
-		if (!indicator) return null;
-		const rule = indicator[2];
-		if (rule === `status,=,${row.status}` || rule === "advance_payment_status,=,Requested") return indicator;
-		if (!delivery_fields.every(field => Object.hasOwn(state, field))) return null;
-		// The native overdue rule takes precedence over amount-dependent delivery and billing rules.
-		const overdue = rule?.includes("|delivery_date,<,Today|");
-		const billing_visible = row.amount != null && Object.hasOwn(state, "per_billed");
-		return overdue || billing_visible ? indicator : null;
-	}
-
 	function mount(listview, linked_filters, suppress_shortcut) {
 		const {page} = listview;
 		const delivery = listview.doctype === "Delivery Note";
@@ -217,11 +205,10 @@ client_akivision.unified_sales_orders = (function () {
 		let active;
 		let start = 0;
 		let request;
-		let mode = delivery ? "current" : "pending";
+		let mode = "pending";
 		let history_source;
-		let filters = {keyword: "", from_date: "", to_date: "", source: "formal"};
+		let filters = {keyword: "", po_no: "", from_date: "", to_date: "", source: "formal", pending_only: 1};
 		if (!delivery) {
-			filters.pending_only = 1;
 			listview.settings = {
 				...listview.settings,
 				formatters: {
@@ -240,27 +227,143 @@ client_akivision.unified_sales_orders = (function () {
 			class: "btn-group aki-order-register-modes", role: "group", "aria-label": __("Sales data scope"),
 		}).appendTo(tools);
 		const mode_buttons = new Map();
-		const tabs = delivery ? [["current", __("Current deliveries")], ["all", __("All deliveries")]]
+		const views = frappe.boot.aki_fulfilment_views?.[listview.doctype] || {};
+		const tabs = delivery ? [["pending", __("Pending dispatch")], ["all", __("All deliveries")]]
 			: [["pending", __("Pending orders")], ["all", __("All orders")]];
+		for (const [key, label] of [["actionable", __("My Pending Tasks")],
+			["waiting", __("Waiting for Previous Step")], ["blocked", __("Needs Attention")]]) {
+			if (views[key]) tabs.push([key, label]);
+		}
 		for (const [value, label] of tabs) {
 			const button = $("<button>", {
 				type: "button", class: "btn btn-default btn-sm", text: label, "aria-pressed": String(value === mode),
 			}).on("click", () => { if (value !== mode) search(value); }).appendTo(modes);
 			mode_buttons.set(value, button);
 		}
-		const actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(tools);
-		if (!delivery && frappe.model?.can_read?.("Bin") &&
-			["Sales User", "Sales Manager", "System Manager"].some(role => frappe.user_roles?.includes(role))) {
-			$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Product Stock and Orders")})
-				.on("click", product_progress).appendTo(actions);
+		const register_actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(tools);
+		const {doctype} = listview;
+		const model = frappe.model;
+		const can_import = !frappe.boot.read_only && model?.can_import?.(doctype, null, listview.meta);
+		const can_export = model?.can_export?.(doctype);
+		const can_print = model?.can_print?.(doctype);
+		const checkboxes = new Map();
+		const selected = new Set();
+		let select_all, result;
+		let saved_scroll;
+		let filters_changed = false;
+
+		function button(parent, label, run, style = "btn btn-default btn-sm") {
+			return $("<button>", {type: "button", class: style, text: label}).on("click", run).appendTo(parent);
 		}
-		const create_button = !delivery && listview.can_create && !frappe.boot.read_only ? $("<button>", {
-			type: "button", class: "btn btn-primary btn-sm", text: __("Sales Order Entry"),
-		}).on("click", () => {
-			if (frappe.boot.page_info?.["sales-order-entry"]) frappe.set_route("sales-order-entry");
-			else frappe.new_doc(listview.doctype);
-		}).appendTo(actions) : null;
-		const view_button = $("<button>", {type: "button", class: "btn btn-default btn-sm"}).appendTo(actions);
+		function menu(label) {
+			const root = $("<div>", {class: "dropdown"}).appendTo(register_actions);
+			const toggle = $("<button>", {
+				type: "button", class: "btn btn-default btn-sm dropdown-toggle", text: label,
+				"data-toggle": "dropdown", "aria-haspopup": "true", "aria-expanded": "false",
+			}).appendTo(root);
+			const items = $("<div>", {class: "dropdown-menu dropdown-menu-right"}).appendTo(root);
+			return {root, toggle, add: (text, run) => button(items, text, run, "dropdown-item")};
+		}
+
+		if (!delivery && model?.can_read?.("Bin") &&
+			["Sales User", "Sales Manager", "System Manager"].some(role => frappe.user_roles?.includes(role))) {
+			button(register_actions, __("Product Stock and Orders"), product_progress);
+		}
+		if (listview.can_create && !frappe.boot.read_only) {
+			button(register_actions, delivery ? __("New Delivery Note") : __("Sales Order Entry"), () => {
+				if (!delivery && frappe.boot.page_info?.["sales-order-entry"]) frappe.set_route("sales-order-entry");
+				else frappe.new_doc(doctype);
+			}, "btn btn-primary btn-sm");
+		}
+		if (can_import) button(register_actions, __("Import"), () => {
+			client_akivision.open_inline_import({doctype, list_view: {
+				refresh: () => active ? load(0) : listview.refresh(),
+			}});
+		});
+		const download = can_export ? button(register_actions, __("Export"), () => {
+			if (!result?.total || result.history_unavailable) return;
+			const names = [...selected];
+			const count = names.length || (result.owner_export_total ?? result.total);
+			if (!count) return frappe.msgprint(__("No matching documents to export."));
+			const args = {doctype, filters: {...filters}, expected_total: count,
+				...(names.length ? {names} : {})};
+			const prompt = names.length ? __("Export the {0} selected system documents?", [names.length])
+				: result.owner_export_total != null
+					? __("Export only the {0} system documents you own out of {1} matching documents?", [count, result.total])
+					: __("Export the current results across all pages ({0} documents), including any historical records?", [count]);
+			frappe.confirm(prompt, () => open_url_post(api + "sales_register_export.download_register", args));
+		}) : null;
+		const operations = can_print || (delivery && can_export) ? menu(__("Actions")) : null;
+		if (can_print) operations.add(__("Customer Reconciliation PDF"), reconcile);
+		if (delivery && can_export) operations.add(__("Export reconciliation details"), () => {
+			const names = [...selected];
+			if (names.length) frappe.confirm(__("Export reconciliation details for {0} documents?", [names.length]),
+				() => open_url_post("/api/method/client_akivision.utils.selected_document_export.download_reconciliation_export",
+					{document_type: doctype, document_names: names}));
+		});
+		const more = menu(__("More"));
+		more.add(__("Advanced List"), switch_view);
+		const update = can_export && can_import && model.can_write(doctype)
+			? more.add(__("Update template"), () => {
+				const names = [...selected];
+				client_akivision.open_list_export({
+					doctype, register_update: {filters: {...filters}},
+					get_checked_items: () => names, get_filters_for_args: () => [],
+				});
+			}) : null;
+		more.add(__("Refresh"), () => filters_changed ? search() : load(start));
+		const view_button = button(tools, delivery ? __("Return to delivery note search") : __("Return to sales order search"), switch_view);
+		async function reconcile() {
+			if (!selected.size) return;
+			const args = {source_doctype: doctype, document_names: [...selected]};
+			const endpoint = "client_akivision.utils.customer_reconciliation_pdf.";
+			const {message} = await frappe.call(endpoint + "preview_customer_reconciliation", args);
+			if (!message) return;
+			const text = __("Generate a reconciliation PDF for {0} documents ({1} lines)?", [args.document_names.length, message.row_count]);
+			const summary = [message.company_name, message.customer, format_currency(message.total, message.currency)].join(" · ");
+			frappe.confirm(text + "<br>" + frappe.utils.escape_html(summary),
+				() => open_url_post("/api/method/" + endpoint + "download_customer_reconciliation_pdf", args));
+		}
+
+		function sync_selection() {
+			const n = selected.size;
+			select_all?.prop("checked", n > 0 && n === checkboxes.size).prop("indeterminate", n > 0 && n < checkboxes.size)
+				.prop("disabled", !checkboxes.size);
+			operations?.root.toggle(Boolean(result?.can_reconcile));
+			operations?.toggle.prop("disabled", !n || filters_changed).text(n ? __("Actions ({0})", [n]) : __("Actions"));
+			const disable_export = filters_changed || !result?.total || Boolean(result.history_unavailable)
+				|| result.owner_export_total === 0;
+			download?.prop("disabled", disable_export)
+				.text(n ? __("Export ({0})", [n]) : __("Export"));
+			update?.prop("disabled", disable_export);
+		}
+
+		function selection_cell(cell, row) {
+			if (row.source !== "formal") {
+				$("<span>", {class: "aki-register-history-tag", text: __("History", null, "Sales register")}).appendTo(cell);
+				return;
+			}
+			const box = $("<input>", {type: "checkbox", "aria-label": __("Select {0}", [row.number])})
+				.on("change", () => {
+					if (box.prop("checked")) selected.add(row.number);
+					else selected.delete(row.number);
+					sync_selection();
+				}).appendTo(cell);
+			checkboxes.set(row.number, box);
+		}
+
+		function clear_selection() {
+			selected.clear();
+			checkboxes.clear();
+			select_all = null;
+			sync_selection();
+		}
+
+		function task_cell(group, row) {
+			if (!filters.task_view) return;
+			const cell = group("task", row.task_label || "—");
+			if (row.task_issue) $("<div>", {class: "aki-order-register-secondary", text: row.task_issue}).appendTo(cell);
+		}
 
 		const panel = $("<section>", {class: "aki-sales-history-panel aki-order-register-panel",
 			"aria-label": delivery ? __("Delivery Note Search") : __("Sales Order Search")})
@@ -274,10 +377,21 @@ client_akivision.unified_sales_orders = (function () {
 			}).appendTo(container);
 		}
 		const keyword = delivery
-			? search_control("keyword", __("Delivery, order or customer"), __("Search delivery numbers, orders or customers"))
-			: search_control("keyword", __("Order or customer"), __("Search orders, customers or archived items"));
-		const po_no = delivery ? null : search_control("po_no", __("Customer PO No"),
+			? search_control("keyword", __("Delivery, order, customer or item"), __("Search deliveries, orders, customers, item codes, models or goods"))
+			: search_control("keyword", __("Order, customer or item"), __("Search orders, customers, item codes, models or goods"));
+		const po_no = search_control("po_no", __("Customer PO No"),
 			__("Enter all or part of the customer order number"));
+		const extra_key = delivery ? "dispatch_status" : "sales_person";
+		function dispatch_control() {
+			const container = $("<label>", {class: "aki-order-register-field"}).appendTo(form);
+			$("<span>", {text: __("Dispatch Status")}).appendTo(container);
+			const input = $("<select>", {name: extra_key, class: "form-control input-sm"}).appendTo(container);
+			for (const value of ["", "Awaiting Stock", "Awaiting Dispatch", "Blocked", "Dispatched"]) {
+				$("<option>", {value, text: value ? __(value) : __("All")}).appendTo(input);
+			}
+			return input;
+		}
+		const extra = delivery ? dispatch_control() : search_control(extra_key, __("Sales Person"), __("Search sales persons"));
 		function date_control(label) {
 			const container = $("<label>", {class: "aki-order-register-field"}).appendTo(form);
 			$("<span>", {text: label}).appendTo(container);
@@ -285,12 +399,37 @@ client_akivision.unified_sales_orders = (function () {
 		}
 		const first_date = date_control(__("From Date"));
 		const last_date = date_control(__("To Date"));
+		const company_field = $("<label>", {class: "aki-order-register-field"}).hide().appendTo(form);
+		$("<span>", {text: __("Company")}).appendTo(company_field);
+		const company = $("<select>", {name: "company", class: "form-control input-sm"}).appendTo(company_field);
+		const default_company = $("<option>", {value: "", text: __("All permitted companies")}).appendTo(company);
+		let loaded_companies = false;
+		function show_companies(show) {
+			company_field.toggle(show);
+			if (!show || loaded_companies || !frappe.db?.get_list) return;
+			loaded_companies = true;
+			frappe.db.get_list("Company", {fields: ["name"], limit: 0, order_by: "name asc"}).then(rows => {
+				for (const row of rows) {
+					$("<option>", {value: row.name, text: row.name}).appendTo(company);
+				}
+			}).catch(() => { loaded_companies = false; });
+		}
 		const filter_actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(form);
-		$("<button>", {type: "submit", class: "btn btn-default btn-sm", text: __("Search")}).appendTo(filter_actions);
+		let advanced = false;
+		const advanced_button = button(filter_actions, __("Advanced Filters"), () => {
+			advanced = !advanced;
+			advanced_button.attr("aria-expanded", String(advanced));
+			show_companies(advanced || Boolean(filters.task_view || company.val()));
+		}).attr("aria-expanded", "false");
+		const submit = $("<button>", {type: "submit", class: "btn btn-default btn-sm", text: __("Search")}).appendTo(filter_actions);
 		$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Clear Filters")})
 			.on("click", () => {
 				keyword.val("");
-				po_no?.val("");
+				po_no.val("");
+				extra.val("");
+				company.val("");
+				advanced = false;
+				advanced_button.attr("aria-expanded", "false");
 				first_date.val("");
 				last_date.val("");
 				search();
@@ -331,14 +470,14 @@ client_akivision.unified_sales_orders = (function () {
 			if (!data.rows.length) return;
 			const table = $("<table>", {class: "aki-history-table aki-order-register-table"}).appendTo(grid);
 			const headings = delivery ? [
-				["delivery-number", __("Delivery Note No")], ["po", __("Customer PO No")],
+				["delivery-number", __("Delivery Note No")], ["po", __("Customer PO No")], ["system-order", __("System Order No")],
 				["date", __("Delivery Note Date", null, "Sales history")], ["customer", __("Customer")],
 				["internal-model", __("Internal Model", null, "Sales order list")],
 				["external-model", __("External Model")], ["goods", __("Goods Name")],
-				["qty", __("Quantity")], ["uom", __("UOM")], ["status", __("Status")],
+				["qty", __("Quantity")], ["uom", __("UOM")], ["dispatch", __("Dispatch Status")], ["status", __("Status")],
 			] : [
 				["po", __("Customer PO No")], ["system-order", __("System Order No")],
-				["date", __("Order Date", null, "Sales history")], ["customer", __("Customer")],
+				["date", __("Order Date", null, "Sales history")], ["date", __("Delivery Date")], ["customer", __("Customer")],
 				["internal-model", __("Internal Model", null, "Sales order list")],
 				["external-model", __("External Model")], ["goods", __("Goods Name")], ["qty", __("Quantity")],
 			];
@@ -348,7 +487,22 @@ client_akivision.unified_sales_orders = (function () {
 				headings.push(["delivery-progress", __("Delivery Progress")], ["status", __("Status")],
 					["sales-person", __("Sales Person")]);
 			}
+			if (filters.task_view) {
+				const customer = headings.findIndex(([name]) => name === "customer");
+				headings.splice(customer + 1, 0, ["task", __("Current Task")]);
+			}
 			const header = $("<tr>").appendTo($("<thead>").appendTo(table));
+			const selection = $("<th>", {class: "aki-order-column-select", scope: "col"}).appendTo(header);
+			select_all = $("<input>", {type: "checkbox", "aria-label": __("Select system records on this page")})
+				.on("change", () => {
+					const checked = select_all.prop("checked");
+					selected.clear();
+					for (const [name, box] of checkboxes) {
+						box.prop("checked", checked);
+						if (checked) selected.add(name);
+					}
+					sync_selection();
+				}).appendTo(selection);
 			for (const [column, label] of headings) {
 				$("<th>", {class: "aki-order-column-" + column, text: label, scope: "col"}).appendTo(header);
 			}
@@ -367,6 +521,7 @@ client_akivision.unified_sales_orders = (function () {
 					$("<td>", {class: "aki-order-column-" + column, text, rowspan}).appendTo(tr);
 				const group = (column, text) => cell(column, text, items.length);
 				if (!index) {
+					selection_cell(group("select", ""), row);
 					const number = row.display_number || row.original_number || row.number;
 					const formal = row.source === "formal" && row.number;
 					const history = row.history || [];
@@ -381,14 +536,18 @@ client_akivision.unified_sales_orders = (function () {
 					}
 				}
 				const po_no = item.po_no ?? row.po_no;
-				const order = cell("po", item.order ? "" : po_no || "—");
-				if (item.order) {
-					document_link(order, item.order, "Sales Order", po_no || __("Open Sales Order"));
+				const row_link = item.order?.source === "formal";
+				const order = cell("po", item.order && (po_no || !row_link) ? "" : po_no || "—");
+				if (item.order && (po_no || !row_link)) {
+					document_link(order, item.order, "Sales Order", po_no || __("Historical order details"));
 				}
+				const system_number = cell("system-order", row_link ? "" : "—");
+				if (row_link) document_link(system_number, item.order, "Sales Order", item.order.number);
 				if (item.review) $("<div>", {class: "aki-order-register-secondary", text: __("Archive needs review")}).appendTo(order);
 				if (!index) {
 					group("date", row.date ? frappe.datetime.str_to_user(row.date) : "—");
 					group("customer", row.customer_name || "—");
+					task_cell(group, row);
 				}
 				cell("internal-model", item.internal_model || "—");
 				cell("external-model", item.external_model || "—");
@@ -397,6 +556,7 @@ client_akivision.unified_sales_orders = (function () {
 				cell("uom", item.uom ? __(item.uom) : "—");
 				if (!index) {
 					const label = row.status ? __(row.status) : (row.source === "archive" ? __("Archived sales records") : "");
+					group("dispatch", row.dispatch_status ? __(row.dispatch_status) : "—");
 					render_status(group("status", ""), label, row.review);
 				}
 			}
@@ -418,6 +578,7 @@ client_akivision.unified_sales_orders = (function () {
 					$("<td>", {class: "aki-order-column-" + column, text, rowspan}).appendTo(tr);
 				const order_cell = (column, text) => cell(column, text, items.length);
 				if (!index) {
+					selection_cell(order_cell("select", ""), row);
 					const po = order_cell("po", formal || !row.po_no ? row.po_no || "—" : "");
 					for (const ref of row.history || []) {
 						const primary = !formal && row.po_no;
@@ -432,16 +593,14 @@ client_akivision.unified_sales_orders = (function () {
 						}).on("click", () => open_archive(ref)).appendTo(po);
 					}
 					const system_order = order_cell("system-order", formal ? "" : "—");
-					if (formal) {
-						$("<a>", {
-							class: "aki-order-register-link", href: frappe.utils.get_form_link("Sales Order", row.number), text: row.number,
-						}).appendTo(system_order);
-					}
+					if (formal) document_link(system_order, row, "Sales Order", row.number);
 					order_cell("date", row.date ? frappe.datetime.str_to_user(row.date) : "—");
+					order_cell("date", row.delivery_date ? frappe.datetime.str_to_user(row.delivery_date) : "—");
 					const customer = order_cell("customer", row.customer_name || row.customer_code || "—");
 					if (row.customer_name && row.customer_code && row.customer_name !== row.customer_code) {
 						$("<div>", {class: "aki-order-register-secondary", text: row.customer_code}).appendTo(customer);
 					}
+					task_cell(order_cell, row);
 				}
 
 				cell("internal-model", item.internal_model || "—");
@@ -470,15 +629,18 @@ client_akivision.unified_sales_orders = (function () {
 					const progress = order_cell("delivery-progress", text == null ? "—" : "");
 					if (text != null) progress_button(progress, row, text);
 				}
-				const indicator = formal ? formal_indicator(row) : null;
-				const label = formal && row.status ? __(row.status) : row.status;
-				render_status(order_cell("status", ""), indicator?.[0] || label, row.review, indicator?.[1]);
+				const state = row.display_status || row.status;
+				const label = formal && state ? __(state) : state;
+				render_status(order_cell("status", ""), label, row.review, formal ? status_colors[state] : undefined);
 				order_cell("sales-person", row.sales_person?.join(", ") || "—");
 			}
 		}
 
-		async function load(offset) {
+		async function load(offset, restore = false) {
 			request?.abort();
+			result = null;
+			clear_selection();
+			if (!restore) saved_scroll = null;
 			start = offset;
 			const current = new AbortController();
 			request = current;
@@ -492,17 +654,20 @@ client_akivision.unified_sales_orders = (function () {
 			try {
 				const data = await query(delivery ? "get_deliveries" : "get_orders", {...filters, start: offset}, signal, delivery);
 				if (signal.aborted) return;
-				if (po_no) {
-					const can_read = data.read_po_no !== false;
-					po_no.closest("label").toggle(can_read);
-					if (!can_read) {
-						po_no.val("");
-						// A cached list may still have a filter the user can no longer see.
-						if (filters.po_no) {
-							filters.po_no = "";
+				for (const [input, key, readable] of [[po_no, "po_no", data.read_po_no],
+					[extra, extra_key, delivery ? data.read_dispatch : data.read_sales_person]]) {
+					input.closest("label").toggle(readable !== false);
+					if (readable === false) {
+						input.val("");
+						if (filters[key]) {
+							filters[key] = "";
 							return load(0);
 						}
 					}
+				}
+				if (data.task_company && !filters.company) {
+					default_company.text(__("Default Company") + " · " + data.task_company);
+					filters.company = data.task_company;
 				}
 				if (filters.source !== "formal" && !data.history_unavailable) {
 					history_source = data.history_source;
@@ -512,6 +677,13 @@ client_akivision.unified_sales_orders = (function () {
 					return load(Math.floor((data.total - 1) / data.page_size) * data.page_size);
 				}
 				render(data);
+				result = data;
+				sync_selection();
+				listview._akiRefreshUnread?.();
+				if (saved_scroll) {
+					grid.scrollTop(saved_scroll.top).scrollLeft(saved_scroll.left);
+					saved_scroll = null;
+				}
 				status.text(data.history_unavailable
 					? (delivery ? __("Historical deliveries are temporarily unavailable.") : __("Historical orders are temporarily unavailable."))
 					: "");
@@ -527,6 +699,8 @@ client_akivision.unified_sales_orders = (function () {
 				next.prop("disabled", offset + data.page_size >= data.total).off("click").on("click", () => load(offset + data.page_size));
 			} catch {
 				if (signal.aborted) return;
+				result = null;
+				clear_selection();
 				grid.empty().hide();
 				footer.hide();
 				status.text(delivery ? __("The delivery list could not be loaded.") : __("The order list could not be loaded."));
@@ -552,15 +726,27 @@ client_akivision.unified_sales_orders = (function () {
 			mode = next_mode;
 			for (const [value, button] of mode_buttons) button.attr("aria-pressed", String(value === mode));
 			show_archive_controls();
+			const task_view = views[mode] ? mode : "";
 			filters = {
-				keyword: keyword.val().trim(), ...dates, source: mode === "all" ? "all" : "formal",
+				keyword: keyword.val().trim(), po_no: po_no.val().trim(), ...dates,
+				source: mode === "all" ? "all" : "formal", pending_only: Number(mode === "pending"),
 			};
-			if (!delivery) {
-				filters.pending_only = Number(mode === "pending");
-				filters.po_no = po_no.val().trim();
-			}
+			if (task_view) filters.task_view = task_view;
+			if (extra.val()?.trim()) filters[extra_key] = extra.val().trim();
+			if (company.val()) filters.company = company.val();
+			default_company.text(task_view ? __("Default Company") : __("All permitted companies"));
+			show_companies(advanced || Boolean(task_view || filters.company));
+			filters_changed = false;
+			submit.toggleClass("btn-primary", false).toggleClass("btn-default", true);
 			load(0);
 		}
+		form.on("input change", () => {
+			filters_changed = true;
+			submit.toggleClass("btn-default", false).toggleClass("btn-primary", true);
+			selected.clear();
+			for (const box of checkboxes.values()) box.prop("checked", false);
+			sync_selection();
+		});
 		form.on("submit", event => {
 			event.preventDefault();
 			search();
@@ -568,33 +754,47 @@ client_akivision.unified_sales_orders = (function () {
 		first_date.add(last_date).on("input", validate_dates);
 		retry.on("click", () => load(start));
 
-		function show_view(with_native_filters = false) {
-			// A deliberate job switch can revisit a cached list left on All Orders.
-			const from_home = !delivery && !with_native_filters
-				&& client_akivision.job_home?.take_view(listview.doctype, "pending");
-			if (from_home) {
-				use_register = true;
-				listview._akiSteps?.showAll?.();
-				form[0].reset();
+		function pause() {
+			remember_scroll();
+			request?.abort();
+			clear_selection();
+			document.removeEventListener("keydown", suppress_shortcut);
+		}
+		// Desk hides the page before emitting "hide". A hidden grid reports both offsets as zero.
+		function remember_scroll() {
+			if (active && result && grid[0]?.getClientRects().length) {
+				saved_scroll = {top: grid.scrollTop(), left: grid.scrollLeft()};
 			}
-			active = use_register && !with_native_filters;
-			const delivery_view = active ? __("Work with current delivery notes") : __("Return to delivery note search");
-			view_button.text(delivery ? delivery_view : (active ? __("Work with current orders") : __("Return to sales order search")));
+		}
+		grid.on("scroll pointerdown keydown click", remember_scroll);
+		function show_view(with_native_filters = false) {
+			const landing = !with_native_filters && ["pending", "actionable"].find(key =>
+				mode_buttons.has(key) && client_akivision.job_home?.take_view(doctype, key));
+			if (landing) {
+				use_register = true;
+				form[0].reset();
+				advanced = false;
+				advanced_button.attr("aria-expanded", "false");
+			}
+			const show = use_register && !with_native_filters;
+			if (!show && active) pause();
+			active = show;
 			modes.toggle(active);
-			create_button?.toggle(active);
+			register_actions.toggle(active);
+			view_button.toggle(!active);
 			page.wrapper.toggleClass("aki-sales-history-active", active);
 			panel.toggle(active);
 			if (active) {
+				if (listview.get_checked_items?.(true)?.length) listview.clear_checked_items();
 				document.addEventListener("keydown", suppress_shortcut);
-				if (from_home) search("pending");
-				else load(start);
+				if (landing) search(landing);
+				else load(start, true);
 			} else {
-				request?.abort();
-				document.removeEventListener("keydown", suppress_shortcut);
 				listview.set_result_height();
+				listview._akiRefreshUnread?.();
 			}
 		}
-		view_button.on("click", () => {
+		function switch_view() {
 			use_register = !active;
 			if (use_register && window.location.search) {
 				const url = new URL(window.location.href);
@@ -603,11 +803,10 @@ client_akivision.unified_sales_orders = (function () {
 			}
 			show_view();
 			if (!active) listview.update_url_with_filters();
-		});
+		}
 		page.wrapper.on("hide.akiUnifiedSalesOrders", event => {
 			if (event.target !== wrapper) return;
-			request?.abort();
-			document.removeEventListener("keydown", suppress_shortcut);
+			pause();
 		});
 		page.wrapper.on("show.akiUnifiedSalesOrders", event => {
 			if (event.target !== wrapper) return;
@@ -617,6 +816,11 @@ client_akivision.unified_sales_orders = (function () {
 		listview.update_url_with_filters = () => {
 			// A background refresh of the native list must not turn this entry into a filtered link.
 			if (!active) update_native_url();
+		};
+		listview._akiRegister = {
+			get active() { return active; },
+			get names() { return [...checkboxes.keys()]; },
+			grid,
 		};
 		show_view(linked_filters);
 	}

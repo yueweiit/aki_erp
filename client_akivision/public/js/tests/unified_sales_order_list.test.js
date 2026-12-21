@@ -5,16 +5,25 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(require.resolve("../unified_sales_order_list.js"), "utf8");
 
-function mount_list(doctype, {number_format = "#,###", progress, deliveries, read_po_no} = {}) {
+function mount_list(doctype, {
+	number_format = "#,###", progress, deliveries, read_po_no, views = {}, can_export = false, owner_export_total,
+} = {}) {
 	const client_akivision = {sales_history: {render_order_detail() {}}};
 	const elements = [];
 	const requests = [];
+	const downloads = [];
+	const confirmations = [];
 	function make_element(tag, props = {}) {
 		const element = {tag, props, events: {}};
 		for (const method of ["add", "empty", "hide", "insertAfter", "insertBefore", "off",
-			"prop", "removeAttr", "scrollTop", "show", "toggleClass"]) {
+			"removeAttr", "scrollTop", "scrollLeft", "show", "toggleClass"]) {
 			element[method] = () => element;
 		}
+		element.prop = (key, value) => {
+			if (value === undefined) return element.props[key];
+			element.props[key] = value;
+			return element;
+		};
 		element.appendTo = parent => {
 			element.parent = parent;
 			return element;
@@ -50,6 +59,8 @@ function mount_list(doctype, {number_format = "#,###", progress, deliveries, rea
 	};
 	vm.runInNewContext(script, {
 		client_akivision, AbortController, URLSearchParams,
+		window: {location: {search: ""}},
+		open_url_post: (url, args) => downloads.push({url, args}),
 		$: make_element,
 		__: (text, values) => text.replace(/\{(\d+)\}/g, (match, index) => values?.[index] ?? match),
 		document: {addEventListener() {}, removeEventListener() {}},
@@ -59,11 +70,14 @@ function mount_list(doctype, {number_format = "#,###", progress, deliveries, rea
 				source: "formal", number: "SO-TEST", indicator: {docstatus: 1, per_delivered: progress?.percent},
 			}];
 			const message = url.includes(".get_order_delivery_progress?") ? progress
-				: {rows, total: rows.length, page_size: 20, read_po_no};
+				: {rows, total: rows.length, page_size: 20, read_po_no, owner_export_total};
 			return {ok: true, json: async () => ({message})};
 		},
 		frappe: {
-			provide() {}, boot: {}, dom: {get_unique_id: () => "test"},
+			provide() {}, boot: {aki_fulfilment_views: {[doctype]: views}}, dom: {get_unique_id: () => "test"},
+			listview_settings: {[doctype]: {}}, model: {can_export: () => can_export},
+			datetime: {str_to_user: s => s}, has_route_options: () => false,
+			confirm(message, action) { confirmations.push(message); action(); },
 			utils: {
 				escape_html: text => text.replaceAll("<", "&lt;"),
 				get_form_link: (doctype, name) => "/desk/" + doctype.toLowerCase().replaceAll(" ", "-") + "/" + name,
@@ -82,7 +96,7 @@ function mount_list(doctype, {number_format = "#,###", progress, deliveries, rea
 		},
 	});
 	client_akivision.unified_sales_orders.mount(list, !progress && !deliveries, () => {});
-	return {list, settings, elements, requests};
+	return {list, settings, elements, requests, downloads, confirmations};
 }
 
 test("customer PO search combines filters, survives tab changes and clears with the form", () => {
@@ -125,11 +139,17 @@ test("a restricted customer PO filter is hidden and stale input cannot suppress 
 	assert.equal(params.get("pending_only"), "1");
 });
 
-test("the delivery note register keeps its original search fields and query", () => {
+test("the delivery register defaults to pending and combines customer PO and dispatch filters", () => {
 	const {elements, requests} = mount_list("Delivery Note", {deliveries: []});
-	assert.equal(elements.some(node => node.props.name === "po_no"), false);
+	assert.equal(new URL(requests[0], "http://localhost").searchParams.get("pending_only"), "1");
+	elements.find(node => node.props.name === "po_no").val(" 001_% ");
+	elements.find(node => node.props.name === "dispatch_status").val("Awaiting Dispatch");
 	elements.find(node => node.tag === "<form>").events.submit({preventDefault() {}});
-	assert.equal(new URL(requests.at(-1), "http://localhost").searchParams.has("po_no"), false);
+	const params = new URL(requests.at(-1), "http://localhost").searchParams;
+	assert.equal(params.get("po_no"), "001_%");
+	assert.equal(params.get("dispatch_status"), "Awaiting Dispatch");
+	elements.find(node => node.props.text === "All deliveries").events.click();
+	assert.equal(new URL(requests.at(-1), "http://localhost").searchParams.get("source"), "all");
 });
 
 test("the native sales order formatter preserves zero and handles missing or unsubmitted progress", () => {
@@ -187,12 +207,14 @@ test("the delivery register shows business numbers and opens the formal document
 	}]});
 	await new Promise(setImmediate);
 	const columns = elements.filter(element => element.tag === "<th>").map(element => element.props.text);
-	assert.deepEqual(columns.slice(0, 2), ["Delivery Note No", "Customer PO No"]);
-	assert.equal(columns.length, 10);
+	assert.deepEqual(columns.slice(1, 4), ["Delivery Note No", "Customer PO No", "System Order No"]);
+	assert.deepEqual(columns.slice(-2), ["Dispatch Status", "Status"]);
+	assert.equal(columns.length, 13);
 	assert.deepEqual(elements.filter(element => element.tag === "<a>").map(({props}) => [props.text, props.href]), [
 		["AKI20261217001", "/desk/delivery-note/MAT-DN-00001"],
 		["CUSTOMER-001", "/desk/sales-order/SAL-ORD-001"],
-		["Open Sales Order", "/desk/sales-order/SAL-ORD-002"],
+		["SAL-ORD-001", "/desk/sales-order/SAL-ORD-001"],
+		["SAL-ORD-002", "/desk/sales-order/SAL-ORD-002"],
 		["MAT-DN-00002", "/desk/delivery-note/MAT-DN-00002"],
 		["MAT-DN-RET-0001", "/desk/delivery-note/MAT-DN-RET-0001"],
 	]);
@@ -213,4 +235,136 @@ test("the delivery register opens historical delivery and order details from the
 	elements.find(({props}) => props.text === "CUSTOMER-002").events.click();
 	assert.ok(requests.some(url => url.includes(".get_archived_delivery?row=7&source_hash=delivery-archive")));
 	assert.ok(requests.some(url => url.includes(".get_archived_order?row=21&source_hash=order-archive")));
+});
+
+test("task tabs retain the sales table, combine filters and show the header date only once", async () => {
+	const {elements, requests} = mount_list("Sales Order", {
+		views: {waiting: true, blocked: true},
+		deliveries: [{
+			source: "formal", number: "SO1", delivery_date: "2026-12-30", task_label: "Review", task_issue: "Issue",
+			items: [{delivery_date: "2027-01-01"}, {delivery_date: "2027-01-05"}],
+		}],
+	});
+	assert.ok(!elements.some(e => e.props.text === "My Pending Tasks"));
+	elements.find(e => e.props.name === "sales_person").val("  an ");
+	elements.find(e => e.props.name === "po_no").val("0001");
+	elements.find(e => e.props.text === "Needs Attention").events.click();
+	await new Promise(setImmediate);
+	const params = new URL(requests.at(-1), "http://localhost").searchParams;
+	assert.equal(params.get("sales_person"), "an");
+	assert.equal(params.get("po_no"), "0001");
+	assert.equal(params.get("task_view"), "blocked");
+	assert.equal(params.get("source"), "formal");
+	assert.equal(elements.filter(e => e.props.text === "2026-12-30").length, 1);
+	assert.equal(elements.find(e => e.props.text === "2026-12-30").props.rowspan, 2);
+	assert.ok(!elements.some(e => e.props.text === "2027-01-01"));
+	assert.ok(elements.some(e => e.tag === "<th>" && e.props.text === "Current Task"));
+	assert.ok(elements.some(e => e.props.text === "Issue"));
+});
+
+test("selection uses parent IDs once, ignores historical rows, and resets on a new search", async () => {
+	const {elements, downloads} = mount_list("Delivery Note", {
+		can_export: true, deliveries: [
+			{source: "formal", number: "DN-1", items: [{}, {}]},
+			{source: "archive", number: "DN-2", items: [{}]},
+			{source: "formal", number: "DN-3", items: [{}]},
+		],
+	});
+	await new Promise(setImmediate);
+	const boxes = elements.filter(e => e.props.type === "checkbox");
+	assert.equal(boxes.length, 3);
+	boxes[1].prop("checked", true).events.change();
+	assert.equal(boxes[0].props.indeterminate, true);
+	boxes[0].prop("checked", true).events.change();
+	elements.find(e => e.props.text === "Export (2)").events.click();
+	assert.deepEqual(Array.from(downloads[0].args.names), ["DN-1", "DN-3"]);
+	elements.find(e => e.props.text === "All deliveries").events.click();
+	await new Promise(setImmediate);
+	elements.find(e => e.props.text === "Export").events.click();
+	assert.equal(downloads[1].args.filters.source, "all");
+	assert.ok(!("names" in downloads[1].args));
+	assert.ok(!("start" in downloads[1].args.filters));
+});
+
+test("advanced list preserves the register filters and clears checked system records", async () => {
+	const {elements, list, requests} = mount_list("Sales Order", {
+		can_export: true, deliveries: [{source: "formal", number: "SO-1"}],
+	});
+	const control = text => elements.find(e => e.props.text === text);
+	elements.find(e => e.props.name === "po_no").val("0009");
+	control("All orders").events.click();
+	await new Promise(setImmediate);
+	const last_query = requests.at(-1);
+	elements.find(e => e.props.type === "checkbox").prop("checked", true).events.change();
+	assert.ok(control("Export (1)"));
+	control("Advanced List").events.click();
+	assert.equal(list._akiRegister.active, false);
+	control("Return to sales order search").events.click();
+	await new Promise(setImmediate);
+	assert.equal(list._akiRegister.active, true);
+	assert.equal(requests.at(-1), last_query);
+	assert.equal(control("Export").props.disabled, false);
+	elements.find(e => e.tag === "<form>").events["input change"]();
+	assert.equal(control("Export").props.disabled, true);
+});
+
+test("a link carrying native filters starts in the advanced list", () => {
+	for (const doctype of ["Sales Order", "Delivery Note"]) {
+		const {list, requests} = mount_list(doctype);
+		assert.equal(list._akiRegister.active, false);
+		assert.equal(requests.length, 0);
+	}
+});
+
+test("the server's calculated sales status takes precedence over the stored status", async () => {
+	const {elements} = mount_list("Sales Order", {deliveries: [{
+		source: "formal", number: "SO1", status: "To Deliver and Bill", display_status: "Overdue",
+	}]});
+	await new Promise(setImmediate);
+	assert.ok(elements.some(e => e.props.text === "Overdue" && e.props.class.includes("red")));
+	assert.ok(!elements.some(e => e.props.text === "To Deliver and Bill"));
+});
+
+test("owner exports confirm the permitted count, with explicit selections counted separately", async () => {
+	const deliveries = [1, 2, 3].map(n => ({source: "formal", number: "DN-" + n}));
+	const opts = {deliveries, can_export: true, owner_export_total: 2};
+	const {elements, confirmations, downloads} = mount_list("Delivery Note", opts);
+	const none = mount_list("Delivery Note", {...opts, owner_export_total: 0});
+	await new Promise(setImmediate);
+	assert.equal(none.elements.find(e => e.props.text === "Export").props.disabled, true);
+	elements.find(e => e.props.text === "Export").events.click();
+	assert.match(confirmations[0], /2 system documents you own out of 3/);
+	assert.equal(downloads[0].args.expected_total, 2);
+	elements.find(e => e.props["aria-label"] === "Select DN-1").prop("checked", true).events.change();
+	elements.find(e => e.props.text === "Export (1)").events.click();
+	assert.equal(downloads[1].args.expected_total, 1);
+});
+
+test("Desk hides the register before the hide event and restores both scroll offsets on return", async () => {
+	for (const doctype of ["Sales Order", "Delivery Note"]) {
+		const {list, requests} = mount_list(doctype, {deliveries: [{source: "formal", number: "DOC"}]});
+		const grid = list._akiRegister.grid;
+		const wrapper = list.page.wrapper;
+		let visible = true;
+		const offsets = {};
+		grid[0] = {getClientRects: () => visible ? [{}] : []};
+		for (const method of ["scrollTop", "scrollLeft"]) {
+			grid[method] = value => {
+				if (value === undefined) return visible ? offsets[method] : 0;
+				offsets[method] = value;
+				return grid;
+			};
+		}
+		await new Promise(setImmediate);
+		grid.scrollTop(240).scrollLeft(110);
+		grid.events["scroll pointerdown keydown click"]();
+		visible = false;
+		wrapper.events["hide.akiUnifiedSalesOrders"]({target: wrapper[0]});
+		grid.scrollTop(0).scrollLeft(0);
+		visible = true;
+		wrapper.events["show.akiUnifiedSalesOrders"]({target: wrapper[0]});
+		await new Promise(setImmediate);
+		assert.equal(requests.length, 2);
+		assert.deepEqual(offsets, {scrollTop: 240, scrollLeft: 110});
+	}
 });

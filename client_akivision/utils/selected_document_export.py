@@ -67,11 +67,19 @@ def download_reconciliation_export(document_type: str, document_names):
 	rows = []
 	skipped = []
 	valid_count = 0
+	checked = {}
+	if document_type == "Delivery Note":
+		from client_akivision.utils.customer_reconciliation_pdf import reconciliation_documents, reconciliation_lines
+
+		checked = {doc.name: doc for doc in reconciliation_documents(document_type, names, spreadsheet=True)}
 
 	for name in names:
 		try:
-			doc = frappe.get_doc(document_type, name)
-			frappe.has_permission(document_type, "read", doc=doc, throw=True)
+			if document_type == "Delivery Note":
+				doc = checked[name]
+			else:
+				doc = frappe.get_doc(document_type, name)
+				frappe.has_permission(document_type, "read", doc=doc, throw=True)
 		except (frappe.DoesNotExistError, frappe.PermissionError):
 			skipped.append([name, "无读取权限或单据不存在"])
 			continue
@@ -82,6 +90,13 @@ def download_reconciliation_export(document_type: str, document_names):
 			skipped.append([name, "已取消"])
 			continue
 		valid_count += 1
+		if document_type == "Delivery Note":
+			for line in reconciliation_lines(doc):
+				rows.append([
+					name, doc.posting_date, doc.customer_name or doc.customer, line["item_code"],
+					line["item_name"], line["uom"], line["rate"], line["qty"], line["amount"], line["warehouse"],
+				])
+			continue
 		for item in doc.get("items") or []:
 			if not item.item_code:
 				continue
@@ -96,7 +111,8 @@ def download_reconciliation_export(document_type: str, document_names):
 	if not valid_count:
 		frappe.throw(_("所选单据均不符合导出条件。"))
 
-	headers = [config["number_label"], config["date_label"], config["party_label"], "物料编码", "物料名称", "库存单位", "单价", "数量", "金额", config["extra_label"]]
+	unit = _("Transaction UOM") if document_type == "Delivery Note" else "库存单位"
+	headers = [config["number_label"], config["date_label"], config["party_label"], "物料编码", "物料名称", unit, "单价", "数量", "金额", config["extra_label"]]
 	metadata = [
 		["导出时间", now_datetime().strftime("%Y-%m-%d %H:%M:%S")],
 		["导出人", frappe.session.user],
@@ -110,7 +126,8 @@ def download_reconciliation_export(document_type: str, document_names):
 	from io import BytesIO
 	import xlsxwriter
 	output = BytesIO()
-	wb = xlsxwriter.Workbook(output, {"constant_memory": True, "default_date_format": "yyyy-mm-dd"})
+	wb = xlsxwriter.Workbook(output, {"constant_memory": True, "default_date_format": "yyyy-mm-dd",
+		"strings_to_formulas": False, "strings_to_urls": False})
 	make_xlsx([headers, *rows], "对账明细", wb=wb, column_widths=[22, 14, 24, 18, 28, 12, 14, 12, 14, 20])
 	make_xlsx(metadata, "导出说明", wb=wb, column_widths=[20, 40])
 	wb.close()

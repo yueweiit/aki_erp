@@ -2725,3 +2725,55 @@ Checking follow-up drafts…,正在查询后续草稿…
 Could not check draft progress. Refresh the form before retrying.,查询草稿进度失败，请先刷新页面再重试。
 Check the latest progress before retrying. Do not submit the same document twice.,请先刷新查看最新进度，避免重复提交。
 A production draft is waiting for another authorized operator.,已有生产草稿，请联系有权限的经办人处理。
+Actions ({0}),操作（{0}）
+Advanced Filters,高级筛选
+Advanced List,高级列表
+All,全部
+All permitted companies,全部可见公司
+Current Task,当前任务
+Customer Reconciliation PDF,客户对账单 PDF
+Default Company,默认公司
+Delivery Progress (%),送货进度（%）
+Dispatch Status,发运状态
+Export,导出
+Export ({0}),导出（{0}）
+Export is limited to {0} documents. Narrow the filters.,一次最多导出 {0} 张单据，请缩小筛选范围。
+Export is limited to {0} rows. Narrow the filters.,一次最多导出 {0} 行，请缩小筛选范围。
+Export reconciliation details,导出对账明细
+Export reconciliation details for {0} documents?,确认导出所选 {0} 张送货单的对账明细？
+"Export the current results across all pages ({0} documents), including any historical records?",确认导出所有页的查询结果（共 {0} 张，含匹配的历史记录）？
+Export the {0} selected system documents?,确认导出已勾选的 {0} 张系统单据？
+Generate a reconciliation PDF for {0} documents ({1} lines)?,确认生成客户对账单 PDF（{0} 张单据，共 {1} 行明细）？
+History,历史,Sales register
+Import,导入
+Invalid dispatch status.,发运状态无效。
+Issue,问题说明,Sales register
+More,更多
+New Delivery Note,新增送货单
+No matching documents to export.,没有符合条件的可导出单据。
+Only submitted documents can be reconciled.,请仅选择已提交的单据进行对账。
+Only system records can be used for this operation.,该操作仅支持系统单据。
+Original Order No,原订单号
+Pending dispatch,待发货
+Price Currency,单价币种
+Search sales persons,输入业务员姓名或编号
+Select system records on this page,全选本页系统单据
+Select {0},选择 {0}
+System record,系统单据
+System records matching the current filters (all pages),当前筛选下的系统单据（所有页）
+The archive could not be loaded. Retry before exporting.,历史记录加载失败，请重试后再导出。
+The selection has changed. Refresh and select the documents again.,所选单据已变化，请刷新后重新选择。
+You do not have permission to view reconciliation amounts.,您没有查看对账金额的权限。
+Only documents with the same company and customer in the same currency can be reconciled together.,客户对账单只能选择同一公司、客户和币种的单据，请拆分生成。
+Document {0} has incomplete reconciliation data.,单据 {0} 的对账数据不完整，请先核对。
+"Taxes, discounts and other adjustments",税费、折扣等调整
+Transaction Rate,交易单价
+Transaction UOM,交易单位
+Line Amount,明细金额
+Review Status,核对状态
+Select only your own system documents for export.,仅可导出本人创建的系统单据，请重新选择。
+Export only the {0} system documents you own out of {1} matching documents?,共匹配 {1} 张单据，仅可导出本人创建的 {0} 张系统单据，确认导出？
+"Delivery, order, customer or item",送货单、订单、客户或物料
+"Order, customer or item",订单、客户或物料
+"Search deliveries, orders, customers, item codes, models or goods",搜索送货单号、订单号、客户、物料编码、型号或货物名称
+"Search orders, customers, item codes, models or goods",搜索订单号、客户、物料编码、型号或货物名称

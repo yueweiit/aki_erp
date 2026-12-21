@@ -6,20 +6,23 @@ from decimal import Decimal
 import frappe
 from frappe import _
 from frappe.model import get_permitted_fields
+from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint
 
 from client_akivision.client_akivision.api import sales_delivery_history as reconciliation
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import unified_sales_orders as orders
+from client_akivision.utils import fulfilment_tasks
 from client_akivision.utils import sales_dashboard_history as history
 from client_akivision.utils.delivery_note_number import visible_delivery_number
 
-
 DOCTYPE = "Delivery Note"
 ITEM_DOCTYPE = "Delivery Note Item"
+DISPATCH_FIELD = "custom_aki_dispatch_status"
+DISPATCH_STATUSES = ("Awaiting Stock", "Awaiting Dispatch", "Blocked", "Dispatched")
 DELIVERY_FIELDS = (
 	"name", "custom_excel_delivery_no", "company", "customer", "customer_name", "posting_date", "po_no",
-	"docstatus", "status", "is_return",
+	"docstatus", "status", "is_return", DISPATCH_FIELD, "custom_auto_fulfilment",
 )
 DELIVERY_ITEM_FIELDS = (
 	"name", "item_code", "item_name", "qty", "uom", "custom_external_model", "against_sales_order",
@@ -57,27 +60,60 @@ def _formal_orders(names, fields):
 	)}
 
 
-def _linked_deliveries(pattern, child_fields):
-	"""Supply a search hit through a readable order number or PO on a delivery line."""
+def _parents_with_order(linked_orders=None):
+	child = frappe.qb.DocType(ITEM_DOCTYPE)
+	filters = [["parenttype", "=", DOCTYPE], ["parentfield", "=", "items"],
+		["against_sales_order", "is", "set"]]
+	if linked_orders is not None:
+		filters.append(child.against_sales_order.isin(linked_orders))
+	return frappe.get_list(ITEM_DOCTYPE, parent_doctype=DOCTYPE, fields=["parent"], filters=filters,
+		order_by="", page_length=0, run=False)
+
+
+def _linked_deliveries(term, child_fields, search_fields):
+	"""Use permission-filtered subqueries instead of loading all matching orders and lines."""
 	if "against_sales_order" not in child_fields or not frappe.has_permission("Sales Order", "read"):
-		return []
+		return None
 	fields = set(get_permitted_fields("Sales Order"))
-	search = [[field, "like", pattern] for field in ("name", "po_no") if field in fields]
+	search = [orders._text_filter("Sales Order", field, term) for field in search_fields if field in fields]
 	if not search:
-		return []
-	names = frappe.get_list(
-		"Sales Order", pluck="name", page_length=0,
-		or_filters=search,
-	)
-	if not names:
-		return []
-	return frappe.get_list(
-		ITEM_DOCTYPE, parent_doctype=DOCTYPE, pluck="parent", page_length=0,
-		filters={"parenttype": DOCTYPE, "parentfield": "items", "against_sales_order": ["in", names]},
-	)
+		return None
+	linked = frappe.get_list("Sales Order", fields=["name"], or_filters=search,
+		order_by="", page_length=0, run=False)
+	return frappe.qb.DocType(DOCTYPE).name.isin(_parents_with_order(linked))
 
 
-def _delivery_filters(fields, company, start_date, end_date, term, child_fields):
+def _po_condition(po_no, child_fields, traced):
+	"""Match the displayed order per line. A linked delivery does not inherit the header PO."""
+	table = frappe.qb.DocType(DOCTYPE)
+	match = orders._contains(DOCTYPE, "po_no", po_no)
+	if "against_sales_order" in child_fields:
+		match &= table.name.notin(_parents_with_order())
+		linked = _linked_deliveries(po_no, child_fields, ["po_no"])
+		if linked is not None:
+			match |= linked
+	originals = [name for name, record in traced.items() if any(
+		line.get("posted") and not line.posted.get("against_sales_order")
+		and po_no.lower() in (line.get("matched_po") or line.po_no or "").lower() for line in record.lines
+	)]
+	return match | table.name.isin(originals) if originals else match
+
+
+def _pending_dispatch(fields):
+	if not {"docstatus", "is_return", "status"} <= fields:
+		return ["name", "=", ""]
+	table = frappe.qb.DocType(DOCTYPE)
+	waiting = table.docstatus == 0
+	if {DISPATCH_FIELD, "custom_auto_fulfilment"} <= fields:
+		waiting &= (Coalesce(table.custom_auto_fulfilment, 0) == 0) | (Coalesce(table[DISPATCH_FIELD], "") != "Dispatched")
+		waiting |= ((table.docstatus == 1) & (table.custom_auto_fulfilment == 1)
+			& table[DISPATCH_FIELD].isin(DISPATCH_STATUSES[:3]))
+	return (Coalesce(table.is_return, 0) == 0) & Coalesce(table.status, "").notin(
+		("Closed", "Cancelled", "Return", "Return Issued")
+	) & waiting
+
+
+def _delivery_filters(fields, company, start_date, end_date, term, child_fields, original_numbers):
 	filters = []
 	for field, operator, value in (
 		("company", "=", company), ("posting_date", ">=", start_date), ("posting_date", "<=", end_date),
@@ -86,22 +122,20 @@ def _delivery_filters(fields, company, start_date, end_date, term, child_fields)
 			filters.append([field, operator, value] if field in fields else ["name", "=", ""])
 	if not term:
 		return filters, []
-	pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-	search = [[field, "like", pattern] for field in (
-		"name", "custom_excel_delivery_no", "customer", "customer_name", "po_no",
-	) if field in fields]
-	if matched := _linked_deliveries(pattern, child_fields):
-		search.append(["name", "in", sorted(set(matched))])
-	aliases = orders._customer_alias_fields() if "customer" in fields else []
-	if aliases and (customers := frappe.get_list("Customer", pluck="name", page_length=0,
-		or_filters=[[field, "like", pattern] for field in aliases])):
-		search.append(["customer", "in", customers])
-	return filters, search
+	extra = []
+	linked = _linked_deliveries(term, child_fields, ["name", "po_no"] if "po_no" in fields else ["name"])
+	if linked is not None:
+		extra.append(linked)
+	if original_numbers:
+		extra.append(frappe.qb.DocType(DOCTYPE).name.isin(original_numbers))
+	header_keys = ("name", "custom_excel_delivery_no", "customer", "customer_name", "po_no")
+	return filters, orders._keyword_matches(DOCTYPE, term, fields, header_keys, child_fields, extra=extra)
 
 
-def _formal_deliveries(rows, child_fields, traced):
+def _formal_deliveries(rows, child_fields, traced, *, read_po_no=True):
 	items = _delivery_items([row.name for row in rows], [field for field in DELIVERY_ITEM_FIELDS if field in child_fields])
-	linked = _formal_orders({item.against_sales_order for item in items if item.get("against_sales_order")}, ["po_no"])
+	linked = _formal_orders({item.against_sales_order for item in items if item.get("against_sales_order")},
+		["po_no"] if read_po_no else [])
 	models = orders._readable_item_models({item.item_code for item in items if item.get("item_code")})
 	per_line_orders = {item.parent for item in items if item.get("against_sales_order")}
 	original_lines = {
@@ -122,7 +156,7 @@ def _formal_deliveries(rows, child_fields, traced):
 			po_no = original_line.get("matched_po") or original_line.po_no or po_no
 		grouped[item.parent].append({
 			"order": reference,
-			"po_no": po_no,
+			"po_no": po_no if read_po_no else "",
 			"internal_model": master.get("custom_internal_model"),
 			"external_model": item.get("custom_external_model") or master.get("custom_external_model"),
 			"goods_name": item.get("item_name"), "qty": item.get("qty"), "uom": item.get("uom"),
@@ -136,7 +170,9 @@ def _formal_deliveries(rows, child_fields, traced):
 			"source": "formal", "number": row.name,
 			"original_number": original_number, "display_number": visible_delivery_number(row, original_number),
 			"date": row.get("posting_date"), "customer_name": row.get("customer_name") or row.get("customer"),
-			"po_no": row.get("po_no"), "status": status or ("Return" if row.get("is_return") else row.get("status")),
+			"po_no": row.get("po_no") if read_po_no else "", "docstatus": row.get("docstatus"),
+			"status": status or ("Return" if row.get("is_return") else row.get("status")),
+			"dispatch_status": row.get(DISPATCH_FIELD) if row.get("custom_auto_fulfilment") and not row.get("is_return") else "",
 			"items": grouped[row.name], "history": original.get("history", []),
 		}
 
@@ -380,72 +416,120 @@ def add_archive_progress(page, archived_orders, task):
 
 @frappe.whitelist(methods=["GET"])
 def get_deliveries(keyword: str = "", source: str = "formal", company: str = "",
-	from_date: str = "", to_date: str = "", start: int = 0):
+	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0, po_no: str = "",
+	dispatch_status: str = "", task_view: str = ""):
+	return _query_deliveries(keyword, source, company, from_date, to_date, start, pending_only, po_no,
+		dispatch_status, task_view)
+
+
+def _query_deliveries(keyword="", source="formal", company="", from_date="", to_date="", start=0,
+	pending_only=0, po_no="", dispatch_status="", task_view="", *, export_filters=None, system_only=False):
 	_check_delivery_read()
+	limit = orders._page_size(export_filters)
 	if source not in ("all", "formal", "archive"):
 		frappe.throw(_("Invalid sales data source."))
-	term, start = history._identity(keyword), max(0, cint(start))
+	if dispatch_status and dispatch_status not in DISPATCH_STATUSES:
+		frappe.throw(_("Invalid dispatch status."))
+	if cint(pending_only) or task_view:
+		source = "formal"
+	term, start = (keyword or "").strip(), max(0, cint(start))
+	po_no = (po_no or "").strip()
 	first, last = orders._dates(from_date, to_date)
 	fields = set(get_permitted_fields(DOCTYPE))
 	child_fields = orders._readable_child_fields(ITEM_DOCTYPE, "items", DOCTYPE)
+	read_po_no = "po_no" in fields
+	read_dispatch = {DISPATCH_FIELD, "custom_auto_fulfilment", "is_return"} <= fields
+	stage = ""
 	archived_rows, traced, history_source, unavailable = [], {}, None, False
-	if source != "formal":
+	if source != "formal" and not dispatch_status and (not po_no or read_po_no):
 		snapshot, history_source, unavailable = _available_archive(DOCTYPE)
 		if snapshot:
 			deliveries, traced = _archived_delivery_results(snapshot)
 			if deliveries or traced:
-				order_snapshot, _source, _unavailable = _available_archive("Sales Order")
+				order_snapshot, _source, order_unavailable = _available_archive("Sales Order")
+				unavailable |= order_unavailable
 				_history_matches(
 					_archive_orders_for_matching(order_snapshot), order_snapshot.task if order_snapshot else None,
 					[*deliveries, *traced.values()],
 				)
-			for record in deliveries:
+			# Selected records may match by an archived delivery number. Keep the trace for
+			# those system records, without ever treating an archive row as an editable ID.
+			for record in (() if system_only else deliveries):
 				row = record.summary
 				date = row["date"]
 				if company and row["company"] != company:
 					continue
 				if (first and (not date or date < first)) or (last and (not date or date > last)):
 					continue
-				if term and not _matches_keyword(record, term):
+				if term and not _matches_keyword(record, term, read_po_no=read_po_no, item_fields=child_fields):
+					continue
+				if po_no and not any(po_no.lower() in (line.po_no or line.get("matched_po") or "").lower()
+					for line in record.lines):
 					continue
 				row["items"] = [{
 					**{field: line.get(field) for field in (
 						"order", "internal_model", "external_model", "goods_name", "qty", "uom",
 					)},
-					"po_no": line.po_no or line.get("matched_po"),
+					"po_no": (line.po_no or line.get("matched_po")) if read_po_no else "",
 					"review": record.active and not line.get("order"),
 				} for line in record.lines]
 				archived_rows.append(row)
 	rows = list(archived_rows)
 	formal_count, skipped = 0, 0
+	filters, search = [], []
 	if source != "archive":
-		filters, search = _delivery_filters(fields, company, first, last, term, child_fields)
-		if term:
-			original_numbers = [name for name, record in traced.items() if _matches_keyword(record, term)]
-			if original_numbers:
-				search.append(["name", "in", original_numbers])
+		original_numbers = [name for name, record in traced.items()
+			if term and _matches_keyword(record, term, read_po_no=read_po_no, item_fields=child_fields)]
+		filters, search = _delivery_filters(fields, company, first, last, term, child_fields, original_numbers)
+		filters.extend(export_filters or [])
+		if task_view:
+			stage, company, condition = fulfilment_tasks.sales_step_filter(DOCTYPE, task_view, company)
+			filters.append(condition)
+		elif cint(pending_only):
+			filters.append(_pending_dispatch(fields))
+		if dispatch_status:
+			if read_dispatch:
+				filters.extend([[DISPATCH_FIELD, "=", dispatch_status], ["custom_auto_fulfilment", "=", 1],
+					["is_return", "=", 0]])
+			else:
+				filters.append(["name", "=", ""])
+		if po_no:
+			filters.append(_po_condition(po_no, child_fields, traced) if read_po_no else ["name", "=", ""])
 		formal_count = frappe.get_list(DOCTYPE, fields=[{"COUNT": "name", "as": "total"}],
 			filters=filters, or_filters=search, order_by="", page_length=1)[0].total
 		skipped = max(0, start - len(archived_rows))
 		if skipped < formal_count:
 			records = frappe.get_list(
 				DOCTYPE, fields=[field for field in DELIVERY_FIELDS if field == "name" or field in fields],
-				filters=filters, or_filters=search, start=skipped, page_length=start - skipped + orders.PAGE_SIZE,
+				filters=filters, or_filters=search, start=skipped, page_length=start - skipped + limit,
 				order_by="posting_date desc, name desc" if "posting_date" in fields else "name desc",
 			)
-			rows.extend(_formal_deliveries(records, child_fields, traced))
+			rows.extend(_formal_deliveries(records, child_fields, traced, read_po_no=read_po_no))
 	rows.sort(key=orders._sort_key, reverse=True)
 	offset = start - skipped
+	page = rows[offset:offset + limit]
+	fulfilment_tasks.annotate_sales_steps(page, stage, company)
 	return {
-		"rows": rows[offset:offset + orders.PAGE_SIZE], "total": len(archived_rows) + formal_count,
-		"page_size": orders.PAGE_SIZE, "history_source": history_source, "history_unavailable": unavailable,
+		"rows": page, "total": len(archived_rows) + formal_count, "read_po_no": read_po_no,
+		"owner_export_total": orders._owner_export_total(DOCTYPE, filters, search, formal_count, export_filters),
+		"task_company": company if task_view else "", "read_dispatch": read_dispatch,
+		"can_reconcile": orders.AMOUNT_FIELDS <= fields and {"rate", "amount"} <= child_fields,
+		"page_size": limit, "history_source": history_source, "history_unavailable": unavailable,
 	}
 
 
-def _matches_keyword(record, term):
-	linked_numbers = (value for line in record.lines if line.get("order")
-		for value in (line.order["number"], line.get("matched_po")))
-	return any(term in history._identity(value) for value in (*record.search_values, *linked_numbers))
+def _matches_keyword(record, term, *, read_po_no=True, item_fields=()):
+	values = [record.summary.get("original_number"), record.customer, record.summary.get("customer_name")]
+	for line in record.lines:
+		values.append(line.order_number)
+		values.extend(line.get(key) for key in ("internal_model", "external_model", "goods_name"))
+		if "item_code" in item_fields:
+			values.append(line.get("item_code"))
+		if line.get("order"):
+			values.append(line.order["number"])
+		if read_po_no:
+			values.extend((line.po_no, line.get("matched_po")))
+	return any(term.lower() in str(value).lower() for value in values if value)
 
 
 def _check_delivery_read():
@@ -470,10 +554,14 @@ def get_archived_delivery(row: int, source_hash: str):
 		if record.origins[0] == row:
 			origins = set(record.origins)
 			entries = [entry for entry in snapshot.book["rows"] if entry["row"] in origins]
+			fields = set(get_permitted_fields(DOCTYPE))
 			return {
 				"data_import": snapshot.task.name, "file_name": snapshot.file_name, "sheet": snapshot.book["sheet"],
 				"columns": snapshot.book["columns"],
-				"rows": archive._display_archive_rows(snapshot.book, DOCTYPE, snapshot.state, entries),
+				"rows": orders._display_rows(snapshot.book, DOCTYPE, snapshot.state, entries, {
+					"read_po_no": "po_no" in fields, "read_amounts": orders.AMOUNT_FIELDS <= fields,
+					"read_prices": "rate" in orders._readable_child_fields(ITEM_DOCTYPE, "items", DOCTYPE),
+				}),
 			}
 	frappe.throw(_("This historical delivery was not found."), frappe.DoesNotExistError)
 
