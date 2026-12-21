@@ -236,9 +236,26 @@ def build_entry(work, purpose, qty):
 	return entry
 
 
-def _drafts(work):
-	return frappe.db.get_values("Stock Entry", {"work_order": work.name, "company": work.company,
-		"purpose": ["in", PRODUCTION_PURPOSES], "docstatus": 0}, "name", pluck=True, limit=2, for_update=True)
+def batch_draft_condition(entry):
+	# Supplemental transfers and returns use the same native purpose. They cannot
+	# fulfil a kit and must never be opened or overwritten as a production batch.
+	return (
+		(entry.docstatus == 0)
+		& entry.purpose.isin(PRODUCTION_PURPOSES)
+		& (Coalesce(entry.is_return, 0) == 0)
+		& (Coalesce(entry.is_additional_transfer_entry, 0) == 0)
+	)
+
+
+def _drafts(work, purpose=None, *, lock=True, limit=2):
+	entry = frappe.qb.DocType("Stock Entry")
+	query = frappe.qb.from_(entry).select(entry.name).where(
+		(entry.work_order == work.name) & (entry.company == work.company) & batch_draft_condition(entry)
+	)
+	if purpose:
+		query = query.where(entry.purpose == purpose)
+	query = query.limit(limit)
+	return (query.for_update() if lock else query).run(pluck=True)
 
 
 def _validate_wip(doc, work):
@@ -299,9 +316,7 @@ def validate_entry(doc, method=None):
 			return
 	if generated and (work.docstatus != 1 or work.status not in ACTIVE_WORK):
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
-	if doc.is_new() and frappe.db.get_value("Stock Entry", {
-		"work_order": work.name, "docstatus": 0, "purpose": doc.purpose,
-	}, "name", for_update=True):
+	if doc.is_new() and _drafts(work, doc.purpose):
 		frappe.throw(_("Review the existing drafts linked to this document."))
 	if doc.docstatus == 1:
 		share = _sales_share(work, lock=True)

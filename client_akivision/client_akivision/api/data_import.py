@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import date, datetime, time, timedelta
@@ -68,6 +69,28 @@ SALES_LOG_FROM_KEY = "inline_sales_log_from"
 INLINE_DELIVERY_NOTE_KEY = "inline_delivery_note"
 DELIVERY_NOTE_CUSTOMER_FIELDS = ("customer", "custom_excel_customer_code", "custom_excel_customer_name")
 SALES_ORDER_INTERNAL_MODEL_HEADERS = {"内部机种", "内部型号", "internal model", "items.custom_internal_model"}
+# Customer workbooks vary in punctuation, spacing and case. Only use exact,
+# unambiguous aliases on new sales orders, never on updates or archived imports.
+CUSTOMER_ORDER_HEADERS = {
+	"po_no": ("客户采购单号", "客户采购订单号", "客户订单编号", "客户PO号", "客户PO单号", "PO No", "PO Number", "Customer PO"),
+	"customer": ("购货单位", "买方名称", "Buyer Name"),
+	"transaction_date": ("下单日期", "订购日期", "Sales Order Date"),
+	"po_date": ("客户采购单日期", "客户PO日期", "PO Date", "Purchase Order Date"),
+	"delivery_date": ("预计交货日期", "期望交货日期", "Requested Delivery Date"),
+	"items.item_code": ("我司物料编码", "产品编号", "Product Code", "Supplier Item Code"),
+	"items.qty": ("订购数量", "订货数量", "下单数量", "订单数量", "Order Qty", "Order Quantity"),
+	"items.uom": ("计量单位", "订购单位", "Order UOM"),
+	"items.rate": ("含税单价(元)", "Tax Inclusive Unit Price", "Unit Price Including Tax"),
+}
+
+
+def _customer_header(value):
+	return re.sub(r"[\s._-]+", "", unicodedata.normalize("NFKC", value)).casefold()
+
+
+CUSTOMER_ORDER_ALIASES = {
+	_customer_header(title): field for field, titles in CUSTOMER_ORDER_HEADERS.items() for title in titles
+}
 PAYMENT_IMPORT_DEFAULTS = {
 	"payment_received": ("Receive", "Customer"),
 	"purchase_payment": ("Pay", "Supplier"),
@@ -969,6 +992,7 @@ def map_import_headers(doctype, headers, filename="", *, sales_insert=False):
 	fields = build_fields_dict_for_column_matching(doctype)
 	header_keys = {str(header or "").strip() for header in headers}
 	mapped = {}
+	customer_aliases = {}
 	for index, header in enumerate(headers):
 		key = str(header or "").strip()
 		fieldname = column_fieldname(match_column_header(fields, key))
@@ -994,8 +1018,18 @@ def map_import_headers(doctype, headers, filename="", *, sales_insert=False):
 			mapped[str(index)] = "customer"
 		elif key in aliases and (not fieldname or aliases[key] in fields):
 			mapped[str(index)] = aliases[key]
+		elif sales_insert and doctype == "Sales Order" and (target := CUSTOMER_ORDER_ALIASES.get(_customer_header(key))):
+			mapped[str(index)] = target
+			customer_aliases[str(index)] = target
 		elif fieldname:
 			mapped[str(index)] = fieldname
+	# Never resolve ambiguous aliases by position. Keep all prices mapped so
+	# sales_document_batch can compare each row and reject conflicting orders.
+	if customer_aliases:
+		counts = Counter(mapped.values())
+		for column, target in customer_aliases.items():
+			if counts[target] > 1 and target != "items.rate":
+				mapped[column] = "Don't Import"
 	return mapped
 
 
@@ -1486,6 +1520,8 @@ def _is_model_header(title, sales_insert=False):
 	key = str(title or "").strip().lower()
 	if sales_insert:
 		key = re.sub(r"\s*[(（](?:明细|items|sales order item|delivery note item)[)）]$", "", key).strip()
+		if _customer_header(key) in {"内部机型", "内部机种", "内部型号", "internalmodel"}:
+			return True
 	return key in SALES_ORDER_INTERNAL_MODEL_HEADERS
 
 

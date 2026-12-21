@@ -332,6 +332,26 @@ test("a response handled without a native save callback releases the lock", asyn
 	assert.deepEqual(gui.resets, []);
 });
 
+test("contract attachments use the persisted order even after resetting the entry form", async () => {
+	const { entry, calls, desk, context, gui } = setup();
+	const uploads = [];
+	context.frappe.ui = {FileUploader: class {
+		constructor(options) { uploads.push(options); }
+	}};
+	calls.write = (frm, action, callback) => {
+		desk.model.new_names[frm.doc.name] = "SO-SAVED";
+		callback({});
+	};
+	await entry.save(true);
+	assert.equal(uploads.length, 1);
+	assert.equal(uploads[0].docname, "SO-SAVED");
+	assert.equal(uploads[0].doctype, "Sales Order");
+	assert.equal(uploads[0].allow_multiple, true);
+	assert.equal(uploads[0].make_attachments_public, false);
+	assert.equal(uploads[0].allow_toggle_private, false);
+	assert.equal(gui.resets.length, 1);
+});
+
 test("only a confirmed native save opens the next draft and retains the company", async () => {
 	const { entry, gui, calls, form, desk, forms } = setup();
 	await form.save("Submit");

@@ -1,0 +1,24 @@
+{% if doc.doctype == "Delivery Note" %}
+<h2 class="text-center">{{ _("Delivery Note") if not doc.is_return else _("Sales Return") }}{% if doc.docstatus != 1 %} · {{ _("Draft") if not doc.docstatus else _("Cancelled") }}{% endif %}</h2>
+<p class="text-center">{{ doc.company | e }}</p>
+<div class="pull-right">{{ doc.get_formatted("posting_date") }}</div>
+<p>{{ _("Delivery Note") }}　{{ (doc.sub_heading or doc.name) | e }}</p>
+<p>{{ _("Customer") }}　{{ (doc.customer_name or doc.customer) | e }}</p>
+{% if doc.shipping_address %}<p>{{ _("Shipping Address") }}　{{ doc.shipping_address | striptags | e }}</p>{% endif %}
+<table class="table table-bordered">
+<thead><tr>
+	<th>#</th><th>{{ _("Customer PO No") }}</th><th>{{ _("Customer Item Code") }}</th>
+	<th>{{ _("Item Code") }}</th><th>{{ _("Item Name") }}</th><th class="text-right">{{ _("Qty") }}</th><th>{{ _("UOM") }}</th>
+</tr></thead>
+<tbody>
+{% for row in doc.items %}
+<tr>
+	<td>{{ row.idx }}</td><td>{{ (row.get("aki_customer_po") or "—") | e }}</td>
+	<td>{{ (row.customer_item_code or "—") | e }}</td><td>{{ row.item_code | e }}</td>
+	<td>{{ row.item_name | e }}</td><td class="text-right">{{ row.get_formatted("qty") }}</td><td>{{ row.uom | e }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p>{{ _("Received By") }}　________________　　　　{{ _("Date") }}　________________</p>
+{% endif %}

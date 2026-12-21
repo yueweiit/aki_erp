@@ -1,0 +1,52 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Inspection Defect",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "istable": 1,
+ "editable_grid": 1,
+ "permissions": [],
+ "field_order": [
+  "item_code",
+  "reason",
+  "qty",
+  "attachment"
+ ],
+ "fields": [
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item Code",
+   "reqd": 1,
+   "in_list_view": 1,
+   "options": "Item",
+   "columns": 3
+  },
+  {
+   "fieldname": "reason",
+   "fieldtype": "Data",
+   "label": "Defect Reason",
+   "reqd": 1,
+   "in_list_view": 1,
+   "columns": 3
+  },
+  {
+   "fieldname": "qty",
+   "fieldtype": "Float",
+   "label": "Rejected Qty",
+   "reqd": 1,
+   "in_list_view": 1,
+   "non_negative": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "attachment",
+   "fieldtype": "Attach",
+   "label": "Inspection Evidence",
+   "description": "Save the inspection before attaching private evidence.",
+   "reqd": 0,
+   "in_list_view": 1,
+   "columns": 2
+  }
+ ]
+}

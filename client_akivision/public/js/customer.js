@@ -1,5 +1,8 @@
 frappe.ui.form.on("Customer", {
 	setup(frm) {
+		frm.set_query("custom_aki_delivery_print_format", () => ({
+			filters: {doc_type: "Delivery Note", disabled: 0, raw_printing: 0, print_format_type: "Jinja"},
+		}));
 		frm.set_query("custom_responsible_sales_person", () => ({
 			filters: {
 				enabled: 1,
@@ -69,7 +72,7 @@ function apply_customer_details_layout(frm) {
 	place_customer_payment_terms(frm);
 	arrange_section("customer_name", [
 		"customer_type", "customer_name", "custom_customer_code", "customer_group", "territory",
-		"payment_terms", "custom_credit_days", "custom_responsible_sales_person",
+		"payment_terms", "custom_credit_days", "custom_responsible_sales_person", "custom_aki_delivery_print_format",
 		"custom_excel_contact_name", "custom_excel_contact_phone",
 		"customer_name_in_arabic", "custom_excel_address",
 	]);

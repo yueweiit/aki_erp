@@ -63,6 +63,53 @@ client_akivision.unified_sales_orders = (function () {
 			.filter(Boolean).join(" ");
 	}
 
+	function product_progress() {
+		frappe.prompt([{
+			fieldname: "keyword", fieldtype: "Data", label: __("Product code, name or model"), reqd: 1,
+		}], ({keyword}) => open_detail(__("Product Stock and Orders"), "product_progress",
+			{keyword: keyword.trim()}, false, (body, data, dialog) => {
+				if (!data.products.length) {
+					body.text(__("No matching products in your scope."));
+					return;
+				}
+				if (data.more) $("<p>", {class: "text-warning", text:
+					__("Showing up to 20 products and 50 order references. Refine your search for more detail.")}).appendTo(body);
+				const table = headings => {
+					const grid = $("<table>", {class: "table table-sm"}).appendTo(
+						$("<div>", {class: "table-responsive"}).appendTo(body));
+					const head = $("<tr>").appendTo($("<thead>").appendTo(grid));
+					for (const label of headings) $("<th>").text(label).appendTo(head);
+					return $("<tbody>").appendTo(grid);
+				};
+				const cell = (row, value) => $("<td>").text(value ?? "—").appendTo(row);
+				const stock = table([__("Item Code"), __("Item Name"), __("Internal Model", null, "Sales order list"),
+					__("External Model"), __("Warehouse"), __("Actual Qty"), __("Reserved Qty")]);
+				for (const item of data.products) {
+					for (const wh of item.warehouses.length ? item.warehouses : [{}]) {
+						const row = $("<tr>").appendTo(stock);
+						for (const value of [item.name, item.item_name, item.custom_internal_model, item.custom_external_model,
+							wh.warehouse, quantity(wh.actual_qty, item.uom), quantity(wh.reserved_qty, item.uom)]) cell(row, value);
+					}
+				}
+				$("<h5>").text(__("Open Sales Orders")).appendTo(body);
+				if (!data.orders.length) {
+					$("<p>", {class: "text-muted"}).text(__("No visible open orders.")).appendTo(body);
+					return;
+				}
+				const orders = table([__("Item Code"), __("Customer PO No"), __("System Order No"),
+					__("Delivery Date"), __("Order Delivery Progress"), __("Status")]);
+				for (const order of data.orders) {
+					const row = $("<tr>").appendTo(orders);
+					cell(row, order.product);
+					cell(row, order.po_no);
+					document_link(cell(row, ""), {source: "formal", number: order.name}, "Sales Order", order.name, dialog);
+					cell(row, order.delivery_date && frappe.datetime.str_to_user(order.delivery_date));
+					cell(row, order.per_delivered != null ? format_delivery_percent(order.per_delivered) : null);
+					cell(row, __(order.status));
+				}
+			}), __("Product Stock and Orders"), __("Search"));
+	}
+
 	function format_archive_delivery_progress(progress) {
 		const {matched_qty, qty, review} = progress ?? {};
 		if (review || !Number.isFinite(matched_qty) || !Number.isFinite(qty)
@@ -202,6 +249,11 @@ client_akivision.unified_sales_orders = (function () {
 			mode_buttons.set(value, button);
 		}
 		const actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(tools);
+		if (!delivery && frappe.model?.can_read?.("Bin") &&
+			["Sales User", "Sales Manager", "System Manager"].some(role => frappe.user_roles?.includes(role))) {
+			$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Product Stock and Orders")})
+				.on("click", product_progress).appendTo(actions);
+		}
 		const create_button = !delivery && listview.can_create && !frappe.boot.read_only ? $("<button>", {
 			type: "button", class: "btn btn-primary btn-sm", text: __("Sales Order Entry"),
 		}).on("click", () => {

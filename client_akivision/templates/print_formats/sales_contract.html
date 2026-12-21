@@ -1,0 +1,42 @@
+{% if doc.doctype == "Sales Order" %}
+<style>
+.aki-contract { font-size: 12px; color: #1c3147; }
+.aki-contract h2 { text-align: center; margin: 0 0 18px; }
+.aki-contract .parties { line-height: 1.9; margin-bottom: 14px; }
+.aki-contract th, .aki-contract td { border-bottom: 1px solid #ccd5de; overflow-wrap: anywhere; }
+.aki-contract th { background: #edf2f7 !important; }
+.aki-contract tr { page-break-inside: avoid; }
+.aki-contract .signatures { margin-top: 28px; page-break-inside: avoid; }
+</style>
+<div class="aki-contract">
+<h2>{{ _("Sales Contract") }}{% if doc.docstatus != 1 %} · {{ _("Draft") if not doc.docstatus else _("Cancelled") }}{% endif %}</h2>
+<div class="parties">
+	<div class="pull-right">{{ _("Order Date") }}　{{ doc.get_formatted("transaction_date") }}</div>
+	<div>{{ _("Sales Order") }}　{{ doc.name | e }}</div>
+	<div>{{ _("Customer PO No") }}　{{ (doc.po_no or "—") | e }}</div>
+	<div>{{ _("Buyer") }}　{{ (doc.customer_name or doc.customer) | e }}</div>
+	<div>{{ _("Seller") }}　{{ doc.company | e }}</div>
+</div>
+<table class="table">
+<thead><tr>
+	<th>#</th><th>{{ _("Product") }}</th><th>{{ _("Delivery Date") }}</th>
+	<th class="text-right">{{ _("Qty") }}</th><th>{{ _("UOM") }}</th>
+	<th class="text-right">{{ _("Rate") }}</th><th class="text-right">{{ _("Amount") }}</th>
+</tr></thead>
+<tbody>
+{% for row in doc.items %}
+<tr>
+	<td>{{ row.idx }}</td><td>{{ row.item_name | e }}<br>{{ (row.customer_item_code or row.item_code) | e }}</td>
+	<td>{{ row.get_formatted("delivery_date") if row.delivery_date else doc.get_formatted("delivery_date") }}</td>
+	<td class="text-right">{{ row.get_formatted("qty") }}</td><td>{{ row.uom | e }}</td>
+	<td class="text-right">{{ row.get_formatted("rate", doc) }}</td><td class="text-right">{{ row.get_formatted("amount", doc) }}</td>
+</tr>
+{% endfor %}
+</tbody>
+</table>
+<p class="text-right">{{ _("Net Total") }}　{{ doc.get_formatted("net_total") }}　　{{ _("Taxes and Charges") }}　{{ doc.get_formatted("total_taxes_and_charges") }}</p>
+<h4 class="text-right">{{ _("Grand Total") }} ({{ doc.currency | e }})　{{ doc.get_formatted("grand_total") }}</h4>
+{% if doc.terms %}<h5>{{ _("Terms and Conditions") }}</h5><div>{{ doc.terms | striptags | e }}</div>{% endif %}
+<div class="signatures"><div class="pull-right">{{ _("Seller Signature") }}　________________</div>{{ _("Buyer Signature") }}　________________</div>
+</div>
+{% endif %}

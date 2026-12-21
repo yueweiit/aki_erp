@@ -1,0 +1,73 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Material Watch",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "track_changes": 0,
+ "permissions": [],
+ "field_order": [
+  "work_order",
+  "company",
+  "user",
+  "item_code",
+  "warehouse",
+  "qty",
+  "status"
+ ],
+ "fields": [
+  {
+   "fieldname": "work_order",
+   "fieldtype": "Link",
+   "label": "Work Order",
+   "reqd": 1,
+   "options": "Work Order",
+   "search_index": 1
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "reqd": 1,
+   "options": "Company"
+  },
+  {
+   "fieldname": "user",
+   "fieldtype": "Link",
+   "label": "User",
+   "reqd": 1,
+   "options": "User"
+  },
+  {
+   "fieldname": "item_code",
+   "fieldtype": "Link",
+   "label": "Item Code",
+   "reqd": 1,
+   "options": "Item",
+   "search_index": 1
+  },
+  {
+   "fieldname": "warehouse",
+   "fieldtype": "Link",
+   "label": "Warehouse",
+   "reqd": 1,
+   "options": "Warehouse"
+  },
+  {
+   "fieldname": "qty",
+   "fieldtype": "Float",
+   "label": "Notify When Available",
+   "reqd": 1,
+   "non_negative": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "reqd": 1,
+   "options": "Waiting\nNotified\nClosed",
+   "default": "Waiting",
+   "search_index": 1
+  }
+ ]
+}

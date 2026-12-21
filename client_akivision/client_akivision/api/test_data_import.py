@@ -4014,6 +4014,44 @@ class TestSalesDocumentImport(TestCase):
 				any(w.get("col") == 6 and "warehouse you can access" in w["message"] for w in p.warnings)
 			)
 
+	def test_customer_price_aliases_validate_the_whole_order_before_saving(self):
+		customer, code = self.draft_customer_and_item()
+		warehouse = self.add_sales_warehouse("-prices")
+		# Full-width parentheses are common in customer spreadsheets.
+		english, chinese = "Tax Inclusive Unit Price", "含税单价\uff08元\uff09"
+		for prices in ((english, chinese), ("items.rate", chinese), (english, "含税单价")):
+			self.assertEqual(
+				data_import.map_import_headers("Sales Order", prices, sales_insert=True),
+				{"0": "items.rate", "1": "items.rate"},
+			)
+		good, bad = self.prefix + "-good", self.prefix + "-bad"
+		rows = [
+			["customer", "po_no", "items.item_code", "items.qty", "items.warehouse", english, chinese],
+			[customer.name, good, code, 1, warehouse, 120, "120.00"],
+			[customer.name, bad, code, 1, warehouse, 120, 120],
+			[customer.name, bad, code, 1, warehouse, 120, 121],
+			[customer.name, self.prefix + "-zero", code, 1, warehouse, 0, None],
+			[customer.name, self.prefix + "-right", code, 1, warehouse, None, 88],
+		]
+		task = data_import.create_inline_import("Sales Order")["name"]
+		preview = data_import.preview_inline_import(task, self.attachment(self.workbook(rows), "prices"))
+		self.assertEqual(preview.sales_summary["eligible"], 3, preview.warnings)
+		warning = next(w for w in preview.warnings if w.get("row") == 4 and w.get("col") == 7)
+		for text in (english, chinese, "120", "121"):
+			self.assertIn(text, warning["message"])
+		result = self.write_drafts(task, preview.preview_revision)
+		self.assertEqual(result["status"], "Partial Success")
+		orders = frappe.get_all("Sales Order", filters={"customer": customer.name}, pluck="name")
+		saved = [frappe.get_doc("Sales Order", name) for name in orders]
+		self.assertEqual(
+			{doc.po_no: doc.items[0].rate for doc in saved},
+			{good: 120, self.prefix + "-zero": 0, self.prefix + "-right": 88},
+		)
+		native_data_import.download_errored_template(task)
+		failed, reasons = load_workbook(BytesIO(frappe.response.filecontent)).worksheets
+		self.assertEqual(list(failed.values), [tuple(rows[i]) for i in (0, 2, 3)])
+		self.assertTrue(any(row[1:3] == (4, chinese) for row in reasons.values))
+
 	def test_price_mapping_order_and_explicit_exclusion(self):
 		customer, code = self.add_customer(), self.add_item(self.prefix, "Item")
 		for reverse in (False, True):

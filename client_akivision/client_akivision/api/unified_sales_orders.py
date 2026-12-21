@@ -306,6 +306,42 @@ def _readable_item_models(codes):
 	)}
 
 
+@frappe.whitelist(methods=["GET"])
+def product_progress(keyword: str):
+	"""A bounded lookup. Keep the order query on the parent so its visibility rules apply."""
+	from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
+	from client_akivision.utils.item_categories import product_table_filters
+
+	_check_read()
+	term = keyword.strip()
+	if not term or len(term) > 140:
+		frappe.throw(_("Enter a product code or model (up to 140 characters)."))
+	frappe.has_permission("Item", "read", throw=True)
+	allowed = set(get_permitted_fields("Item"))
+	columns = [field for field in ("name", "item_name", *ITEM_MODEL_FIELDS) if field in allowed]
+	pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+	products = frappe.get_list("Item", fields=columns, filters=product_table_filters("sellable"),
+		or_filters=[[field, "like", pattern] for field in columns], order_by="name asc", page_length=21)
+	codes = [row.name for row in products[:20]]
+	stock = get_item_list_stock_context(item_codes=codes, include_zero_qty=1, view="sales_product",
+		product_scope="sellable")["items"]
+	orders = []
+	permitted = set(get_permitted_fields(DOCTYPE))
+	if stock and "item_code" in _readable_child_fields(ITEM_DOCTYPE, "items") and "status" in permitted:
+		fields = [field for field in ("name", "po_no", "delivery_date", "per_delivered", "status")
+			if field in permitted]
+		orders = frappe.get_list(DOCTYPE, fields=[*fields, "items.item_code as product"],
+			filters=[[ITEM_DOCTYPE, "item_code", "in", list(stock)], ["docstatus", "=", 1],
+				["status", "not in", TERMINAL_ORDER_STATUSES]],
+			distinct=True, order_by="delivery_date asc, name asc, product asc" if "delivery_date" in fields
+			else "name asc, product asc", page_length=51)
+	return {
+		"products": [dict(row, warehouses=stock[row.name]["warehouses"], uom=stock[row.name]["stock_uom"])
+			for row in products[:20] if row.name in stock],
+		"orders": orders[:50], "more": len(products) > 20 or len(orders) > 50,
+	}
+
+
 def _inclusive_price_orders(names):
 	tax_doctype = "Sales Taxes and Charges"
 	permitted = _readable_child_fields(tax_doctype, "taxes")

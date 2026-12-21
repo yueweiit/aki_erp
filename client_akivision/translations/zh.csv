@@ -2585,3 +2585,83 @@ This order already has receiving or inspection records. Keep its original workfl
 "Enter the inspected, accepted and rejected quantities. Submit the inspection before receiving accepted items.",填写检测总数、合格数和不合格数并提交质检单后，合格数量才能入库。
 The fulfilment service user cannot read the supplier address. Check address permissions and retry preparing the receipt.,履约服务账号无法读取供应商地址，请核对该地址的读取权限后重试生成采购收货单。
 You need read access to the supplier address to confirm this receipt. Ask an administrator to check your permissions.,确认收货需要读取本单的供应商地址，请联系管理员核对该地址的读取权限。
+AKI Customer Delivery Note,AKI 客户送货单
+AKI Inspection Defect,AKI 质检不良明细
+AKI Material Watch,AKI 物料到货提醒
+AKI Sales Contract,AKI 销售合同
+Additional Material Transfer,生产补料
+Arrival alert cancelled.,已取消到货提醒。
+Arrival alert saved.,已保存到货提醒。
+Attach Customer Contract,上传客户合同
+Attach Inspection Files,上传质检附件
+Attach the evidence to this inspection before saving.,请先将凭证上传至当前质检单，再保存明细。
+Attachment saved to order {0}.,附件已保存至订单 {0}。
+Buyer,买方
+Buyer Signature,买方签章
+Cancel Alert,取消提醒
+Check the remaining demand and the work order warehouse settings.,请核对剩余需求及工单仓库设置。
+Choose a component of this work order and a positive quantity within its requirement.,请选择本工单的物料，并输入大于零且不超过需求量的数量。
+Component and Source Location,物料及领料库位
+Customer Delivery Note,客户送货单
+Customer Item Code,客户料号
+Customer format unavailable. Confirm the replacement before printing.,客户指定的模板不可用，请确认替代模板后再打印。
+The customer's default format could not be verified. Select a format before printing.,无法核实客户的默认送货单模板，请先选择模板再打印。
+Default Delivery Note Format,默认送货单模板
+Defect Breakdown,不良明细
+Defect Reason,不良原因
+Defect quantities must match the rejected quantity of each item.,每种物料的不良明细合计必须等于该物料的不合格数量。
+"Each defect requires a rejected item, a reason and a positive quantity.",每条不良明细须选择不合格物料，填写原因及大于零的数量。
+Enable desk notifications before requesting an arrival alert.,请先启用系统内通知，再设置到货提醒。
+Enter a positive quantity.,请输入大于零的数量。
+Enter a product code or model (up to 140 characters).,请输入产品编码或型号，最多 140 个字符。
+Enter a valid non-negative inspection quantity.,请输入不小于零的有效质检数量。
+Enter the required stock quantity. You will receive one desk alert once it is available.,请按库存单位填写需求量。可用库存达到该数量时，系统将发送一次站内提醒。
+Grand Total,总计
+"If entered, quantities must add up to the rejected quantity for each item.",填写明细时，每种物料的不良数量合计须与其不合格数量一致。
+Inspection Evidence,质检凭证
+Leave empty to use the company delivery note format.,留空时使用公司默认送货单模板。
+Material Arrival Alert,物料到货提醒
+Material {0} is available for work order {1}. Open it to review the issue.,工单 {1} 的物料 {0} 已可用，请打开工单核对领料。
+Net Total,净总计
+"No complete kit available. Check inspection, putaway and the material source warehouse.",物料尚未齐套，请检查质检、上架进度和领料仓库。
+No eligible source locations for this work order.,当前工单没有可选择的领料库位。
+No matching products in your scope.,在您的权限范围内未找到匹配的产品。
+No visible open orders.,没有可查看的未结订单。
+Notified,已提醒
+Notify When Available,可用数量达到
+Open Sales Orders,未结销售订单
+Order Date,订单日期
+Order Delivery Progress,订单送货进度
+Order {0} was saved. Open it to retry the attachment.,订单 {0} 已保存，请打开该订单重新上传附件。
+Preview,预览
+Print Format,打印格式
+Product,产品
+Product Stock and Orders,产品库存与订单
+"Product code, name or model",产品编码、名称或型号
+Rate,单价
+Received By,收货人
+Refresh the work order before changing alerts.,请先刷新工单，再修改到货提醒。
+Reserved Qty,销售预留数量
+Sales Contract,销售合同
+Sales Return,销售退货
+Save Alert,保存提醒
+Save and Attach Contract,保存并上传合同
+Save your changes before printing.,请保存修改后再打印。
+Search,搜索
+Select an enabled Delivery Note print format.,请选择已启用的送货单打印格式。
+Seller,卖方
+Seller Signature,卖方签章
+Shipping Address,送货地址
+Showing up to 20 products and 50 order references. Refine your search for more detail.,最多显示 20 个产品和 50 条订单关联记录。请缩小搜索范围查看更多结果。
+Taxes and Charges,税费
+Terms and Conditions,条款和条件
+The work order is no longer active.,工单已不处于可执行状态。
+This quantity is already available. Refresh the work order to prepare materials.,可用库存已达到该数量，请刷新工单核对领料。
+Use a private inspection attachment.,请使用私有质检附件。
+User,用户
+Waiting,等待中
+Save the inspection before attaching private evidence.,请先保存质检单，再上传私有质检凭证。
+Checking follow-up drafts…,正在查询后续草稿…
+Could not check draft progress. Refresh the form before retrying.,查询草稿进度失败，请先刷新页面再重试。
+Check the latest progress before retrying. Do not submit the same document twice.,请先刷新查看最新进度，避免重复提交。
+A production draft is waiting for another authorized operator.,已有生产草稿，请联系有权限的经办人处理。

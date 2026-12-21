@@ -482,6 +482,109 @@ class TestFulfilmentTasks(unittest.TestCase):
 		self.plan.stock(raw.name, stock)
 		return self.plan.submit_sales_work(3, self.wip)
 
+	def test_personal_alert_ignores_quarantine_and_duplicate_events(self):
+		from client_akivision.utils import material_watch as watch
+
+		self.enable_entries()
+		_, work = self.production_fixture(stock=1)
+		choice, = watch.get_options(work.name)
+		code, wh = choice["item_code"], choice["warehouse"]
+		with self.assertRaises(frappe.ValidationError):
+			watch.set_watch(work.name, code, wh, 1)
+		frappe.clear_messages()
+		watch.set_watch(work.name, code, wh, 2)
+		watch.set_watch(work.name, code, wh, 3)
+		self.assertEqual(frappe.db.count(watch.WATCH, {"work_order": work.name}), 1)
+		self.assertEqual(watch.get_options(work.name)[0]["qty"], 3)
+		restricted = self.user("Sales User")
+		frappe.set_user(restricted)
+		with self.assertRaises(frappe.PermissionError):
+			watch.get_options(work.name)
+		frappe.clear_messages()
+		frappe.set_user("Administrator")
+		receipt = self.plan.fixture.receive(2, item_code=code, posting_time="00:00:03")
+		watch.check_arrivals(self.company, [code])
+		self.assertEqual(watch.get_options(work.name)[0]["qty"], 3)
+		qi = self.plan.fixture.inspect(receipt, 2, 2)
+		self.plan.fixture.release(qi, 2, posting_time="00:00:04")
+		for _ in range(2):
+			watch.check_arrivals(self.company, [code])
+		self.assertIsNone(watch.get_options(work.name)[0]["qty"])
+		self.assertEqual(frappe.db.count("Notification Log", {"document_name": work.name,
+			"for_user": "Administrator", "type": "Alert"}), 1)
+		watch.set_watch(work.name, code, wh, 4)
+		watch.set_watch(work.name, code, wh, 0)
+		self.assertIsNone(watch.get_options(work.name)[0]["qty"])
+
+	def test_arrival_alert_is_personal_and_can_be_cancelled(self):
+		from client_akivision.utils import material_watch as watch
+
+		self.enable_entries()
+		_, work = self.production_fixture(stock=1)
+		operator = self.user("Manufacturing User", "AKI Production Operator", "AKI Warehouse Scoped User",
+			warehouses=(*self.warehouses.values(), self.wip))
+		frappe.set_user(operator)
+		with self.assertRaises(frappe.PermissionError):
+			watch.get_options(work.name)
+		frappe.clear_messages()
+		frappe.set_user("Administrator")
+		frappe.get_doc({"doctype": "ToDo", "allocated_to": operator, "description": "QA work",
+			"reference_type": "Work Order", "reference_name": work.name}).insert()
+		frappe.set_user(operator)
+		choice, = watch.get_options(work.name)
+		args = (work.name, choice["item_code"], choice["warehouse"])
+		watch.set_watch(*args, 2)
+		frappe.set_user("Administrator")
+		self.assertIsNone(watch.get_options(work.name)[0]["qty"])
+		watch.set_watch(*args, 2)
+		watch.set_watch(*args, 0)
+		self.plan.stock(args[1], 2)
+		watch.check_arrivals(self.company, [args[1]])
+		self.assertEqual(frappe.db.get_value(watch.WATCH, {"user": operator, "work_order": work.name},
+			"status"), "Notified")
+		self.assertEqual(frappe.db.get_value(watch.WATCH, {"user": "Administrator", "work_order": work.name},
+			"status"), "Closed")
+		self.assertEqual(frappe.db.count("Notification Log", {"document_name": work.name, "for_user": operator,
+			"type": "Alert"}), 1)
+
+	def test_work_order_delete_removes_only_its_own_material_watches(self):
+		from client_akivision.utils import material_watch as watch
+
+		prefix = "WATCH-" + frappe.generate_hash(length=10)
+		for suffix in ("-target", "-other"):
+			work = record("Work Order", prefix + suffix, company=self.company, status="Cancelled", docstatus=2)
+			for status in ("Waiting", "Closed", "Notified"):
+				record(watch.WATCH, work.name + status, work_order=work.name, company=self.company,
+					item_code=self.plan.item, warehouse=self.warehouses["Available"], qty=1,
+					user="Administrator", status=status)
+		target = prefix + "-target"
+		# A real business link still blocks deletion. Rolling back must also restore the alerts.
+		frappe.db.savepoint("linked_work_order")
+		record("Stock Entry", prefix + "-stock", work_order=target, company=self.company)
+		with self.assertRaises(frappe.LinkExistsError):
+			frappe.delete_doc("Work Order", target)
+		frappe.db.rollback(save_point="linked_work_order")
+		frappe.clear_messages()
+		self.assertEqual(frappe.db.count(watch.WATCH, {"work_order": target}), 3)
+		frappe.delete_doc("Work Order", target)
+		self.assertFalse(frappe.db.exists("Work Order", target))
+		self.assertFalse(frappe.db.exists(watch.WATCH, {"work_order": target}))
+		self.assertEqual(frappe.db.count(watch.WATCH, {"work_order": prefix + "-other"}), 3)
+
+	def test_batch_retry_cannot_open_supplement_or_return(self):
+		_, work = self.production_fixture()
+		for flag in ("is_additional_transfer_entry", "is_return"):
+			draft = frappe.new_doc("Stock Entry")
+			draft.update(dict(company=self.company, work_order=work.name, purpose=production_drafts.TRANSFER))
+			draft.set(flag, 1)
+			draft.name = frappe.generate_hash(length=12)
+			draft.db_insert()
+		self.assertFalse(production_drafts._drafts(work))
+		args = (work.name, production_drafts.TRANSFER, 1, str(work.modified))
+		first = fulfilment_tasks.prepare_production_entry(*args)
+		self.assertEqual(fulfilment_tasks.prepare_production_entry(*args), first)
+		self.assertEqual(production_drafts._drafts(work), [first])
+
 	def test_replan_reuses_draft_but_preserves_operator_edits(self):
 		from client_akivision.utils import work_order_plan_quantity
 

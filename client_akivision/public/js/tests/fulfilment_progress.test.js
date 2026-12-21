@@ -28,8 +28,9 @@ test("order list offers historical arrivals only with notice read permission", (
 
 function setup(doctype, values) {
 	const handlers = {}, calls = [], routes = [], actions = {};
-	const timers = [];
+	const timers = [], document = {};
 	function element(tag, attrs = {}) {
+		if (tag === document) return {on(event, handler) { document[event] = handler; }};
 		const content = [];
 		return {
 			tag, attrs, content,
@@ -56,10 +57,10 @@ function setup(doctype, values) {
 		get_route: () => ["Form", doctype, frm.doc.name],
 		set_route: (...args) => routes.push(args),
 		utils: {debounce: cb => cb, get_form_link: (dt, name) => dt + "/" + name},
-		call: request => new Promise(resolve => calls.push({request, resolve})),
+		call: request => new Promise((resolve, reject) => calls.push({request, resolve, reject})),
 	};
 	vm.runInNewContext(source, {
-		aki: {}, document: {}, window: {cur_frm: frm}, frappe, $: element,
+		aki: {}, document, window: {cur_frm: frm}, frappe, $: element,
 		__: (key, values) => values ? key.replace("{0}", values[0]) : key,
 		setTimeout: cb => timers.push(cb), clearTimeout() {},
 	});
@@ -68,6 +69,7 @@ function setup(doctype, values) {
 	refresh();
 	return {
 		frappe, frm, calls, routes, actions, timers, refresh, submit: () => handlers[doctype].on_submit(frm),
+		refreshBadge: () => document["aki-unread-drafts-refresh"](),
 		async respond(index, message) {
 			calls[index].resolve({message});
 			await new Promise(setImmediate);
@@ -95,6 +97,136 @@ test("a direct order links its current draft and receipt history after partial a
 	const full = setup("Purchase Order", {docstatus: 1, per_received: 100, custom_aki_direct_purchase_receipt: 1});
 	assert.ok(full.actions["View Receipts (100% received)"]);
 	assert.equal(full.calls.length, 0);
+});
+
+test("submission polling stops once the next putaway draft is available", async () => {
+	const flow = setup("Quality Inspection", {docstatus: 1, __onload: {aki_auto_receiving: true}});
+	await flow.respond(0, {doctype: "Stock Entry", drafts: []});
+	flow.submit();
+	const pending = flow.timers[0]();
+	await flow.respond(1, {doctype: "Stock Entry", drafts: [], can_retry: true});
+	await pending;
+	assert.ok(flow.frm._akiProgress.content.some(node => node.attrs.text === "Checking follow-up drafts…"));
+	const done = flow.timers[1]();
+	await flow.respond(2, {doctype: "Stock Entry", drafts: ["RELEASE-1"]});
+	await done;
+	assert.equal(flow.timers.length, 2);
+	assert.deepEqual(flow.frm._akiProgress.content.map(link => link.attrs.href), ["Stock Entry/RELEASE-1"]);
+});
+
+async function queueRetry(doctype, before) {
+	const flow = setup(doctype, {docstatus: 1, __onload: {aki_auto_receiving: true, aki_has_supply_plan: true}});
+	await flow.respond(0, before);
+	const button = flow.frm._akiProgress.content.find(n => n.attrs.text === "Prepare Next Draft Again");
+	const queued = button.click();
+	assert.equal(flow.calls[1].request.type, "POST");
+	await flow.respond(1, {});
+	await queued;
+	await button.click();
+	assert.equal(flow.calls.length, 2);
+	return flow;
+}
+
+test("a release retry ignores the previous error until the new draft appears", async () => {
+	const before = {doctype: "Stock Entry", drafts: [], issue: "Previous issue", can_retry: true};
+	const flow = await queueRetry("Quality Inspection", before);
+	const pending = flow.timers[0]();
+	await flow.respond(2, before);
+	await pending;
+	assert.deepEqual(flow.frm._akiProgress.content.map(n => n.attrs.text), ["Checking follow-up drafts…"]);
+	const done = flow.timers[1]();
+	await flow.respond(3, {doctype: "Stock Entry", drafts: ["RELEASE"]});
+	await done;
+	assert.deepEqual(flow.frm._akiProgress.content.map(n => n.attrs.href), ["Stock Entry/RELEASE"]);
+	assert.equal(flow.timers.length, 2);
+});
+
+test("existing partial receipts and an unread refresh cannot end the retry prematurely", async () => {
+	const before = {doctype: "Purchase Receipt", drafts: ["PR1"], issue: "Old failure", can_retry: true};
+	const flow = await queueRetry("Purchase Order", before);
+	flow.refreshBadge();
+	await flow.respond(2, before);
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR1");
+	assert.equal(flow.frm._akiProgress.content[1].attrs.text, "Checking follow-up drafts…");
+	const pending = flow.timers[0]();
+	await flow.respond(3, before);
+	await pending;
+	flow.refreshBadge();
+	await flow.respond(4, {...before, drafts: ["PR1", "PR2"], issue: null, can_retry: false});
+	assert.deepEqual(flow.frm._akiProgress.content.map(n => n.attrs.href), ["Purchase Receipt/PR1", "Purchase Receipt/PR2"]);
+	await flow.timers[1]();
+	assert.equal(flow.calls.length, 5);
+});
+
+test("a production retry reports a different issue immediately", async () => {
+	const before = {links: [], issues: ["Old failure"], retry_production: true};
+	const flow = await queueRetry("Work Order", before);
+	const pending = flow.timers[0]();
+	await flow.respond(2, before);
+	await pending;
+	const done = flow.timers[1]();
+	await flow.respond(3, {...before, issues: ["New failure"]});
+	await done;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.text, "New failure");
+	assert.equal(flow.timers.length, 2);
+});
+
+test("a stale badge response and a pre-existing stock link cannot complete a production retry", async () => {
+	const before = {links: [{doctype: "Stock Entry", name: "TRANSFER"}], issues: [], retry_production: true};
+	const flow = setup("Work Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
+	await flow.respond(0, before);
+	const queued = flow.frm._akiProgress.content.at(-1).click();
+	flow.refreshBadge();
+	await flow.respond(1, {});
+	await queued;
+	await flow.respond(2, {...before, issues: ["Stale result"]});
+	const pending = flow.timers[0]();
+	await flow.respond(3, before);
+	await pending;
+	assert.equal(flow.frm._akiProgress.content.at(-1).attrs.text, "Checking follow-up drafts…");
+	const done = flow.timers[1]();
+	await flow.respond(4, {links: [{doctype: "Stock Entry", name: "PRODUCTION"}], issues: []});
+	await done;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Stock Entry/PRODUCTION");
+});
+
+test("a repeated issue and the retry action reappear at the polling deadline", async () => {
+	const before = {doctype: "Stock Entry", drafts: [], issue: "Still failing", can_retry: true};
+	const flow = await queueRetry("Quality Inspection", before);
+	for (let i = 0; i < 5; i++) {
+		const polling = flow.timers[i]();
+		await flow.respond(2 + i, before);
+		await polling;
+	}
+	assert.equal(flow.timers.length, 5);
+	assert.deepEqual(flow.frm._akiProgress.content.map(n => n.attrs.text), ["Still failing", "Prepare Next Draft Again"]);
+});
+
+test("an interrupted progress request allows a fresh check without sending a second retry", async () => {
+	const before = {doctype: "Stock Entry", drafts: [], issue: "Previous error", can_retry: true};
+	const flow = await queueRetry("Quality Inspection", before);
+	const pending = flow.timers[0]();
+	flow.calls[2].reject(new Error("Disconnected"));
+	await pending;
+	assert.match(flow.frm._akiProgress.label, /Refresh the form/);
+	assert.equal(flow.timers.length, 1);
+	flow.refresh();
+	await flow.respond(3, before);
+	assert.deepEqual(flow.frm._akiProgress.content.map(n => n.attrs.text), ["Previous error", "Prepare Next Draft Again"]);
+	assert.equal(flow.calls.filter(({request}) => request.type === "POST").length, 1);
+});
+
+test("a closed workflow clears the retry even when the same form is reopened", async () => {
+	const before = {links: [], issues: ["Earlier failure"], retry_production: true};
+	const flow = await queueRetry("Work Order", before);
+	flow.refreshBadge();
+	await flow.respond(2, null);
+	assert.equal(flow.frm._akiProgress.content.length, 0);
+	await flow.timers[0]();
+	assert.equal(flow.calls.length, 3);
+	flow.refresh();
+	await flow.respond(3, before);
+	assert.equal(flow.frm._akiProgress.content[1].attrs.text, "Prepare Next Draft Again");
 });
 
 test("receipt quantity columns follow the current document on a reused grid", () => {

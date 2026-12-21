@@ -692,6 +692,29 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 		self.assertGreater(self.ledger_count(release), 0)
 		self.drafts(inspection, expected=0)
 
+	def test_generated_inspection_never_defaults_to_the_submitter(self):
+		self.enable()
+		receipt = self.submit_receipt(self.drafts(self.order())[0])
+		inspection = self.drafts(receipt)[0]
+		inspection.custom_accepted_qty = inspection.custom_inspection_qty
+		inspection.save()
+		self.assertFalse(inspection.reload().inspected_by)
+		# Even when the client omits the read-only origin flag, the persisted
+		# draft needs an actual inspector before it can release stock.
+		inspection.set(receiving.GENERATED, 0)
+		with self.assertRaises(frappe.ValidationError) as error:
+			inspection.submit()
+		self.assertIn(
+			frappe._("Enter the actual inspector before submitting the inspection."), str(error.exception)
+		)
+		frappe.clear_messages()
+		self.assertEqual(inspection.reload().docstatus, 0)
+		self.assertFalse(inspection.inspected_by)
+		receiving.claim_inspection(inspection.name)
+		self.assertEqual(inspection.reload().inspected_by, frappe.session.user)
+		inspection.submit()
+		self.assertEqual(inspection.docstatus, 1)
+
 	def test_same_item_on_two_receipt_rows_keeps_two_inspections(self):
 		self.enable()
 		order = self.order((5, 3))

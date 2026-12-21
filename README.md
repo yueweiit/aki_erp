@@ -143,6 +143,17 @@ AKI 两个站点已通过定向 schema 同步和原生 App 卸载移除 MES；`r
 
 `docs/playwright_local_procurement.mjs` 只登录、打开未保存表单和空明细弹窗，验证入口与脚本加载，不保存业务单据。登录参数为 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD`；工具选择沿用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE_PATH`，结果可通过 `ERP_LOCAL_PROCUREMENT_RESULT_PATH` 输出。
 
+### 销售、质检与生产交接
+
+合同附件、客户订单号、客户送货单模板、型号查询与客户 Excel 表头见[销售订单独立录入页](docs/销售订单独立录入页.md)。目标站点需按常规发布流程同步 DocType、执行迁移、刷新静态资源并使后台任务与调度加载新代码。不要用仅替换前端文件的方式启用。
+
+- **仓库与质检**　收货进待检仓。手工新建质检单默认填写当前用户。系统生成的草稿保留待认领状态，打开、修改数量或保存时均不代填质检员。点“开始检验”认领或填写实际质检员后才能提交。在“不良明细”按物料记录原因、数量和私有凭证。先保存质检单再上传照片。填写明细时，合计必须逐个物料等于不合格量，未填明细保留原有文字流程。见 `utils/inspection_defects.py`、`utils/quality_inspection_layout.py` 和 `public/js/quality_inspection_layout.js`。
+- **放行与上架**　提交质检后，自动放行任务在事务提交后优先进入短队列，余量重算和人工重试正常排队。原单自动查询后续草稿。手动重试后最多自动查询 5 次，已有的草稿和旧错误不会提前结束查询。出现新草稿、新错误或需选择库位时立即显示，等待结束仍有相同错误时恢复提示和重试入口。放行草稿仍须仓库核对实际库位并提交。疑似重复时先核对来源单号、明细和本批数量，再刷新查看库存流水。见 `utils/purchase_receiving_automation.py` 和 `public/js/purchase_receiving_drafts.js`。
+- **领料与补料**　未见正常领料草稿时，核对需求是否有效、合格品是否已上架、领料仓是否正确及能否齐套。正常领料完成后，在允许额外领料且有剩余额度的工单使用原生“生产补料”，按实物核对额外用料和在制仓。补料、退料草稿不占用正常批次的重试入口。见 `utils/production_drafts.py` 与 `utils/fulfilment_tasks.py`。本次不修改生产设置中的超领比例。
+- **到货提醒**　在有效工单点“物料到货提醒”，选择原料及来源库位，填写库存单位下的需求数量。每人、工单、物料及库位各保留一个阈值，可修改或取消。提醒和草稿已读状态独立。提交库存变动后检查该物料，定时任务每 10 分钟复核等待中的记录。按本工单可用量判断，排除待检、不合格、样品仓和其他需求占用。达标后发一次站内通知。工单失效或用户失去范围时停止提醒。删除工单时仅清理该工单的提醒，关联出入库单等业务单据仍按原规则校验。见 `utils/material_watch.py`、`public/js/material_watch.js` 和 `hooks.py`。
+
+回归入口为 `client_akivision/api/test_data_import.py`、`utils/test_access_policy.py`、`utils/test_launch_requirements.py`、`utils/test_purchase_receiving_automation.py`、`utils/test_fulfilment_tasks.py`、`public/js/tests/launch_documents.test.js` 与 `public/js/tests/fulfilment_progress.test.js`。常规测试在隔离站点使用可回滚的业务数据。客户实际打印版式、私有上传和后台积压时的耗时仍需现场验收。
+
 ### 基础资料的用户和角色入口
 
 通过「基础资料 → 用户与角色」打开原生用户和角色列表。每项入口要求对应的列表读取权限，个人资料的共享权限可用于查看自己的用户记录。如果「基础资料」可见，用户、构建和组织侧栏中的同路由标准快捷项会收起。若岗位隐藏了「基础资料」，原来可见的快捷项继续提供访问。带筛选或表单标签的链接按各自用途显示，权限和审计可从 DLP Framework 进入。

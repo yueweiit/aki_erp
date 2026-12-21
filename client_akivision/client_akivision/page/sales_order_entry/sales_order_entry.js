@@ -32,6 +32,9 @@ class SalesOrderEntry {
 		this.$status = $('<div class="aki-entry-status text-muted" role="status"></div>').appendTo(this.$body);
 		this.page.set_primary_action(__("Save and New"), () => { this.save(); }, "save");
 		this.page.set_secondary_action(__("Clear and Start New"), () => this.clear());
+		this.$attach = $('<button type="button" class="btn btn-default btn-sm"></button>')
+			.text(__("Save and Attach Contract")).on("click", () => this.save(true))
+			.insertAfter(this.page.btn_secondary);
 		this.$return = $('<button type="button" class="btn btn-default btn-sm"></button>')
 			.text(__("Return to Order Entry")).hide().on("click", () => this.return_to_order());
 		this.page.btn_secondary.after(this.$return);
@@ -221,6 +224,7 @@ class SalesOrderEntry {
 		);
 		this.page.btn_primary.toggle(!related).prop("disabled", !can_edit);
 		this.page.btn_secondary.toggle(!related).prop("disabled", !can_edit);
+		this.$attach?.toggle(!related).prop("disabled", !can_edit);
 		this.$return.toggle(related).prop("disabled", this.desk_busy());
 	}
 
@@ -250,7 +254,7 @@ class SalesOrderEntry {
 		await this.win.frappe.after_ajax();
 	}
 
-	async save() {
+	async save(attach = false) {
 		if (!this.can_edit_draft()) return;
 		const attempt = { frm: this.frm, name: this.draft_name };
 		this.save_attempt = attempt;
@@ -270,6 +274,7 @@ class SalesOrderEntry {
 			if (!saved || saved.docstatus !== 0 || saved.__islocal) return;
 			globalThis.client_akivision?.unreadDraftsChanged?.();
 			this.show_saved_order(name);
+			if (attach) this.upload_contract(name);
 			await this.new_draft(saved.company);
 		} catch (error) {
 			if (!this.ready) this.fail();
@@ -277,6 +282,22 @@ class SalesOrderEntry {
 		} finally {
 			this.save_attempt = null;
 			this.update_actions();
+		}
+	}
+
+	upload_contract(name) {
+		// Bind to the persisted order, never the new form displayed behind the uploader.
+		try {
+			new frappe.ui.FileUploader({
+				doctype: "Sales Order", docname: name, allow_multiple: true,
+				make_attachments_public: false, allow_toggle_private: false,
+				on_success: () => frappe.show_alert({
+					message: __("Attachment saved to order {0}.", [frappe.utils.escape_html(name)]),
+					indicator: "green",
+				}),
+			});
+		} catch {
+			frappe.msgprint(__("Order {0} was saved. Open it to retry the attachment.", [frappe.utils.escape_html(name)]));
 		}
 	}
 

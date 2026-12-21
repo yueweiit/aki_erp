@@ -32,6 +32,9 @@
 			},
 			refresh(frm) {
 				const doc = frm.doc;
+				if (frm._akiPollGeneration && (frm._akiPollGeneration.doc !== doc || !applicable(doc))) {
+					stopPolling(frm);
+				}
 				frm._akiProgress?.remove();
 				frm._akiProgress = null;
 				if (doctype === "Purchase Order" && doc.docstatus === 1 && doc.custom_aki_direct_purchase_receipt
@@ -107,16 +110,30 @@
 		});
 	}
 
-	function schedule(frm, doc) {
-		// The original form may have been refreshed, edited or replaced while the worker was running.
+	function stopPolling(frm) {
 		clearTimeout(frm._akiProgressTimer);
-		let retries = 2;
+		frm._akiPollGeneration = null;
+	}
+
+	function schedule(frm, doc, retry = null) {
+		// The original form may have been refreshed, edited or replaced while the worker was running.
+		stopPolling(frm);
+		// A badge request started before the retry was queued cannot report its result.
+		if (retry) frm._akiProgressToken = null;
+		const delays = [450, 1000, 2000, 4000, 8000];
+		const generation = frm._akiPollGeneration = {doc, retry};
 		const poll = async () => {
-			if (!current(frm, doc) || !frm._akiProgress) return;
-			await update(frm);
-			if (--retries && current(frm, doc)) frm._akiProgressTimer = setTimeout(poll, 4000);
+			if (generation !== frm._akiPollGeneration) return;
+			if (!current(frm, doc) || !frm._akiProgress) return stopPolling(frm);
+			// The worker may finish with the very same error. Show it again at the deadline.
+			if (!delays.length) generation.retry = null;
+			const completed = await update(frm, delays.length ? __("Checking follow-up drafts…") :
+				__("Check the latest progress before retrying. Do not submit the same document twice."));
+			if (generation !== frm._akiPollGeneration) return;
+			if (completed || !delays.length || !current(frm, doc)) return stopPolling(frm);
+			frm._akiProgressTimer = setTimeout(poll, delays.shift());
 		};
-		frm._akiProgressTimer = setTimeout(poll, 1200);
+		frm._akiProgressTimer = setTimeout(poll, delays.shift());
 	}
 
 	$(document).on("aki-unread-drafts-refresh", frappe.utils.debounce(() => {
@@ -124,7 +141,7 @@
 		if (frm?._akiProgress && current(frm, frm.doc)) update(frm);
 	}, 500));
 
-	async function update(frm) {
+	async function update(frm, pending) {
 		const panel = frm._akiProgress;
 		const doc = frm.doc;
 		if (!panel || !applicable(doc)) return;
@@ -133,33 +150,60 @@
 		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
 		const token = frm._akiProgressToken = {};
 		const active = () => current(frm, doc) && panel === frm._akiProgress && token === frm._akiProgressToken;
-		const {message: data} = await frappe.call({
-			method: plan ? utils + "fulfilment_tasks.get_progress" : receiving + "get_next_step", type: "GET", args,
-		});
+		let data;
+		try {
+			const result = await frappe.call({
+				method: plan ? utils + "fulfilment_tasks.get_progress" : receiving + "get_next_step", type: "GET", args,
+			});
+			data = result.message;
+		} catch {
+			if (!active()) return;
+			stopPolling(frm);
+			panel.empty().text(__("Could not check draft progress. Refresh the form before retrying.")).show();
+			return true;
+		}
 		if (!active()) return;
 		panel.empty().hide();
-		if (!data) return;
-		const links = plan ? data.links : data.drafts.map(name => ({doctype: data.doctype, name}));
+		if (!data) {
+			stopPolling(frm);
+			return true;
+		}
+		const links = plan ? [...data.links] : data.drafts.map(name => ({doctype: data.doctype, name}));
 		if (batch) links.unshift(args);
 		const issues = plan ? data.issues : [data.issue].filter(Boolean);
+		const drafts = plan ? links.filter(link => link.doctype === "Stock Entry").map(link => link.name) : data.drafts;
+		// Retrying queues a job without clearing the prior error or existing partial drafts.
+		// Badge refreshes and timed polls must use the same pre-retry snapshot.
+		const retry = frm._akiPollGeneration?.doc === doc && frm._akiPollGeneration.retry;
+		const waiting = retry && !data.needs_destination && (issues.length || !drafts.length || data.retry_production)
+			&& issues.every(issue => retry.issues.includes(issue))
+			&& drafts.every(name => retry.drafts.includes(name));
+		if (retry && !waiting) stopPolling(frm);
 		const button = (label, method, values) => {
 			$("<button>", {type: "button", class: "btn btn-xs btn-default", text: label}).appendTo(panel)
 				.on("click", async function () {
-					if (!active()) return;
+					if (!active() || (frm._akiPollGeneration?.doc === doc && frm._akiPollGeneration.retry)) return;
 					await frappe.call({method, args: values, type: "POST", btn: $(this), freeze: true});
 					if (!current(frm, doc)) return;
 					if (data.claim_purchase) await update(frm);
 					else {
 						frappe.show_alert(__("Next fulfilment draft preparation queued."));
-						schedule(frm, doc);
+						schedule(frm, doc, {issues, drafts});
 					}
 				});
 		};
-		for (const issue of issues.slice(0, 2)) $("<span>", {class: "text-warning", text: __(issue)}).appendTo(panel);
+		if (!waiting) {
+			for (const issue of issues.slice(0, 2)) $("<span>", {class: "text-warning", text: __(issue)}).appendTo(panel);
+		}
 		for (const step of (data.steps || []).slice(0, 3)) $("<span>").text(__(step)).appendTo(panel);
 		for (const link of links) {
 			$("<a>", {href: frappe.utils.get_form_link(link.doctype, link.name)})
 				.text(__(link.doctype) + " " + link.name).appendTo(panel);
+		}
+		if (waiting) {
+			$("<span>", {class: "text-muted", text: __("Checking follow-up drafts…")}).appendTo(panel);
+			panel.show();
+			return false;
 		}
 		if (data.claim_purchase) button(__("Take Over Purchase Draft"), utils + "supply_buying.claim_purchase_draft",
 			{material_request: doc.name});
@@ -188,6 +232,11 @@
 		if (data.can_retry && (!links.length || issues.length)) {
 			button(__("Prepare Next Draft Again"), receiving + "retry_next_step", args);
 		}
+		const ready = Boolean(issues.length || data.needs_destination || drafts.length);
+		if (!ready && pending && (data.retry_production || data.can_retry)) {
+			$("<span>", {class: "text-muted", text: pending}).appendTo(panel);
+		}
 		if (panel.children().length) panel.show();
+		return ready;
 	}
 })();

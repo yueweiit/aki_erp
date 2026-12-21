@@ -47,7 +47,7 @@ def ensure_layout():
 		"custom_qi_quantity_section", "sample_size", "custom_inspection_qty",
 		"custom_qi_quantity_col2", "custom_accepted_qty",
 		"custom_qi_quantity_col3", "custom_rejected_qty",
-		"custom_qi_reason_section", "custom_rejection_reason",
+		"custom_qi_reason_section", "custom_rejection_reason", "custom_aki_defects",
 		"section_break_14", "inspected_by", "remarks", "column_break_17", "verified_by",
 		"custom_qi_other_section", "naming_series", "bom_no", "amended_from",
 		"child_row_reference", "custom_purchase_order_item", "custom_receiving_notice_item",

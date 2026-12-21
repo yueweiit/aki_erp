@@ -794,14 +794,17 @@ def validate_receipt_batch(doc, method=None):
 		frappe.throw(_("This supplier delivery note already has a submitted receipt for the same purchase order line."))
 
 
-def _enqueue(doctype, name):
-	frappe.enqueue(process, doctype=doctype, name=name, queue="short", enqueue_after_commit=True)
+def _enqueue(doctype, name, *, release=False):
+	options = {"at_front": True} if release else {}
+	frappe.enqueue(process, doctype=doctype, name=name, queue="short", enqueue_after_commit=True, **options)
 
 
 def enqueue_next(doc, method=None):
 	if not _applies(doc):
 		return
-	_enqueue(doc.doctype, doc.name)
+	# Prioritize putaway after an inspection. Manual retries and balance checks
+	# keep their normal queue position, and all jobs still recheck under lock.
+	_enqueue(doc.doctype, doc.name, release=doc.doctype == INSPECTION)
 	if doc.doctype == RECEIPT:
 		if notice := doc.get("custom_receiving_notice"):
 			_enqueue(NOTICE, notice)
@@ -1219,11 +1222,12 @@ def claim_inspection(name: str):
 		"ToDo", {"reference_type": INSPECTION, "reference_name": name, "status": "Open"},
 		"allocated_to", pluck=True, for_update=True,
 	)
-	if user in assigned:
-		return
-	if assigned:
+	if assigned and user not in assigned:
 		frappe.throw(_("This inspection has already been claimed."))
-	assign_to.add({"doctype": INSPECTION, "name": name, "assign_to": [user]})
+	if user in assigned and doc.inspected_by:
+		return
+	if user not in assigned:
+		assign_to.add({"doctype": INSPECTION, "name": name, "assign_to": [user]})
 	doc.check_permission("write")
 	if not doc.inspected_by:
 		doc.inspected_by = user

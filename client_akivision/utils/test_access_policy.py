@@ -179,6 +179,58 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertEqual([r.name for r in self.visible("Sales Order", "sales")], [PREFIX+"SO1"])
 		self.assertFalse(frappe.has_permission("Sales Order", "read", doc=PREFIX+"SO2"))
 
+	def test_delivery_format_distinguishes_an_unreadable_customer_from_no_preference(self):
+		from client_akivision.utils import customer_documents as printing
+
+		customer = PREFIX + "CUSTOMER1"
+		note = record("Delivery Note", PREFIX + "PRINT", customer=customer, company=PREFIX + "COMPANY")
+		record("Delivery Note Item", PREFIX + "PRINT-LINE", parent=note.name, parenttype=note.doctype,
+			parentfield="items", warehouse=PREFIX + "W1", item_code=PREFIX + "ITEM", qty=1)
+		frappe.db.set_value("Customer", customer, printing.DELIVERY_FIELD, "AKI Customer Delivery Note")
+		frappe.set_user(self.users["warehouse"])
+		note = frappe.get_doc("Delivery Note", note.name)
+		self.assertTrue(note.has_permission("print"))
+		self.assertFalse(frappe.has_permission("Customer", "read", doc=customer))
+		printing.onload(note)
+		self.assertFalse(note.get_onload().get("aki_print_customer"))
+		self.assertFalse(note.get_onload().get("aki_delivery_print_format"))
+
+		frappe.set_user("Administrator")
+		frappe.db.set_value("Customer", customer, printing.DELIVERY_FIELD, "")
+		note = frappe.get_doc("Delivery Note", note.name)
+		printing.onload(note)
+		self.assertEqual(note.get_onload().aki_print_customer, customer)
+		self.assertFalse(note.get_onload().get("aki_delivery_print_format"))
+
+	def test_product_lookup_does_not_expose_other_sales_orders_or_warehouses(self):
+		from client_akivision.client_akivision.api.unified_sales_orders import product_progress
+
+		record("AKI Finished Item Group", PREFIX+"PRODUCT-GROUP", parent=policy.SETTINGS,
+			parenttype=policy.SETTINGS, parentfield="finished_item_groups", item_group="成品")
+		frappe.clear_document_cache(policy.SETTINGS, policy.SETTINGS)
+		frappe.db.set_value("Item", PREFIX+"ITEM", {
+			"item_group": "成品", "is_sales_item": 1, "disabled": 0, "custom_internal_model": PREFIX+"MODEL",
+		})
+		for index in (1, 2):
+			number = PREFIX+f"SO{index}"
+			frappe.db.set_value("Sales Order", number, {
+				"company": PREFIX+"COMPANY", "docstatus": 1, "status": "To Deliver and Bill",
+				"delivery_date": "2026-12-31", "po_no": f"PO-{index}",
+			})
+			record("Sales Order Item", PREFIX+f"LINE{index}", parent=number, parenttype="Sales Order",
+				parentfield="items", item_code=PREFIX+"ITEM", docstatus=1)
+		record("User Permission", PREFIX+"UP-SALES", user=self.users["sales"], allow="Warehouse",
+			for_value=PREFIX+"W1", apply_to_all_doctypes=1)
+		frappe.clear_cache(user=self.users["sales"])
+		frappe.set_user(self.users["sales"])
+		result = product_progress(PREFIX+"MODEL")
+		self.assertEqual([order.po_no for order in result["orders"]], ["PO-1"])
+		(product,) = result["products"]
+		self.assertEqual([row["warehouse"] for row in product["warehouses"]], [PREFIX+"W1"])
+		self.assertNotIn("valuation_rate", product["warehouses"][0])
+		frappe.set_user(self.users["other"])
+		self.assertEqual([order.po_no for order in product_progress(PREFIX+"MODEL")["orders"]], ["PO-2"])
+
 
 	def test_sales_dashboard_and_drilldown_respect_sales_scope_and_company_target(self):
 		from client_akivision.client_akivision.page.sales_order_dashboard import sales_order_dashboard

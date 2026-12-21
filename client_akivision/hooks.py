@@ -283,6 +283,7 @@ after_migrate = [
 	"client_akivision.utils.sales_order_production_cost.ensure_schema",
 	"client_akivision.utils.manufacture_quality_gate.ensure_schema",
 	"client_akivision.utils.purchase_quality_flow.ensure_schema",
+	"client_akivision.utils.inspection_defects.ensure_schema",
 	"client_akivision.utils.quality_inspection_layout.ensure_layout",
 	"client_akivision.utils.purchase_order_payment_flow.ensure_schema",
 	"client_akivision.utils.bom_version.ensure_schema",
@@ -995,6 +996,8 @@ for _dt in ("Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "
 	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + [
 		"public/js/purchase_receiving_drafts.js"
 	]
+after_install.append("client_akivision.utils.inspection_defects.ensure_schema")
+_aki_add_event("Quality Inspection", "before_validate", "client_akivision.utils.inspection_defects.prepare")
 for _dt in ("Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"):
 	_aki_add_event(_dt, "before_validate", _purchase_receiving + ".validate_confirmation")
 
@@ -1081,3 +1084,17 @@ for _dt in ("Stock Entry", "Purchase Receipt"):
 for _event in ("validate", "before_submit"):
 	_aki_add_event("Stock Entry", _event, _supply_transfer + ".validate_move")
 _aki_add_event("Stock Entry", "on_submit", _supply_transfer + ".apply_move")
+
+doctype_js["Work Order"].append("public/js/material_watch.js")
+_aki_add_event("Work Order", "on_trash", "client_akivision.utils.material_watch.remove_work_order_watches")
+for _dt in ("Stock Entry", "Purchase Receipt", "Stock Reconciliation"):
+	_aki_add_event(_dt, "on_submit", "client_akivision.utils.material_watch.stock_changed")
+scheduler_events["cron"].setdefault("*/10 * * * *", []).append("client_akivision.utils.material_watch.check_arrivals")
+
+after_install.append("client_akivision.utils.customer_documents.ensure_schema")
+after_migrate.append("client_akivision.utils.customer_documents.ensure_schema")
+_aki_add_event("Customer", "validate", "client_akivision.utils.customer_documents.validate_format")
+_aki_add_event("Delivery Note", "onload", "client_akivision.utils.customer_documents.onload")
+_aki_add_event("Delivery Note", "before_print", "client_akivision.utils.customer_documents.before_print")
+for _dt in ("Sales Order", "Delivery Note", "Quality Inspection"):
+	doctype_js[_dt].append("public/js/customer_documents.js")

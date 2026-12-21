@@ -95,7 +95,11 @@ class TestNativeRollout(unittest.TestCase):
 			"customer_group": group, "territory": territory}).insert()
 		if not frappe.db.exists("Price List", "Rollout Selling"):
 			frappe.get_doc({"doctype": "Price List", "price_list_name": "Rollout Selling", "currency": "CNY", "selling": 1}).insert()
-		cls.company.update({"custom_aki_quality_hold": 1, "custom_aki_auto_delivery": 1,
+		# This fixture exercises legacy fulfilment. Supply and receipt suites opt in separately.
+		# Mark these as explicit choices so pending company defaults cannot switch the flow on save.
+		legacy = ("custom_enable_layered_manufacturing", "custom_aki_plan_supply", "custom_aki_auto_purchase_receiving")
+		cls.company.flags.explicit_fulfilment_switches = legacy
+		cls.company.update({**dict.fromkeys(legacy, 0), "custom_aki_quality_hold": 1, "custom_aki_auto_delivery": 1,
 			"custom_aki_quarantine_warehouse": cls.warehouses["Quarantine"],
 			"custom_aki_rejected_warehouse": cls.warehouses["Rejected"], "custom_aki_fulfilment_user": "Administrator"})
 		cls.company.save()

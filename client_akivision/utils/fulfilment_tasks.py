@@ -305,7 +305,7 @@ def _candidate_query(stage, doctype, filters, company, query):
 	if doctype == "Work Order" and stage in ("production_batch", "await_material"):
 		entry = frappe.qb.DocType("Stock Entry")
 		rows = rows.where(~ExistsCriterion(frappe.qb.from_(entry).select(entry.name).where(
-			(entry.work_order == table.name) & (entry.docstatus == 0) & entry.purpose.isin(PRODUCTION_PURPOSES)
+			(entry.work_order == table.name) & production_drafts.batch_draft_condition(entry)
 		)))
 	if stage in ("await_inspection_draft", "await_release_draft", "putaway"):
 		if stage == "await_inspection_draft":
@@ -386,8 +386,8 @@ def _task(candidate, company, view):
 		if stage == "production_exception" and doc.get(production_drafts.ISSUE):
 			task["issue"] = doc.get(production_drafts.ISSUE)
 			if (production_drafts.managed(doc) and frappe.has_permission("Stock Entry", "create")
-				and not frappe.db.exists("Stock Entry", {"work_order": doc.name, "docstatus": 0,
-					"purpose": ["in", PRODUCTION_PURPOSES]}) and production_drafts.preview(doc)[1] > quality_release.EPSILON):
+				and not production_drafts._drafts(doc, lock=False)
+				and production_drafts.preview(doc)[1] > quality_release.EPSILON):
 				task["action"] = "retry_production"
 		else:
 			task["issue"] = frappe.db.get_value("AKI Supply Demand", {
@@ -506,9 +506,7 @@ def prepare_production_entry(work_order: str, purpose: str, qty: float, version:
 		lock_company(work.company)
 	work = frappe.get_doc("Work Order", work_order, for_update=True)
 	work.check_permission("read")
-	existing = frappe.db.get_values("Stock Entry", {
-		"work_order": work.name, "company": work.company, "purpose": purpose, "docstatus": 0,
-	}, "name", pluck=True, limit=2, for_update=True)
+	existing = production_drafts._drafts(work, purpose)
 	if len(existing) > 1:
 		frappe.throw(_("Review the existing drafts linked to this document."))
 	if existing:
@@ -592,15 +590,21 @@ def get_progress(doctype: str, name: str):
 			if doc.status in ACTIVE_WORK:
 				result.issues.append(_("The source demand is inactive. Review its linked documents."))
 			return result
-		entries = frappe.get_all("Stock Entry", filters={"work_order": name, "company": doc.company,
-			"docstatus": 0, "purpose": ["in", PRODUCTION_PURPOSES]}, pluck="name", limit=10)
+		entries = production_drafts._drafts(doc, lock=False, limit=10)
 		for entry in entries:
 			add_link("Stock Entry", entry)
+		if entries and not result.links and "production" in available_roles():
+			result.steps.append(_("A production draft is waiting for another authorized operator."))
 		if doc.get(production_drafts.ISSUE) and production_drafts.managed(doc):
 			result.issues.append(doc.get(production_drafts.ISSUE))
-		result.retry_production = bool(production_drafts.managed(doc) and "production" in available_roles()
-			and frappe.has_permission("Stock Entry", "create") and not entries
-			and production_drafts.preview(doc)[1] > quality_release.EPSILON)
+		if production_drafts.managed(doc) and not entries and "production" in available_roles():
+			purpose, capacity = production_drafts.preview(doc)
+			result.retry_production = bool(capacity > quality_release.EPSILON and
+				frappe.has_permission("Stock Entry", "create"))
+			if not result.issues and purpose and capacity <= quality_release.EPSILON:
+				result.steps.append(_("No complete kit available. Check inspection, putaway and the material source warehouse."))
+			elif not result.issues and not purpose:
+				result.steps.append(_("Check the remaining demand and the work order warehouse settings."))
 	elif doctype == "Sales Order":
 		for entry in frappe.get_all("Delivery Note Item", filters={"against_sales_order": name,
 			"docstatus": ["<", 2]}, pluck="parent", distinct=True, order_by="parent", limit=10):
