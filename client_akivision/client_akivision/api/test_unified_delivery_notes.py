@@ -161,6 +161,17 @@ class TestUnifiedDeliveryNotes(TestCase):
 		self.assertNotIn(("archive", 4, 4), result)
 		self.assertNotIn(("archive", 5, 5), result)
 
+	def test_distinct_customer_number_symbols_keep_delivery_progress_separate(self):
+		records = archived_delivery_rows([
+			source_delivery("SHIP-A", 3, po="po-Ⅱ-001"),
+			source_delivery("SHIP-B", 4, po="po-II-001"),
+		])
+		progress = history.match_deliveries(records, [
+			candidate("ORDER-A", 2, po="PO-Ⅱ-001"), candidate("ORDER-B", 3, po="PO-II-001"),
+		])
+		self.assertEqual(progress[("archive", 2, 2)].qty, 3)
+		self.assertEqual(progress[("archive", 3, 3)].qty, 4)
+
 	def test_archived_delivery_continuation_keeps_its_document_po(self):
 		records = archived_delivery_rows([
 			source_delivery("SHIP-MULTI", 3),

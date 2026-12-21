@@ -82,14 +82,14 @@ def document_state(rows):
 def _archive_delivery_lines(rows):
 	lines = []
 	signatures = defaultdict(list)
-	defaults = {key: history._collapse(value for _, row in rows for value in row[key])
+	defaults = {key: history._collapse((value for _, row in rows for value in row[key]), field=key)
 		for key in ("po_no", "order_number")}
 	for index, row in rows:
 		if not any(row[key] for key in (
 			"detail", "item_code", "internal_model", "external_model", "source_model", "goods_name", "items.qty",
 		)):
 			continue
-		values = {key: history._collapse(row[key]) for key in (
+		values = {key: history._collapse(row[key], field=key) for key in (
 			"po_no", "order_number", "order_line", "delivery_line", "item_code", "internal_model", "external_model", "uom",
 		)}
 		# Repeat only a single, consistent document-level identifier on continuation rows.
@@ -106,7 +106,7 @@ def _archive_delivery_lines(rows):
 		lines.append(line)
 		signature = (
 			("id", history._identity(line.delivery_line)) if line.delivery_line else
-			("item", *(history._identity(line[key]) for key in (
+			("item", *(history._identity(line[key], field=key) for key in (
 				"po_no", "order_number", "order_line", "item_code", "internal_model", "external_model", "goods_name", "uom",
 			)), line.qty)
 		)
@@ -269,7 +269,7 @@ def _references_agree(line, order, item):
 	return (
 		(not line.order_number or identity(line.order_number) in {identity(number) for number in order.numbers})
 		and (not line.order_line or identity(line.order_line) == identity(item.order_line))
-		and (not line.po_no or identity(line.po_no) == identity(order.po_no))
+		and (not line.po_no or identity(line.po_no, field="po_no") == identity(order.po_no, field="po_no"))
 		and (not posted.get("against_sales_order") or ("formal", posted["against_sales_order"]) == order.key)
 		and (not posted.get("so_detail") or posted["so_detail"] == item.order_line)
 	)
@@ -286,7 +286,7 @@ def _order_lines(record, line, by_order, by_line, po_companies):
 	elif row_id:
 		orders = by_line[(*scope, identity(row_id))].values()
 	elif line.po_no and (po_companies is None or scope[0] in po_companies):
-		orders = by_order[(*scope, "po", identity(line.po_no))]
+		orders = by_order[(*scope, "po", identity(line.po_no, field="po_no"))]
 	else:
 		orders = []
 	referenced = [
@@ -372,7 +372,7 @@ def match_deliveries(deliveries, candidates, *, po_companies=None):
 	for order in candidates:
 		scope = (order.company, identity(order.customer))
 		if order.po_no:
-			index[(*scope, "po", identity(order.po_no))].append(order)
+			index[(*scope, "po", identity(order.po_no, field="po_no"))].append(order)
 		for number in {identity(value) for value in order.numbers if value}:
 			index[(*scope, "number", number)].append(order)
 		for item in order.lines:

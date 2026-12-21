@@ -7,13 +7,13 @@ from datetime import date
 import frappe
 from frappe import _
 from frappe.model import get_permitted_fields
+from frappe.query_builder.functions import Cast, Lower
 from frappe.utils import cint, getdate
 
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api.sales_delivery_history import ITEM_HEADERS, ORDER_LINE_HEADERS
 from client_akivision.client_akivision.api.sales_import_staging import completed_documents
 from client_akivision.utils import sales_dashboard_history as history
-
 
 DOCTYPE = "Sales Order"
 ITEM_DOCTYPE = "Sales Order Item"
@@ -81,6 +81,10 @@ def _archive_groups(book, companies):
 	return history.sales_order_workbook_groups(book, companies, display_headers=ARCHIVE_DISPLAY_HEADERS)
 
 
+def _archive_po_columns(book):
+	return {index for index, field in archive.source_columns(DOCTYPE, book["columns"]) if field == "po_no"}
+
+
 def _customer_alias_fields():
 	if not frappe.has_permission("Customer", "read"):
 		return []
@@ -124,13 +128,15 @@ def _archived_items(rows, read_prices, zero_rates):
 	return items
 
 
-def _archived_orders(book, state, read_amounts, *, read_prices):
+def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True):
 	companies = {row.name: row.default_currency for row in frappe.get_all("Company", fields=["name", "default_currency"])}
 	groups = list(_archive_groups(book, list(companies)))
 	customers = _readable_customers({member.customer for group in groups for member in group if member.customer})
 	currencies = set(frappe.get_all("Currency", pluck="name")) if read_amounts else set()
 	confirmed_currency = archive.currency_confirmation(state)["currency"]
 	blank_rates = {row["row"] for row in book["rows"] if row.get("blank_rate_columns")}
+	# Search customer numbers separately, using only the visible number on the grouped order.
+	po_columns = _archive_po_columns(book)
 	raw_values = {row["row"]: row["values"] for row in book["rows"]}
 	for members in groups:
 		rows = sorted((row for member in members for row in member.rows), key=lambda row: row[0])
@@ -141,7 +147,7 @@ def _archived_orders(book, state, read_amounts, *, read_prices):
 		party = next((member.customer for member in members if member.customer), "")
 		customer = customers.get(party, {})
 		label = next((member.label for member in members if member.label), party)
-		po, po_conflict = history._collapse(member.number for member in members)
+		po, po_conflict = history._collapse((member.number for member in members), field="po_no")
 		original, original_conflict = history._collapse(value for _, row in rows for value in row["original_order_no"])
 		code, code_conflict = history._collapse(value for _, row in rows for value in row["customer_code"])
 		status, status_conflict = history._collapse(value for _, row in rows for value in row["status"])
@@ -163,7 +169,8 @@ def _archived_orders(book, state, read_amounts, *, read_prices):
 			if not currency_conflict and candidate in currencies:
 				price_currency = candidate
 		summary = {
-			"source": "archive", "number": "" if original_conflict else original, "po_no": "" if po_conflict else po,
+			"source": "archive", "number": "" if original_conflict else original,
+			"po_no": po if read_po_no and not po_conflict else "",
 			"customer_name": label, "customer_code": code or customer.get("custom_customer_code") or "",
 			"company": company, "date": day, "status": "" if status_conflict else status,
 			"amount": amount, "currency": currency, "amount_review": read_amounts and amount is None,
@@ -173,14 +180,17 @@ def _archived_orders(book, state, read_amounts, *, read_prices):
 			"items": _archived_items(rows, read_prices, zero_rates),
 			"history": [{"row": origins[0], "source_hash": state["source_hash"]}],
 		}
-		search = tuple(value for index in origins for value in raw_values[index] if value)
+		search = tuple(value for index in origins for col, value in enumerate(raw_values[index])
+			if value and col not in po_columns)
 		yield ArchivedOrder(
 			summary, origins, party, (*search, *(str(v) for v in customer.values() if v)),
 			tuple(rows), source_review=summary["review"],
 		)
 
 
-def _select_archive(orders, term, company, first_date, last_date):
+def _select_archive(orders, term, company, first_date, last_date, *, po_no=""):
+	po_no = history._identity(po_no, field="po_no")
+	term = term.strip().lower()
 	for order in orders:
 		summary = order.summary
 		day = summary["date"]
@@ -188,12 +198,28 @@ def _select_archive(orders, term, company, first_date, last_date):
 			continue
 		if (first_date and (not day or day < first_date)) or (last_date and (not day or day > last_date)):
 			continue
-		if term and not any(term in history._identity(value) for value in order.search_values):
+		number = history._identity(summary.get("po_no"), field="po_no")
+		if po_no and po_no not in number:
+			continue
+		if term and term not in number and not any(term in str(value).lower() for value in order.search_values):
 			continue
 		yield order
 
 
-def _formal_filters(fields, term, company, first_date, last_date):
+def _contains_pattern(value):
+	return "%" + value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _text_filter(doctype, field, value):
+	pattern = _contains_pattern(value)
+	if frappe.db.db_type == "mariadb":
+		# Unicode collations can also equate single symbols such as ① and 1.
+		# Lower both operands before comparing bytes, keeping the original characters.
+		return [Cast(Lower(frappe.qb.DocType(doctype)[field]), "BINARY"), "like", Lower(pattern)]
+	return [field, "like", pattern]
+
+
+def _formal_filters(fields, term, company, first_date, last_date, *, po_no=""):
 	filters = []
 	for field, operation, value in (
 		("company", "=", company), ("transaction_date", ">=", first_date), ("transaction_date", "<=", last_date),
@@ -201,12 +227,13 @@ def _formal_filters(fields, term, company, first_date, last_date):
 		if value:
 			# A filter on a restricted field must not reveal matches by the result count.
 			filters.append([field, operation, value] if field in fields else ["name", "=", ""])
-	pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
-	search = [[field, "like", pattern] for field in SEARCH_FIELDS if term and field in fields]
+	if po_no:
+		filters.append(_text_filter(DOCTYPE, "po_no", po_no) if "po_no" in fields else ["name", "=", ""])
+	search = [_text_filter(DOCTYPE, field, term) for field in SEARCH_FIELDS if term and field in fields]
 	if term and "customer" in fields:
 		aliases = _customer_alias_fields()
 		if aliases and (linked_customers := frappe.get_list("Customer", pluck="name", page_length=0,
-			or_filters=[[field, "like", pattern] for field in aliases])):
+			or_filters=[_text_filter("Customer", field, term) for field in aliases])):
 			search.append(["customer", "in", linked_customers])
 	return filters, search
 
@@ -242,9 +269,9 @@ def _link_archive_orders(orders, task, fields, filters, search, *, collapse=True
 		if numbers:
 			for row in frappe.get_list(DOCTYPE, fields=["company", "customer", "po_no"], page_length=0,
 				filters={"po_no": ["in", sorted(numbers)]}):
-				matches[(row.company, history._identity(row.po_no))].add(history._identity(row.customer))
+				matches[(row.company, history._identity(row.po_no, field="po_no"))].add(history._identity(row.customer))
 		for order in unresolved:
-			key = (order.summary["company"], history._identity(order.summary["po_no"]))
+			key = (order.summary["company"], history._identity(order.summary["po_no"], field="po_no"))
 			if history._identity(order.customer) in matches[key]:
 				order.summary["review"] = True
 	if not collapse or not confirmed:
@@ -319,7 +346,7 @@ def product_progress(keyword: str):
 	frappe.has_permission("Item", "read", throw=True)
 	allowed = set(get_permitted_fields("Item"))
 	columns = [field for field in ("name", "item_name", *ITEM_MODEL_FIELDS) if field in allowed]
-	pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+	pattern = _contains_pattern(term)
 	products = frappe.get_list("Item", fields=columns, filters=product_table_filters("sellable"),
 		or_filters=[[field, "like", pattern] for field in columns], order_by="name asc", page_length=21)
 	codes = [row.name for row in products[:20]]
@@ -400,20 +427,24 @@ def _sort_key(row):
 
 @frappe.whitelist(methods=["GET"])
 def get_orders(keyword: str = "", source: str = "all", company: str = "",
-	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0):
+	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0, po_no: str = ""):
 	_check_read()
 	if source not in ("all", "formal", "archive"):
 		frappe.throw(_("Invalid sales data source."))
 	pending_only = cint(pending_only)
 	if pending_only:
 		source = "formal"
-	term, start = history._identity(keyword), max(0, cint(start))
+	term, start = (keyword or "").strip(), max(0, cint(start))
+	po_no = (po_no or "").strip()
 	first_date, last_date = _dates(from_date, to_date)
 	fields = set(get_permitted_fields(DOCTYPE))
+	read_po_no = "po_no" in fields
 	read_amounts = AMOUNT_FIELDS <= fields
 	item_fields = _readable_child_fields(ITEM_DOCTYPE, "items")
 	read_prices = read_amounts and "rate" in item_fields
-	filters, search = _formal_filters(fields, term, company, first_date, last_date) if source != "archive" else ([], [])
+	filters, search = [], []
+	if source != "archive":
+		filters, search = _formal_filters(fields, term, company, first_date, last_date, po_no=po_no)
 	if pending_only:
 		if {"docstatus", "status"} <= fields:
 			filters.extend([["docstatus", "in", [0, 1]], ["status", "not in", TERMINAL_ORDER_STATUSES]])
@@ -422,15 +453,16 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 	historical, confirmed, unavailable = [], {}, False
 	all_historical, task = [], None
 	history_source = None
-	if source != "formal":
+	if source != "formal" and (not po_no or read_po_no):
 		try:
 			history_source = archive.get_list_history_source(DOCTYPE)
 			task, state = _archive_task(history_source)
 			if state:
 				_file_name, content = archive._workbook(task, state)
 				book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=DOCTYPE)
-				all_historical = list(_archived_orders(book, state, read_amounts, read_prices=read_prices))
-				historical = list(_select_archive(all_historical, term, company, first_date, last_date))
+				all_historical = list(_archived_orders(book, state, read_amounts,
+					read_prices=read_prices, read_po_no=read_po_no))
+				historical = list(_select_archive(all_historical, term, company, first_date, last_date, po_no=po_no))
 				historical, confirmed = _link_archive_orders(historical, task, fields, filters, search,
 					collapse=source == "all")
 		except frappe.PermissionError:
@@ -467,7 +499,7 @@ def get_orders(keyword: str = "", source: str = "all", company: str = "",
 		add_archive_progress(page, all_historical, task)
 	return {"rows": page, "total": len(historical) + official_count,
 		"page_size": PAGE_SIZE, "history_source": history_source, "history_unavailable": unavailable,
-		"read_amounts": read_amounts, "read_prices": read_prices}
+		"read_amounts": read_amounts, "read_prices": read_prices, "read_po_no": read_po_no}
 
 
 @frappe.whitelist(methods=["GET"])
@@ -485,8 +517,13 @@ def get_archived_order(row: int, source_hash: str):
 		origins = {index for member in members for index, _ in member.rows}
 		if min(origins) == row:
 			rows = [entry for entry in book["rows"] if entry["row"] in origins]
+			display = archive._display_archive_rows(book, DOCTYPE, state, rows)
+			if "po_no" not in get_permitted_fields(DOCTYPE):
+				hidden = _archive_po_columns(book)
+				for entry in display:
+					entry["values"] = ["" if i in hidden else value for i, value in enumerate(entry["values"])]
 			return {
 				"data_import": task.name, "file_name": file_name, "sheet": book["sheet"], "columns": book["columns"],
-				"rows": archive._display_archive_rows(book, DOCTYPE, state, rows),
+				"rows": display,
 			}
 	frappe.throw(_("This historical order was not found."), frappe.DoesNotExistError)

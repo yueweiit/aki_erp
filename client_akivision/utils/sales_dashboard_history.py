@@ -52,13 +52,16 @@ def _decimal(value):
 	return amount if -12 <= amount.as_tuple().exponent and abs(amount) < 10**18 else None
 
 
-def _identity(value):
+def _identity(value, *, field=None):
+	# A customer can issue both PO-Ⅱ and PO-II. Compatibility folding would merge their lines.
+	if field == "po_no":
+		return str(value or "").strip().lower()
 	return normalize("NFKC", str(value or "")).strip().casefold()
 
 
-def _collapse(values, default=""):
+def _collapse(values, default="", *, field=None):
 	"""Return a consistent nonempty header value and flag conflicting repeats."""
-	unique = {_identity(value): value for value in values if value}
+	unique = {_identity(value, field=field): value for value in values if value}
 	return next(iter(unique.values()), default), len(unique) > 1
 
 
@@ -144,14 +147,14 @@ def _link_po_only_blocks(blocks):
 	numbered = defaultdict(list)
 	for block in blocks:
 		if block.original and block.number and not (block.conflict or block.customer_conflict or block.unassigned):
-			numbered[_identity(block.number)].append(block)
+			numbered[_identity(block.number, field="po_no")].append(block)
 
 	for block in blocks:
 		if block.original or not block.reference or block.conflict or block.customer_conflict or block.unassigned:
 			continue
 		scope = (block.company, _identity(block.customer), block.date)
 		candidates = {
-			candidate.reference for candidate in numbered[_identity(block.number)]
+			candidate.reference for candidate in numbered[_identity(block.number, field="po_no")]
 			if all(not a or not b or a == b for a, b in zip(
 				scope, (candidate.company, _identity(candidate.customer), candidate.date), strict=True,
 			))
@@ -168,7 +171,7 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 	sole_company = companies[0] if len(companies) == 1 else ""
 	blocks = []
 	for row_number, fields in rows:
-		number, number_conflict = _collapse(fields[number_field])
+		number, number_conflict = _collapse(fields[number_field], field=number_field)
 		original, original_conflict = _collapse(fields.get(original_number_field, ()))
 		company, company_conflict = _collapse(fields["company"])
 		party, label, candidates, customer_conflict = _source_customer(fields, customers)
@@ -176,7 +179,7 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 		if not (original or number or company or party or date) and blocks:
 			blocks[-1].rows.append((row_number, fields))
 			continue
-		reference = ("po", _identity(number)) if number else None
+		reference = ("po", _identity(number, field=number_field)) if number else None
 		if original:
 			reference = ("original", _identity(original)) if not original_conflict else None
 		blocks.append(frappe._dict(
@@ -383,7 +386,7 @@ def _possible_overlaps(doctype, company, number_field, groups, traced):
 		by_original.add(_identity(match.name))
 		if match.docstatus == 1 and match.name not in traced:
 			parties = {_identity(match.customer), _identity(match.customer_name)} - {""}
-			by_number[_identity(match.get(number_field))].update(parties or {""})
+			by_number[_identity(match.get(number_field), field=number_field)].update(parties or {""})
 	return by_number, by_original
 
 
@@ -469,9 +472,9 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		party = next((m.customer for m in members if m.customer), "")
 		label = next((m.label for m in members if m.label), party)
 		parties = {_identity(block.customer) for block in members if block.customer}
-		number, number_conflict = _collapse(block.number for block in members)
+		number, number_conflict = _collapse((block.number for block in members), field=number_field)
 		original, original_conflict = _collapse(block.original for block in members)
-		number_matches = possible[_identity(number)] if number else set()
+		number_matches = possible[_identity(number, field=number_field)] if number else set()
 		issue = ""
 		if len(parties) > 1 or any(m.customer_conflict for m in members):
 			issue = "customer"

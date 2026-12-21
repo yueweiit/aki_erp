@@ -7,10 +7,10 @@ from unittest import TestCase
 from unittest.mock import patch
 
 import frappe
+from frappe.query_builder.functions import Cast
 from openpyxl import Workbook
 
 from client_akivision.client_akivision.api import unified_sales_orders as orders
-
 
 ARCHIVE_SOURCE = {"data_import": "Sales Order Archive", "archived": True, "can_archive": False}
 
@@ -139,6 +139,59 @@ class TestUnifiedSalesOrders(TestCase):
 				matched = list(orders._select_archive(active, term, "", None, None))
 				self.assertEqual([order.origins for order in matched], [(2, 3)])
 
+	def test_customer_po_search_only_matches_displayed_numbers_in_all_orders(self):
+		records = self.read_test_archive()
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", return_value=["name", "po_no"]),
+			patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE),
+			patch.object(orders, "_archive_task", return_value=(object(), {"source_hash": "saved"})),
+			patch.object(orders.archive, "_workbook", return_value=("Fixture.xlsx", b"")),
+			patch.object(orders.archive, "_read_rows"),
+			patch.object(orders, "_archived_orders", return_value=records),
+			patch.object(orders, "completed_documents", return_value={}),
+			patch("client_akivision.client_akivision.api.unified_delivery_notes.add_archive_progress"),
+			patch.object(frappe, "get_list", return_value=[frappe._dict(total=0)]),
+		):
+			self.assertEqual(orders.get_orders(po_no=" O-1 ")["total"], 2)
+			page = orders.get_orders(po_no="pO-12", keyword="AC012")
+			self.assertEqual([row["number"] for row in page["rows"]], ["OLD-001"])
+			for unrelated in ("OLD-001", "AC012", "Stock B", "%", "_"):
+				with self.subTest(po_no=unrelated):
+					self.assertEqual(orders.get_orders(po_no=unrelated)["total"], 0)
+
+	def test_customer_number_symbols_are_literal_in_both_searches_and_archives(self):
+		numbers = [
+			"PO-Ⅱ-001", "PO-II-001", "PO№2026", "PONO2026", "PO-①", "PO-1",
+			"PO-⑩", "PO-10", "PO_2%", "PO-2X", "PO\\23", "PO23",
+		]
+		records = self.read_test_archive(rows=[
+			["Test Company", "Buyer Alpha", "AC012", number, "2026-08-01", None, None, "CNY", "A", 1, 10]
+			for number in numbers
+		])
+		self.assertCountEqual([entry.summary["po_no"] for entry in records], numbers)
+
+		# Run Frappe's actual LIKE predicates over synthetic rows without writing any documents.
+		cast_type = "TEXT" if frappe.db.db_type == "postgres" else "CHAR"
+		queries = [frappe.qb.select(Cast(number, cast_type).as_("po_no")) for number in numbers]
+		table = queries[0]
+		for branch in queries[1:]:
+			table = table.union_all(branch)
+		table = table.as_("test_orders")
+		for needle, expected in [
+			("po-Ⅱ-001", "PO-Ⅱ-001"), ("-ii-", "PO-II-001"), ("№20", "PO№2026"),
+			("①", "PO-①"), ("⑩", "PO-⑩"), ("_2%", "PO_2%"), ("\\23", "PO\\23"),
+		]:
+			for term, po in [(needle, ""), ("", needle)]:
+				with self.subTest(keyword=term, po_no=po):
+					filters, search = orders._formal_filters({"po_no"}, term, "", None, None, po_no=po)
+					query = frappe.get_list(orders.DOCTYPE, fields=["po_no"], order_by="",
+						filters=filters, or_filters=search, run=False)
+					matches = query.replace_table(frappe.qb.DocType(orders.DOCTYPE), table).run(pluck=True)
+					self.assertEqual(matches, [expected])
+					selected = orders._select_archive(records, term, "", None, None, po_no=po)
+					self.assertEqual([record.summary["po_no"] for record in selected], [expected])
+
 	def test_original_number_groups_repeated_headers_without_a_customer_po(self):
 		alpha, = self.read_test_archive(rows=[
 			["Test Company", "Buyer Alpha", "AC012", None, "2026-08-01", "OLD-A", None, "CNY", "Stock A", 1, 100],
@@ -195,10 +248,12 @@ class TestUnifiedSalesOrders(TestCase):
 			for group in groups], [(2, 3), (4,)])
 
 	def test_current_orders_match_the_readable_customer_code_without_an_order_snapshot(self):
+		customer_queries = []
+
 		def get_list(doctype, **kwargs):
 			if doctype == "Customer":
 				if kwargs.get("pluck"):
-					self.assertIn(["custom_customer_code", "like", "%ac012%"], kwargs["or_filters"])
+					customer_queries.append(kwargs)
 					return ["Customer-012"]
 				return [frappe._dict(name="Customer-012", custom_customer_code="AC012")]
 			self.assertIn(["customer", "in", ["Customer-012"]], kwargs["or_filters"])
@@ -212,6 +267,10 @@ class TestUnifiedSalesOrders(TestCase):
 			patch.object(frappe, "get_list", side_effect=get_list),
 		):
 			page = orders.get_orders(keyword="AC012", source="formal")
+		lookup, = customer_queries
+		sql, params = frappe.get_list("Customer", run=False, **lookup).walk()
+		self.assertIn("custom_customer_code", sql)
+		self.assertIn("%AC012%", params.values())
 		self.assertEqual(page["rows"][0]["number"], "SO-legacy")
 		self.assertEqual(page["rows"][0]["customer_code"], "AC012")
 
@@ -345,6 +404,76 @@ class TestUnifiedSalesOrders(TestCase):
 
 		self.assertEqual(get_list.call_args.kwargs["filters"], [["name", "=", ""]])
 		self.assertEqual(page["total"], 0)
+
+	def test_customer_po_and_keyword_are_combined_before_count_and_pagination(self):
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", return_value=[
+				"name", "po_no", "transaction_date", "docstatus", "status",
+			]),
+			patch.object(frappe, "get_list", side_effect=[
+				[frappe._dict(total=21)], [frappe._dict(name="SO-21", po_no="001_A%7")],
+			]) as get_list,
+		):
+			page = orders.get_orders(po_no=" 001_A% ", keyword="SO-", pending_only=1, start=20, from_date="2026-12-01")
+		self.assertEqual(page["rows"][0]["po_no"], "001_A%7")
+		count_query, page_query = get_list.call_args_list
+		for query in (count_query, page_query):
+			sql, params = frappe.get_list(orders.DOCTYPE, run=False, **query.kwargs).walk()
+			self.assertIn("po_no", sql)
+			self.assertIn(r"%001\_A\%%", params.values())
+			self.assertIn(["transaction_date", ">=", date(2026, 12, 1)], query.kwargs["filters"])
+			self.assertIn(["docstatus", "in", [0, 1]], query.kwargs["filters"])
+			self.assertIn("%SO-%", params.values())
+			self.assertIn(" OR ", sql)
+		self.assertEqual(page_query.kwargs["start"], 20)
+
+	def test_customer_po_filter_cannot_reveal_restricted_order_numbers(self):
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", return_value=["name"]),
+			patch.object(orders.archive, "get_list_history_source") as archive_lookup,
+			patch.object(frappe, "get_list", return_value=[frappe._dict(total=0)]) as get_list,
+		):
+			page = orders.get_orders(source="all", po_no="123")
+			self.assertEqual(orders.get_orders(source="archive", po_no="123")["total"], 0)
+		archive_lookup.assert_not_called()
+		self.assertEqual(get_list.call_args.kwargs["filters"], [["name", "=", ""]])
+		self.assertEqual(page["total"], 0)
+
+	def test_restricted_po_is_absent_from_archive_search_summary_and_detail(self):
+		content = workbook_data(extra_headers=("Customer PO No [po_no]",), rows=[
+			["Test Company", "Buyer Alpha", "AC012", "PO-12", "2026-08-01", "OLD-001",
+				None, "CNY", "Stock A", 2, 10, "Visible note", "PO-12"],
+		])
+
+		def companies(doctype, **kwargs):
+			self.assertEqual(doctype, "Company")
+			if kwargs.get("pluck"):
+				return ["Test Company"]
+			return [frappe._dict(name="Test Company", default_currency="CNY")]
+
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", return_value=["name"]),
+			patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE),
+			patch.object(orders, "_archive_task", return_value=(frappe._dict(name="Archive"), {"source_hash": "saved"})),
+			patch.object(orders.archive, "_workbook", return_value=("Fixture.xlsx", content)),
+			patch.object(orders.history, "_customers", return_value=defaultdict(set)),
+			patch.object(orders, "completed_documents", return_value={}),
+			patch("client_akivision.client_akivision.api.unified_delivery_notes.add_archive_progress"),
+			patch.object(frappe, "get_all", side_effect=companies),
+			patch.object(frappe, "get_list", return_value=[frappe._dict(total=0)]),
+		):
+			page = orders.get_orders()
+			self.assertFalse(page["read_po_no"])
+			self.assertEqual(page["rows"][0]["po_no"], "")
+			self.assertEqual(orders.get_orders(keyword="PO-12")["total"], 0)
+			self.assertEqual(orders.get_orders(source="archive", po_no="PO-12")["total"], 0)
+			self.assertEqual(orders.get_orders(keyword="Stock A")["total"], 1)
+			detail = orders.get_archived_order(2, "saved")
+			values = detail["rows"][0]["values"]
+			self.assertEqual((values[3], values[11], values[12]), ("", "Visible note", ""))
 
 	def test_formal_status_inputs_respect_field_and_amount_permissions(self):
 		record = frappe._dict(
@@ -565,6 +694,7 @@ class TestUnifiedSalesOrders(TestCase):
 	def test_detail_returns_only_the_selected_original_rows(self):
 		with (
 			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(orders, "get_permitted_fields", return_value=["name", "po_no"]),
 			patch.object(orders.archive, "get_list_history_source", return_value=ARCHIVE_SOURCE),
 			patch.object(orders, "_archive_task", return_value=(frappe._dict(name="Archive"), {"source_hash": "saved"})),
 			patch.object(orders.archive, "_workbook", return_value=("Fixture.xlsx", workbook_data())),
@@ -575,4 +705,5 @@ class TestUnifiedSalesOrders(TestCase):
 		self.assertEqual(detail["data_import"], "Archive")
 		self.assertEqual(detail["sheet"], "Original orders")
 		self.assertEqual([row["row"] for row in detail["rows"]], [2, 3])
+		self.assertEqual(detail["rows"][0]["values"][3], "PO-12")
 		self.assertEqual(detail["rows"][1]["values"][8], "Stock B")

@@ -5,17 +5,31 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(require.resolve("../unified_sales_order_list.js"), "utf8");
 
-function mount_list(doctype, {number_format = "#,###", progress, deliveries} = {}) {
+function mount_list(doctype, {number_format = "#,###", progress, deliveries, read_po_no} = {}) {
 	const client_akivision = {sales_history: {render_order_detail() {}}};
 	const elements = [];
 	const requests = [];
 	function make_element(tag, props = {}) {
 		const element = {tag, props, events: {}};
-		for (const method of ["add", "appendTo", "empty", "hide", "insertAfter", "insertBefore", "off",
-			"prop", "removeAttr", "scrollTop", "show", "toggle", "toggleClass"]) {
+		for (const method of ["add", "empty", "hide", "insertAfter", "insertBefore", "off",
+			"prop", "removeAttr", "scrollTop", "show", "toggleClass"]) {
 			element[method] = () => element;
 		}
+		element.appendTo = parent => {
+			element.parent = parent;
+			return element;
+		};
+		element.closest = () => element.parent;
+		element.toggle = visible => {
+			element.visible = visible;
+			return element;
+		};
 		element.attr = (_key, value) => value === undefined ? "warning-id" : element;
+		element.val = value => {
+			if (value === undefined) return element.value ?? "";
+			element.value = value;
+			return element;
+		};
 		element.on = element.one = (event, handler) => {
 			element.events[event] = handler;
 			return element;
@@ -44,7 +58,8 @@ function mount_list(doctype, {number_format = "#,###", progress, deliveries} = {
 			const rows = deliveries ?? [{
 				source: "formal", number: "SO-TEST", indicator: {docstatus: 1, per_delivered: progress?.percent},
 			}];
-			const message = url.includes(".get_order_delivery_progress?") ? progress : {rows, total: rows.length, page_size: 20};
+			const message = url.includes(".get_order_delivery_progress?") ? progress
+				: {rows, total: rows.length, page_size: 20, read_po_no};
 			return {ok: true, json: async () => ({message})};
 		},
 		frappe: {
@@ -69,6 +84,53 @@ function mount_list(doctype, {number_format = "#,###", progress, deliveries} = {
 	client_akivision.unified_sales_orders.mount(list, !progress && !deliveries, () => {});
 	return {list, settings, elements, requests};
 }
+
+test("customer PO search combines filters, survives tab changes and clears with the form", () => {
+	const {elements, requests} = mount_list("Sales Order", {progress: {percent: 0}});
+	const input = name => elements.find(node => node.props.name === name);
+	const click = label => elements.find(node => node.tag === "<button>" && node.props.text === label).events.click();
+	const params = () => Object.fromEntries(new URL(requests.at(-1), "http://localhost").searchParams);
+	input("keyword").val(" Buyer ");
+	input("po_no").val(" 001_%&+ ");
+	elements.find(node => node.props.type === "date").val("2026-12-01");
+	elements.find(node => node.tag === "<form>").events.submit({preventDefault() {}});
+	assert.deepEqual(params(), {
+		keyword: "Buyer", po_no: "001_%&+", from_date: "2026-12-01", to_date: "", source: "formal", pending_only: "1", start: "0",
+	});
+	click("All orders");
+	assert.equal(params().source, "all");
+	assert.equal(params().pending_only, "0");
+	assert.equal(params().po_no, "001_%&+");
+	click("Clear Filters");
+	assert.equal(input("po_no").val(), "");
+	assert.equal(params().po_no, "");
+	assert.equal(params().keyword, "");
+	assert.equal(params().from_date, "");
+	assert.equal(params().source, "all");
+});
+
+test("a restricted customer PO filter is hidden and stale input cannot suppress other matches", async () => {
+	const {elements, requests} = mount_list("Sales Order", {progress: {percent: 0}, read_po_no: false});
+	const po = elements.find(node => node.props.name === "po_no");
+	elements.find(node => node.props.name === "keyword").val("Buyer");
+	po.val("PO-Ⅱ-001");
+	elements.find(node => node.tag === "<form>").events.submit({preventDefault() {}});
+	await new Promise(setImmediate);
+	assert.equal(po.parent.visible, false);
+	assert.equal(po.val(), "");
+	assert.equal(requests.length, 3);
+	const params = new URL(requests.at(-1), "http://localhost").searchParams;
+	assert.equal(params.get("po_no"), "");
+	assert.equal(params.get("keyword"), "Buyer");
+	assert.equal(params.get("pending_only"), "1");
+});
+
+test("the delivery note register keeps its original search fields and query", () => {
+	const {elements, requests} = mount_list("Delivery Note", {deliveries: []});
+	assert.equal(elements.some(node => node.props.name === "po_no"), false);
+	elements.find(node => node.tag === "<form>").events.submit({preventDefault() {}});
+	assert.equal(new URL(requests.at(-1), "http://localhost").searchParams.has("po_no"), false);
+});
 
 test("the native sales order formatter preserves zero and handles missing or unsubmitted progress", () => {
 	const {list, settings} = mount_list("Sales Order");

@@ -266,13 +266,18 @@ client_akivision.unified_sales_orders = (function () {
 			"aria-label": delivery ? __("Delivery Note Search") : __("Sales Order Search")})
 			.hide().insertAfter(listview.$frappe_list);
 		const form = $("<form>", {class: "aki-order-register-filters", role: "search"}).appendTo(panel);
-		const search_label = $("<label>", {class: "aki-order-register-field aki-order-register-keyword"}).appendTo(form);
-		$("<span>", {text: delivery ? __("Delivery, order or customer") : __("Order or customer")}).appendTo(search_label);
-		const keyword = $("<input>", {
-			type: "search", class: "form-control input-sm", maxlength: 140,
-			placeholder: delivery ? __("Search delivery numbers, orders or customers")
-				: __("Search orders, customers or archived items"),
-		}).appendTo(search_label);
+		function search_control(name, label, placeholder) {
+			const container = $("<label>", {class: "aki-order-register-field aki-order-register-keyword"}).appendTo(form);
+			$("<span>", {text: label}).appendTo(container);
+			return $("<input>", {
+				type: "search", name, class: "form-control input-sm", maxlength: 140, placeholder,
+			}).appendTo(container);
+		}
+		const keyword = delivery
+			? search_control("keyword", __("Delivery, order or customer"), __("Search delivery numbers, orders or customers"))
+			: search_control("keyword", __("Order or customer"), __("Search orders, customers or archived items"));
+		const po_no = delivery ? null : search_control("po_no", __("Customer PO No"),
+			__("Enter all or part of the customer order number"));
 		function date_control(label) {
 			const container = $("<label>", {class: "aki-order-register-field"}).appendTo(form);
 			$("<span>", {text: label}).appendTo(container);
@@ -285,6 +290,7 @@ client_akivision.unified_sales_orders = (function () {
 		$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Clear Filters")})
 			.on("click", () => {
 				keyword.val("");
+				po_no?.val("");
 				first_date.val("");
 				last_date.val("");
 				search();
@@ -486,6 +492,18 @@ client_akivision.unified_sales_orders = (function () {
 			try {
 				const data = await query(delivery ? "get_deliveries" : "get_orders", {...filters, start: offset}, signal, delivery);
 				if (signal.aborted) return;
+				if (po_no) {
+					const can_read = data.read_po_no !== false;
+					po_no.closest("label").toggle(can_read);
+					if (!can_read) {
+						po_no.val("");
+						// A cached list may still have a filter the user can no longer see.
+						if (filters.po_no) {
+							filters.po_no = "";
+							return load(0);
+						}
+					}
+				}
 				if (filters.source !== "formal" && !data.history_unavailable) {
 					history_source = data.history_source;
 					show_archive_controls();
@@ -537,7 +555,10 @@ client_akivision.unified_sales_orders = (function () {
 			filters = {
 				keyword: keyword.val().trim(), ...dates, source: mode === "all" ? "all" : "formal",
 			};
-			if (!delivery) filters.pending_only = Number(mode === "pending");
+			if (!delivery) {
+				filters.pending_only = Number(mode === "pending");
+				filters.po_no = po_no.val().trim();
+			}
 			load(0);
 		}
 		form.on("submit", event => {
