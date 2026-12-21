@@ -230,6 +230,9 @@ client_akivision.unified_sales_orders = (function () {
 		const views = frappe.boot.aki_fulfilment_views?.[listview.doctype] || {};
 		const tabs = delivery ? [["pending", __("Pending dispatch")], ["all", __("All deliveries")]]
 			: [["pending", __("Pending orders")], ["all", __("All orders")]];
+		if (!delivery && frappe.boot.aki_amount_protection?.pending?.["Sales Order"]) {
+			tabs.push(["price_review", __("Awaiting price review")]);
+		}
 		for (const [key, label] of [["actionable", __("My Pending Tasks")],
 			["waiting", __("Waiting for Previous Step")], ["blocked", __("Needs Attention")]]) {
 			if (views[key]) tabs.push([key, label]);
@@ -243,9 +246,10 @@ client_akivision.unified_sales_orders = (function () {
 		const register_actions = $("<div>", {class: "aki-order-register-actions"}).appendTo(tools);
 		const {doctype} = listview;
 		const model = frappe.model;
-		const can_import = !frappe.boot.read_only && model?.can_import?.(doctype, null, listview.meta);
-		const can_export = model?.can_export?.(doctype);
-		const can_print = model?.can_print?.(doctype);
+		const restricted = frappe.boot.aki_amount_protection?.enabled;
+		const can_import = !restricted && !frappe.boot.read_only && model?.can_import?.(doctype, null, listview.meta);
+		const can_export = !restricted && model?.can_export?.(doctype);
+		const can_print = !restricted && model?.can_print?.(doctype);
 		const checkboxes = new Map();
 		const selected = new Set();
 		let select_all, result;
@@ -331,7 +335,7 @@ client_akivision.unified_sales_orders = (function () {
 				.prop("disabled", !checkboxes.size);
 			operations?.root.toggle(Boolean(result?.can_reconcile));
 			operations?.toggle.prop("disabled", !n || filters_changed).text(n ? __("Actions ({0})", [n]) : __("Actions"));
-			const disable_export = filters_changed || !result?.total || Boolean(result.history_unavailable)
+			const disable_export = mode === "price_review" || filters_changed || !result?.total || Boolean(result.history_unavailable)
 				|| result.owner_export_total === 0;
 			download?.prop("disabled", disable_export)
 				.text(n ? __("Export ({0})", [n]) : __("Export"));
@@ -732,6 +736,7 @@ client_akivision.unified_sales_orders = (function () {
 				source: mode === "all" ? "all" : "formal", pending_only: Number(mode === "pending"),
 			};
 			if (task_view) filters.task_view = task_view;
+			if (mode === "price_review") filters.review_only = 1;
 			if (extra.val()?.trim()) filters[extra_key] = extra.val().trim();
 			if (company.val()) filters.company = company.val();
 			default_company.text(task_view ? __("Default Company") : __("All permitted companies"));

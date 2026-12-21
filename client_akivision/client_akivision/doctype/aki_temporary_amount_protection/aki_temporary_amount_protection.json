@@ -1,0 +1,46 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Temporary Amount Protection",
+ "module": "Client Akivision",
+ "field_order": [
+  "enabled",
+  "grants",
+  "inspection",
+  "summary"
+ ],
+ "fields": [
+  {
+   "fieldname": "enabled",
+   "fieldtype": "Check",
+   "label": "Enable Temporary Amount Protection",
+   "default": "0",
+   "description": "While enabled, only explicitly authorized users can see amounts. Existing document permissions still apply."
+  },
+  {
+   "fieldname": "grants",
+   "fieldtype": "Table",
+   "label": "Temporary Amount Grants",
+   "options": "AKI Amount Grant",
+   "description": "One row per user and company. Review grants are also used for outstanding drafts after deactivation."
+  },
+  {
+   "fieldname": "inspection",
+   "fieldtype": "Section Break",
+   "label": "Access Review"
+  },
+  {
+   "fieldname": "summary",
+   "fieldtype": "HTML"
+  }
+ ],
+ "issingle": 1,
+ "track_changes": 1,
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "write": 1,
+   "create": 1
+  }
+ ]
+}

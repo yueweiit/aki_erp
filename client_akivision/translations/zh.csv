@@ -2777,3 +2777,84 @@ Export only the {0} system documents you own out of {1} matching documents?,共�
 "Order, customer or item",订单、客户或物料
 "Search deliveries, orders, customers, item codes, models or goods",搜索送货单号、订单号、客户、物料编码、型号或货物名称
 "Search orders, customers, item codes, models or goods",搜索订单号、客户、物料编码、型号或货物名称
+AKI Amount Grant,AKI 金额授权
+AKI Price Review,AKI 核价记录
+AKI Temporary Amount Protection,AKI 临时金额保护
+Access Review,权限核查
+Additional Actions,额外操作权限
+All Users,全部用户
+An authorized reviewer must check the prices and submit this order.,请由有核价权限的人员核对单价并提交此订单。
+Ask an authorized buyer to confirm this return.,请由有权限的采购人员确认此次退货。
+Authorization Notes,授权说明
+Awaiting price review,待核价
+Awaiting price review. Check each line price and submit this order directly.,待核价。请核对每行单价，确认后直接提交本单。
+"Awaiting price review. Save the party, items, quantities and dates. A reviewer will submit the order.",待核价。请填写往来单位、物料、数量和日期并保存，由核价人员提交。
+Check public attachments ({0}) and queued messages ({1}) before distribution.,发放账号前请检查公开附件（{0} 个）和待发邮件（{1} 封）。
+Choose an internal user for amount access.,金额授权请选择内部系统用户。
+Choose at least one amount category before allowing output.,允许含价输出前请至少选择一类金额。
+Choose one email recipient.,请填写一个收件邮箱。
+Controlled Output,受控输出
+Cost and Valuation,成本与估值
+Details,详情
+Document Permissions,单据权限
+Document Type,单据类型
+Elevated business roles,拥有高权限岗位
+Email,电子邮件
+Email queued for permission verification.,邮件已进入队列，发送前将重新验证权限。
+Email with Amounts,发送含价邮件
+Enable Temporary Amount Protection,启用临时金额保护
+Enter one grant per user and company.,同一用户在同一公司只能填写一行授权。
+Expired amount grants,存在过期的金额授权
+Export with Amounts,含价导出
+Financial Amounts,财务金额
+I have checked the original permissions. Restore them and keep outstanding drafts subject to review?,我已核对原有岗位权限。确认恢复原权限，并继续对遗留草稿执行核价要求吗？
+Inspect User,查看指定用户
+Invalid output format.,输出格式无效。
+Keep the original company while amount protection is enabled.,临时金额保护期间不能变更原单公司。
+No eligible reviewer found for {0} in {1}.,{1} 未找到符合条件的核价人，涉及单据为{0}。
+One row per user and company. Review grants are also used for outstanding drafts after deactivation.,每个用户每家公司填写一行。关闭保护后，遗留待核价草稿仍使用这里的核价授权。
+Only Administrator may manage temporary amount protection.,只有 Administrator 可以管理临时金额保护。
+Only printing is available for quantity sheets.,无价作业单仅支持打印。
+Output with Amounts,允许含价输出
+Print,打印
+Print Quantity Sheet,打印无价作业单
+Print with Amounts,含价打印
+Profit and Margins,利润与毛利率
+Purchase Prices,采购价格
+Read,读取
+Recipient,收件人
+Refresh Access Review,刷新权限核查
+Review Purchase Prices,采购核价
+Review Sales Prices,销售核价
+Review grant without order submission permission,已授权核价但没有对应订单的提交权限
+Review permissions and outstanding drafts before turning off protection.,关闭保护前请核查权限和待核价草稿。
+Review the order before renaming it.,请先核价再变更订单编号。
+Reviewed At,核价时间
+Reviewed By,核价人
+Reviewing prices requires the corresponding price access.,核价人员必须同时拥有对应的价格查看权限。
+Roles,角色
+Row {0} needs a price or an explicit free item designation.,第 {0} 行请填写单价，赠品请明确勾选免费物料。
+Sales Prices,销售价格
+Sales and purchasing overlap,同时具有销售价和采购价权限
+"Saved permissions only. Company, record scope and field permissions still apply.",仅显示已保存的授权。实际权限仍受公司、单据范围及字段权限限制。
+Send,发送
+Submit,提交
+Temporary Amount Grants,临时金额授权
+Temporary amount protection does not allow this action.,当前临时金额权限不允许此操作。
+The company of an order awaiting price review cannot be changed.,待核价订单不能更改公司。
+The sheet requires additional field permissions.,该作业单需要额外的字段读取权限。
+This action is unavailable during temporary amount protection.,临时金额保护期间无法使用此操作。
+User Permissions,用户权限
+Valid Through,有效期至
+Visible Amount Categories,可见金额类别
+Warnings,风险提示
+"While enabled, only explicitly authorized users can see amounts. Existing document permissions still apply.",启用后仅明确授权的用户能查看对应金额，原有单据权限仍然有效。
+Write,修改
+Use Controlled Output to print this document.,请通过“受控输出”打印此单据。
+Turning on protection will cover {0} sales drafts and {1} purchase drafts.,启用后将纳入 {0} 张销售草稿和 {1} 张采购草稿。
+Ask a price reviewer to change the currency.,请由核价人员更改币种。
+The document failed validation. Check the required fields and ask a reviewer to verify pricing.,单据校验未通过。请先检查必填项，再请核价人核对价格。
+Pending emails will be held for review. Turning protection off will not resend them.,待发邮件将暂停发送，关闭保护后也不会自动补发，请核对后逐封处理。
+Held by temporary amount protection. Review before retrying.,临时金额保护已暂停此邮件，请核对后再决定是否重发。
+Controlled email could not be prepared.,无法生成受控邮件，请检查发件配置。
+Controlled email was not sent. Check the email queue.,受控邮件未发送，请检查邮件队列。

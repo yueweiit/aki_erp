@@ -224,7 +224,7 @@ class SalesOrderEntry {
 		);
 		this.page.btn_primary.toggle(!related).prop("disabled", !can_edit);
 		this.page.btn_secondary.toggle(!related).prop("disabled", !can_edit);
-		this.$attach?.toggle(!related).prop("disabled", !can_edit);
+		this.$attach?.toggle(!related && !frappe.boot?.aki_amount_protection?.enabled).prop("disabled", !can_edit);
 		this.$return.toggle(related).prop("disabled", this.desk_busy());
 	}
 

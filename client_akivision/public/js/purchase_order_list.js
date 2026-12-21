@@ -8,6 +8,7 @@ settings.add_fields = [
 	...(settings.add_fields || []),
 	"transaction_date",
 	"grand_total",
+	"company",
 	"custom_preferred_supplier",
 	"custom_procurement_flow_status",
 ];
@@ -25,6 +26,17 @@ settings.add_fields = [
 		if (native_onload) {
 			native_onload(listview);
 		}
+		if (frappe.boot?.aki_amount_protection?.pending?.["Purchase Order"]) {
+			listview.page.add_inner_button(__("Awaiting price review"), async () => {
+				const {message} = await frappe.call({
+					method: "client_akivision.utils.amount_review.pending_purchase_orders", type: "GET",
+				});
+				const filters = [["Purchase Order", "docstatus", "=", 0]];
+				if (!message.all_drafts) filters.push(["Purchase Order", "name", "in", message.names.length ? message.names : [""]]);
+				await listview.filter_area.clear(false);
+				await listview.filter_area.add(filters);
+			});
+		}
 		if (frappe.model.can_read("Purchase Receiving Notice")) {
 			listview.page.add_menu_item(__("Historical Receiving Notices"), () =>
 				frappe.set_route("List", "Purchase Receiving Notice"));
@@ -40,7 +52,7 @@ settings.add_fields = [
 
 		setup_purchase_order_columns(listview);
 		listview.render_header(true);
-		add_reconciliation_export_action(listview);
+		if (!frappe.boot?.aki_amount_protection?.enabled) add_reconciliation_export_action(listview);
 	};
 
 	function add_reconciliation_export_action(listview) {
@@ -93,7 +105,9 @@ settings.add_fields = [
 		const tag_column = listview.columns.find((column) => column.type === "Tag");
 		const status_column = listview.columns.find((column) => column.type === "Status");
 		const date_field = frappe.meta.get_docfield("Purchase Order", "transaction_date");
-		const total_field = frappe.meta.get_docfield("Purchase Order", "grand_total");
+		const protection = frappe.boot?.aki_amount_protection;
+		const show_total = !protection?.enabled || Object.values(protection.grants).some(rights => rights.includes("purchase"));
+		const total_field = show_total && frappe.meta.get_docfield("Purchase Order", "grand_total");
 		const preferred_supplier_field = frappe.meta.get_docfield("Purchase Order", "custom_preferred_supplier");
 
 		// Keep the list focused on fields needed to identify and triage an order.

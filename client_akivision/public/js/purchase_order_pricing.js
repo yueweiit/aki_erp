@@ -23,6 +23,7 @@ frappe.ui.form.on("Purchase Order Item", {
 });
 
 function schedule_aggregate_pricing(frm) {
+	if (frappe.boot?.aki_amount_protection?.enabled) return;
 	if (!frm || frm.__aki_aggregate_pricing_applying || frm.doc.ignore_pricing_rule) return;
 	clearTimeout(frm.__aki_aggregate_pricing_timer);
 	frm.__aki_aggregate_pricing_timer = setTimeout(() => preview_aggregate_pricing(frm), AKI_PO_PRICING_DELAY);

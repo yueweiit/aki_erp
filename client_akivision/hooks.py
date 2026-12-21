@@ -1101,3 +1101,23 @@ _aki_add_event("Delivery Note", "onload", "client_akivision.utils.customer_docum
 _aki_add_event("Delivery Note", "before_print", "client_akivision.utils.customer_documents.before_print")
 for _dt in ("Sales Order", "Delivery Note", "Quality Inspection"):
 	doctype_js[_dt].append("public/js/customer_documents.js")
+
+# Temporary rollout guard. No role, field permission or document share changes.
+app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026122101")
+auth_hooks.append("client_akivision.utils.amount_guard.authorize")
+after_request.insert(0, "client_akivision.utils.amount_guard.after_request")
+extend_bootinfo.append("client_akivision.utils.amount_protection.boot")
+for _dt in ("AKI Temporary Amount Protection", "AKI Amount Grant", "AKI Price Review"):
+	has_permission[_dt] = "client_akivision.utils.amount_protection.settings_permission"
+	permission_query_conditions[_dt] = "client_akivision.utils.amount_protection.settings_condition"
+for _event in ("before_validate", "before_update_after_submit", "before_cancel"):
+	_aki_add_event("*", _event, "client_akivision.utils.amount_fields.protect_inputs")
+for _dt in ("Sales Order", "Purchase Order"):
+	for _event, _handler in (
+		("after_insert", "register_new"), ("on_trash", "remove_pending"), ("before_rename", "prevent_rename"),
+		("validate", "freeze_company"), ("onload", "onload"), ("before_submit", "before_submit"),
+	):
+		_aki_add_event(_dt, _event, "client_akivision.utils.amount_review." + _handler)
+extend_doctype_class.setdefault("Email Queue", []).append("client_akivision.utils.amount_output.AmountEmailQueueMixin")
+extend_doctype_class["User"].append("client_akivision.utils.amount_output.AmountLoginMailMixin")
+_aki_add_event("*", "before_print", "client_akivision.utils.amount_output.before_print")

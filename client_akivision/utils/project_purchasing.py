@@ -8,10 +8,12 @@ TABLE = "custom_purchase_links"
 
 
 def checked_project(name, write=False, for_update=False):
+	from client_akivision.utils import amount_protection
 	from client_akivision.utils.project_permissions import require_project_finance
 	require_project_finance()
 	doc = frappe.get_doc("Project", name, for_update=for_update)
 	doc.check_permission("write" if write else "read")
+	amount_protection.require(doc.company, "purchase", "cost")
 	return doc
 
 

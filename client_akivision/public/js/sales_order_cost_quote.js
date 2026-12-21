@@ -1,6 +1,7 @@
 frappe.ui.form.on("Sales Order Item", {
 	async item_code(frm, cdt, cdn) {
 		const row = locals[cdt][cdn];
+		if (frappe.boot?.aki_amount_protection?.enabled) return;
 		if (!row.item_code || !frm.doc.company || !frm.doc.currency) return;
 		const selectedItem = row.item_code;
 		if (row.__selected_product_project && row.project === row.__selected_product_project) {

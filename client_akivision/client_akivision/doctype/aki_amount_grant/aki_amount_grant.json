@@ -1,0 +1,120 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Amount Grant",
+ "module": "Client Akivision",
+ "field_order": [
+  "user",
+  "company",
+  "expires_on",
+  "access_section",
+  "sales",
+  "purchase",
+  "cost",
+  "finance",
+  "profit",
+  "permissions",
+  "review_sales",
+  "review_purchase",
+  "allow_output",
+  "remarks"
+ ],
+ "fields": [
+  {
+   "fieldname": "user",
+   "fieldtype": "Link",
+   "label": "User",
+   "options": "User",
+   "reqd": 1,
+   "in_list_view": 1,
+   "columns": 3
+  },
+  {
+   "fieldname": "company",
+   "fieldtype": "Link",
+   "label": "Company",
+   "options": "Company",
+   "reqd": 1,
+   "in_list_view": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "expires_on",
+   "fieldtype": "Date",
+   "label": "Valid Through",
+   "in_list_view": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "access_section",
+   "fieldtype": "Section Break",
+   "label": "Visible Amount Categories"
+  },
+  {
+   "fieldname": "sales",
+   "fieldtype": "Check",
+   "label": "Sales Prices",
+   "default": "0"
+  },
+  {
+   "fieldname": "purchase",
+   "fieldtype": "Check",
+   "label": "Purchase Prices",
+   "default": "0"
+  },
+  {
+   "fieldname": "cost",
+   "fieldtype": "Check",
+   "label": "Cost and Valuation",
+   "default": "0"
+  },
+  {
+   "fieldname": "finance",
+   "fieldtype": "Check",
+   "label": "Financial Amounts",
+   "default": "0"
+  },
+  {
+   "fieldname": "profit",
+   "fieldtype": "Check",
+   "label": "Profit and Margins",
+   "default": "0"
+  },
+  {
+   "fieldname": "permissions",
+   "fieldtype": "Column Break",
+   "label": "Additional Actions"
+  },
+  {
+   "fieldname": "review_sales",
+   "fieldtype": "Check",
+   "label": "Review Sales Prices",
+   "default": "0",
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "review_purchase",
+   "fieldtype": "Check",
+   "label": "Review Purchase Prices",
+   "default": "0",
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "allow_output",
+   "fieldtype": "Check",
+   "label": "Output with Amounts",
+   "default": "0",
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "remarks",
+   "fieldtype": "Small Text",
+   "label": "Authorization Notes"
+  }
+ ],
+ "istable": 1,
+ "editable_grid": 1,
+ "permissions": []
+}

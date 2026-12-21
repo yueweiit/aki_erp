@@ -14,7 +14,7 @@ from pypika.terms import Criterion
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api.sales_delivery_history import ITEM_HEADERS, ORDER_LINE_HEADERS
 from client_akivision.client_akivision.api.sales_import_staging import completed_documents
-from client_akivision.utils import fulfilment_tasks
+from client_akivision.utils import amount_protection, fulfilment_tasks
 from client_akivision.utils import sales_dashboard_history as history
 
 DOCTYPE = "Sales Order"
@@ -572,19 +572,19 @@ def _sort_key(row):
 @frappe.whitelist(methods=["GET"])
 def get_orders(keyword: str = "", source: str = "all", company: str = "",
 	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0, po_no: str = "",
-	sales_person: str = "", task_view: str = ""):
+	sales_person: str = "", task_view: str = "", review_only: int = 0):
 	return _query_orders(keyword, source, company, from_date, to_date, start, pending_only, po_no,
-		sales_person, task_view)
+		sales_person, task_view, review_only=review_only)
 
 
 def _query_orders(keyword="", source="all", company="", from_date="", to_date="", start=0,
-	pending_only=0, po_no="", sales_person="", task_view="", *, export_filters=None):
+	pending_only=0, po_no="", sales_person="", task_view="", *, export_filters=None, review_only=0):
 	_check_read()
 	limit = _page_size(export_filters)
 	if source not in ("all", "formal", "archive"):
 		frappe.throw(_("Invalid sales data source."))
 	pending_only = cint(pending_only)
-	if pending_only or task_view:
+	if pending_only or task_view or cint(review_only):
 		source = "formal"
 	term, start = (keyword or "").strip(), max(0, cint(start))
 	po_no = (po_no or "").strip()
@@ -592,7 +592,7 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 	first_date, last_date = _dates(from_date, to_date)
 	fields = set(get_permitted_fields(DOCTYPE))
 	read_po_no = "po_no" in fields
-	read_amounts = AMOUNT_FIELDS <= fields
+	read_amounts = AMOUNT_FIELDS <= fields and amount_protection.allowed(company, "sales")
 	item_fields = _readable_child_fields(ITEM_DOCTYPE, "items")
 	read_prices = read_amounts and "rate" in item_fields
 	team_readable = "sales_person" in _readable_child_fields("Sales Team", "sales_team")
@@ -605,7 +605,11 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 		filters.extend(export_filters or [])
 		if sales_person:
 			filters.append(_sales_person_filter(fields, sales_person, team_readable))
-	if task_view:
+	if cint(review_only):
+		filters.append(["docstatus", "=", 0])
+		if not amount_protection.enabled():
+			filters.append(["name", "in", amount_protection.pending_names(DOCTYPE) or [""]])
+	elif task_view:
 		stage, company, condition = fulfilment_tasks.sales_step_filter(DOCTYPE, task_view, company)
 		filters.append(condition)
 	elif pending_only:
@@ -702,7 +706,8 @@ def get_archived_order(row: int, source_hash: str):
 				"read_po_no": "po_no" in fields, "read_delivery_date": "delivery_date" in fields,
 				"read_sales_person": bool({"custom_sales_person", "custom_excel_sales_person"} & fields)
 					or "sales_person" in _readable_child_fields("Sales Team", "sales_team"),
-				"read_amounts": AMOUNT_FIELDS <= fields, "read_prices": "rate" in _readable_child_fields(ITEM_DOCTYPE, "items"),
+				"read_amounts": AMOUNT_FIELDS <= fields and amount_protection.allowed(company, "sales"),
+				"read_prices": amount_protection.allowed(company, "sales") and "rate" in _readable_child_fields(ITEM_DOCTYPE, "items"),
 			})
 			return {
 				"data_import": task.name, "file_name": file_name, "sheet": book["sheet"], "columns": book["columns"],

@@ -9,7 +9,11 @@
 			const policy = frappe.boot.aki_permission_policy;
 			if (policy?.enabled && !policy.can_view_costs) return;
 			if (!frappe.perm.has_perm("Project", 9, "read", frm.doc)) return;
-			frm.add_custom_button(__("Purchase Commitments"), () => show(frm), __("Purchasing"));
+			const protection = frappe.boot.aki_amount_protection;
+			const grants = protection?.grants?.[frm.doc.company] || [];
+			if (!protection?.enabled || (grants.includes("purchase") && grants.includes("cost"))) {
+				frm.add_custom_button(__("Purchase Commitments"), () => show(frm), __("Purchasing"));
+			}
 			if (frappe.model.can_create("Purchase Order")) {
 				frm.add_custom_button(__("New Purchase Order"), () => frappe.new_doc("Purchase Order", {project: frm.doc.name, company: frm.doc.company}), __("Purchasing"));
 			}
