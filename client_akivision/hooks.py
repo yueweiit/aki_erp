@@ -48,7 +48,8 @@ required_apps = ["erpnext", "custom_filters"]
 # include js, css files in header of desk.html
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
 app_include_js = [
-	"/assets/client_akivision/js/job_home.js?v=2026122102",
+	"/assets/client_akivision/js/inventory_navigation.js?v=2026122101",
+	"/assets/client_akivision/js/job_home.js?v=2026122103",
 	"/assets/client_akivision/js/customer_quick_entry.js?v=2026120702",
 	"/assets/client_akivision/js/temporary_customer.js?v=2026121102",
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
@@ -226,6 +227,7 @@ boot_session = ["client_akivision.utils.workspace_sidebar.hide_selling_pos_and_n
 extend_bootinfo = [
 	"client_akivision.utils.list_quick_entry.extend_bootinfo",
 	"client_akivision.utils.auto_draft_read.extend_bootinfo",
+	"client_akivision.utils.inventory_navigation.configure",
 	"client_akivision.utils.job_home.extend_bootinfo",
 ]
 
@@ -413,6 +415,10 @@ has_permission = {
 # Hook on document methods and events
 
 doc_events = {
+	"Role": {
+		event: "client_akivision.utils.access_policy_setup.revoke_inventory_value_role"
+		for event in ("on_update", "on_trash", "after_rename")
+	},
 	"Customer": {"after_insert": "client_akivision.utils.quick_party_entry.after_customer_insert"},
 	"Supplier": {"after_insert": "client_akivision.utils.quick_party_entry.after_supplier_insert"},
 	"User": {
@@ -422,7 +428,10 @@ doc_events = {
 		],
 		"before_validate": "client_akivision.utils.user_form.prepare_job_roles",
 		"populate_role_profile_roles": "client_akivision.utils.user_form.load_job_role_preview",
-		"validate": "client_akivision.utils.user_form.apply_module_defaults",
+		"validate": [
+			"client_akivision.utils.user_form.apply_module_defaults",
+			"client_akivision.utils.access_policy_setup.sync_inventory_value_role",
+		],
 	},
 	"Item": {
 		"before_validate": [
@@ -862,6 +871,7 @@ boot_session.append("client_akivision.utils.access_policy.boot_session")
 boot_session.append("client_akivision.utils.customer_numbering.boot_session")
 
 override_whitelisted_methods.update({
+	"frappe.desk.desktop.get_desktop_page": "client_akivision.utils.inventory_navigation.get_desktop_page",
 	"erpnext.stock.utils.get_latest_stock_qty": "client_akivision.utils.access_policy_inventory.latest_stock_qty",
 	"erpnext.stock.dashboard.item_dashboard.get_data": "client_akivision.utils.access_policy_inventory.stock_dashboard",
 })

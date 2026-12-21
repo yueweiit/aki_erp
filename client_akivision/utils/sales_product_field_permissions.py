@@ -14,7 +14,6 @@ FINANCE_ROLES = ("System Manager", "Accounts User", "Accounts Manager", "China F
 FIELDS = {
 	"Item": ("valuation_rate", "last_purchase_rate", "standard_rate", "valuation_method",
 		"inventory_valuation_section", "purchasing_tab", "supplier_items", "custom_purchase_average_cost_html"),
-	"Bin": ("valuation_rate", "stock_value"),
 	"Sales Order": (*SO_COST_FIELDS, "custom_production_cost_section", "custom_cost_column", "custom_cost_last_updated"),
 	"Sales Order Item": ("valuation_rate", "gross_profit"),
 }

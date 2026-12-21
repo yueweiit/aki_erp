@@ -7,6 +7,7 @@
 	let landing;
 	function prepare(job) {
 		landing = {...job};
+		if (job.kind === "Report") return ["query-report", job.entity];
 		return job.kind === "Page" ? job.entity : frappe.router.slug(job.entity);
 	}
 
@@ -23,11 +24,12 @@
 		// app_include_js runs before Application.startup. Let the native router
 		// render just once; sidebar/view hints must never become list filters.
 		const route = home.target ? prepare(home.target) : "desktop";
-		history.replaceState(history.state, "", frappe.router.make_url([route]));
+		history.replaceState(history.state, "", frappe.router.make_url(Array.isArray(route) ? route : [route]));
 	}
 
 	function matches(route) {
 		if (!landing) return false;
+		if (landing.kind === "Report") return route[0] === "query-report" && route[1] === landing.entity;
 		return landing.kind === "Page" ? route[0] === landing.entity
 			: route[0] === "List" && route[1] === landing.entity && route[2] === "List";
 	}

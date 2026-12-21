@@ -26,8 +26,10 @@ def visible_warehouse_names(company, requested=None, *, include_disabled=True):
 
 
 def visible_item_groups(item_group):
-	frappe.has_permission("Item Group", "read", doc=item_group, throw=True)
-	return [item_group, *get_descendants_of("Item Group", item_group)]
+	frappe.has_permission("Item Group", "select", doc=item_group, throw=True)
+	# Select-only readers cannot list group documents. Expand just the selected
+	# branch internally; the report intersects it with the readable Item query.
+	return [item_group, *get_descendants_of("Item Group", item_group, ignore_permissions=True)]
 
 
 def show_current_zero_finished_goods(filters):
@@ -58,68 +60,10 @@ def pending_production_column():
 
 
 def execute(filters):
-	company = filters.get("company") or frappe.defaults.get_user_default("Company")
-	if not company:
-		frappe.throw(_("Please select a company."))
-	frappe.has_permission("Company", "read", doc=company, throw=True)
-	frappe.has_permission("Bin", "read", throw=True)
-	warehouses = visible_warehouse_names(company, filters.get("warehouse"), include_disabled=False)
-	show_zero = show_current_zero_finished_goods(filters)
-	item_groups = visible_item_groups(filters["item_group"]) if filters.get("item_group") else None
-	item_filters = {"is_stock_item": 1}
-	if item_groups is not None:
-		item_filters["item_group"] = ["in", item_groups]
-	items = frappe.get_list("Item", filters=item_filters,
-		fields=["name", "item_name", "stock_uom"], limit_page_length=0)
-	columns = [{"label": _(label), "fieldname": name, "fieldtype": kind, **extra} for label, name, kind, extra in [
-		("Item Code", "item_code", "Link", {"options": "Item", "width": 180}),
-		("Item Name", "item_name", "Data", {"width": 180}),
-		("Warehouse", "warehouse", "Link", {"options": "Warehouse", "width": 180}),
-		("Actual Qty", "actual_qty", "Float", {"width": 120}),
-		("Stock UOM", "stock_uom", "Link", {"options": "UOM", "width": 90}),
-	]]
-	if show_zero:
-		columns.insert(4, pending_production_column())
-	if not warehouses or not items:
-		return columns, []
-	to_date = getdate(filters.get("to_date") or nowdate())
-	# Explicit allowed sets precede aggregation. Do not aggregate globally then filter totals.
-	quantities = frappe.db.sql("""SELECT item_code,warehouse,SUM(actual_qty) AS actual_qty
-		FROM `tabStock Ledger Entry` WHERE company=%s AND warehouse IN %s AND item_code IN %s
-		AND posting_date<=%s AND is_cancelled=0 GROUP BY item_code,warehouse
-		HAVING ABS(SUM(actual_qty))>0.000001 ORDER BY item_code,warehouse""",
-		(company, tuple(warehouses), [i.name for i in items], to_date), as_dict=True)
-	by_code = {i.name: i for i in items}
-	if show_zero:
-		by_position = {(row.item_code, row.warehouse): row for row in quantities}
-		for bin_row in get_finished_goods_bins(warehouses, item_groups):
-			if bin_row.item_code not in by_code:
-				continue
-			position = (bin_row.item_code, bin_row.warehouse)
-			row = by_position.get(position)
-			if row is None:
-				row = by_position[position] = frappe._dict(
-					item_code=bin_row.item_code, warehouse=bin_row.warehouse, actual_qty=0,
-				)
-			row.planned_qty = flt(bin_row.planned_qty)
-		quantities = [by_position[position] for position in sorted(by_position)]
-	rows = [{**row, "item_name": by_code[row.item_code].item_name,
-		"stock_uom": by_code[row.item_code].stock_uom, "actual_qty": flt(row.actual_qty)} for row in quantities]
-	if show_zero:
-		for row in rows:
-			row.setdefault("planned_qty", 0.0)
-	if not filters.get("warehouse"):
-		from client_akivision.client_akivision.report.realtime_inventory.realtime_inventory import (
-			purchase_columns, unassigned_purchase,
-		)
-		pending, transit = unassigned_purchase(company, to_date, item_groups)
-		columns.extend(purchase_columns(to_date, include_transit=True))
-		# A scoped report has a row per physical position. Show the company total once, separately.
-		for code in sorted((pending.keys() | transit.keys()) & by_code.keys()):
-			rows.append(dict(item_code=code, item_name=by_code[code].item_name, stock_uom=by_code[code].stock_uom,
-				warehouse=None, actual_qty=0, planned_qty=0, pending_purchase_qty=pending.get(code, 0),
-				in_transit_qty=transit.get(code, 0)))
-	return columns, rows
+	"""Compatibility entry for callers that explicitly request a quantity-only report."""
+	from client_akivision.client_akivision.report.realtime_inventory.realtime_inventory import inventory_rows
+
+	return inventory_rows(frappe._dict(filters or {}), include_values=False)
 
 
 @frappe.whitelist()
@@ -142,7 +86,7 @@ def latest_stock_qty(item_code, warehouse=None):
 def stock_dashboard(item_code=None, warehouse=None, item_group=None, start=0, sort_by="actual_qty", sort_order="desc"):
 	from erpnext.stock.dashboard.item_dashboard import get_data as original
 	from frappe.utils import cint, escape_html
-	if not policy.enabled():
+	if not policy.enabled() and policy.can_view_inventory_value():
 		return original(item_code, warehouse, item_group, start, sort_by, sort_order)
 	quantity_fields = ["projected_qty", "reserved_qty", "reserved_qty_for_production", "reserved_qty_for_sub_contract", "actual_qty"]
 	if sort_by not in ["item_code", "warehouse", *quantity_fields] or sort_order.lower() not in {"asc", "desc"}:
@@ -156,7 +100,7 @@ def stock_dashboard(item_code=None, warehouse=None, item_group=None, start=0, so
 	if not items or not warehouses:
 		return []
 	fields = ["item_code", "warehouse", *quantity_fields]
-	if policy.can_view_costs():
+	if policy.can_view_inventory_value():
 		fields.append("valuation_rate")
 	rows = frappe.get_list("Bin", filters={"item_code": ["in", list(by_code)], "warehouse": ["in", warehouses]},
 		or_filters={field: ["!=", 0] for field in quantity_fields}, fields=fields,

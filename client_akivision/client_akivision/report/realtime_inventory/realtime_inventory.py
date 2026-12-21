@@ -1,9 +1,13 @@
+from collections import defaultdict
+
 import frappe
 from frappe import _
 from frappe.utils import flt, getdate, nowdate
 
+from custom_filters.custom_filters.warehouse import inventory_locations
 from erpnext.stock.report.stock_balance.stock_balance import execute as execute_stock_balance
 
+from client_akivision.utils import access_policy as policy
 from client_akivision.utils.access_policy_inventory import (
     get_finished_goods_bins,
     pending_production_column,
@@ -15,101 +19,146 @@ from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
 def execute(filters=None):
-    from client_akivision.utils import access_policy as policy
-    if policy.enabled() and (not policy.is_admin() or not policy.can_view_costs()):
-        from client_akivision.utils.access_policy_inventory import execute as scoped_inventory
-        return scoped_inventory(frappe._dict(filters or {}))
-    filters = frappe._dict(filters or {})
+    return inventory_rows(frappe._dict(filters or {}), include_values=policy.can_view_inventory_value())
+
+
+def _item_scope(filters, item_groups):
+    requested = filters.get("item_code")
+    if isinstance(requested, str):
+        requested = frappe.parse_json(requested) if requested.startswith("[") else [requested]
+    item_filters = {"is_stock_item": 1}
+    if requested:
+        if not isinstance(requested, list) or not all(isinstance(v, str) and v for v in requested):
+            frappe.throw(_("Invalid item selection."))
+        item_filters["name"] = ["in", requested]
+    if item_groups is not None:
+        item_filters["item_group"] = ["in", item_groups]
+    # The site's configured finished groups are enforced by the responsibility policy.
+    # Without that policy the dedicated sales role still means finished goods only.
+    if not policy.enabled() and not policy.is_admin() and policy.FINISHED_STOCK in policy.roles():
+        if item_groups is not None and FINISHED_GOODS_ITEM_GROUP not in item_groups:
+            return {}
+        item_filters["item_group"] = FINISHED_GOODS_ITEM_GROUP
+    fields = ["name", "item_name", "stock_uom", "item_group"]
+    meta = frappe.get_meta("Item")
+    fields.extend(field for field in ("custom_version", "custom_applicable_model") if meta.has_field(field))
+    return {r.name: r for r in frappe.get_list("Item", filters=item_filters, fields=fields, limit_page_length=0)}
+
+
+def inventory_rows(filters, *, include_values):
     company = filters.get("company") or frappe.defaults.get_user_default("Company")
     if not company:
-        frappe.throw(_("请先选择公司"))
-    frappe.has_permission("Company", "read", doc=company, throw=True)
+        frappe.throw(_("Please select a company."))
+    frappe.has_permission("Company", "select", doc=company, throw=True)
+    for doctype in ("Item", "Bin", "Warehouse"):
+        frappe.has_permission(doctype, "read", throw=True)
 
-    from_date = filters.get("from_date") or nowdate()
-    to_date = filters.get("to_date") or nowdate()
+    to_date = getdate(filters.get("to_date") or nowdate())
+    from_date = getdate(filters.get("from_date") or to_date)
+    if from_date > to_date:
+        frappe.throw(_("From Date cannot be after To Date."))
     warehouse = filters.get("warehouse")
-    item_group = filters.get("item_group")
     show_zero = show_current_zero_finished_goods(filters)
-    columns = get_columns(show_zero)
-
-    warehouses = visible_warehouse_names(company, warehouse)
+    columns = get_columns(show_zero, include_values)
+    if not warehouse:
+        columns.extend(purchase_columns(to_date, include_transit=False))
+    warehouses = visible_warehouse_names(company, warehouse, include_disabled=include_values)
     if not warehouses:
         return columns, []
-    item_groups = visible_item_groups(item_group) if item_group else None
+    item_groups = visible_item_groups(filters.item_group) if filters.item_group else None
+    items = _item_scope(filters, item_groups)
+    if not items:
+        return columns, []
 
-    _columns, stock_rows = execute_stock_balance(
-        frappe._dict(
-            {
-                "company": company,
-                "from_date": from_date,
-                "to_date": to_date,
-                "item_group": item_group,
-                "warehouse": [warehouse] if warehouse else None,
-                "ignore_closing_balance": 0,
-                "include_zero_stock_items": int(show_zero),
-                "show_stock_ageing_data": 0,
-                "show_variant_attributes": 0,
-                "show_alt_uom_balance": 0,
-            }
-        )
-    )
-
-    stock_rows = [
-        row for row in stock_rows
-        if row.warehouse in warehouses
-        and (not show_zero or row.bal_qty or row.bal_val or row.item_group == FINISHED_GOODS_ITEM_GROUP)
-    ]
-    planned_qty = {}
+    # Pass the permitted leaves and codes to both closing-balance and ledger queries.
+    _columns, balances = execute_stock_balance(frappe._dict(
+        company=company, from_date=from_date, to_date=to_date, item_code=list(items),
+        warehouse=sorted(warehouses), warehouse_leaves_only=True, include_zero_stock_items=1,
+        show_stock_ageing_data=0, show_variant_attributes=0, show_alt_uom_balance=0,
+    ))
+    positions = {}
+    for row in balances:
+        if row.warehouse not in warehouses or row.item_code not in items:
+            continue
+        if (row.bal_qty or row.in_qty or row.out_qty or (include_values and row.bal_val)
+                or (show_zero and row.item_group == FINISHED_GOODS_ITEM_GROUP)):
+            positions[row.item_code, row.warehouse] = row
+    planned = {}
     if show_zero:
-        stock_positions = {(row.item_code, row.warehouse) for row in stock_rows}
         for row in get_finished_goods_bins(warehouses, item_groups):
-            planned_qty[row.item_code] = planned_qty.get(row.item_code, 0.0) + flt(row.planned_qty)
-            if (row.item_code, row.warehouse) not in stock_positions:
-                stock_rows.append(frappe._dict(
-                    item_code=row.item_code, warehouse=row.warehouse, item_group=FINISHED_GOODS_ITEM_GROUP,
-                ))
-    in_transit = get_purchase_in_transit(company, to_date, warehouses, item_groups)
+            if row.item_code in items and row.warehouse in warehouses:
+                key = (row.item_code, row.warehouse)
+                planned[key] = flt(row.planned_qty)
+                positions.setdefault(key, frappe._dict())
+
+    transit = get_purchase_in_transit(company, to_date, warehouses, item_groups,
+                                      by_position=True, item_codes=tuple(items))
     pending = {}
     if not warehouse:
-        pending, unassigned = unassigned_purchase(company, to_date, item_groups)
-        columns.extend(purchase_columns(to_date, include_transit=False))
-        for code in pending.keys() | unassigned.keys():
-            in_transit[code] = in_transit.get(code, 0) + unassigned.get(code, 0)
-    codes = {row.item_code for row in stock_rows} | in_transit.keys()
-    historical_locations = get_historical_locations(company, from_date, warehouses, codes)
-    rows = summarize_by_item(stock_rows, from_date, to_date, in_transit, historical_locations)
-    if pending:
-        for row in rows:
-            row.pending_purchase_qty = pending.get(row.item_code, 0.0)
-    if show_zero:
-        for row in rows:
-            row.planned_qty = planned_qty.get(row.item_code, 0.0)
-    return columns, rows
+        pending, unassigned = unassigned_purchase(company, to_date, item_groups, item_codes=tuple(items))
+        for code in (pending.keys() | unassigned.keys()) & items.keys():
+            transit[code, None] = unassigned.get(code, 0)
+    for key in transit:
+        if key[0] in items and (key[1] is None or key[1] in warehouses):
+            positions.setdefault(key, frappe._dict())
+
+    locations = inventory_locations({wh for code, wh in positions if wh}) if positions else {}
+    history = get_historical_locations(company, from_date, warehouses, {code for code, wh in positions})
+    result = []
+    for (code, wh), row in sorted(positions.items(), key=lambda pair: (pair[0][0], pair[0][1] or "")):
+        item = items[code]
+        _warehouse_group, location, label = locations.get(wh, (None, None, wh))
+        data = frappe._dict(
+            item_code=code, item_name=item.item_name or code, stock_uom=item.stock_uom,
+            version=item.get("custom_version"), applicable_model=item.get("custom_applicable_model"),
+            item_group=item.item_group, warehouse=wh, warehouses=label if wh else _("Unassigned warehouse"),
+            new_location=location, historical_location=history.get(code, ""), count_date=to_date,
+            opening_qty=flt(row.opening_qty), in_qty=flt(row.in_qty), out_qty=flt(row.out_qty),
+            actual_qty=flt(row.bal_qty), in_transit_qty=flt(transit.get((code, wh))),
+        )
+        data.theoretical_qty = flt(data.opening_qty + data.in_qty - data.out_qty)
+        data.difference_qty = flt(data.actual_qty - data.theoretical_qty)
+        if show_zero:
+            data.planned_qty = planned.get((code, wh), 0.0)
+        if not warehouse and to_date == getdate(nowdate()):
+            data.pending_purchase_qty = 0.0 if wh else flt(pending.get(code))
+        if include_values:
+            data.stock_value = flt(row.bal_val)
+            data.valuation_rate = data.stock_value / data.actual_qty if data.actual_qty else 0.0
+        result.append(data)
+    return columns, result
 
 
-def get_columns(show_zero=False):
+def get_columns(show_zero=False, include_values=False):
     columns = [
-        {"label": "物料编码", "fieldname": "item_code", "fieldtype": "Link", "options": "Item", "width": 150},
-        {"label": "物料名称", "fieldname": "item_name", "fieldtype": "Data", "width": 180},
-        {"label": "版本", "fieldname": "version", "fieldtype": "Data", "width": 70},
-        {"label": "适用机种", "fieldname": "applicable_model", "fieldtype": "Data", "width": 100},
-        {"label": "类别", "fieldname": "item_group", "fieldtype": "Link", "options": "Item Group", "width": 100},
-        {"label": "期初库存", "fieldname": "opening_qty", "fieldtype": "Float", "width": 100},
-        {"label": "总入库", "fieldname": "in_qty", "fieldtype": "Float", "width": 90},
-        {"label": "总出库", "fieldname": "out_qty", "fieldtype": "Float", "width": 90},
-        {"label": "期末库存", "fieldname": "actual_qty", "fieldtype": "Float", "width": 100},
-        {"label": "采购在途数量", "fieldname": "in_transit_qty", "fieldtype": "Float", "width": 110},
-        {"label": "新库位", "fieldname": "new_location", "fieldtype": "Data", "width": 180},
-        {"label": "历史库位", "fieldname": "historical_location", "fieldtype": "Data", "width": 180},
-        {"label": "仓库", "fieldname": "warehouses", "fieldtype": "Data", "width": 180},
-        {"label": "盘点日期", "fieldname": "count_date", "fieldtype": "Date", "width": 100},
-        {"label": "单位成本", "fieldname": "valuation_rate", "fieldtype": "Currency", "width": 100},
-        {"label": "库存金额", "fieldname": "stock_value", "fieldtype": "Currency", "width": 110},
-        {"label": "理论余数", "fieldname": "theoretical_qty", "fieldtype": "Float", "width": 100},
-        {"label": "差值", "fieldname": "difference_qty", "fieldtype": "Float", "width": 80},
+        {"label": _("Item Code"), "fieldname": "item_code", "fieldtype": "Link", "options": "Item", "width": 155},
+        {"label": _("Item Name"), "fieldname": "item_name", "fieldtype": "Data", "width": 165},
+        {"label": _("Warehouse"), "fieldname": "warehouses", "fieldtype": "Data", "width": 145},
+        {"label": _("Stock Location"), "fieldname": "new_location", "fieldtype": "Data", "width": 125},
+        {"label": _("Opening Stock Qty"), "fieldname": "opening_qty", "fieldtype": "Float", "width": 105},
+        {"label": _("Total Inbound Qty"), "fieldname": "in_qty", "fieldtype": "Float", "width": 105},
+        {"label": _("Total Outbound Qty"), "fieldname": "out_qty", "fieldtype": "Float", "width": 105},
+        {"label": _("Closing Stock Qty"), "fieldname": "actual_qty", "fieldtype": "Float", "width": 105},
+        {"label": _("Purchase Qty in Transit"), "fieldname": "in_transit_qty", "fieldtype": "Float", "width": 125},
+        {"label": _("Stock UOM"), "fieldname": "stock_uom", "fieldtype": "Data", "width": 90},
+        {"label": _("Item Version"), "fieldname": "version", "fieldtype": "Data", "width": 90},
+        {"label": _("Applicable Model"), "fieldname": "applicable_model", "fieldtype": "Data", "width": 120},
+        {"label": _("Item Group"), "fieldname": "item_group", "fieldtype": "Data", "width": 120},
+        {"label": _("Historical Locations"), "fieldname": "historical_location", "fieldtype": "Data", "width": 180},
+        {"label": _("Stock Count Date"), "fieldname": "count_date", "fieldtype": "Date", "width": 115},
+        {"label": _("Theoretical Qty"), "fieldname": "theoretical_qty", "fieldtype": "Float", "width": 115},
+        {"label": _("Difference Qty"), "fieldname": "difference_qty", "fieldtype": "Float", "width": 105},
     ]
     if show_zero:
         columns.insert(9, pending_production_column())
+    if include_values:
+        columns.extend([
+            # Keep the numeric value. Server-side CSV/XLSX totals sum every Currency
+            # column regardless of disable_total, so format this non-additive rate in Desk.
+            {"label": _("Unit Cost"), "fieldname": "valuation_rate", "fieldtype": "Data",
+             "align": "right", "disable_total": 1, "width": 115},
+            {"label": _("Stock Value"), "fieldname": "stock_value", "fieldtype": "Currency", "width": 130},
+        ])
     return columns
 
 
@@ -135,23 +184,24 @@ def _permitted(doctype, company):
     return _apply_document_read(query, doctype, frappe.session.user).get_sql().replace("%", "%%")
 
 
-def unassigned_purchase(company, to_date, item_groups=None):
+def unassigned_purchase(company, to_date, item_groups=None, *, item_codes=None):
     """Company-level only. Never post projected balances to a placeholder Bin."""
-    from collections import defaultdict
     from client_akivision.utils.supply_buying import orders_by_request
 
     pending = defaultdict(float)
-    transit = get_purchase_in_transit(company, to_date, (), item_groups, unassigned=True)
+    transit = get_purchase_in_transit(company, to_date, (), item_groups, unassigned=True, item_codes=item_codes)
     if getdate(to_date) != getdate(nowdate()) or not (allowed := _permitted("Material Request", company)):
         return pending, transit
     group = "AND i.item_group IN %(groups)s" if item_groups is not None else ""
+    if item_codes:
+        group += " AND r.item_code IN %(codes)s"
     requests = frappe.db.sql(f"""SELECT r.name, r.item_code, r.stock_qty
         FROM `tabMaterial Request Item` r JOIN `tabMaterial Request` m ON m.name=r.parent
         JOIN tabItem i ON i.name=r.item_code
         WHERE m.company=%(company)s AND m.docstatus=1 AND m.material_request_type='Purchase'
         AND m.name IN ({allowed}) AND m.status NOT IN ('Stopped','Cancelled','Received','Completed')
         AND i.is_stock_item=1 AND COALESCE(r.warehouse,'')='' {group}""",
-        {"company": company, "groups": tuple(item_groups or ())}, as_dict=True)
+        {"company": company, "groups": tuple(item_groups or ()), "codes": item_codes}, as_dict=True)
     ordered = defaultdict(float)
     for row in orders_by_request([r.name for r in requests]):
         if row.docstatus == 1:
@@ -163,7 +213,7 @@ def unassigned_purchase(company, to_date, item_groups=None):
     return pending, transit
 
 
-def get_purchase_in_transit(company, to_date, warehouses, item_groups=None, *, unassigned=False):
+def get_purchase_in_transit(company, to_date, warehouses, item_groups=None, *, unassigned=False, by_position=False, item_codes=None):
     if unassigned:
         if not (allowed := _permitted("Purchase Order", company)):
             return {}
@@ -178,9 +228,13 @@ def get_purchase_in_transit(company, to_date, warehouses, item_groups=None, *, u
     if item_groups is not None:
         group_condition = "AND i.item_group IN %(item_groups)s"
         params["item_groups"] = tuple(item_groups)
+    if item_codes:
+        group_condition += " AND poi.item_code IN %(codes)s"
+        params["codes"] = tuple(item_codes)
+    warehouse_column = ", ordered.warehouse" if by_position else ""
     rows = frappe.db.sql(
         f"""WITH order_lines AS (
-            SELECT poi.name, poi.item_code, poi.stock_qty
+            SELECT poi.name, poi.item_code, poi.warehouse, poi.stock_qty
             FROM `tabPurchase Order` po
             JOIN `tabPurchase Order Item` poi ON poi.parent = po.name
             JOIN `tabItem` i ON i.name = poi.item_code
@@ -208,13 +262,15 @@ def get_purchase_in_transit(company, to_date, warehouses, item_groups=None, *, u
             SELECT order_line, SUM(received) AS received
             FROM receipt_quantities GROUP BY order_line
         )
-        SELECT ordered.item_code,
+        SELECT ordered.item_code{warehouse_column},
             SUM(GREATEST(ordered.stock_qty - COALESCE(receipts.received, 0), 0)) AS in_transit_qty
         FROM order_lines ordered
         LEFT JOIN received_per_line receipts ON receipts.order_line = ordered.name
-        GROUP BY ordered.item_code HAVING in_transit_qty > 0""",
+        GROUP BY ordered.item_code{warehouse_column} HAVING in_transit_qty > 0""",
         params, as_dict=True,
     )
+    if by_position:
+        return {(row.item_code, row.warehouse): flt(row.in_transit_qty) for row in rows}
     return {row.item_code: flt(row.in_transit_qty) for row in rows}
 
 
@@ -232,101 +288,3 @@ def get_historical_locations(company, from_date, warehouses, item_codes):
     for row in rows:
         locations.setdefault(row.item_code, []).append(row.warehouse)
     return {item_code: ", ".join(sorted(set(warehouses))) for item_code, warehouses in locations.items()}
-
-
-def summarize_by_item(stock_rows, from_date, to_date, in_transit=None, historical_locations=None):
-    in_transit = in_transit or {}
-    historical_locations = historical_locations or {}
-    item_codes = list({row.item_code for row in stock_rows} | set(in_transit))
-    if not item_codes:
-        return []
-
-    item_fields = ["name", "item_group", "item_name"]
-    item_meta = frappe.get_meta("Item")
-    if item_meta.has_field("custom_version"):
-        item_fields.append("custom_version")
-    if item_meta.has_field("custom_applicable_model"):
-        item_fields.append("custom_applicable_model")
-
-    item_details = {
-        row.name: row
-        for row in frappe.get_list(
-            "Item",
-            filters={"name": ["in", item_codes]},
-            fields=item_fields, limit_page_length=0,
-        )
-    }
-
-    summary = {}
-    for row in stock_rows:
-        if row.item_code not in item_details:
-            continue
-        data = summary.setdefault(
-            row.item_code,
-            frappe._dict(
-                {
-                    "item_code": row.item_code,
-                    "item_name": row.item_name or item_details[row.item_code].get("item_name") or row.item_code,
-                    "version": item_details[row.item_code].get("custom_version") or "",
-                    "applicable_model": item_details[row.item_code].get("custom_applicable_model") or "",
-                    "item_group": row.item_group,
-                    "opening_qty": 0.0,
-                    "in_qty": 0.0,
-                    "out_qty": 0.0,
-                    "actual_qty": 0.0,
-                    "stock_value": 0.0,
-                    "warehouses": [],
-                    "new_location": "",
-                    "historical_location": historical_locations.get(row.item_code, ""),
-                    "count_date": to_date,
-                    "in_transit_qty": flt(in_transit.get(row.item_code, 0)),
-                },
-            ),
-        )
-        data.opening_qty += flt(row.opening_qty)
-        data.in_qty += flt(row.in_qty)
-        data.out_qty += flt(row.out_qty)
-        data.actual_qty += flt(row.bal_qty)
-        data.stock_value += flt(row.bal_val)
-        if row.warehouse:
-            data.warehouses.append(row.warehouse)
-
-    result = []
-    for row in summary.values():
-        row.warehouses = ", ".join(sorted(set(row.warehouses)))
-        row.new_location = row.warehouses
-        row.valuation_rate = flt(row.stock_value / row.actual_qty) if row.actual_qty else 0.0
-        row.theoretical_qty = flt(row.opening_qty + row.in_qty - row.out_qty)
-        row.difference_qty = flt(row.actual_qty - row.theoretical_qty)
-        result.append(row)
-
-    for item_code, qty in in_transit.items():
-        if item_code in summary or item_code not in item_details:
-            continue
-        details = item_details[item_code]
-        result.append(
-            frappe._dict(
-                {
-                    "item_code": item_code,
-                    "item_name": details.get("item_name") or item_code,
-                    "version": details.get("custom_version") or "",
-                    "applicable_model": details.get("custom_applicable_model") or "",
-                    "item_group": details.get("item_group") or "",
-                    "opening_qty": 0.0,
-                    "in_qty": 0.0,
-                    "out_qty": 0.0,
-                    "actual_qty": 0.0,
-                    "stock_value": 0.0,
-                    "warehouses": "",
-                    "new_location": "",
-                    "historical_location": historical_locations.get(item_code, ""),
-                    "count_date": to_date,
-                    "valuation_rate": 0.0,
-                    "theoretical_qty": 0.0,
-                    "difference_qty": 0.0,
-                    "in_transit_qty": flt(qty),
-                }
-            )
-        )
-
-    return sorted(result, key=lambda row: row.item_code)

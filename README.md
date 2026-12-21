@@ -14,15 +14,21 @@ akivision
 
 ### 物料主档与库存查询
 
-物料列表用于维护编码、名称、物料组、产品分类、版本和单位等主档；`custom_filters/public/js/item_list.js` 移除库存快照、主档预计数量和仓库汇总列，同时兼容旧列表列配置。选中一个或多个物料后可通过“查看库存”跳转原生 Bin，并携带物料筛选。物料表单的非销售库存物料也提供此入口，销售产品保留原有授权仓库库存弹窗。价格卡片渲染器在原生首次刷新前安装；没有物料价格读取权限的库存用户不请求价格卡片，不改变后端价格权限。
+物料列表用于维护编码、名称、物料组、产品分类、版本和单位等主档。`custom_filters/public/js/item_list.js` 从默认列和旧列配置中移除库存快照、主档预计数量和仓库汇总列。物料列表选中一项或多项后点击“查看库存”，或在已保存的库存物料表单中点击同名按钮，均打开按物料筛选的实时库存。没有报表入口时不显示按钮。销售订单仍可在单内查看授权仓库库存。
 
 基础资料的“产品表”复用原生物料列表，固定查询物料组为“成品”的启用销售物料。从产品表新增时固定使用“成品”物料组，保存时由服务端核验。翻页、计数、选中导出和筛选结果导出均按此范围处理；原生导出中的“全部记录”和“5 条记录”也采用产品表范围。实现见 `client_akivision/client_akivision/page/sales_products/sales_products.js` 及 `client_akivision/utils/item_categories.py`。
 
-库存模块顶部提供“库存明细”和“实时库存”。库存明细复用原生 Bin 的逐物料余额，仓库、库位和实际库存分别显示，同时提供预留、单位和库存金额。库位取自仓库树中的实际入账位置，直接记在仓库下的库存显示为无单独库位。仓库层级、库位权限显示及排序规则见 Custom Filters 的库存列表说明。公司通过顶部筛选选择，公司变化会清除旧仓库范围，仓库组筛选只返回有权限的下级仓库。实时库存继续使用已有 `Realtime Inventory` 报表，保留公司、仓库和日期筛选及既有计算。两种查询不回写 Item 中的数量字段，也不创建库存或总账记录。
+库存模块根据当前账号展示入口。`utils/inventory_navigation.py` 在原生模块和权限过滤后处理桌面、侧栏及搜索。普通岗位只保留有权打开的“实时库存”，生产、品质、销售等业务仍在各自模块和关联单据办理。纯只读账号只保留对应的查询入口。仓管（Stock User 或 Stock Manager）和全权限账号保留已授权的库存操作与“库存明细”。`public/js/inventory_navigation.js` 将普通岗位的旧库存首页和 Bin 列表链接转到实时库存，保留精确的物料筛选。原生单据权限继续生效。
+
+“库存明细”使用原生 Bin 逐物料、逐库位显示余额、预留和在途数量。“实时库存”由 `client_akivision/report/realtime_inventory/realtime_inventory.py` 先核验公司、可读物料及仓库范围，再使用 ERPNext Stock Balance 查询已授权叶仓的期初、收发和期末数量。仓库与库位分列，按采购明细的入库位置统计在途。不筛选仓库时，未定仓待购和在途按物料另列一次，待购仅在查询当天时显示。报表不创建库存或总账记录。
+
+`utils/access_policy.py:can_view_inventory_value` 只允许 Administrator 或同时具有 AKI Business Administrator 和 AKI Cost Viewer 的账号查看单位成本及库存金额。此规则独立于负责范围开关，适用于实时库存、导出和 `api/sales_product_item_details.py` 的库存估值及物料详情接口。普通用户的报表和导出均不含这两列。报表只合计可相加的数量和金额，单位成本合计留空。为兼容 Frappe 的导出合计，`valuation_rate` 使用 Data 列元数据并保留数值，页面按货币显示。启用临时金额保护时，`utils/amount_guard.py` 按原始列顺序同步筛选明细、合计和表头。
+
+安装及迁移时，`utils/access_policy_setup.py:ensure_inventory_access` 为 Bin 的两个估值字段保留独立权限级别。优先复用无冲突的现有级别，否则从第 9 级向下选择空闲级别，保留站点已有的其他授权。如果没有空闲级别，安装或迁移会提示管理员处理冲突。存量用户在迁移时同步派生角色 AKI Inventory Value Reader，保存用户时根据实际岗位自动增减。停用、删除或改名任一来源角色时同步撤销派生授权。异常残留的派生角色无法单独读取 Bin 数据。
 
 `utils/stock_sidebar.py` 与 `utils/report_sidebar.py` 在迁移时保持上述标准入口置顶；`utils/workspace_sidebar.py` 在 boot 中重排当前用户已经获授权的库存链接，不增加报表或单据权限。标准入口不携带 `filters`、`route_options` 或 `tab`；带这些参数的自定义库存/实时库存入口保留名称和范围，迁移去重时区分不同路由，不会替代标准入口。`public/js/sidebar_icons.js` 在实际渲染时翻译标准入口，侧栏编辑模式不重命名。基础资料中的标准 Bin 入口显示为“库存明细”，保留原 DocType 名和路由。历史 `custom_live_stock_*` 字段继续保存 Excel 快照和支持原导入映射，默认不进入物料列表；快照数量标签改为 `Inventory Snapshot Quantity`，避免被当作当前库存。
 
-相关客户端文件由 `custom_filters`、本 App 的 `hooks.py:doctype_js/doctype_list_js` 加载，无新增业务表或字段。库存读取沿用 Frappe 的 Bin、Warehouse、公司和报表权限；无 Bin 读取权限的用户不显示“查看库存”。本分支的中文资源位于 `translations/zh.csv`，英文采用源文案；列表相关西班牙语沿用 `custom_filters/translations/es.csv`。
+本功能不新增业务表或字段。升级时同步 `client_akivision`、`custom_filters`、`erpnext` 三个 App，执行常规站点迁移与前端资源构建，重启服务并刷新桌面缓存后核对岗位。中文资源位于 `translations/zh.csv`，英文采用源文案。列表相关西班牙语沿用 `custom_filters/translations/es.csv`。
 
 ### 手工出入库与期初库存
 
@@ -77,6 +83,7 @@ akivision
 | 业务、销售主管 | 销售订单 · 待处理 |
 | 采购、生产、品质 | 分别进入采购申请、生产工单、质检单的「待我处理」 |
 | 仓管 | 库存明细 |
+| 仅库存只读且报表可用 | 实时库存 |
 | 工程、主数据 | 分别进入项目工作台、物料表 |
 
 相同入口合并。没有待处理任务时可切换到「全部单据」。缺少任务视图权限时打开原列表，没有可用岗位时保留全部模块页。通知、收藏的单据、恢复的会话和内嵌页面保留原去向。登录视图只在首次进入和明确切换岗位时启用，见 `public/js/job_home.js` 和 `public/js/unified_sales_order_list.js`。

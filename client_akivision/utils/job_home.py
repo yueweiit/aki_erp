@@ -79,6 +79,9 @@ def _available(destination, bootinfo, blocked):
 
 
 def _resolve(user, bootinfo):
+	if bootinfo.get("aki_inventory", {}).get("landing"):
+		from client_akivision.utils.inventory_navigation import REPORT
+		return {"target": Destination("Stock", REPORT, "Report")._asdict(), "jobs": []}
 	blocked = custom_module_navigation.blocked_modules(user)
 	if _dashboard_access() and _available(DASHBOARD, bootinfo, blocked):
 		return {"target": DASHBOARD._asdict(), "jobs": []}

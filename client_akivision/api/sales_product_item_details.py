@@ -1,16 +1,26 @@
-"""Preserve ERPNext item calculations while excluding costs for sales-only users."""
+"""Preserve ERPNext item calculations while applying AKI valuation and sales permissions."""
 
 import frappe
 from frappe import _
 
+from client_akivision.utils import access_policy as policy
 from client_akivision.utils.item_product_identity import _sales_only_user
+
+
+def _filter_inventory_values(result):
+	if result and not policy.can_view_inventory_value():
+		result = result.copy()
+		# ERPNext computes gross profit from the valuation rate and the selling price.
+		for field in (*policy.INVENTORY_VALUE_FIELDS, "gross_profit"):
+			result.pop(field, None)
+	return result
 
 
 @frappe.whitelist()
 def get_item_details(ctx, doc=None, for_validate=False, overwrite_warehouse=True):
 	from erpnext.stock.get_item_details import get_item_details as native_get_item_details
 	if not _sales_only_user():
-		return native_get_item_details(ctx, doc, for_validate, overwrite_warehouse)
+		return _filter_inventory_values(native_get_item_details(ctx, doc, for_validate, overwrite_warehouse))
 	values = frappe.parse_json(ctx) if isinstance(ctx, str) else ctx
 	if values.get("doctype") not in ("Sales Order", "Quotation", "Delivery Note", "Sales Invoice"):
 		frappe.throw(_("销售账号只能查询销售单据的物料信息。"), frappe.PermissionError)
@@ -37,9 +47,18 @@ def get_item_details(ctx, doc=None, for_validate=False, overwrite_warehouse=True
 
 @frappe.whitelist()
 def get_valuation_rate(item_code, company, warehouse=None):
-	if _sales_only_user():
-		frappe.throw(_("销售账号无权查询库存估值。"), frappe.PermissionError)
+	from erpnext.stock.get_item_details import get_default_valuation_warehouse
 	from erpnext.stock.get_item_details import get_valuation_rate as native_get_valuation_rate
+
+	if not policy.can_view_inventory_value():
+		frappe.throw(_("Inventory valuation access is required."), frappe.PermissionError)
+	frappe.has_permission("Company", "select", doc=company, throw=True)
+	frappe.has_permission("Item", "read", doc=item_code, throw=True)
+	warehouse = warehouse or get_default_valuation_warehouse(item_code, company)
+	if warehouse:
+		frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
+		if frappe.get_cached_value("Warehouse", warehouse, "company") != company:
+			frappe.throw(_("Select a warehouse you can read in this company."), frappe.PermissionError)
 	return native_get_valuation_rate(item_code, company, warehouse)
 
 
@@ -47,29 +66,32 @@ def get_valuation_rate(item_code, company, warehouse=None):
 def get_item_master_details(item_code, company=None):
 	from erpnext.stock.doctype.item.item import get_item_details as native_get_item_master_details
 	if not _sales_only_user():
-		return native_get_item_master_details(item_code, company)
+		return _filter_inventory_values(native_get_item_master_details(item_code, company))
 	frappe.has_permission("Item", "read", doc=item_code, throw=True)
-	result = native_get_item_master_details(item_code, company)
+	result = _filter_inventory_values(native_get_item_master_details(item_code, company))
 	from frappe.model import get_permitted_fields
-	return {key: value for key, value in result.items() if key in get_permitted_fields("Item")}
+	permitted = set(get_permitted_fields("Item"))
+	return {key: value for key, value in result.items() if key in permitted}
 
 
 @frappe.whitelist()
 def get_stock_balance(item_code, warehouse, posting_date=None, posting_time=None,
 		with_valuation_rate=False, with_serial_no=False, inventory_dimensions_dict=None):
 	from erpnext.stock.utils import get_stock_balance as native_get_stock_balance
-	from client_akivision.utils import access_policy as policy
-
 	if policy.enabled():
 		frappe.has_permission("Item", "read", doc=item_code, throw=True)
 		frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
-		if not policy.can_view_costs():
+		if not policy.can_view_inventory_value():
 			with_valuation_rate = False
 	elif _sales_only_user():
 		frappe.has_permission("Item", "read", doc=item_code, throw=True)
 		frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
 		if frappe.utils.cint(with_valuation_rate):
 			frappe.throw(_("销售账号无权查询库存估值。"), frappe.PermissionError)
+	elif not policy.can_view_inventory_value():
+		frappe.has_permission("Item", "read", doc=item_code, throw=True)
+		frappe.has_permission("Warehouse", "read", doc=warehouse, throw=True)
+		with_valuation_rate = False
 	return native_get_stock_balance(item_code, warehouse, posting_date, posting_time,
 		with_valuation_rate, with_serial_no, inventory_dimensions_dict)
 

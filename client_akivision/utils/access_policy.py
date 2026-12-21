@@ -12,6 +12,9 @@ from frappe import _
 SETTINGS = "AKI Permission Settings"
 ADMIN = "AKI Business Administrator"
 COST = "AKI Cost Viewer"
+INVENTORY_VALUE = "AKI Inventory Value Reader"
+INVENTORY_VALUE_FIELDS = ("valuation_rate", "stock_value")
+STOCK_READER = "AKI Stock Reader"
 SALES_READER = "AKI Sales Order Reader"
 MAINTAINER = "AKI Master Data Maintainer"
 PRICE_ENTRY = "AKI Purchase Price Entry"
@@ -55,6 +58,17 @@ def is_admin(user=None):
 
 def can_view_costs(user=None):
 	return (user or frappe.session.user) == "Administrator" or COST in roles(user)
+
+
+def can_view_inventory_value(user=None):
+	"""Inventory is stricter than general costing, even with responsibility scoping off."""
+	return is_admin(user) and can_view_costs(user)
+
+
+def _stale_inventory_grant(user):
+	# A derived field grant must never be sufficient on its own, including while
+	# reconciling legacy users or after an out-of-band role change.
+	return INVENTORY_VALUE in roles(user) and not can_view_inventory_value(user)
 
 
 def require_costs():
@@ -228,6 +242,8 @@ def _direct_receiving_inspection(alias, user):
 
 def condition(doctype, user=None, alias=None, ptype="read"):
 	user = user or frappe.session.user
+	if doctype == "Bin" and _stale_inventory_grant(user):
+		return "1=0"
 	if not enabled() or user == "Administrator":
 		return ""
 	if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias or "record"):
@@ -376,6 +392,8 @@ def matches(doctype, name, user=None, ptype="read"):
 
 
 def has_permission(doc, ptype=None, user=None, debug=False):
+	if doc.doctype == "Bin" and _stale_inventory_grant(user):
+		return False
 	if not enabled():
 		return True
 	user = user or frappe.session.user
@@ -501,10 +519,28 @@ def protect_cost_inputs(doc, method=None):
 
 
 def before_request():
-	if not enabled() or frappe.session.user in {"Administrator", "Guest"}:
+	if frappe.session.user in {"Administrator", "Guest"}:
 		return
 	form = frappe.form_dict
-	cmd = form.get("cmd") or getattr(frappe.local.request, "path", "").split("/method/")[-1]
+	cmd = form.get("cmd") or getattr(getattr(frappe.local, "request", None), "path", "").split("/method/")[-1]
+	if cmd.startswith("frappe.desk.query_report.") and not can_view_inventory_value():
+		# Never reuse prepared data or a saved custom layout with linked cost columns.
+		report = form.get("report_name")
+		if report == "Realtime Inventory":
+			form.custom_columns = []
+			if cmd == "frappe.desk.query_report.run":
+				form.ignore_prepared_report = 1
+				form.user = frappe.session.user
+		elif isinstance(report, str) and report:
+			# Frappe follows chains of saved custom reports when restoring columns.
+			seen = set()
+			while report and report not in seen:
+				seen.add(report)
+				report = frappe.db.get_value("Report", report, "reference_report", cache=True)
+				if report == "Realtime Inventory":
+					frappe.throw(_("Open the standard Realtime Inventory report."), frappe.PermissionError)
+	if not enabled():
+		return
 	if not is_admin():
 		payloads = [form]
 		if form.get("args"):

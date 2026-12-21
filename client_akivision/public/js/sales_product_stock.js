@@ -19,7 +19,17 @@
 	}
 	frappe.ui.form.on("Item", {
 		refresh(frm) {
-			if (can_view() && frappe.model.can_read("Bin") && !frm.is_new() && frm.doc.is_sales_item && !frm.doc.disabled) {
+			if (frappe.boot.aki_inventory) {
+				for (const report of ["Stock Balance", "Stock Ledger", "Stock Projected Qty"]) {
+					if (!frappe.boot.aki_inventory.details || !frappe.boot.allowed_reports?.[report]) {
+						frm.remove_custom_button(__(report), __("View"));
+					}
+				}
+				if (frappe.boot.aki_inventory.report && !frm.is_new() && frm.doc.is_stock_item) {
+					frm.add_custom_button(__("View Stock"), () =>
+						frappe.set_route("query-report", "Realtime Inventory", {item_code: [frm.doc.name]}));
+				}
+			} else if (can_view() && frappe.model.can_read("Bin") && !frm.is_new() && frm.doc.is_sales_item && !frm.doc.disabled) {
 				frm.add_custom_button(__("View Stock"), () => show_stock([frm.doc.name]));
 			} else if (!frm.is_new() && frm.doc.is_stock_item && frappe.model.can_read("Bin")) {
 				frm.add_custom_button(__("View Stock"), () => frappe.set_route("List", "Bin", {item_code: frm.doc.name}));
@@ -28,7 +38,7 @@
 	});
 	frappe.ui.form.on("Sales Order", {
 		refresh(frm) {
-			if (can_view()) frm.add_custom_button(__("查看产品库存"), () => show_stock([...new Set((frm.doc.items || []).map(row => row.item_code).filter(Boolean))]));
+			if (can_view() && frappe.model.can_read("Bin")) frm.add_custom_button(__("查看产品库存"), () => show_stock([...new Set((frm.doc.items || []).map(row => row.item_code).filter(Boolean))]));
 		},
 	});
 })();

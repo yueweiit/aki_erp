@@ -26,6 +26,10 @@ def protected_fields(doctype, parenttype=None):
 
 
 def before_print(doc, method=None, print_settings=None):
+	if doc.doctype == "Bin" and not policy.can_view_inventory_value():
+		doc.set("stock_value", None)
+		doc.set("valuation_rate", None)
+		return
 	if not policy.enabled() or policy.can_view_costs():
 		return
 	doctypes = operation_doctypes()

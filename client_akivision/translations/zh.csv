@@ -1185,6 +1185,8 @@ Centralize Master Data Creation,集中维护主数据新增
 Includes child groups. Required when enabling the policy; no classification is guessed from the sales flag.,包含下级物料组，启用权限时必填，不根据可销售标记推断成品分类。
 Only designated maintainers and business administrators may create master data. Business document creation remains unchanged.,仅专职维护员和业务管理员可新增主数据，业务单据的新增权限保持不变。
 Cost access is required.,需要成本查看权限。
+Inventory valuation access is required.,需要库存估值查看权限。
+No dedicated permission level is available for Bin valuation fields.,库存明细没有可供估值字段使用的独立权限级别。
 Invalid SQL table alias,无效的SQL表别名
 Master data must be created by the designated maintainer.,主数据请由专职维护员新增。
 This document is outside your responsibility scope.,该单据不在您的负责范围内。
@@ -2777,6 +2779,25 @@ Export only the {0} system documents you own out of {1} matching documents?,共�
 "Order, customer or item",订单、客户或物料
 "Search deliveries, orders, customers, item codes, models or goods",搜索送货单号、订单号、客户、物料编码、型号或货物名称
 "Search orders, customers, item codes, models or goods",搜索订单号、客户、物料编码、型号或货物名称
+AKI Inventory Value Reader,AKI库存金额查看（自动分配）
+Invalid item selection.,请选择有效的物料。
+Please select a company.,请选择公司。
+From Date cannot be after To Date.,起始日期不能晚于截止日期。
+Unassigned warehouse,未定仓
+Stock Location,库位
+Opening Stock Qty,期初库存
+Total Inbound Qty,入库数量
+Total Outbound Qty,出库数量
+Closing Stock Qty,期末库存
+Purchase Qty in Transit,采购在途数量
+Item Version,物料版本
+Historical Locations,历史库位
+Stock Count Date,盘点日期
+Theoretical Qty,理论库存
+Difference Qty,差异数量
+Unit Cost,单位成本
+Stock Value,库存金额
+Open the standard Realtime Inventory report.,请打开标准的实时库存报表。
 AKI Amount Grant,AKI 金额授权
 AKI Price Review,AKI 核价记录
 AKI Temporary Amount Protection,AKI 临时金额保护

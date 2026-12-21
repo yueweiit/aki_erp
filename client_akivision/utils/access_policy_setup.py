@@ -3,6 +3,7 @@
 import re
 
 import frappe
+from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 from frappe.permissions import setup_custom_perms
@@ -56,6 +57,8 @@ def protected_fields(doctype):
 		(df.fieldtype == "Currency" and not transaction)
 		or re.search(r"valuation|gross_profit|gross_margin|(^|_)cost($|_)|profit_margin", df.fieldname or "")
 	) and df.fieldtype not in {"Tab Break", "Section Break", "Column Break"}}
+	if doctype == "Bin":
+		fields.update(policy.INVENTORY_VALUE_FIELDS)
 	if doctype == "Project":
 		fields |= {field for field in PROJECT_FINANCE_FIELDS if meta.has_field(field)}
 	if doctype == "Sales Order":
@@ -79,6 +82,83 @@ def _grant(doctype, role, level=0, **rights):
 		doc.set(right, int(bool(rights.get(right))))
 	doc.save(ignore_permissions=True)
 	frappe.clear_cache(doctype=doctype)
+
+
+def sync_inventory_value_role(doc, method=None):
+	"""Derive the inventory field permission after native job/profile processing."""
+	roles = {row.role for row in doc.roles}
+	allowed = (doc.enabled and doc.user_type == "System User" and doc.name != "Administrator"
+		and {policy.ADMIN, policy.COST} <= roles)
+	if allowed and policy.INVENTORY_VALUE not in roles and frappe.db.exists("Role", policy.INVENTORY_VALUE):
+		doc.append("roles", {"role": policy.INVENTORY_VALUE})
+	if not allowed:
+		for row in list(doc.roles):
+			if row.role == policy.INVENTORY_VALUE:
+				doc.remove(row)
+
+
+def revoke_inventory_value_role(doc, method=None, *args):
+	"""Role.disable_role removes Has Role rows directly, skipping User.validate."""
+	source = args[0] if method == "after_rename" else doc.name
+	if source not in (policy.ADMIN, policy.COST) or (method == "on_update" and not doc.disabled):
+		return
+	filters = {"parenttype": "User", "role": policy.INVENTORY_VALUE}
+	users = frappe.get_all("Has Role", filters=filters, pluck="parent")
+	if users:
+		frappe.db.delete("Has Role", filters)
+		for user in users:
+			frappe.clear_document_cache("User", user)
+			frappe.clear_cache(user=user)
+
+
+def _inventory_value_level(meta):
+	# Only the dedicated AKI grant belongs to us. Other grants (including
+	# if_owner) cannot be identified as historical or site-managed reliably.
+	occupied = {df.permlevel for df in meta.fields if df.fieldname not in policy.INVENTORY_VALUE_FIELDS}
+	occupied.update(p.permlevel for p in meta.permissions if p.role != policy.INVENTORY_VALUE or p.if_owner)
+	current = meta.get_field("valuation_rate").permlevel
+	for level in (current, *range(LEVEL, 0, -1)):
+		if level and level not in occupied:
+			return level
+	frappe.throw(_("No dedicated permission level is available for Bin valuation fields."))
+
+
+def ensure_inventory_access():
+	"""Reconcile only the derived grant. Never resave accounts or enable the global policy."""
+	role = policy.INVENTORY_VALUE
+	meta = frappe.get_meta("Bin")
+	level = _inventory_value_level(meta)
+	if not frappe.db.exists("Role", role):
+		frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 0}).insert(ignore_permissions=True)
+	for field in policy.INVENTORY_VALUE_FIELDS:
+		if meta.get_field(field).permlevel != level:
+			make_property_setter("Bin", field, "permlevel", level, "Int", validate_fields_for_doctype=False)
+	_grant("Bin", role, level, read=1)
+	for old_level in {meta.get_field(field).permlevel for field in policy.INVENTORY_VALUE_FIELDS} - {0, level}:
+		frappe.db.delete("Custom DocPerm", {"parent": "Bin", "permlevel": old_level, "role": role, "if_owner": 0})
+	frappe.clear_cache(doctype="Bin")
+	# Stock-only readers need to choose a company, not open the company master.
+	for dt in ("Company", "Item Group"):
+		if not any(p.role == policy.STOCK_READER and not p.permlevel and (p.select or p.read)
+			for p in frappe.get_meta(dt).permissions):
+			_grant(dt, policy.STOCK_READER, select=1)
+	memberships = frappe.get_all("Has Role", filters={"parenttype": "User",
+		"role": ["in", [policy.ADMIN, policy.COST, role]]}, fields=["parent", "role", "name"])
+	members = {}
+	for row in memberships:
+		members.setdefault(row.parent, {})[row.role] = row.name
+	active = set(frappe.get_all("User", filters={"enabled": 1, "user_type": "System User"}, pluck="name"))
+	for user, roles in members.items():
+		eligible = user != "Administrator" and user in active and {policy.ADMIN, policy.COST} <= roles.keys()
+		if eligible == (role in roles):
+			continue
+		if eligible:
+			frappe.get_doc({"doctype": "Has Role", "parent": user, "parenttype": "User",
+				"parentfield": "roles", "role": role}).db_insert()
+		else:
+			frappe.db.delete("Has Role", {"name": roles[role]})
+		frappe.clear_document_cache("User", user)
+		frappe.clear_cache(user=user)
 
 
 def ensure_schema():
@@ -124,6 +204,7 @@ def ensure_schema():
 	_grant("Item", "AKI Item Creator", read=1, create=1)
 	if frappe.db.exists("Report", "Realtime Inventory"):
 		_report_roles("Realtime Inventory", {"Stock User", "Stock Manager", "Accounts User", "Accounts Manager", "AKI Stock Reader"})
+	ensure_inventory_access()
 	if not policy.enabled():
 		return
 	# Generic automatic Item Price writes have no customer/supplier boundary.
@@ -163,7 +244,7 @@ def ensure_schema():
 	frappe.db.delete("DocShare", {"share_doctype": ["in", sorted(policy.SCOPED | policy.COST_DOCUMENTS)]})
 	if frappe.db.exists("Report", "BOM Stock Analysis"):
 		_report_roles("BOM Stock Analysis", {policy.COST})
-	for dt in sorted(operation_doctypes()):
+	for dt in sorted(operation_doctypes() - {"Bin"}):
 		if not frappe.db.exists("DocType", dt):
 			continue
 		fields = protected_fields(dt)

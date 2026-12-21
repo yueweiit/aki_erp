@@ -893,6 +893,232 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertEqual(frappe.db.get_value("Bin", PREFIX + "BIN1", "actual_qty"), 19)
 
 
+	def test_inventory_reader_boot_and_report_are_scoped_with_or_without_responsibility_policy(self):
+		from frappe.boot import get_bootinfo
+		from client_akivision.utils import inventory_navigation, job_home
+
+		reader = frappe.get_doc(dict(doctype="User", email="aki-access-qa-only-stock@example.invalid",
+			first_name="Stock", send_welcome_email=0, user_type="System User",
+			roles=[{"role": policy.STOCK_READER}])).insert(ignore_permissions=True)
+		frappe.set_user(reader.name)
+		boot = get_bootinfo()
+		inventory_navigation.configure(boot)
+		job_home.extend_bootinfo(boot)
+		self.assertEqual(set(boot.workspace_sidebar_item), {"stock"})
+		self.assertEqual([item["link_to"] for item in boot.workspace_sidebar_item["stock"]["items"]], ["Realtime Inventory"])
+		self.assertEqual([icon["label"] for icon in boot.desktop_icons], ["Stock"])
+		self.assertNotIn("Bin", boot.user.can_search)
+		self.assertNotIn("Item Price", boot.user.can_search)
+		self.assertEqual(boot.aki_job_home["target"]["entity"], "Realtime Inventory")
+		self.assertEqual(boot.aki_job_home["target"]["kind"], "Report")
+		for enabled in (True, False):
+			with patch.object(policy, "enabled", return_value=enabled):
+				data = self.rpc("frappe.desk.query_report.run", report_name="Realtime Inventory",
+					filters=dict(company=PREFIX+"COMPANY", item_code=[PREFIX+"ITEM"], to_date="2026-12-01"),
+					user="Administrator", custom_columns=[{"fieldname": "valuation_rate"}]).get_json()["message"]
+				self.assertFalse(any(c["fieldname"] in ("valuation_rate", "stock_value") for c in data["columns"]))
+				self.assertEqual({r["warehouse"] for r in data["result"] if isinstance(r, dict) and r.get("warehouse")},
+					{PREFIX+"W1", PREFIX+"W2"})
+				for row in data["result"]:
+					self.assertNotIn("valuation_rate", row)
+					self.assertNotIn("stock_value", row)
+
+	def test_stock_value_requires_both_roles_in_report_list_and_print(self):
+		from client_akivision.client_akivision.report.realtime_inventory import realtime_inventory as report
+		from frappe.model import get_permitted_fields
+
+		cost_only = frappe.get_doc(dict(doctype="User", email="aki-access-qa-cost-only@example.invalid",
+			first_name="Cost", send_welcome_email=0, user_type="System User",
+			roles=[{"role": r} for r in ("Stock User", policy.COST, policy.INVENTORY_VALUE)])).insert(ignore_permissions=True)
+		for user, allowed in [(self.users["cost"], True), (self.users["warehouse"], False),
+				(self.users["manager"], False), (cost_only.name, False), ("Administrator", True)]:
+			frappe.set_user(user)
+			self.assertEqual(policy.can_view_inventory_value(), allowed)
+			permitted = get_permitted_fields("Bin")
+			for name in ("stock_value", "valuation_rate"):
+				self.assertEqual(name in permitted, allowed, user)
+			doc = frappe.get_doc("Bin", PREFIX+"BIN1")
+			with patch.object(policy, "enabled", return_value=False):
+				output.before_print(doc)
+				self.assertEqual(doc.stock_value, 1843 if allowed else None)
+				self.assertEqual(doc.valuation_rate, 97 if allowed else None)
+			if (all(frappe.has_permission(dt, "read") for dt in ("Bin", "Item", "Warehouse"))
+				and frappe.has_permission("Company", "select")):
+				columns, rows = report.execute(frappe._dict(company=PREFIX+"COMPANY", to_date="2026-12-01"))
+				self.assertEqual("stock_value" in {col["fieldname"] for col in columns}, allowed)
+				self.assertTrue(all(("valuation_rate" in row) == allowed for row in rows))
+		self.assertEqual(frappe.db.get_value("Bin", PREFIX+"BIN1", "stock_value"), 1843)
+
+	def test_inventory_csv_and_excel_follow_the_same_amount_permissions_as_desk(self):
+		import csv
+		from io import BytesIO, StringIO
+
+		from frappe.desk.query_report import _export_query
+		from openpyxl import load_workbook
+
+		for n, qty, rate in ((1, 19, 10), (2, 12, 20)):
+			frappe.db.set_value("Stock Ledger Entry", PREFIX+f"SLE{n}", {
+				"stock_value_difference": qty * rate, "stock_value": qty * rate, "valuation_rate": rate,
+			})
+		for role, expected in (("warehouse", False), ("cost", True)):
+			frappe.set_user(self.users[role])
+			for kind in ("CSV", "Excel"):
+				params = frappe._dict(cmd="frappe.desk.query_report.export_query", report_name="Realtime Inventory",
+					filters=dict(company=PREFIX+"COMPANY", item_code=[PREFIX+"ITEM"], to_date="2026-12-01"),
+					file_format_type=kind, include_hidden_columns=1)
+				if not expected:
+					params.custom_columns = [{"fieldname": "valuation_rate"}]
+				with patch.object(frappe.local, "form_dict", params):
+					policy.auth_guard()
+					_, _, content = _export_query(params, {}, populate_response=False)
+				if kind == "CSV":
+					rows = list(csv.reader(StringIO(content.decode("utf-8-sig"))))
+				else:
+					book = load_workbook(BytesIO(content), read_only=True)
+					rows = list(book.active.values)
+					book.close()
+				columns, *details, total = rows
+				self.assertEqual(details[0][columns.index(frappe._("Item Code"))], PREFIX+"ITEM")
+				self.assertEqual(float(total[columns.index(frappe._("Closing Stock Qty"))]), 31 if expected else 19)
+				for label in ("Unit Cost", "Stock Value"):
+					self.assertEqual(frappe._(label) in columns, expected, (kind, role, label))
+				if expected:
+					rate_column = columns.index(frappe._("Unit Cost"))
+					self.assertEqual(sorted(float(row[rate_column]) for row in details), [10, 20])
+					self.assertIn(total[rate_column], ("", None))
+					self.assertEqual(float(total[columns.index(frappe._("Stock Value"))]), 430)
+
+	def test_valuation_endpoint_checks_combined_permission_even_without_scope(self):
+		cmd = "erpnext.stock.get_item_details.get_valuation_rate"
+		args = {"item_code": PREFIX+"ITEM", "company": PREFIX+"COMPANY", "warehouse": PREFIX+"W1"}
+		for enabled in (False, True):
+			with patch.object(policy, "enabled", return_value=enabled):
+				for role in ("warehouse", "buyer", "manager", "sales"):
+					frappe.set_user(self.users[role])
+					with self.assertRaises(frappe.PermissionError):
+						self.rpc(cmd, **args)
+				frappe.set_user(self.users["cost"])
+				self.assertEqual(self.rpc(cmd, **args).get_json()["message"]["valuation_rate"], 97)
+		frappe.set_user(self.users["warehouse"])
+		with patch.object(policy, "enabled", return_value=False):
+			item = self.rpc("erpnext.stock.doctype.item.item.get_item_details", item_code=PREFIX+"ITEM")
+			self.assertNotIn("valuation_rate", item.get_json()["message"])
+
+	def test_valuation_checks_an_implicit_warehouse_like_an_explicit_one(self):
+		cmd = "erpnext.stock.get_item_details.get_valuation_rate"
+		args = {"item_code": PREFIX+"ITEM", "company": PREFIX+"COMPANY"}
+		user = self.users["cost"]
+		record("User Permission", PREFIX+"COST-UP", user=user, allow="Warehouse",
+			for_value=PREFIX+"W1", apply_to_all_doctypes=1)
+		# A group default is resolved after Item permission checks, unlike a warehouse on the Item itself.
+		record("Item Group", PREFIX+"GROUP", item_group_name=PREFIX+"GROUP", is_group=0)
+		record("Item Default", PREFIX+"ITEM-DEFAULT", parent=PREFIX+"GROUP", parenttype="Item Group",
+			parentfield="item_group_defaults", company=PREFIX+"COMPANY", default_warehouse=PREFIX+"W2")
+		frappe.db.set_value("Item", PREFIX+"ITEM", "item_group", PREFIX+"GROUP")
+		frappe.clear_document_cache("Item", PREFIX+"ITEM")
+		frappe.clear_cache(user=user)
+		frappe.set_user(user)
+		self.assertEqual(self.rpc(cmd, warehouse=PREFIX+"W1", **args).get_json()["message"]["valuation_rate"], 97)
+		for kwargs in ({}, {"warehouse": PREFIX+"W2"}):
+			with self.assertRaises(frappe.PermissionError):
+				self.rpc(cmd, **args, **kwargs)
+
+	def test_item_details_omit_valuation_and_derived_profit_without_changing_native_values(self):
+		from client_akivision.api.sales_product_item_details import get_item_details
+
+		native = frappe._dict(rate=100, actual_qty=2, valuation_rate=40, stock_value=80, gross_profit=120)
+		with patch("erpnext.stock.get_item_details.get_item_details", return_value=native):
+			ctx = {"doctype": "Purchase Order", "item_code": PREFIX+"ITEM"}
+			frappe.set_user(self.users["buyer"])
+			self.assertEqual(get_item_details(ctx), {"rate": 100, "actual_qty": 2})
+			frappe.set_user(self.users["cost"])
+			self.assertEqual(get_item_details(ctx)["valuation_rate"], 40)
+			self.assertEqual(get_item_details(ctx)["gross_profit"], 120)
+
+	def test_disabling_a_source_role_revokes_derived_grant_without_resaving_users(self):
+		from frappe.model import get_permitted_fields
+
+		user = self.users["cost"]
+		self.assertIn("stock_value", get_permitted_fields("Bin", user=user))
+		role = frappe.get_doc("Role", policy.COST)
+		role.disabled = 1
+		role.save()
+		frappe.set_user(user)
+		self.assertNotIn(policy.INVENTORY_VALUE, policy.roles())
+		self.assertFalse(policy.can_view_inventory_value())
+		self.assertNotIn("stock_value", get_permitted_fields("Bin"))
+		self.assertIn("actual_qty", get_permitted_fields("Bin"))
+
+	def test_stale_inventory_grant_cannot_read_bin_data(self):
+		user = self.users["cost"]
+		frappe.db.delete("Has Role", {"parent": user, "parenttype": "User", "role": policy.COST})
+		frappe.clear_cache(user=user)
+		frappe.set_user(user)
+		self.assertIn(policy.INVENTORY_VALUE, policy.roles())
+		self.assertFalse(policy.can_view_inventory_value())
+		for enabled in (False, True):
+			with patch.object(policy, "enabled", return_value=enabled):
+				self.assertFalse(frappe.get_list("Bin", filters={"name": PREFIX+"BIN1"}, fields=["stock_value"]))
+				self.assertFalse(frappe.has_permission("Bin", "read", doc=PREFIX+"BIN1"))
+
+	def test_reconciling_inventory_preserves_existing_grants_and_is_idempotent(self):
+		from frappe.model import get_permitted_fields
+		from client_akivision.utils.access_policy_setup import ensure_inventory_access
+
+		previous = frappe.get_meta("Bin").get_field("valuation_rate").permlevel
+		for owner in (0, 1):
+			record("Custom DocPerm", PREFIX+f"GRANT-{owner}", parent="Bin", parenttype="DocType",
+				parentfield="permissions", permlevel=previous, role="Stock User", read=1, if_owner=owner)
+		frappe.clear_cache(doctype="Bin")
+		ensure_inventory_access()
+		selected = frappe.get_meta("Bin").get_field("valuation_rate").permlevel
+		self.assertGreater(selected, 0)
+		self.assertNotEqual(selected, previous)
+		ensure_inventory_access()
+		self.assertEqual(frappe.get_meta("Bin").get_field("stock_value").permlevel, selected)
+		self.assertEqual(frappe.db.count("Custom DocPerm", {"parent": "Bin", "role": policy.INVENTORY_VALUE}), 1)
+		for owner in (0, 1):
+			self.assertTrue(frappe.db.exists("Custom DocPerm", PREFIX+f"GRANT-{owner}"))
+		self.assertNotIn("stock_value", get_permitted_fields("Bin", user=self.users["warehouse"]))
+		self.assertIn("stock_value", get_permitted_fields("Bin", user=self.users["cost"]))
+
+	def test_inventory_value_role_removed_after_job_change(self):
+		user = frappe.get_doc("User", self.users["cost"])
+		self.assertIn(policy.INVENTORY_VALUE, {r.role for r in user.roles})
+		user.set("role_profiles", [{"role_profile": "AKI Warehouse"}])
+		user.save(ignore_permissions=True)
+		frappe.set_user(user.name)
+		self.assertFalse(policy.can_view_inventory_value())
+		self.assertNotIn(policy.INVENTORY_VALUE, policy.roles())
+
+	def test_selling_workspace_omits_item_price_but_buying_keeps_its_authorized_links(self):
+		from frappe.desk.desktop import get_desktop_page
+
+		def links(data):
+			return {link["link_to"] for card in data["cards"]["items"] for link in card["links"]}
+
+		for workspace in ("Selling", "Buying"):
+			page = frappe.as_json({"name": workspace, "public": 1})
+			before = links(get_desktop_page(page))
+			result = self.rpc("frappe.desk.desktop.get_desktop_page", page=page).get_json()["message"]
+			self.assertEqual(links(result), before - {"Item Price"} if workspace == "Selling" else before)
+
+	def test_read_only_orders_hide_new_and_unrelated_menus(self):
+		from frappe.boot import get_bootinfo
+		from client_akivision.utils.inventory_navigation import configure
+
+		reader = frappe.get_doc(dict(doctype="User", email="aki-access-qa-read-orders@example.invalid",
+			first_name="Orders", send_welcome_email=0, user_type="System User",
+			roles=[{"role": policy.SALES_READER}])).insert(ignore_permissions=True)
+		frappe.set_user(reader.name)
+		boot = get_bootinfo()
+		configure(boot)
+		self.assertEqual(set(boot.workspace_sidebar_item), {"selling"})
+		self.assertNotIn("sales-order-entry", boot.page_info)
+		self.assertNotIn("Sales Order", boot.user.can_create)
+		self.assertEqual([row["link_to"] for row in boot.workspace_sidebar_item["selling"]["items"]], ["Sales Order"])
+
+
 def run():
 	suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestAccessPolicy)
 	result = unittest.TextTestRunner(verbosity=2).run(suite)
