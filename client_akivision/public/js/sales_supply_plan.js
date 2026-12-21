@@ -2,6 +2,7 @@
 	const api = "client_akivision.utils.supply_view.";
 	const escape = (value) => frappe.utils.escape_html(String(value ?? ""));
 	const amount = (value) => escape(format_number(value || 0, null, 4));
+	const method = (route) => route === "Manufacture" ? __("Make in-house") : __("Buy externally");
 
 	async function show_plan(frm) {
 		const show_sales_qty = frm.doctype === "Sales Order";
@@ -20,37 +21,45 @@
 			const refs = row.references.map((ref) =>
 				frappe.utils.get_form_link(ref.doctype, ref.name, true, escape(ref.name))
 			).join("<br>");
-			const choice = row.can_choose ? '<button type="button" class="btn btn-xs btn-default" data-choose="' +
-				index + '">' + escape(__("Choose Source")) + '</button>' : "";
+			const choice = row.can_choose && row.available_routes?.length ?
+				'<br><button type="button" class="btn btn-xs btn-default" data-choose="' + index + '">' +
+				escape(row.status === "Review" ? __("Change supply method") : __("Select supply method")) + '</button>' : "";
+			const methods = (row.supply_methods || []).map(route => escape(method(route))).join(" / ");
+			const status = row.status === "Open" ? "Awaiting recalculation" : row.status;
+			const notes = [status, row.reason, row.buying_note, ...(row.next_actions || [])]
+				.filter(Boolean).map(note => escape(__(note))).join("<br>");
 			return '<tr><td>' + escape(row.customer_order_no) + '<br>' + escape(row.work_order || "") +
 				'</td><td>' + escape(row.item_code) + '<br>' + escape(row.warehouse) + '<br>' + escape(__(row.stock_uom || "")) +
+				'</td><td>' + (methods || "—") + choice + '</td><td>' + escape(row.decision_reason || "—") +
 				'</td><td>' + escape(frappe.datetime.str_to_user(row.need_date)) +
 				(show_sales_qty ? '</td><td>' + sales_qty : '') +
 				'</td><td>' + amount(row.required_qty) + '</td><td>' + amount(row.stock_qty) +
 				'</td><td>' + amount(row.incoming_qty) + '</td><td>' + amount(row.held_qty) +
 				'</td><td>' + amount(row.arranged_qty) + '</td><td>' + amount(row.shortage_qty) +
-				'</td><td>' + escape(__(row.status)) + '<br>' + escape(__(row.reason || "")) +
-				'<br>' + escape(__(row.buying_note || "")) + '<br>' +
-				(row.next_actions || []).map((action) => escape(__(action))).join("<br>") + ' ' + choice + '</td><td>' + refs + '</td></tr>';
+				'</td><td>' + notes + '</td><td>' + refs + '</td></tr>';
 		}).join("");
-		const labels = ["Customer Order / Work Order", "Item / Warehouse", "Required By", "Outstanding Demand",
+		const labels = ["Customer Order / Work Order", "Item / Warehouse", "Supply Method", "Supply Decision Basis",
+			"Required By", "Outstanding Demand",
 			"Available Stock Allocated", "Allocated Incoming Quantity", "Awaiting Quality Release",
 			"Planned Supply", "Unplanned Shortage", "Status", "Supply References"];
-		if (show_sales_qty) labels.splice(3, 0, "Ordered / Delivered");
+		if (show_sales_qty) labels.splice(5, 0, "Ordered / Delivered");
 		const detail = dialog.fields_dict.detail.$wrapper;
-		detail.html('<div class="table-responsive"><table class="table table-bordered"><thead><tr>' +
-			labels.map((label) => "<th>" + escape(__(label)) + "</th>").join("") + "</tr></thead><tbody>" +
+		detail.html('<div class="table-responsive"><table class="table table-bordered" style="overflow-wrap:anywhere"><thead><tr>' +
+			labels.map((label, i) => '<th style="min-width:' +
+				(i < 4 || i >= labels.length - 2 ? 124 : 88) + 'px">' + escape(__(label)) + "</th>").join("") + "</tr></thead><tbody>" +
 			body + "</tbody></table></div>");
 		detail.on("click", "[data-choose]", function () {
 			const row = rows[Number(this.dataset.choose)];
 			const select = new frappe.ui.Dialog({
-				title: __("Choose Source"),
+				title: row.status === "Review" ? __("Change supply method") : __("Select supply method"),
 				fields: [{fieldtype: "Select", fieldname: "route", label: __("Selected Supply Method"),
-					options: [{label: "", value: ""}, {label: __("Manufacture"), value: "Manufacture"},
-						{label: __("Purchase"), value: "Purchase"}], reqd: 1}],
+					description: escape(row.item_code) + " · " + amount(row.shortage_qty) + " " + escape(row.stock_uom),
+					options: [{label: "", value: ""}, ...row.available_routes.map(value => ({label: method(value), value}))],
+					reqd: 1}],
 				primary_action_label: __("Confirm"),
 				async primary_action(values) {
-					await frappe.xcall(api + "choose_source", {...source, demand: row.name, route: values.route});
+					await frappe.xcall(api + "choose_source", {...source, demand: row.name, route: values.route,
+						revision: row.choice_revision});
 					select.hide();
 					dialog.hide();
 					frappe.show_alert(__("Supply planning has been queued."));

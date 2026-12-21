@@ -55,7 +55,7 @@ def ensure_schema():
 		frappe.clear_cache(doctype=doctype)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_purchase_requests_for_shortages(source_doctype, source_name, shortages):
 	"""Create one draft Purchase Material Request per shortage row."""
 	if source_doctype not in ("Stock Entry", "Work Order"):
@@ -69,7 +69,7 @@ def create_purchase_requests_for_shortages(source_doctype, source_name, shortage
 		frappe.throw(_("只能从尚未提交的库存移动单发起缺料采购申请。"))
 	if isinstance(shortages, str):
 		shortages = frappe.parse_json(shortages)
-	if not isinstance(shortages, list) or not shortages:
+	if not isinstance(shortages, list) or not shortages or not all(isinstance(row, dict) for row in shortages):
 		frappe.throw(_("没有有效的缺料明细。"))
 	if source_doctype == "Stock Entry":
 		work_order = source.get("work_order")
@@ -77,13 +77,23 @@ def create_purchase_requests_for_shortages(source_doctype, source_name, shortage
 	else:
 		work_order = source.name
 		company = source.company
-	if work_order and all(isinstance(row, dict) for row in shortages):
+	if work_order:
 		from client_akivision.utils.supply_view import manual_shortages
 		wo = source if source_doctype == "Work Order" else frappe.get_doc("Work Order", work_order)
-		links = manual_shortages(wo, shortages)
-		if links is not None:
-			return {"created": [{"item_code": r["item_code"], "material_request": r["name"], "status": "existing"}
-				for r in links if r["doctype"] == "Material Request"], "failures": []}
+		# This shortcut has no reviewed planning revision. Leave manual choices to the plan dialog.
+		selections = [
+			dict(item_code=r.get("item_code"), warehouse=r.get("warehouse"), plan_only=True)
+			for r in shortages
+		]
+		plan = manual_shortages(wo, selections, detailed=True)
+		if plan is not None:
+			return {
+				"created": [
+					{"item_code": r["item_code"], "material_request": r["name"], "status": kind}
+					for kind in ("created", "existing") for r in plan[kind] if r["doctype"] == "Material Request"
+				],
+				"failures": [{"item_code": r["item_code"], "error": r["reason"]} for r in plan["unresolved"]],
+			}
 	created, failures = [], []
 	for idx, shortage in enumerate(shortages, 1):
 		frappe.db.savepoint(f"shortage_mr_{idx}")

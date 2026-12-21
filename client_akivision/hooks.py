@@ -53,7 +53,7 @@ app_include_js = [
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
 	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
-	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026121702",
+	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026122101",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
 	"/assets/client_akivision/js/item_quick_entry.js",

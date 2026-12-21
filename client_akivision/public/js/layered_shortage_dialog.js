@@ -63,14 +63,43 @@ function show_shortage_allocation_result(message) {
     result.show();
 }
 
+function direct_shortage_result(response) {
+    const escape = value => frappe.utils.escape_html(String(value ?? ''));
+    const lines = [];
+    for (const [key, label] of [['created', __('New drafts')], ['existing', __('Existing supply documents')]]) {
+        for (const ref of response[key] || []) {
+            const link = frappe.utils.get_form_link(ref.doctype, ref.name, true, escape(ref.name));
+            const type = ref.doctype === 'Material Request' ? __('Purchase requisition') : __(ref.doctype);
+            lines.push(`${label} · ${escape(ref.item_code)} → ${escape(type)} ${link}`);
+        }
+    }
+    const pending = [...(response.unresolved || [])];
+    for (const row of response.rows || []) {
+        const qty = row.plan ? row.plan.expected_qty : row.allocatable_qty;
+        if (qty > 0 && !pending.some(r => r.item_code === row.item_code && r.warehouse === row.warehouse)) {
+            pending.push({...row, qty, reason: row.plan?.reason || __('Review the supply plan.')});
+        }
+    }
+    for (const row of pending) {
+        lines.push(`<span class="text-warning">${__('Unplanned Shortage')} · ${escape(row.item_code)} · ${escape(row.warehouse)} · ${escape(row.qty)} — ${escape(__(row.reason))}</span>`);
+    }
+    if (!lines.length) lines.push(__('No new drafts are visible. Check the supply plan.'));
+    lines.push(__('The material issue has not been submitted. Wait for stock or adjust the issue quantity.'));
+    return lines.join('<br>');
+}
+
 async function open_direct_component_shortage(frm, original, result) {
     const escape = value => frappe.utils.escape_html(String(value ?? ''));
-    let defaults = {rows: []};
+    const managed = result.rows.some(r => r.plan);
+    let default_rows;
     try {
-        defaults = await frappe.xcall('client_akivision.utils.layered_manufacturing.get_direct_component_shortage_defaults',
+        const defaults = await frappe.xcall('client_akivision.utils.layered_manufacturing.get_direct_component_shortage_defaults',
             {entry: JSON.stringify(frm.doc)});
-        const keys = new Set((defaults?.rows || []).map(row => `${row.item_code}\u0000${row.warehouse}`));
-        if (result.rows.some(row => !keys.has(`${row.item_code}\u0000${row.warehouse}`))) {
+        default_rows = new Map((defaults?.rows || []).map(row => [`${row.item_code}\u0000${row.warehouse}`, row]));
+        if (result.rows.some(row => {
+            const setting = default_rows.get(`${row.item_code}\u0000${row.warehouse}`);
+            return !setting || ((managed || setting.default_source === 'sales_plan') && !row.plan);
+        })) {
             throw new Error('Incomplete shortage defaults');
         }
     } catch (error) {
@@ -84,23 +113,38 @@ async function open_direct_component_shortage(frm, original, result) {
             }}});
         return;
     }
-    const default_rows = new Map(defaults.rows.map(row => [`${row.item_code}\u0000${row.warehouse}`, row]));
-    const default_create_work_order = new Set((defaults.rows || [])
-        .filter(row => row.default_create_work_order)
-        .map(row => `${row.item_code}\u0000${row.warehouse}`));
+    const refresh = result.rows.some(r => r.plan && (r.plan.refresh_required || r.plan.status === 'Open'
+        || (r.plan.routes.length && (!r.plan.revision || r.plan.expected_qty == null))));
+    const canChoose = r => !refresh && r.plan?.expected_qty > 0 && r.plan.routes.length > 0;
+    const recalculateOnly = managed && !result.rows.some(canChoose)
+        && (refresh || result.rows.some(r => r.plan.status !== 'Covered'));
     const d = new frappe.ui.Dialog({title: __('生产领料缺料处理'), size: 'extra-large',
         fields: [{fieldname: 'details', fieldtype: 'HTML'}],
-        primary_action_label: __('确认并发起补料'),
+        primary_action_label: recalculateOnly ? __('Recalculate supply plan') : __('确认并发起补料'),
         async primary_action() {
             if (frm.__direct_shortage_submitting) return;
-            if (!result.rows.some(row => row.allocatable_qty > 0)) {
+            if (!recalculateOnly && !result.rows.some(row => row.plan ? canChoose(row) : row.allocatable_qty > 0)) {
                 await hide_shortage_dialog(d);
                 show_shortage_allocation_result(__('当前缺口已安排，没有待安排数量，无需再次发起采购或生产。请查看缺料列表中的关联单据，待入库后重新领料，或调整本批领料数量。'));
                 return;
             }
+            const decisions = [];
             for (const [i, r] of result.rows.entries()) {
-                if (r.allocatable_qty <= 0) continue;
+                const key = {item_code: r.item_code, warehouse: r.warehouse};
+                if (r.plan) {
+                    const choose = canChoose(r);
+                    const route = choose && d.$wrapper.find(`[data-plan-route="${i}"]`).val();
+                    if (choose && !r.plan.routes.includes(route)) {
+                        frappe.msgprint(__('Select a supply method for {0}.', [escape(r.item_code)]));
+                        return;
+                    }
+                    decisions.push(choose ? {...key, revision: r.plan.revision, create_work_order: route === 'Manufacture'}
+                        : {...key, plan_only: true});
+                    continue;
+                }
                 const make = !!d.$wrapper.find(`[data-create-work-order="${i}"]`).prop('checked');
+                decisions.push({...key, create_work_order: make});
+                if (r.allocatable_qty <= 0) continue;
                 const missing_bom = default_rows.get(`${r.item_code}\u0000${r.warehouse}`).default_block_reason;
                 if (missing_bom && !d.$wrapper.find(`[data-confirm-purchase="${i}"]`).prop('checked')) {
                     frappe.msgprint(__('自制物料 {0} 缺少有效 BOM，请维护 BOM 或明确选择本次改为采购。', [r.item_code]));
@@ -112,16 +156,16 @@ async function open_direct_component_shortage(frm, original, result) {
                 }
             }
             frm.__direct_shortage_submitting = true;
-            const decisions = result.rows.map((r, i) => ({item_code: r.item_code, warehouse: r.warehouse,
-                create_work_order: !!d.$wrapper.find(`[data-create-work-order="${i}"]`).prop('checked')}));
             d.disable_primary_action();
             try {
                 const response = await frappe.xcall('client_akivision.utils.layered_manufacturing.allocate_direct_component_shortage',
                     {entry: JSON.stringify(frm.doc), decisions: JSON.stringify(decisions)});
                 await hide_shortage_dialog(d);
-                show_shortage_allocation_result(
-                    (response.created.map(r => `${escape(r.item_code)} → ${r.doctype === 'Work Order' ? __('生产工单') : __('采购申请')} ${frappe.utils.get_form_link(r.doctype, r.name, true)}`).join('<br>') || __('缺口已满足或已安排，没有新增单据。')) +
-                    '<br>' + __('新增单据为草稿。原领料单尚未提交，请待正式入库后重新领料；也可调整本批数量先领取现有库存。'));
+                if (recalculateOnly && !response.created?.length && response.rows?.some(row =>
+                    row.plan?.revision && row.plan.expected_qty > 0 && row.plan.routes.length)) {
+                    return open_direct_component_shortage(frm, null, {work_order: result.work_order, rows: response.rows});
+                }
+                show_shortage_allocation_result(direct_shortage_result(response));
             } catch (error) {
                 await hide_shortage_dialog(d);
                 // Reload quantities after any failed attempt; never fall back to purchasing.
@@ -133,13 +177,19 @@ async function open_direct_component_shortage(frm, original, result) {
         }
     });
     const html = result.rows.map((r, i) => {
-        const create_work_order = default_create_work_order.has(`${r.item_code}\u0000${r.warehouse}`);
         const setting = default_rows.get(`${r.item_code}\u0000${r.warehouse}`);
+        const create_work_order = setting.default_create_work_order;
         const missing_bom = !!setting.default_block_reason;
-        const supply_hint = missing_bom ? __('自制物料缺少有效 BOM，请维护 BOM 或明确选择本次采购') : r.bom_no
+        const supply_hint = r.plan ? (r.plan.refresh_required ? '' : escape(__(r.plan.reason || r.plan.status))) :
+            missing_bom ? __('自制物料缺少有效 BOM，请维护 BOM 或明确选择本次采购') : r.bom_no
             ? (create_work_order ? __('默认自产；可取消后采购') : __('默认采购；可勾选自产'))
             : __('无有效子 BOM，仅可采购');
-        const choice = r.bom_no
+        const choice = r.plan
+            ? (canChoose(r)
+                ? `<select class="form-control" style="min-width:10rem" data-plan-route="${i}"><option value="">${__('Select supply method')}</option>${r.plan.routes.map(route =>
+                    `<option value="${escape(route)}">${route === 'Purchase' ? __('Buy externally') : __('Make in-house')}</option>`).join('')}</select>`
+                : escape(__(refresh ? 'Awaiting recalculation' : r.plan.status)))
+            : r.bom_no
             ? `<label><input type="checkbox" style="accent-color:#2490ef" data-create-work-order="${i}" ${create_work_order ? 'checked' : ''} ${r.allocatable_qty <= 0 ? 'disabled' : ''}> ${__('发起生产工单')}</label>`
             : missing_bom
                 ? (r.is_purchase_item ? `<label><input type="checkbox" style="accent-color:#2490ef" data-confirm-purchase="${i}" ${r.allocatable_qty <= 0 ? 'disabled' : ''}> ${__('本次改为采购')}</label>` : __('请维护有效 BOM'))
@@ -147,12 +197,23 @@ async function open_direct_component_shortage(frm, original, result) {
         return `<tr>
         <td>${escape(r.item_code)}<br>${escape(r.item_name)}</td><td>${escape(r.warehouse)}</td>
         <td>${escape(r.required_qty)}</td><td>${escape(r.available_qty)}</td><td>${escape(r.shortage_qty)}</td>
+        ${managed ? `<td>${escape(r.plan.work_shortage_qty ?? '—')}</td>` : ''}
         <td>${escape(r.pending_qty)}<br>${r.links.map(x => frappe.utils.get_form_link(x.doctype, x.name, true)).join('<br>')}</td>
-        <td>${escape(r.allocatable_qty)}</td><td>${choice}</td>
+        <td>${managed ? `<strong>${escape(r.plan.expected_qty ?? '—')}</strong>` : escape(r.allocatable_qty)}</td><td>${choice}</td>
         <td>${escape(r.bom_no || '—')}<br>${escape(setting.supply_mode)}<br><small class="${missing_bom ? 'text-danger' : ''}">${supply_hint}</small></td></tr>`;
     }).join('');
-    d.fields_dict.details.$wrapper.html(`<p>${__('来源工单')}：${escape(result.work_order)}。${__('勾选创建子工单；未勾选采购该物料本身。仅处理待安排缺口，不自动扣库存。')}</p>
-        <div style="overflow:auto"><table class="table table-bordered"><thead><tr>${['物料','发料仓','本次需求','可用库存','缺口','已安排','待安排','补料选择','子 BOM／供应方式'].map(t => `<th>${__(t)}</th>`).join('')}</tr></thead><tbody>${html || `<tr><td colspan="9">${__('当前没有缺料')}</td></tr>`}</tbody></table></div>`);
+    const guidance = recalculateOnly
+        ? __('Recalculation can create automatic supply drafts for the whole work order. Confirm any remaining choices separately. The issue stays unsubmitted.')
+        : managed
+            ? __('Replenishment covers the whole work order. The expected quantity excludes available stock and arranged supply. The issue stays unsubmitted.')
+            : __('勾选创建子工单；未勾选采购该物料本身。仅处理待安排缺口，不自动扣库存。');
+    const quantities = managed
+        ? [__('Issue batch shortage'), __('Remaining work order shortage'), __('Arranged supply'), __('Expected replenishment quantity')]
+        : [__('Issue shortage'), __('Arranged supply'), __('Pending replenishment')];
+    const headers = [__('Item'), __('Issue warehouse'), __('Issue batch requirement'), __('Available stock'),
+        ...quantities, __('Replenishment choice'), __('Child BOM / Supply method')];
+    d.fields_dict.details.$wrapper.html(`<p>${__('来源工单')}：${escape(result.work_order)}。${guidance}</p>
+        <div style="overflow:auto"><table class="table table-bordered"><thead class="text-nowrap"><tr>${headers.map(t => `<th>${escape(t)}</th>`).join('')}</tr></thead><tbody>${html || `<tr><td colspan="${headers.length}">${__('当前没有缺料')}</td></tr>`}</tbody></table></div>`);
     if (original && original !== d) {
         await hide_shortage_dialog(original);
     }

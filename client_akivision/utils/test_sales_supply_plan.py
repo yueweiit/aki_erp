@@ -6,11 +6,60 @@ from unittest.mock import patch
 import frappe
 from frappe.utils import add_days, flt, getdate, today
 
-from client_akivision.utils import auto_draft_read
+from client_akivision.utils import (
+	auto_draft_read,
+	supply_buying,
+	supply_events,
+	supply_routing,
+	supply_setup,
+	supply_stock,
+	supply_view,
+)
 from client_akivision.utils import automatic_delivery as auto
-from client_akivision.utils import supply_buying, supply_events, supply_setup, supply_stock, supply_view
 from client_akivision.utils import test_rollout_workflow as rollout
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
+
+
+class TestSupplyDecision(unittest.TestCase):
+	def test_unconfigured_item_requires_an_unambiguous_source(self):
+		for group, buy, bom, route, basis in (
+			("辅材", 1, None, "Purchase", "BuyMaterial"),
+			("电子", 1, None, None, "Confirm"),
+			("成品", 1, None, None, "Finished"),
+			("镜片", 1, "BOM", None, "Both"),
+			("镜片", 0, "BOM", "Manufacture", "MakeOnly"),
+			("五金", 0, None, None, "Blocked"),
+		):
+			with self.subTest(group=group, buy=buy, bom=bom):
+				item = frappe._dict(item_group=group, is_purchase_item=buy)
+				source = supply_routing.Sources(item, bom=bom)
+				actual, reason, error = supply_routing.decide(source, None, infer=True)
+				self.assertEqual((actual, reason, bool(error)), (route, basis, basis == "Blocked"))
+
+	def test_only_cancelled_quantities_are_removed_from_mixed_supply(self):
+		demand = frappe._dict(
+			status="Covered", required_qty=18, stock_qty=4, incoming_qty=6, held_qty=3, arranged_qty=5
+		)
+		refs = [
+			supply_stock.reference("Incoming", "Purchase Order", "PO-1", qty=4, held=2),
+			supply_stock.reference("Incoming", "Purchase Order", "PO-2", qty=2, held=1),
+			supply_stock.reference("Request", "Material Request", "MR-1", qty=3),
+			supply_stock.reference("Production", "Work Order", "WO-1", qty=2),
+		]
+		for ref in refs:
+			ref.parent = "D"
+		states = {"PO-1": 2, "PO-2": 1, "MR-1": 0, "WO-1": 2}
+
+		def statuses(doctype, filters, **kwargs):
+			return [(name, states[name]) for name in filters["name"][1]]
+
+		with patch.object(frappe, "get_all", side_effect=statuses):
+			active, _ = supply_view._active_allocations({"D": demand}, refs)
+		self.assertEqual([ref.reference_name for ref in active], ["PO-2", "MR-1"])
+		self.assertEqual(
+			(demand.status, demand.incoming_qty, demand.held_qty, demand.arranged_qty, demand.shortage_qty),
+			("Open", 2, 1, 3, 8),
+		)
 
 
 class TestSalesSupplyPlan(unittest.TestCase):
@@ -107,7 +156,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 			.submit()
 		)
 
-	def make_bom(self, product, component, qty, *, output_qty=1):
+	def make_bom(self, product, component, qty, *, output_qty=1, extra=None):
 		uom = frappe.db.get_value("Item", component, "stock_uom")
 		bom = frappe.get_doc(
 			dict(
@@ -126,7 +175,8 @@ class TestSalesSupplyPlan(unittest.TestCase):
 						uom=uom,
 						stock_uom=uom,
 						source_warehouse=self.wh,
-					)
+					),
+					*(extra or []),
 				],
 			)
 		).insert()
@@ -1313,6 +1363,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		po = self.purchase(self.item, 5, warehouse="")
 		late = self._order_due_in(12, self.wh)
 		auto.process(late.name)
+		late_revision = self.demand(late).modified
 		self.assertEqual(self.demand(late).incoming_qty, 5)
 		urgent = self._order_due_in(5, other)
 		frappe.enqueue.reset_mock()
@@ -1322,6 +1373,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 			enqueue_after_commit=True, queue="short",
 		)
 		d = self.demand(late)
+		self.assertNotEqual(d.modified, late_revision)
 		self.assertEqual((d.incoming_qty, d.shortage_qty, d.status), (0, 5, "Open"))
 		view = supply_view.get_plan("Sales Order", late.name)[0]
 		self.assertNotIn(po.name, [r["name"] for r in view.references])
@@ -1779,3 +1831,418 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.assertFalse(
 			frappe.db.exists("Material Request", {"custom_shortage_source_sales_order": order.name})
 		)
+
+	def _item_settings(self, code, **values):
+		frappe.db.set_value("Item", code, values)
+		frappe.clear_document_cache("Item", code)
+
+	def test_infer_only_residual_shortages_and_keep_draft_provenance(self):
+		lens, barrel = self.component(), self.component()
+		self._item_settings(lens.name, item_group="镜片", is_purchase_item=1)
+		self._item_settings(barrel.name, item_group="五金", is_purchase_item=1)
+		self._item_settings(self.item, item_group="成品", is_purchase_item=0)
+		self.make_bom(
+			self.item,
+			lens.name,
+			2,
+			extra=[
+				dict(
+					item_code=barrel.name,
+					qty=1,
+					rate=20,
+					uom="Nos",
+					stock_uom="Nos",
+					source_warehouse=self.wh,
+				)
+			],
+		)
+		self.stock(self.item, 2)
+		self.stock(lens.name, 6)
+		self.purchase(barrel.name, 3)
+		order = self.fixture.order(10)
+		self.assertEqual(order.reload().get(supply_setup.INFER_SUPPLY_FIELD), 1)
+		result = auto.process(order.name)
+		self.assertEqual(len(result["work_orders"]), 1, result)
+		self.assertEqual(len(result["material_requests"]), 2)
+		work = frappe.get_doc("Work Order", result["work_orders"][0])
+		self.assertEqual((work.qty, work.docstatus), (8, 0))
+		for code, qty in ((lens.name, 10), (barrel.name, 5)):
+			d = self.demand(order, code)
+			self.assertEqual((d.work_order, d.route_basis, d.arranged_qty), (work.name, "BuyMaterial", qty))
+			self.assertFalse(d.route_choice)
+			request = next(r.reference_name for r in d.supplies if r.kind == "Request")
+			mr = frappe.get_doc("Material Request", request)
+			self.assertEqual((mr.docstatus, mr.items[0].qty), (0, qty))
+			self.assertFalse(mr.items[0].warehouse)
+		retry = auto.process(order.name)
+		self.assertFalse(retry.get("material_requests") or retry["work_orders"])
+		rows = {r.item_code: r for r in supply_view.get_plan("Sales Order", order.name)}
+		self.assertEqual(rows[self.item].route_basis, "MakeOnly")
+		self.assertEqual(rows[lens.name].supply_methods, ["Purchase"])
+		self.assertEqual(rows[barrel.name].route_basis, "BuyMaterial")
+		self.assertTrue(all(r.decision_reason and not r.can_choose for r in rows.values()))
+
+	def test_existing_order_never_opts_in_and_manual_choice_wins_over_item_change(self):
+		self._item_settings(self.item, item_group="镜片", is_purchase_item=1)
+		order = self.fixture.order(2)
+		frappe.db.set_value("Sales Order", order.name, supply_setup.INFER_SUPPLY_FIELD, 0)
+		auto.process(order.name)
+		d = self.demand(order)
+		self.assertEqual(d.status, "Choose Source")
+		# Old rows can still have a blank basis when the order is first paused after upgrading.
+		d.db_set("route_basis", None)
+		order.reload().update_status("On Hold")
+		self.assertEqual((d.reload().status, d.route_basis), ("Released", "Legacy"))
+		self.set_mode(self.item, "外购")
+		order.reload().update_status("To Deliver and Bill")
+		auto.process(order.name)
+		self.assertEqual(d.reload().status, "Choose Source")
+		self.assertFalse(d.supplies)
+		supply_view.choose_source("Sales Order", order.name, d.name, "Purchase")
+		self.set_mode(self.item, "自制")
+		auto.process(order.name)
+		self.assertEqual(
+			(d.reload().status, d.route_choice, d.route_basis), ("Covered", "Purchase", "Manual")
+		)
+		self.assertEqual(d.supplies[0].kind, "Request")
+
+	def test_legacy_wait_survives_temporary_block_and_incoming_coverage(self):
+		self._item_settings(self.item, item_group="五金", is_purchase_item=1)
+		order = self.fixture.order(5)
+		frappe.db.set_value("Sales Order", order.name, supply_setup.INFER_SUPPLY_FIELD, 0)
+		auto.process(order.name)
+		d = self.demand(order)
+		self.assertEqual(d.status, "Choose Source")
+		self._item_settings(self.item, is_purchase_item=0)
+		auto.process(order.name)
+		self.assertEqual((d.reload().status, d.route_basis), ("Review", "Legacy"))
+		self._item_settings(self.item, is_purchase_item=1, custom_supply_mode="外购")
+		self.assertFalse(auto.process(order.name).get("material_requests"))
+		self.assertEqual(d.reload().status, "Choose Source")
+		po = self.purchase(self.item, 5)
+		auto.process(order.name)
+		self.assertEqual((d.reload().status, d.incoming_qty, d.route_basis), ("Covered", 5, "Legacy"))
+		po.cancel()
+		(view,) = supply_view.get_plan("Sales Order", order.name)
+		self.assertEqual((view.status, view.incoming_qty, view.shortage_qty), ("Open", 0, 5))
+		self.assertFalse(view.can_choose or view.references)
+		self.assertFalse(auto.process(order.name).get("material_requests"))
+		(view,) = supply_view.get_plan("Sales Order", order.name)
+		self.assertEqual((view.status, view.available_routes), ("Choose Source", ["Purchase"]))
+
+	def test_invalid_route_cannot_be_saved_and_old_selection_can_be_corrected(self):
+		self._item_settings(self.item, item_group="成品", is_purchase_item=1)
+		order = self.fixture.order(2)
+		auto.process(order.name)
+		row = supply_view.get_plan("Sales Order", order.name)[0]
+		self.assertEqual(
+			(row.status, row.route_basis, row.available_routes), ("Choose Source", "Finished", ["Purchase"])
+		)
+		with self.assertRaises(frappe.ValidationError):
+			supply_view.choose_source("Sales Order", order.name, row.name, "Manufacture", row.choice_revision)
+		d = self.demand(order)
+		self.assertFalse(d.route_choice)
+		d.db_set(dict(route_choice="Manufacture", status="Review", route_basis=None))
+		before = supply_view.get_plan("Sales Order", order.name)[0]
+		self.assertTrue(before.can_choose)
+		self.set_mode(self.item, "外购")
+		auto.process(order.name)
+		current = supply_view.get_plan("Sales Order", order.name)[0]
+		self.assertEqual((current.status, current.route_basis), ("Review", "InvalidChoice"))
+		self.assertFalse(current.references)
+		with self.assertRaises(frappe.ValidationError):
+			supply_view.choose_source("Sales Order", order.name, d.name, "Purchase", before.choice_revision)
+		supply_view.choose_source("Sales Order", order.name, d.name, "Purchase", current.choice_revision)
+		auto.process(order.name)
+		self.assertEqual(d.reload().arranged_qty, 2)
+		self.assertFalse(supply_view.get_plan("Sales Order", order.name)[0].can_choose)
+
+	def test_only_new_orders_can_infer_a_unique_unselected_bom(self):
+		raw = self.component()
+		self.set_mode(self.item, "自制")
+		old = self.fixture.order(1)
+		frappe.db.set_value("Sales Order", old.name, supply_setup.INFER_SUPPLY_FIELD, 0)
+		new = self.fixture.order(2)
+		bom = self.make_bom(self.item, raw.name, 1)
+		self._item_settings(self.item, default_bom=None)
+		self.assertFalse(auto.process(old.name)["work_orders"])
+		plan = supply_view.get_plan("Sales Order", old.name)[0]
+		self.assertEqual((plan.route_basis, plan.available_routes), ("InvalidDefault", ["Purchase"]))
+		with self.assertRaises(frappe.ValidationError):
+			supply_view.choose_source("Sales Order", old.name, plan.name, "Manufacture", plan.choice_revision)
+		(work,) = auto.process(new.name)["work_orders"]
+		self.assertEqual(frappe.db.get_value("Work Order", work, "bom_no"), bom.name)
+		self.assertFalse(self.demand(old).supplies)
+
+	def test_claim_choice_before_enqueue_and_recheck_permissions_and_stock(self):
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 1)
+		self.set_mode(self.item, "可外购/可自制")
+		order = self.fixture.order(2)
+		auto.process(order.name)
+		plan = supply_view.get_plan("Sales Order", order.name)[0]
+		self.assertCountEqual(plan.available_routes, ["Purchase", "Manufacture"])
+		original = frappe.permissions.has_permission
+
+		def no_purchase(doctype, ptype="read", *args, **kwargs):
+			if (doctype, ptype) == ("Material Request", "create"):
+				return False
+			return original(doctype, ptype, *args, **kwargs)
+
+		with patch.object(frappe.permissions, "has_permission", side_effect=no_purchase):
+			self.assertEqual(
+				supply_view.get_plan("Sales Order", order.name)[0].available_routes, ["Manufacture"]
+			)
+			with self.assertRaises(frappe.PermissionError):
+				supply_view.choose_source(
+					"Sales Order", order.name, plan.name, "Purchase", plan.choice_revision
+				)
+			self.assertFalse(self.demand(order).route_choice)
+		with patch.object(supply_events, "enqueue_order") as enqueue:
+			for _ in range(2):
+				supply_view.choose_source(
+					"Sales Order", order.name, plan.name, "Purchase", plan.choice_revision
+				)
+			with self.assertRaises(frappe.ValidationError):
+				supply_view.choose_source(
+					"Sales Order", order.name, plan.name, "Manufacture", plan.choice_revision
+				)
+			enqueue.assert_called_once_with(order.name)
+		d = self.demand(order)
+		self.assertEqual((d.status, d.route_choice), ("Open", "Purchase"))
+		self.stock(self.item, 2)
+		auto.process(order.name)
+		self.assertFalse(frappe.db.exists("Material Request", {"custom_aki_supply_demand": d.name}))
+
+	def test_changed_purchase_permission_and_fresh_stock_block_stale_choice(self):
+		self.set_mode(self.item, "可外购/可自制")
+		order = self.fixture.order(2)
+		auto.process(order.name)
+		d = self.demand(order)
+		self._item_settings(self.item, is_purchase_item=0)
+		with self.assertRaises(frappe.ValidationError):
+			supply_view.choose_source("Sales Order", order.name, d.name, "Purchase")
+		self.assertFalse(supply_view.get_plan("Sales Order", order.name)[0].can_choose)
+		self._item_settings(self.item, is_purchase_item=1)
+		self.stock(self.item, 2)
+		with self.assertRaises(frappe.ValidationError):
+			supply_view.choose_source("Sales Order", order.name, d.name, "Purchase")
+		self.assertFalse(d.reload().route_choice)
+
+	def test_choice_rechecks_live_quantity_before_worker_changes_revision(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		self._item_settings(self.item, item_group="成品", is_purchase_item=1)
+		order = self.fixture.order(2)
+		auto.process(order.name)
+		(plan,) = supply_view.get_plan("Sales Order", order.name)
+		row = order.items[0].as_dict()
+		row.update(docname=row.name, qty=20)
+		update_child_qty_rate("Sales Order", frappe.as_json([row]), order.name)
+		self.assertEqual((plan.shortage_qty, order.reload().items[0].stock_qty), (2, 20))
+		self.assertEqual(plan.choice_revision, str(self.demand(order).modified))
+		with patch.object(supply_events, "enqueue_order") as enqueue:
+			with self.assertRaises(frappe.ValidationError):
+				supply_view.choose_source(
+					"Sales Order", order.name, plan.name, "Purchase", plan.choice_revision
+				)
+			enqueue.assert_not_called()
+		self.assertFalse(self.demand(order).route_choice)
+		self.assertFalse(auto.process(order.name).get("material_requests"))
+		(fresh,) = supply_view.get_plan("Sales Order", order.name)
+		self.assertEqual(fresh.shortage_qty, 20)
+		supply_view.choose_source("Sales Order", order.name, fresh.name, "Purchase", fresh.choice_revision)
+		(mr,) = auto.process(order.name)["material_requests"]
+		self.assertEqual(frappe.get_doc("Material Request", mr).items[0].qty, 20)
+
+	def test_partial_stock_and_incoming_changes_require_fresh_confirmation(self):
+		self.set_mode(self.item, "可外购/可自制")
+		order = self.fixture.order(5)
+		auto.process(order.name)
+		for change, shortage in ((self.stock, 5), (self.purchase, 4)):
+			(plan,) = supply_view.get_plan("Sales Order", order.name)
+			self.assertEqual(plan.shortage_qty, shortage)
+			change(self.item, 1)
+			with self.assertRaises(frappe.ValidationError):
+				supply_view.choose_source(
+					"Sales Order", order.name, plan.name, "Purchase", plan.choice_revision
+				)
+			self.assertFalse(self.demand(order).route_choice)
+			self.assertFalse(auto.process(order.name).get("material_requests"))
+		self.assertEqual(self.demand(order).shortage_qty, 3)
+
+	def test_resumed_managed_issue_requires_refresh_then_explicit_versioned_choice(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+		from client_akivision.utils import layered_manufacturing as layered
+		from client_akivision.utils.supplier_purchase_consolidation import (
+			create_purchase_requests_for_shortages,
+		)
+
+		raw = self.component()
+		self.make_bom(raw.name, self.component().name, 1)
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "可外购/可自制")
+		order, work = self.submit_sales_work(3)
+		d = self.demand(order, raw.name)
+		order.update_status("On Hold")
+		order.reload().update_status("To Deliver and Bill")
+		entry = make_stock_entry(work.name, "Material Transfer for Manufacture", 3)
+		row = layered.get_shortage_details(entry)["rows"][0]
+		self.assertTrue(row["plan"]["refresh_required"])
+		self.assertFalse(row["plan"]["routes"] or row["plan"]["revision"])
+		default = layered.get_direct_component_shortage_defaults(entry)["rows"][0]
+		self.assertEqual(default["default_source"], "sales_plan")
+		key = dict(item_code=raw.name, warehouse=self.wh)
+		implicit = dict(**key, create_work_order=False)
+		with self.assertRaises(frappe.ValidationError):
+			layered.allocate_direct_component_shortage(entry, [implicit])
+		refresh = layered.allocate_direct_component_shortage(entry, [dict(**key, plan_only=True)])
+		self.assertFalse(refresh["created"] or d.reload().route_choice)
+		plan = refresh["rows"][0]["plan"]
+		self.assertCountEqual(plan["routes"], ["Purchase", "Manufacture"])
+		with self.assertRaises(frappe.ValidationError):
+			layered.allocate_direct_component_shortage(entry, [implicit])
+		shortcut = create_purchase_requests_for_shortages("Work Order", work.name, [key])
+		self.assertFalse(shortcut["created"])
+		self.assertEqual(shortcut["failures"][0]["item_code"], raw.name)
+		self.assertFalse(d.reload().route_choice or d.supplies)
+		with self.assertRaises(frappe.ValidationError):
+			layered.allocate_direct_component_shortage(entry, [dict(**implicit, revision=plan["revision"])])
+		plan = layered.get_shortage_details(entry)["rows"][0]["plan"]
+		chosen = layered.allocate_direct_component_shortage(
+			entry, [dict(**implicit, revision=plan["revision"])]
+		)
+		self.assertEqual(chosen["created"][0]["doctype"], "Material Request")
+		self.assertEqual((d.reload().route_choice, d.arranged_qty), ("Purchase", 6))
+
+	def test_partial_issue_previews_the_quantity_for_the_whole_work_order(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+		from client_akivision.utils import layered_manufacturing as layered
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "可外购/可自制")
+		order, work = self.submit_sales_work(10)
+		entry = make_stock_entry(work.name, "Material Transfer for Manufacture", 2)
+		row = layered.get_shortage_details(entry)["rows"][0]
+		plan = row["plan"]
+		self.assertEqual((row["shortage_qty"], plan["work_shortage_qty"], plan["expected_qty"]), (4, 20, 20))
+		key = dict(item_code=raw.name, warehouse=self.wh, create_work_order=False)
+		self.stock(raw.name, 1)
+		with self.assertRaises(frappe.ValidationError):
+			layered.allocate_direct_component_shortage(entry, [dict(**key, revision=plan["revision"])])
+		self.assertFalse(self.demand(order, raw.name).route_choice)
+		self.assertTrue(layered.get_shortage_details(entry)["rows"][0]["plan"]["refresh_required"])
+		auto.process(order.name)
+		row = layered.get_shortage_details(entry)["rows"][0]
+		plan = row["plan"]
+		self.assertEqual((row["shortage_qty"], plan["work_shortage_qty"], plan["expected_qty"]), (3, 19, 19))
+		result = layered.allocate_direct_component_shortage(entry, [dict(**key, revision=plan["revision"])])
+		mr = frappe.get_doc("Material Request", result["created"][0]["name"])
+		self.assertEqual(mr.items[0].qty, plan["expected_qty"])
+		self.assertEqual(result["rows"][0]["plan"]["expected_qty"], 0)
+
+	def test_cancelled_component_request_is_discounted_before_replanning(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+		from client_akivision.utils import layered_manufacturing as layered
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self._item_settings(raw.name, item_group="镜片", is_purchase_item=1)
+		order, work = self.submit_sales_work(3)
+		d = self.demand(order, raw.name)
+		mr = frappe.get_doc("Material Request", d.supplies[0].reference_name)
+		mr.custom_preferred_supplier = self.supplier
+		mr.submit()
+		mr.cancel()
+		entry = make_stock_entry(work.name, "Material Transfer for Manufacture", 3)
+		row = layered.get_shortage_details(entry)["rows"][0]
+		self.assertEqual((row["pending_qty"], row["allocatable_qty"], row["links"]), (0, 6, []))
+		self.assertTrue(row["plan"]["refresh_required"])
+		self.assertEqual(d.reload().arranged_qty, 6)  # The read model does not write to the ledger.
+		refresh = dict(item_code=raw.name, warehouse=self.wh, plan_only=True)
+		result = layered.allocate_direct_component_shortage(entry, [refresh])
+		self.assertEqual(len(result["created"]), 1)
+		self.assertNotEqual(result["created"][0]["name"], mr.name)
+		self.assertEqual(result["rows"][0]["pending_qty"], 6)
+		self.assertFalse(layered.allocate_direct_component_shortage(entry, [refresh])["created"])
+
+	def test_managed_issue_separates_drafts_existing_links_and_open_review(self):
+		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+
+		from client_akivision.utils import layered_manufacturing as layered
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "可外购/可自制")
+		order, work = self.submit_sales_work(3)
+		entry = make_stock_entry(work.name, "Material Transfer for Manufacture", 3)
+		d = self.demand(order, raw.name)
+		d.db_set(dict(route_choice="Manufacture", status="Review", reason="Missing BOM", route_basis=None))
+		selection = dict(item_code=raw.name, warehouse=self.wh, plan_only=True)
+		review = layered.allocate_direct_component_shortage(entry, [selection])
+		self.assertFalse(review["created"] or review["existing"])
+		self.assertEqual(review["unresolved"][0]["qty"], 6)
+		plan = review["rows"][0]["plan"]
+		self.assertEqual(plan["routes"], ["Purchase"])
+		selection = dict(
+			item_code=raw.name, warehouse=self.wh, create_work_order=False, revision=plan["revision"]
+		)
+		result = layered.allocate_direct_component_shortage(entry, [selection])
+		self.assertFalse(result["existing"] or result["unresolved"])
+		self.assertEqual(len(result["created"]), 1)
+		self.assertEqual(result["created"][0]["doctype"], "Material Request")
+		retry = layered.allocate_direct_component_shortage(entry, [selection])
+		self.assertFalse(retry["created"] or retry["unresolved"])
+		self.assertEqual(retry["existing"], result["created"])
+		self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 1)
+
+	def test_reselection_cannot_override_an_active_request_or_unrelated_review(self):
+		order, mr = self.purchase_request(3)
+		d = self.demand(order)
+		d.db_set(
+			dict(route_choice="Manufacture", status="Review", route_basis="InvalidChoice", shortage_qty=2)
+		)
+		self.assertFalse(supply_view.get_plan("Sales Order", order.name)[0].can_choose)
+		# Simulate an older snapshot while the linked request is already in the database.
+		d.db_set(dict(arranged_qty=0))
+		with self.assertRaises(frappe.ValidationError):
+			supply_view.choose_source("Sales Order", order.name, d.name, "Purchase", str(d.modified))
+		d.db_set(dict(route_basis="Blocked"))
+		self.assertFalse(supply_view.get_plan("Sales Order", order.name)[0].can_choose)
+		self.assertEqual(mr.reload().docstatus, 0)
+
+	def test_cancelled_request_is_not_listed_as_existing_supply(self):
+		order, mr = self.purchase_request(2)
+		mr.submit()
+		mr.cancel()
+		(pending,) = supply_view.get_plan("Sales Order", order.name)
+		self.assertEqual((pending.status, pending.arranged_qty, pending.shortage_qty), ("Open", 0, 2))
+		self.assertFalse(pending.references or pending.supply_methods or pending.can_choose)
+		result = auto.process(order.name)
+		(replacement,) = result["material_requests"]
+		self.assertNotEqual(replacement, mr.name)
+		(plan,) = supply_view.get_plan("Sales Order", order.name)
+		self.assertEqual(plan.references, [dict(doctype="Material Request", name=replacement)])
+		self.assertEqual((plan.status, plan.arranged_qty, plan.shortage_qty), ("Covered", 2, 0))
+
+	def test_bom_invalidated_on_raw_material_never_falls_back_to_purchase(self):
+		raw = self.component()
+		self._item_settings(self.item, item_group="五金", is_purchase_item=1)
+		bom = self.make_bom(self.item, raw.name, 1)
+		order = self.fixture.order(2)
+		frappe.db.set_value("BOM", bom.name, "is_active", 0)
+		auto.process(order.name)
+		d = self.demand(order)
+		self.assertEqual((d.status, d.route_basis), ("Choose Source", "CheckBOM"))
+		self.assertFalse(d.supplies)
+		with self.assertRaises(frappe.ValidationError):
+			supply_view.choose_source("Sales Order", order.name, d.name, "Manufacture")
+		self.assertFalse(d.reload().route_choice)

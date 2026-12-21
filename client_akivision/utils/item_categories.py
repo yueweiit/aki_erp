@@ -5,6 +5,8 @@ from frappe import _
 
 
 FINISHED_GOODS_ITEM_GROUP = "成品"
+# Exact Item Group identifiers. Other purchasable groups require explicit confirmation.
+PURCHASE_MATERIAL_GROUPS = frozenset(("五金", "镜片", "辅材"))
 ITEM_CATEGORIES = (
 	"电子", "定制品", "辅材", "光圈", "光圈组件", "光源", "接圈",
 	"镜片", "镜头盖", "扩散板", "棱镜", "五金", FINISHED_GOODS_ITEM_GROUP,

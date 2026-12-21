@@ -5,9 +5,9 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.utils import flt
 
-
 SERVICE_CREATE_DOCTYPES = ("Work Order", "Material Request", "Purchase Order", "Purchase Comparison")
 PLAN_SUPPLY_FIELD = "custom_aki_plan_supply"
+INFER_SUPPLY_FIELD = "custom_aki_infer_supply"
 DEFAULTS_PENDING = "custom_aki_pending_fulfilment_switches"
 SUPPLY_DEMAND_FIELD = "custom_aki_supply_demand"
 STOCK_BUILD_QTY = "custom_aki_stock_build_qty"
@@ -44,7 +44,16 @@ def ensure_schema():
 				hidden=1,
 				no_copy=1,
 				default="0",
-			)
+			),
+			dict(
+				fieldname=INFER_SUPPLY_FIELD,
+				label="Automatic Supply Method Selection",
+				fieldtype="Check",
+				read_only=1,
+				hidden=1,
+				no_copy=1,
+				default="0",
+			),
 		],
 	}
 	for doctype in DEMAND_SOURCE_DOCTYPES:
@@ -120,11 +129,13 @@ def remaining_sales_production_qty(work):
 
 
 def schema_ready():
-	required_fields = {
-		"Company": PLAN_SUPPLY_FIELD,
-		"Sales Order": PLAN_SUPPLY_FIELD,
-		**dict.fromkeys(DEMAND_SOURCE_DOCTYPES, SUPPLY_DEMAND_FIELD),
-	}
+	required_fields = [
+		("Company", PLAN_SUPPLY_FIELD),
+		("Sales Order", PLAN_SUPPLY_FIELD),
+		("Sales Order", INFER_SUPPLY_FIELD),
+		("AKI Supply Demand", "route_basis"),
+		*((doctype, SUPPLY_DEMAND_FIELD) for doctype in DEMAND_SOURCE_DOCTYPES),
+	]
 	return all(
 		frappe.db.exists("DocType", doctype) and frappe.db.table_exists(doctype)
 		for doctype in ("AKI Supply Demand", "AKI Supply Allocation")
@@ -132,7 +143,7 @@ def schema_ready():
 		frappe.get_meta(doctype).has_field(fieldname)
 		and frappe.db.table_exists(doctype)
 		and frappe.db.has_column(doctype, fieldname)
-		for doctype, fieldname in required_fields.items()
+		for doctype, fieldname in required_fields
 	)
 
 
@@ -164,6 +175,9 @@ def validate_company(doc, method=None):
 def stamp_order(doc, method=None):
 	if doc.meta.has_field("custom_aki_plan_supply"):
 		doc.custom_aki_plan_supply = int(enabled(doc.company))
+		# Replanning an already submitted order must never opt it into new sourcing rules.
+		if doc.meta.has_field(INFER_SUPPLY_FIELD):
+			doc.set(INFER_SUPPLY_FIELD, doc.custom_aki_plan_supply)
 
 
 def protect_source(doc, method=None):

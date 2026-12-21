@@ -116,13 +116,17 @@ def current_demand_stock(demand, required, order):
 	return min(required, available)
 
 
-def live_required_qty(demand, row, work, *, lock=True):
+def live_required_qty(demand, row, work, *, lock=True, for_choice=False):
 	"""Check the root line before approving a supply document or using a child work order."""
 	from client_akivision.utils.sales_order_auto_fulfilment import _get_pending_stock_qty
 	from client_akivision.utils.supply_planning import OPEN_WORK
 	from client_akivision.utils.supply_setup import PLAN_QUANTITY_BASIS, remaining_stock_build
 
 	pending = _get_pending_stock_qty(row)
+	# Approval and transfers cap to the planned quantity. A decision must also catch an increase
+	# before applying that cap, even when the queued replan has not updated the demand yet.
+	if for_choice and not work and abs(pending - flt(demand.required_qty)) > EPSILON:
+		frappe.throw(_("Refresh the supply plan before selecting a source."))
 	if work:
 		root_name = work.get("custom_root_work_order")
 		root = frappe.get_doc("Work Order", root_name, for_update=lock) if root_name else work
@@ -152,6 +156,8 @@ def live_required_qty(demand, row, work, *, lock=True):
 				"required_qty",
 				for_update=lock,
 			)
+			if for_choice and abs(pending - flt(root_required)) > EPSILON:
+				frappe.throw(_("Refresh the supply plan before selecting a source."))
 			if pending + EPSILON < flt(root_required) or (root_required is None and pending > EPSILON):
 				frappe.throw(recalculate)
 		pending = (
@@ -169,14 +175,20 @@ def live_required_qty(demand, row, work, *, lock=True):
 
 def excess_supply(demand):
 	"""Guard approvals between an order change and its after-commit planning job."""
-	from client_akivision.utils.supply_planning import work_references
-
 	order = frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
 	row = next((r for r in order.items if r.name == demand.sales_order_item), None)
 	if not row:
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
+	balance, _refs = current_supply_balance(demand, order, row)
+	return max(balance, 0)
+
+
+def current_supply_balance(demand, order, row, *, for_choice=False):
+	"""Under the company lock, return signed coverage less demand and the contributing documents."""
+	from client_akivision.utils.supply_planning import work_references
+
 	work = frappe.get_doc("Work Order", demand.work_order, for_update=True) if demand.work_order else None
-	live_required = live_required_qty(demand, row, work)
+	live_required = live_required_qty(demand, row, work, for_choice=for_choice)
 
 	on_hand = current_demand_stock(demand, live_required, order)
 	ambiguous = sum(r.item_code == row.item_code for r in order.items) > 1
@@ -184,7 +196,7 @@ def excess_supply(demand):
 	work_qty = sum(r.qty + r.held_qty for r in works)
 	refs = purchase_coverage(demand, live_required - on_hand - work_qty)
 	covered = on_hand + work_qty + sum(r.qty + r.held_qty for r in refs)
-	return max(covered - live_required, 0)
+	return covered - live_required, [*works, *refs]
 
 
 def pending_quarantine_qty(source_type, qty, *, include_rejected=False):

@@ -296,6 +296,8 @@ def process_earlier_lines(order, result, after, balance_retry):
 			return True
 		if name == order.name and partial:
 			result["work_orders"].extend(partial.get("work_orders", []))
+			if partial.get("material_requests"):
+				result.setdefault("material_requests", []).extend(partial["material_requests"])
 			result["issues"].extend(partial.get("issues", []))
 			result["delivery_note"] = partial.get("delivery_note") or result["delivery_note"]
 			result["draft"] = partial.get("draft")

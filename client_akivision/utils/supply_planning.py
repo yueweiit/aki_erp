@@ -9,13 +9,13 @@ from frappe import _
 from frappe.utils import flt, getdate, nowdate
 
 from client_akivision.utils import sales_order_auto_fulfilment as fulfilment
-from client_akivision.utils import supply_setup, supply_stock as stock
+from client_akivision.utils import supply_routing, supply_setup
+from client_akivision.utils import supply_stock as stock
 from client_akivision.utils.quality_release import warehouse_allowed
 
 DEMAND = "AKI Supply Demand"
 EPSILON = stock.EPSILON
 OPEN_WORK = ("Closed", "Stopped", "Completed", "Cancelled")
-MODES = {"外购": "Purchase", "自制": "Manufacture"}
 
 
 @contextmanager
@@ -55,6 +55,7 @@ def get_demand(order, row, work, item, warehouse):
 
 def mark_review(d, reason):
 	d.status = "Review"
+	d.route_basis = d.get("route_basis") or "Blocked"
 	d.reason = reason
 
 
@@ -142,7 +143,16 @@ def sync_review(d):
 		)
 
 
-def release(d, reason=None):
+def _legacy_waiting(order, d):
+	"""A temporary release, full coverage or review cannot resolve a pending manual decision."""
+	return (
+		not order.get(supply_setup.INFER_SUPPLY_FIELD)
+		and not d.route_choice
+		and (d.status == "Choose Source" or d.get("route_basis") == "Legacy")
+	)
+
+
+def release(d, reason=None, *, keep_waiting=False):
 	# A receipt, material issue or finished work order can end demand before the queued refresh runs.
 	# Retain only linked documents that still have an open commitment at the time of release.
 	refs = (
@@ -170,6 +180,7 @@ def release(d, reason=None):
 	d.update(
 		dict(
 			status="Released",
+			route_basis="Legacy" if keep_waiting else None,
 			reason=reason or "",
 			soft_qty=0,
 			required_qty=0,
@@ -197,7 +208,7 @@ def release_unused(order, seen=(), sales_rows=None):
 		d = frappe.get_doc(DEMAND, name, for_update=True)
 		if d.soft_qty or any(r.kind == "Incoming" and r.qty + r.held_qty > EPSILON for r in d.supplies):
 			freed.add(d.item_code)
-		release(d)
+		release(d, keep_waiting=_legacy_waiting(order, d))
 	if freed:
 		from client_akivision.utils.supply_events import replan_affected
 
@@ -251,16 +262,6 @@ def work_references(order, row, parent, d, ambiguous):
 				stock.reference("Production", "Work Order", w.name, qty=open_qty, held=held_qty)
 			)
 	return refs
-
-
-def component_bom(parent, item, default):
-	if not parent:
-		return default
-	bom = frappe.get_cached_doc("BOM", parent.bom_no)
-	candidates = {r.bom_no for r in bom.items if r.item_code == item and r.bom_no}
-	if len(candidates) > 1:
-		frappe.throw(_("Select a single component BOM version for this item."))
-	return next(iter(candidates), default)
 
 
 def create_request(d, order, info):
@@ -348,31 +349,30 @@ def create_work(d, order, row, parent, bom, result):
 	return stock.reference("Production", "Work Order", work.name, qty=d.shortage_qty)
 
 
-def arrange(d, order, row, work, ancestors, result):
-	info = frappe.get_cached_value(
-		"Item",
-		d.item_code,
-		["custom_supply_mode", "is_purchase_item", "stock_uom", "default_bom"],
-		as_dict=True,
+def arrange(d, order, row, work, ancestors, result, *, waiting=False):
+	source = supply_routing.sources(
+		d.company,
+		[d],
+		lock=True,
+		order=order,
+		paths={d.name: tuple(reversed(ancestors))},
+		sales_boms={row.name: row.get("bom_no")},
+	)[d.name]
+	route, d.route_basis, error = supply_routing.decide(
+		source, d.route_choice, infer=order.get(supply_setup.INFER_SUPPLY_FIELD), waiting=waiting
 	)
-	route = MODES.get(info.custom_supply_mode) or d.route_choice
+	if error:
+		mark_review(d, error)
+		return
 	if not route:
 		d.status = "Choose Source"
 		d.reason = _("Choose whether to purchase or manufacture this shortage.")
 		return
 	if route == "Purchase":
-		if not info.is_purchase_item:
-			frappe.throw(_("Enable purchasing for this item before creating a purchase request."))
-		ref = create_request(d, order, info)
+		ref = create_request(d, order, source.item)
+		result.setdefault("material_requests", []).append(ref.reference_name)
 	else:
-		bom = component_bom(work, d.item_code, (row.get("bom_no") if not work else None) or info.default_bom)
-		if not bom or not frappe.db.exists(
-			"BOM", dict(name=bom, company=d.company, item=d.item_code, docstatus=1, is_active=1)
-		):
-			frappe.throw(_("An active submitted BOM for this item and company is required."))
-		if bom in ancestors or len(ancestors) >= 20:
-			frappe.throw(_("Review the cyclic or excessively deep BOM before planning."))
-		ref = create_work(d, order, row, work, bom, result)
+		ref = create_work(d, order, row, work, source.bom, result)
 	d.append("supplies", ref)
 	d.arranged_qty += ref.qty
 	d.shortage_qty = 0
@@ -409,7 +409,8 @@ def _reassign_incoming(displaced):
 			d["status"] = "Open"
 		orders.add(r.sales_order)
 	frappe.db.bulk_update("AKI Supply Allocation", allocations, update_modified=False)
-	frappe.db.bulk_update(DEMAND, demands, update_modified=False)
+	# Displacing incoming stock also invalidates the quantity shown in an open choice dialog.
+	frappe.db.bulk_update(DEMAND, demands, update_modified=True)
 	for name in sorted(orders):
 		enqueue_order(name)
 
@@ -432,9 +433,13 @@ def plan_line(
 ):
 	d = get_demand(order, row, work, item, wh)
 	seen.add(d.name)
+	waiting = _legacy_waiting(order, d)
+	previous_basis = d.get("route_basis")
+	previous_docs = {(r.reference_type, r.reference_name) for r in d.supplies if r.qty > EPSILON}
 	d.update(
 		dict(
 			status="Covered",
+			route_basis="Legacy" if waiting else None,
 			reason="",
 			need_date=date,
 			required_qty=required,
@@ -482,12 +487,20 @@ def plan_line(
 			frappe.db.savepoint("aki_supply_draft")
 			try:
 				with creating_supply():
-					arrange(d, order, row, work, ancestors, result)
+					arrange(d, order, row, work, ancestors, result, waiting=waiting)
 			except (frappe.ValidationError, frappe.PermissionError) as exc:
 				frappe.db.rollback(save_point="aki_supply_draft")
 				mark_review(d, frappe.utils.strip_html(str(exc)))
+		elif d.arranged_qty > EPSILON and any(
+			r.qty > EPSILON and (r.reference_type, r.reference_name) in previous_docs
+			for r in refs
+			if r.kind in ("Production", "Request", "Dedicated")
+		):
+			d.route_basis = previous_basis
 	except (frappe.ValidationError, frappe.PermissionError) as exc:
 		mark_review(d, frappe.utils.strip_html(str(exc)))
+	if waiting:
+		d.route_basis = "Legacy"
 	save_demand(d)
 	if displaced:
 		_reassign_incoming(displaced)
@@ -500,7 +513,7 @@ def plan_line(
 			continue
 		if (
 			child.bom_no in ancestors
-			or len(ancestors) >= 20
+			or len(ancestors) >= supply_routing.MAX_DEPTH
 			or not child.get("custom_direct_component_supply")
 		):
 			mark_review(d, _("Review the first-level BOM and supply mode of the linked work order."))

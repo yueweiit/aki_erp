@@ -5,6 +5,7 @@ All inventory mutations remain standard ERPNext documents. No ledger writes.
 import math
 
 import frappe
+from frappe import _
 from frappe.utils import cint, flt, nowdate
 
 
@@ -188,6 +189,19 @@ def _entry(entry):
     return doc, wo
 
 
+def _component_plan(supply, available_now, required):
+    """A managed selection applies to the full remaining WO demand, not this issue batch."""
+    refresh = (not supply or supply.status == "Open" or required > supply.required_qty + 1e-6
+               or abs(supply.stock_qty - available_now) > 1e-6)
+    if refresh:
+        return dict(routes=[], revision=None, status="Open", refresh_required=True,
+                    reason=_("Awaiting recalculation"), work_shortage_qty=None, expected_qty=None)
+    return dict(routes=supply.available_routes, revision=supply.choice_revision,
+                reason=supply.reason or supply.decision_reason, status=supply.status,
+                work_shortage_qty=max(supply.required_qty - supply.stock_qty, 0),
+                expected_qty=supply.shortage_qty if supply.available_routes or supply.status == "Covered" else None)
+
+
 def _shortages(doc, wo):
     from erpnext.stock.utils import get_stock_balance
     from client_akivision.utils.supply_stock import component_stock, soft_claims
@@ -217,10 +231,13 @@ def _shortages(doc, wo):
             from `tabStock Reservation Entry` where docstatus=1 and item_code=%s and warehouse=%s
             and not (voucher_type='Work Order' and voucher_no=%s)""", (item, warehouse, wo.name))[0][0]
         available = max(available - flt(reserved), 0)
-        supply = planned.get((item, warehouse))
+        supply = planned.get((item, warehouse)) if planned is not None else None
+        available_now = None
         if supply:
+            # An approved WO increase may precede its queued replan. Do not cap a valid issue
+            # at the older plan quantity. Keep the stock locks used by before_submit_stock_entry.
             available_now, _ = component_stock(frappe._dict(name=supply.name, company=wo.company,
-                item_code=item, warehouse=warehouse, work_order=wo.name, required_qty=required))
+                item_code=item, warehouse=warehouse, work_order=wo.name, required_qty=max(required, supply.required_qty)))
             available = min(available, available_now)
         else:
             available = max(available - soft_claims(wo.company, item, warehouse, lock=False), 0)
@@ -230,22 +247,25 @@ def _shortages(doc, wo):
         if supply:
             pending = supply.incoming_qty + supply.held_qty + supply.arranged_qty
             links = [dict(doctype=r["doctype"], name=r["name"], pending_qty=0) for r in supply.references]
+        elif planned is not None:
+            pending, links = 0, []
         else:
             pending, links = _pending(wo.name, item, warehouse)
         info = frappe.db.get_value("Item", item, ["item_name", "stock_uom", "custom_supply_mode", "default_bom", "is_purchase_item"], as_dict=True)
         bom = info.default_bom
         parent_bom = frappe.get_cached_doc("BOM", wo.bom_no) if wo.get("bom_no") else None
         linked = {r.bom_no for r in parent_bom.items if r.item_code == item and r.bom_no} if parent_bom else set()
-        if len(linked) > 1:
+        if len(linked) > 1 and planned is None:
             frappe.throw("同一物料关联多个子 BOM，请先明确生产版本")
         if linked:
-            bom = next(iter(linked))
-        if not bom or not frappe.db.exists("BOM", dict(name=bom, item=item, docstatus=1, is_active=1)):
+            bom = next(iter(linked)) if len(linked) == 1 else None
+        if not bom or not frappe.db.exists("BOM", dict(name=bom, item=item, company=wo.company, docstatus=1, is_active=1)):
             bom = None
         rows.append(dict(item_code=item, warehouse=warehouse, required_qty=required, available_qty=available,
             shortage_qty=shortage, pending_qty=pending, allocatable_qty=max(shortage-pending, 0),
             item_name=info.item_name, stock_uom=info.stock_uom, supply_mode=info.custom_supply_mode,
-            bom_no=bom, is_purchase_item=info.is_purchase_item, links=links))
+            bom_no=bom, is_purchase_item=info.is_purchase_item, links=links,
+            plan=_component_plan(supply, available_now, required) if planned is not None else None))
     return rows
 
 
@@ -257,6 +277,9 @@ def get_shortage_details(entry):
 
 def _get_item_shortage_default(row):
     """Item sourcing is a preference in direct mode, not a capability check."""
+    if row.get("plan"):
+        return dict(default_create_work_order=False, default_source="sales_plan",
+                    supply_mode=row.get("supply_mode") or "", default_block_reason="")
     mode = row.get("supply_mode") or "外购"
     return dict(
         default_create_work_order=bool(mode == "自制" and row.get("bom_no")),
@@ -338,26 +361,30 @@ def _allocate_shortage(doc, wo, selections, enforce_supply_mode=True):
     return dict(created=created)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def allocate_direct_component_shortage(entry, decisions):
     doc, wo = _entry(entry)
     if not wo.get("custom_direct_component_supply"):
         frappe.throw("来源工单未启用一级组件补料模式")
     from client_akivision.utils.supply_view import manual_shortages
     decisions = frappe.parse_json(decisions) if isinstance(decisions, str) else decisions
-    if isinstance(decisions, list) and all(isinstance(d, dict) and d.get("create_work_order") in (True, False, 0, 1) for d in decisions):
-        links = manual_shortages(wo, decisions)
-        if links is not None:
-            return dict(created=[], existing=links, rows=_shortages(doc, wo))
+    if not isinstance(decisions, list) or not decisions or any(
+        not isinstance(d, dict)
+        or d.get("plan_only", False) not in (True, False, 0, 1)
+        or (not d.get("plan_only") and d.get("create_work_order") not in (True, False, 0, 1))
+        for d in decisions
+    ):
+        frappe.throw(_("Choose a supply method for each shortage."))
+    managed = manual_shortages(wo, decisions, detailed=True)
+    if managed is not None:
+        managed["rows"] = _shortages(doc, wo)
+        return managed
+    if any(d.get("plan_only") or d.get("revision") for d in decisions):
+        frappe.throw(_("Refresh the supply plan before selecting a source."))
     frappe.db.sql("select name from `tabWork Order` where name=%s for update", wo.name)
     rows = {(r["item_code"], r["warehouse"]): r for r in _shortages(doc, wo)}
-    decisions = frappe.parse_json(decisions) if isinstance(decisions, str) else decisions
-    if not isinstance(decisions, list):
-        frappe.throw("缺料处理选择必须为列表")
     selected, existing, seen = [], [], set()
     for decision in decisions:
-        if not isinstance(decision, dict) or decision.get("create_work_order") not in (True, False, 0, 1):
-            frappe.throw("请明确选择是否发起生产工单")
         key = (decision.get("item_code"), decision.get("warehouse"))
         if key in seen:
             frappe.throw("缺料明细重复，请重新检查")

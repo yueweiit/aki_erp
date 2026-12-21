@@ -26,6 +26,7 @@
   "arranged_qty",
   "shortage_qty",
   "route_choice",
+  "route_basis",
   "status",
   "reason",
   "buying_note",
@@ -127,6 +128,12 @@
    "label": "Selected Supply Method",
    "fieldtype": "Select",
    "options": "\nManufacture\nPurchase",
+   "read_only": 1
+  },
+  {
+   "fieldname": "route_basis",
+   "label": "Supply Decision Basis",
+   "fieldtype": "Data",
    "read_only": 1
   },
   {

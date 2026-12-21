@@ -2585,6 +2585,50 @@ This order already has receiving or inspection records. Keep its original workfl
 "Enter the inspected, accepted and rejected quantities. Submit the inspection before receiving accepted items.",填写检测总数、合格数和不合格数并提交质检单后，合格数量才能入库。
 The fulfilment service user cannot read the supplier address. Check address permissions and retry preparing the receipt.,履约服务账号无法读取供应商地址，请核对该地址的读取权限后重试生成采购收货单。
 You need read access to the supplier address to confirm this receipt. Ask an administrator to check your permissions.,确认收货需要读取本单的供应商地址，请联系管理员核对该地址的读取权限。
+Automatic Supply Method Selection,自动判定供应方式
+Supply Decision Basis,判定依据
+Supply Method,供应方式
+Selected for this demand,本次需求人工指定
+Selected method unavailable,原选方式不可用
+Item default unavailable,物料默认供应方式不可用
+Item supply setting,物料指定的供应方式
+Active BOM and purchasing disabled,有有效 BOM，未启用采购
+Purchasable material without a BOM,可采购的五金、镜片或辅材，无 BOM
+Both supply methods are available,可外购也可自制
+Confirm purchasing this finished product without a BOM,成品缺少 BOM，外购需确认
+Check the BOM version before choosing a method,请先核对 BOM 版本再选择供应方式
+Existing order requires confirmation,原订单需人工确认
+Set a default BOM or select a version for this existing order.,请设置默认 BOM 或为原订单指定 BOM 版本。
+Manual confirmation required,需人工确认
+Existing supply documents,已有关联单据
+Covered by stock or incoming supply,现货、在途或待检数量已覆盖需求
+Check the item status and stock settings before planning.,请核对物料状态和库存设置后再安排备料。
+Set up an active BOM or enable purchasing for this item.,请维护有效 BOM 或为该物料启用采购。
+Choose a supply method for each shortage.,请逐项确认缺料的供应方式。
+Make in-house,自制
+Buy externally,外购
+Select supply method,选择供应方式
+Change supply method,重新选择
+Awaiting recalculation,待重新计算
+Recalculate supply plan,重新计算备料
+Issue batch shortage,本次领料缺口
+Issue shortage,缺口
+Issue warehouse,发料仓
+Issue batch requirement,本次需求
+Pending replenishment,待安排
+Replenishment choice,补料选择
+Child BOM / Supply method,子 BOM／供应方式
+Remaining work order shortage,工单剩余缺口
+Arranged supply,已安排
+Expected replenishment quantity,预计补料数量
+Recalculation can create automatic supply drafts for the whole work order. Confirm any remaining choices separately. The issue stays unsubmitted.,将按整张工单重算备料，可自动判定的缺口会生成草稿。其余缺口需另行确认，本次领料单不会提交。
+Replenishment covers the whole work order. The expected quantity excludes available stock and arranged supply. The issue stays unsubmitted.,按整张工单补料。预计补料数量已扣除可用库存和已安排数量。本次领料单不会提交。
+New drafts,新增草稿
+Purchase requisition,采购申请
+No new drafts are visible. Check the supply plan.,未查到可查看的新增草稿，请核对备料进度。
+The material issue has not been submitted. Wait for stock or adjust the issue quantity.,领料单尚未提交，请待入库后重新领料或调整本批领料数量。
+Select a supply method for {0}.,请为物料 {0} 选择供应方式。
+Supply will be recalculated before drafting. The issue remains unsubmitted.,生成草稿前将重新计算缺口，本次领料单仍待提交。
 AKI Customer Delivery Note,AKI 客户送货单
 AKI Inspection Defect,AKI 质检不良明细
 AKI Material Watch,AKI 物料到货提醒
