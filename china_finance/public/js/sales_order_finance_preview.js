@@ -78,6 +78,7 @@
 
 	async function refreshPreview(frm) {
 		clearPreview(frm);
+		if (frappe.boot?.aki_amount_protection?.enabled) return;
 		if (!frappe.user_roles.some(role => ["Sales Order Finance Reader", "Sales Order Finance Editor", "Accounts User", "Accounts Manager", "China Finance User", "China Finance Manager", "China Finance Auditor", "System Manager"].includes(role))) return;
 		if (frm.is_new() || frm.doc.__unsaved) {
 			mountPreview(frm, `<section class="${SECTION_CLASS}"><h4>${__("税费与记账预览")}</h4><p class="${SECTION_CLASS}__hint">${__("保存订单后可查看税费、预计记账及发票/凭证关联状态。")}</p></section>`);

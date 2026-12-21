@@ -4,7 +4,7 @@
 	frappe.ui.form.on("Sales Order", {
 		async refresh(frm) {
 			$(frm.wrapper).find(".sales-order-finance-accounting").remove();
-			if (frm.is_new() || !frappe.user_roles.some(role => roles.includes(role))) return;
+			if (frappe.boot?.aki_amount_protection?.enabled || frm.is_new() || !frappe.user_roles.some(role => roles.includes(role))) return;
 			const order = frm.doc.name;
 			const { message: context } = await frappe.call({ method: method + "get_accounting_context", args: { sales_order: order } });
 			if (frm.doc.name !== order) return;
