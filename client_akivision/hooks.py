@@ -48,10 +48,11 @@ required_apps = ["erpnext", "custom_filters"]
 # include js, css files in header of desk.html
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
 app_include_js = [
+	"/assets/client_akivision/js/job_home.js?v=2026122102",
 	"/assets/client_akivision/js/customer_quick_entry.js?v=2026120702",
 	"/assets/client_akivision/js/temporary_customer.js?v=2026121102",
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
-	"/assets/client_akivision/js/company_header_logo.js?v=2026102005",
+	"/assets/client_akivision/js/company_header_logo.js?v=2026122101",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
 	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026122101",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
@@ -77,12 +78,13 @@ app_include_js = [
 	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
+	"/assets/client_akivision/css/job_home.css?v=2026122101",
 	"/assets/client_akivision/css/desk_layout.css?v=2026121702",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
 	"/assets/client_akivision/css/hide_fieldname_tooltips.css?v=2026102201",
-	"/assets/client_akivision/css/company_header_logo.css?v=2026102009",
+	"/assets/client_akivision/css/company_header_logo.css?v=2026122101",
 	"/assets/client_akivision/css/material_stocktake_summary.css?v=2026101501",
 	"/assets/client_akivision/css/project_form_layout.css?v=2026120302",
 	"/assets/client_akivision/css/purchase_order_form.css?v=2026101312",
@@ -224,6 +226,7 @@ boot_session = ["client_akivision.utils.workspace_sidebar.hide_selling_pos_and_n
 extend_bootinfo = [
 	"client_akivision.utils.list_quick_entry.extend_bootinfo",
 	"client_akivision.utils.auto_draft_read.extend_bootinfo",
+	"client_akivision.utils.job_home.extend_bootinfo",
 ]
 
 # Separate costing branches; preserve every existing form script and API.

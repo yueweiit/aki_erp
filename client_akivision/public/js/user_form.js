@@ -1,6 +1,7 @@
 // Reuse native authorization; initialize role and module editors independently.
 (() => {
 	const mode_field = "custom_aki_module_selection";
+	const home_field = "custom_aki_default_job_profile";
 	const by_profile = "By Role Profile";
 	const can_assign = (frm) => frm.can_edit_roles && frappe.perm.has_perm("User", 1, "write", frm.doc);
 	const supports_modules = (frm) => can_assign(frm) && frm.doc.enabled && frm.doc.user_type === "System User";
@@ -70,7 +71,21 @@
 		if (Array.isArray(frm.roles_editor.multicheck.options)) frm.roles_editor.show();
 	}
 
+	function sync_default_job(frm) {
+		if (!frm.fields_dict[home_field]) return;
+		const profiles = frm.doc.__onload?.aki_home_profiles;
+		const assigned = (frm.doc.role_profiles || []).map(row => row.role_profile)
+			.filter(name => profiles?.includes(name));
+		const editable = supports_modules(frm) && !["Administrator", "Guest"].includes(frm.doc.name);
+		frm.toggle_display(home_field, editable && assigned.length > 1);
+		frm.set_query(home_field, () => ({filters: {name: ["in", assigned]}}));
+		if (editable && profiles && frm.doc[home_field] && !assigned.includes(frm.doc[home_field])) {
+			frm.set_value(home_field, null);
+		}
+	}
+
 	function sync_editor_actions(frm) {
+		sync_default_job(frm);
 		const modules_ready = supports_modules(frm) && Array.isArray(frm.doc.__onload?.all_modules);
 		const job = modules_ready && job_modules(frm);
 		const automatic = Boolean(job && frm.doc[mode_field] === by_profile);

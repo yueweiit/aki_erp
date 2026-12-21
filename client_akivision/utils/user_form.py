@@ -5,6 +5,7 @@ from frappe import STANDARD_USERS, _
 from frappe.utils import cint
 from frappe.utils.caching import request_cache
 
+from client_akivision.utils import job_home
 from client_akivision.utils.master_data_sidebar import SIDEBAR_NAME as MASTER_DATA
 
 MODE_FIELD = "custom_aki_module_selection"
@@ -36,6 +37,15 @@ def ensure_schema():
 	from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 
 	create_custom_fields({"User": [{
+		"fieldname": job_home.DEFAULT_JOB_FIELD,
+		"label": "Default Login Job",
+		"fieldtype": "Link",
+		"options": "Role Profile",
+		"insert_after": "role_profiles",
+		"permlevel": 1,
+		"description": "Leave blank to use the job last selected by this user. Dashboard access takes priority.",
+		"no_copy": 1,
+	}, {
 		"fieldname": MODE_FIELD,
 		"label": "Module Selection",
 		"fieldtype": "Select",
@@ -144,6 +154,7 @@ def load_module_defaults(doc, method=None):
 		name: sorted(COMMON_MODULES | modules) for name, modules in PROFILE_MODULES.items()
 	})
 	doc.set_onload("aki_common_modules", sorted(COMMON_MODULES))
+	doc.set_onload("aki_home_profiles", list(job_home.JOB_HOMES))
 	doc.set_onload("aki_original_role_profiles", sorted(_profiles(doc)))
 	doc.set_onload("aki_had_module_selection", bool(doc.module_profile or doc.block_modules))
 	doc.set_onload("aki_was_enabled", cint(doc.enabled))
@@ -173,6 +184,7 @@ def load_job_role_preview(doc, method=None):
 
 def apply_module_defaults(doc, method=None):
 	"""Materialize the same menu in native Block Module rows for Desk and API saves."""
+	job_home.validate_default(doc, _profiles(doc))
 	if doc.name in STANDARD_USERS or not doc.meta.has_field(MODE_FIELD):
 		return
 	if doc.role_profiles:
@@ -231,5 +243,6 @@ def get_module_options(with_profile_defaults=0):
 			"all_modules": context.all_modules,
 			"aki_profile_modules": context.get("aki_profile_modules", {}),
 			"aki_common_modules": context.get("aki_common_modules", []),
+			"aki_home_profiles": context.get("aki_home_profiles", []),
 		}
 	return context.all_modules

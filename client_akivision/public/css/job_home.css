@@ -1,0 +1,125 @@
+/* Only the main desktop grid. Folder contents, sidebar icons and search
+   results have their own sizing and click targets. */
+.desktop-wrapper .desktop-container > .icons-container {
+	--desktop-icon-dimension: 72px;
+	--folder-thumbnail-icon-height: 22px;
+	width: min(100%, 1240px);
+	min-width: 0;
+	margin-top: clamp(16px, 5vh, 60px);
+	padding: 20px clamp(16px, 3vw, 40px) 36px;
+	gap: 18px;
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons {
+	grid-template-columns: repeat(auto-fill, minmax(min(100%, 156px), 1fr)) !important;
+	grid-template-rows: none;
+	gap: 16px;
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon {
+	width: 100%;
+	height: auto;
+	min-height: 154px;
+	min-width: 0;
+	padding: 22px 10px 16px;
+	border-radius: 16px;
+	cursor: pointer;
+	color: var(--text-color);
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon:not(.desktop-edit-mode),
+.aki-job-choice {
+	border: 1px solid var(--border-color);
+	background: var(--card-bg);
+	box-shadow: var(--shadow-xs);
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon:not(.desktop-edit-mode):is(:hover, :focus-visible),
+.aki-job-choice:is(:hover, :focus-visible) {
+	border-color: var(--blue-400);
+	background: var(--subtle-fg);
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon > .icon-caption {
+	width: 100%;
+	height: auto;
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon > .icon-caption > .icon-title {
+	font-size: 17px;
+	font-weight: 600;
+	line-height: 1.35;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon > .hide-button {
+	left: auto;
+	right: -5px;
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon > .folder-icon {
+	padding: 10px;
+}
+
+.desktop-wrapper .desktop-container > .icons-container > .icons > .desktop-icon > .folder-icon .icons {
+	grid-template-columns: repeat(2, 1fr) !important;
+	grid-template-rows: repeat(2, 1fr) !important;
+	gap: 3px;
+}
+
+.aki-home-heading {
+	font-size: 20px;
+	font-weight: 600;
+	margin: 0;
+}
+
+.aki-home-jobs {
+	margin-bottom: 12px;
+}
+
+.aki-job-choices {
+	margin-top: 16px;
+	display: grid;
+	gap: 12px;
+	grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
+}
+
+.aki-job-choice {
+	border-radius: 12px;
+	padding: 16px 20px;
+	display: grid;
+	gap: 6px;
+	text-align: start;
+	color: var(--text-muted);
+	font-size: 14px;
+}
+
+.aki-job-choice strong {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 8px;
+	color: var(--text-color);
+	font-size: 17px;
+}
+
+.aki-home-default {
+	font-size: 12px;
+	font-weight: 500;
+	border-radius: 6px;
+	padding: 2px 6px;
+	color: var(--ink-blue-3);
+	background: var(--bg-blue);
+}
+
+@media (max-width: 640px) {
+	.desktop-wrapper .desktop-container > .icons-container {
+		padding: 4px 0 16px;
+		margin-top: 0;
+	}
+	.desktop-wrapper .desktop-container > .icons-container > .icons {
+		grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+		gap: 10px;
+	}
+}

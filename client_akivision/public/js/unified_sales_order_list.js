@@ -569,6 +569,14 @@ client_akivision.unified_sales_orders = (function () {
 		retry.on("click", () => load(start));
 
 		function show_view(with_native_filters = false) {
+			// A deliberate job switch can revisit a cached list left on All Orders.
+			const from_home = !delivery && !with_native_filters
+				&& client_akivision.job_home?.take_view(listview.doctype, "pending");
+			if (from_home) {
+				use_register = true;
+				listview._akiSteps?.showAll?.();
+				form[0].reset();
+			}
 			active = use_register && !with_native_filters;
 			const delivery_view = active ? __("Work with current delivery notes") : __("Return to delivery note search");
 			view_button.text(delivery ? delivery_view : (active ? __("Work with current orders") : __("Return to sales order search")));
@@ -578,7 +586,8 @@ client_akivision.unified_sales_orders = (function () {
 			panel.toggle(active);
 			if (active) {
 				document.addEventListener("keydown", suppress_shortcut);
-				load(start);
+				if (from_home) search("pending");
+				else load(start);
 			} else {
 				request?.abort();
 				document.removeEventListener("keydown", suppress_shortcut);

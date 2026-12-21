@@ -68,6 +68,25 @@ akivision
 
 角色控制操作授权，角色配置文件用于复用岗位模板，模块配置控制入口显示；三者用途不同。两个销售订单财务角色的中文资源由 China Finance App 维护：`Sales Order Finance Editor` 显示为「销售订单财务编辑员」，`Sales Order Finance Reader` 显示为「销售订单财务查看员」。英文内部标识保留，财务核算的读写规则及销售订单自身的访问校验仍由原有服务执行。
 
+### 登录首页与切换岗位
+
+系统用户登录后访问空白入口 `/desk` 时，`utils/job_home.py:extend_bootinfo` 按当前账号的角色、岗位配置文件、允许模块、实际侧栏入口和页面或单据权限计算去向。只有能访问运营指标看板及其汇总接口的管理员，或具备完整业务管理和成本权限且能访问看板的账号，才直达经营总览。财务和总经理使用现有完整权限模板时符合条件。岗位选择只改变首页，不授予权限。
+
+| 普通岗位 | 默认页面 |
+| --- | --- |
+| 业务、销售主管 | 销售订单 · 待处理 |
+| 采购、生产、品质 | 分别进入采购申请、生产工单、质检单的「待我处理」 |
+| 仓管 | 库存明细 |
+| 工程、主数据 | 分别进入项目工作台、物料表 |
+
+相同入口合并。没有待处理任务时可切换到「全部单据」。缺少任务视图权限时打开原列表，没有可用岗位时保留全部模块页。通知、收藏的单据、恢复的会话和内嵌页面保留原去向。登录视图只在首次进入和明确切换岗位时启用，见 `public/js/job_home.js` 和 `public/js/unified_sales_order_list.js`。
+
+从岗位待办打开单据再返回时，`public/js/fulfilment_list.js` 按原公司、搜索词和页码重新查询。若链接或 Desk 路由明确指定了筛选条件，即使复用当前列表，也优先显示「全部单据」，由原生列表应用筛选。
+
+有多个可用入口时，管理员可在「用户 → 角色与权限 → 默认登录岗位」指定该用户已有的岗位。字段 `User.custom_aki_default_job_profile` 由 `utils/user_form.py:ensure_schema` 在安装或迁移时创建，沿用 User 权限级别 1。移除对应岗位时清空失效指定。未指定时首次登录显示岗位选择，之后按账号记住上一次主动选择。点击左上角 AKI 标志可回到「全部模块」并切换岗位。
+
+POST 方法 `client_akivision.utils.job_home.choose_job` 只接受当前会话可选的岗位标识 `profile`，在未指定默认岗位时写入本人默认值 `aki_last_job_profile`。普通菜单访问不会改写偏好。返回值的顶层字段指向本次选择的页面，`home.target`、`home.pinned`、`home.jobs` 分别表示当前登录默认页、管理员是否指定以及可选岗位。每次切换后按服务端结果更新「登录默认」标识。
+
 ### Installation
 
 You can install this app using the [bench](https://github.com/frappe/bench) CLI:

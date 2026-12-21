@@ -46,11 +46,15 @@ def add_module_options(doc, method=None):
 	doc.set_onload("all_modules", modules)
 
 
-def configure_entries(bootinfo):
-	"""Run last so other boot hooks cannot restore a hidden custom entry."""
-	user = frappe.get_cached_doc("User", frappe.session.user)
+def blocked_modules(user):
 	blocked = set(user.get_blocked_modules())
 	blocked.update(frappe.get_cached_doc("User", "Administrator").get_blocked_modules())
+	return blocked
+
+
+def configure_entries(bootinfo):
+	"""Run last so other boot hooks cannot restore a hidden custom entry."""
+	blocked = blocked_modules(frappe.get_cached_doc("User", frappe.session.user))
 	sidebars = bootinfo.get("workspace_sidebar_item", {})
 	# A sidebar may belong to another module (Subcontracting uses Buying).
 	# An explicit exclusion applies to its target under every selection mode.

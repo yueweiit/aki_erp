@@ -30,13 +30,14 @@
 	}
 
 	function mount(list, views) {
-		list._akiSteps = true;
+		list._akiSteps = {showAll: () => { if (view) select(""); }};
 		const {page, doctype} = list;
 		const bar = $("<div>", {class: "aki-step-controls", role: "group", "aria-label": __("Fulfilment Progress")})
 			.insertBefore(page.page_form);
 		const panel = $("<div>", {class: "aki-step-results", "aria-live": "polite"}).insertAfter(bar).hide();
 		const tabs = new Map();
 		let view = "", sequence = 0, pageNumber = 1, lastPurpose;
+		let initialTaskView = false;
 		function stockPurpose() {
 			if (doctype !== "Stock Entry") return;
 			const purpose = list.get_filters_for_args().find(f => f[1] === "purpose" && f[2] === "=")?.[3];
@@ -66,9 +67,11 @@
 		$("<button>", {class: "btn btn-sm btn-default ml-2", type: "button", text: __("Refresh")})
 			.on("click", () => load(pageNumber)).appendTo(controls);
 
-		function select(key) {
+		function select(key, fromHome = false) {
+			initialTaskView = fromHome;
 			sequence++;
 			view = key;
+			pageNumber = 1;
 			page.wrapper.toggleClass("aki-step-filtered", !!key);
 			controls.toggle(!!key);
 			for (const [name, tab] of tabs) {
@@ -96,8 +99,12 @@
 				pageNumber = number;
 				panel.empty();
 				if (args.purpose) $("<strong>").text(args.purpose === "Manufacture" ? __("Production Receipt") : __("Production Material Issue")).appendTo(panel);
-				if (!message.tasks.length) $("<p>").text(__("No fulfilment tasks on this page.")).appendTo(panel);
-				else render(message.tasks);
+				if (message.tasks.length) render(message.tasks);
+				else if (view === "actionable" && number === 1 && !message.next_page && !args.query) {
+					$("<p>").text(__("No pending tasks. Switch to All Documents to see other records.")).appendTo(panel);
+					$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("All Documents")})
+						.on("click", () => select("")).appendTo(panel);
+				} else $("<p>").text(__("No fulfilment tasks on this page.")).appendTo(panel);
 				if (number > 1 || message.next_page) {
 					for (const [label, target] of [[__("Previous"), number - 1], [__("Next"), message.next_page]]) {
 						$("<button>", {class: "btn btn-sm btn-default mr-2", type: "button", text: label, disabled: !target})
@@ -135,12 +142,39 @@
 			if (view && stockPurpose() !== lastPurpose) load(1);
 			return result;
 		};
-		page.wrapper.on("hide.akiSteps", event => { if (event.target === page.wrapper[0]) sequence++; });
+		// The hidden native list also refreshes. Its saved filters must not turn
+		// the back link from a task into a filtered All Documents link.
+		const updateUrl = list.update_url_with_filters.bind(list);
+		list.update_url_with_filters = () => {
+			if (!initialTaskView) updateUrl();
+		};
+
+		function showView() {
+			const fromHome = tabs.has("actionable")
+				&& window.client_akivision?.job_home?.take_view(doctype, "actionable");
+			// A filtered link can reuse the visible page without firing hide.
+			// Leave the options intact for ListView.before_refresh to apply.
+			if (window.location.search || frappe.has_route_options()) {
+				if (view) select("");
+			} else if (fromHome) {
+				search.val("");
+				select("actionable", true);
+			} else if (view) {
+				load(pageNumber);
+			}
+		}
+		page.wrapper.on("hide.akiSteps", event => {
+			if (event.target !== page.wrapper[0]) return;
+			sequence++;
+			const [type, target] = frappe.get_route();
+			if (initialTaskView && !(type === "Form" && target === doctype)) select("");
+		});
 		page.wrapper.on("show.akiSteps", event => {
-			if (event.target === page.wrapper[0] && view) load(pageNumber);
+			if (event.target === page.wrapper[0]) showView();
 		});
 		$(document).on("aki-unread-drafts-refresh", () => {
 			if (view && window.cur_list === list && frappe.get_route()[0] === "List") load(pageNumber);
 		});
+		showView();
 	}
 })();

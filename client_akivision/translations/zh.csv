@@ -1224,6 +1224,20 @@ AKI Sales Lead,AKI销售主管岗位
 AKI Sales,AKI业务岗位
 Module Selection,模块选择方式
 Assigned by Job Profile,由岗位授予
+Default Login Job,默认登录岗位
+Leave blank to use the job last selected by this user. Dashboard access takes priority.,留空时记住本人上次选择的岗位。符合管理层条件的账号优先进入运营指标看板。
+Select a default job from this user's assigned business profiles.,请从该用户已分配的业务岗位中选择默认登录岗位。
+This job is no longer available. Refresh the page and try again.,此岗位已不可用，请刷新页面后重试。
+Could not switch jobs. Refresh and try again.,切换岗位失败，请刷新后重试。
+Choose your job,选择工作岗位
+Switch job,切换岗位
+Login default,登录默认
+All modules and job switcher,全部模块与切换岗位
+Purchase requests,采购申请
+Quality inspection list,质检单
+Project workbench,项目工作台
+Item list,物料表
+No pending tasks. Switch to All Documents to see other records.,当前暂无待处理任务，可切换至全部单据查看。
 By Role Profile,按岗位自动选择
 Choose Modules Manually,手工选择模块
 Job profiles select the visible modules. A Module Profile takes precedence. Document access follows the user's permissions.,岗位决定可见的模块，指定了「模块集合」时以该集合为准。可查看的单据由用户的数据权限决定。
@@ -2343,6 +2357,7 @@ Review preview,预览核对
 Import result,导入结果
 View import task,查看导入任务
 All modules,全部模块
+Desktop,全部模块
 Business table,业务表
 No importable tables,没有可导入的业务表
 Where to find imported data,导入后在哪里查看

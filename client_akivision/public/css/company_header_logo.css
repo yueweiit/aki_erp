@@ -15,7 +15,12 @@
 	background-color: #263b53;
 	border-bottom: 1px solid var(--sidebar-border-color, #ededed);
 	box-sizing: border-box;
-	cursor: default;
+	cursor: pointer;
+}
+
+.aki-company-logo:focus-visible {
+	outline: 2px solid var(--blue-400);
+	outline-offset: -3px;
 }
 
 .aki-company-logo img {

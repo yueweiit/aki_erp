@@ -4,22 +4,25 @@
 	function sync_logo() {
 		document.querySelectorAll(selector).forEach((header) => {
 			if (header.querySelector(".aki-company-logo")) return;
-			const brand = document.createElement("span");
+			const brand = document.createElement("a");
 			brand.className = "aki-company-logo";
-			brand.title = "AKI VISION · Make it Easy";
+			brand.href = "/desk/desktop";
+			brand.title = frappe.boot?.aki_job_home?.jobs.length > 1 ? __("All modules and job switcher") : __("All modules");
+			brand.setAttribute("aria-label", brand.title);
 			const image = document.createElement("img");
 			image.src = "/assets/client_akivision/images/aki_vision_logo.png";
 			image.alt = "AKI VISION — Make it Easy";
 			image.width = 130;
 			image.height = 52;
 			brand.append(image);
-			header.setAttribute("role", "img");
-			header.setAttribute("aria-label", "AKI VISION — Make it Easy");
-			// This entire header is now branding only. Disable the former menu trigger.
+			// Keep the old dropdown disabled. Open the explicit desktop route so
+			// reloading it or opening it in a new tab stays on the module grid.
 			["click", "mousedown", "pointerdown"].forEach((event) => {
 				header.addEventListener(event, (e) => {
-					e.preventDefault();
 					e.stopImmediatePropagation();
+					if (e.type !== "click" || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+					e.preventDefault();
+					frappe.set_route("desktop");
 				}, true);
 			});
 			header.prepend(brand);
