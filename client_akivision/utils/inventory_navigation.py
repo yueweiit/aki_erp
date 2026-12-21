@@ -83,6 +83,7 @@ def configure(bootinfo):
 		"report": available, "details": warehouse and "Bin" in user.get("can_read", ()),
 		"values": full, "landing": only_stock and available, "reader": limited,
 	}
+	bootinfo["aki_order_pricing"] = True
 
 	allowed_targets = set()
 	if policy.STOCK_READER in roles and available:

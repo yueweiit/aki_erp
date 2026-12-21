@@ -7,8 +7,17 @@ from frappe import _
 from frappe.utils import flt, getdate
 
 
+def keep_target_pricing_policy(doc, method, source, table_maps):
+	"""Do not copy the order-wide switch onto manually added delivery/invoice lines."""
+	if source.doctype == "Sales Order" and doc.doctype in ("Delivery Note", "Sales Invoice"):
+		mapping = table_maps[source.doctype]
+		mapping["field_no_map"] = [*mapping.get("field_no_map", []), "ignore_pricing_rule"]
+
+
 def enforce_tax_inclusive_sales_pricing(doc, method=None):
 	"""Treat entered sales prices as tax-inclusive for the standard 13% output tax."""
+	if doc.get("doctype") == "Sales Order" and not doc.get("amended_from") and doc.is_new():
+		doc.ignore_pricing_rule = 1
 	for tax in doc.get("taxes") or []:
 		if tax.charge_type == "On Net Total" and frappe.utils.flt(tax.rate) == 13:
 			tax.included_in_print_rate = 1

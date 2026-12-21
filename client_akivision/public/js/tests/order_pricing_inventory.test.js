@@ -7,6 +7,79 @@ function load(name, context) {
 	vm.runInNewContext(readFileSync(require.resolve("../" + name + ".js"), "utf8"), context);
 }
 
+function form(accept = false) {
+	const prompts = [];
+	let handlers;
+	const frappe = {
+		validated: true, ui: {form: {on(_name, actions) { handlers = actions; }}},
+		utils: {escape_html: text => text.replaceAll("<", "&lt;")},
+		confirm(message, yes, no) {
+			prompts.push(message);
+			if (accept) yes();
+			else no();
+		},
+	};
+	load("sales_order_pricing", {frappe, flt: Number, __: (s, args) => args ? s.replace("{0}", args[0]) : s});
+	return {handlers, prompts, frappe};
+}
+
+test("copy resets quote and negotiated amounts only on the new order, never on amendment or refresh", () => {
+	const {handlers} = form();
+	const doc = {items: [{rate: 233, price_list_rate: 310, custom_cost_quotation: "Q",
+		discount_amount: 77, amount: 466, qty: 2, item_code: "X"}], grand_total: 466, discount_amount: 3};
+	const frm = {doc, is_new: () => false, copy_doc: cb => cb(structuredClone(doc))};
+	handlers.setup(frm);
+	handlers.onload(frm);
+	let result;
+	frm.copy_doc(copy => {result = copy;});
+	assert.equal(result.items[0].item_code, "X");
+	assert.equal(result.items[0].qty, 2);
+	assert.equal(result.items[0].rate, 0);
+	assert.equal(result.items[0].amount, 0);
+	assert.equal(result.items[0].price_list_rate, 0);
+	assert.equal(result.items[0].discount_amount, 0);
+	assert.equal(result.items[0].custom_cost_quotation, "");
+	assert.equal(result.grand_total, 0);
+	assert.equal(doc.items[0].rate, 233);
+	frm.copy_doc(copy => {result = copy;}, 1);
+	assert.deepEqual(result, doc);
+	frm.is_new = () => true;
+	handlers.onload(frm);
+	assert.equal(doc.items[0].rate, 233);
+	assert.equal(doc.ignore_pricing_rule, 1);
+});
+
+test("blank and zero rates prompt once on submit, cancel preserves rows and approval never overrides validation", async () => {
+	const frm = {doc: {items: [{idx: 1, rate: 150}, {idx: 2, item_code: "<x>", rate: 0}, {idx: 3, rate: ""}]}};
+	for (const accept of [false, true]) {
+		const {handlers, frappe, prompts} = form(accept);
+		await handlers.before_submit(frm);
+		assert.equal(frappe.validated, accept);
+		assert.equal(prompts.length, 1);
+		assert.match(prompts[0], /Row 2.*&lt;x>.*Row 3/);
+		assert.doesNotMatch(prompts[0], /Row 1|<x>/);
+		assert.equal(frm.doc.items[2].rate, "");
+		frappe.validated = false;
+		await handlers.before_submit(frm);
+		assert.equal(frappe.validated, false);
+		assert.equal(prompts.length, 1);
+	}
+	const {handlers, prompts} = form();
+	await handlers.before_submit({doc: {items: [{rate: 1}, {rate: 120}]}});
+	assert.deepEqual(prompts, []);
+});
+
+test("pending price review keeps its stricter submission checks", async () => {
+	const {handlers, prompts, frappe} = form();
+	const doc = {items: [{idx: 1, rate: 0}]};
+	frappe.boot = {aki_amount_protection: {enabled: true}};
+	await handlers.before_submit({doc});
+	frappe.boot.aki_amount_protection.enabled = false;
+	doc.__onload = {aki_price_review: {pending: true}};
+	await handlers.before_submit({doc});
+	assert.equal(prompts.length, 0);
+});
+
 test("legacy Bin links keep exact item selections and never intercept warehouse or business documents", () => {
 	for (const [path, details, redirect] of [
 		["bin", false, true], ["List/Bin/List", false, true], ["stock", false, true],

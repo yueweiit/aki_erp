@@ -2797,6 +2797,10 @@ Theoretical Qty,理论库存
 Difference Qty,差异数量
 Unit Cost,单位成本
 Stock Value,库存金额
+Row {0},第 {0} 行
+The following items have a blank or zero unit price. Submit this order at zero for these items?,以下明细的含税单价为空或为零，确定按零元提交这些明细吗？
+Submit at zero price,确认按零元提交
+Return to edit,返回修改
 Open the standard Realtime Inventory report.,请打开标准的实时库存报表。
 AKI Amount Grant,AKI 金额授权
 AKI Price Review,AKI 核价记录

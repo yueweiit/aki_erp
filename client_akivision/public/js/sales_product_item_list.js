@@ -81,7 +81,7 @@
 		if (!detail) return;
 		const product = detail.product;
 		const sellable = Number(product.is_sales_item) === 1;
-		const can_edit = sellable && !frappe.boot.read_only;
+		const can_edit = sellable && !frappe.boot.read_only && detail.can_edit !== false;
 		const escape = value => frappe.utils.escape_html(String(value ?? ""));
 		const open_editor = () => {
 			dialog.hide();
@@ -98,21 +98,23 @@
 					{ fieldname: "custom_internal_model", fieldtype: "Data", label: __("内部型号"), default: product.custom_internal_model, reqd: 1 },
 					{ fieldname: "custom_external_model", fieldtype: "Data", label: __("外部型号"), default: product.custom_external_model, reqd: 1 },
 					{ fieldname: "custom_product_category", fieldtype: "Data", label: __("产品分类"), default: product.custom_product_category },
-					{ fieldtype: "Section Break", label: __("产品定价") },
-					{ fieldname: "price_name", fieldtype: "Data", default: current_price.name, hidden: 1 },
-					{ fieldname: "price_list", fieldtype: "Link", options: "Price List", label: __("销售价目表"), default: current_price.price_list,
-						get_query: () => ({ filters: { enabled: 1, selling: 1, buying: 0 } }),
-						onchange: () => {
-							const name = editor.get_value("price_list");
-							const selected = (detail.prices || []).find(row => row.price_list === name);
-							editor.set_value("price_name", selected?.name || "");
-							editor.set_value("price", selected?.price_list_rate ?? null);
-							load_price_list_currency(editor);
-						} },
-					{ fieldtype: "Column Break" },
-					{ fieldname: "currency", fieldtype: "Data", label: __("币种"), read_only: 1 },
-					{ fieldtype: "Column Break" },
-					{ fieldname: "price", fieldtype: "Currency", options: "currency", label: __("销售价格"), default: current_price.price_list_rate },
+					...(frappe.boot.aki_order_pricing ? [] : [
+						{ fieldtype: "Section Break", label: __("产品定价") },
+						{ fieldname: "price_name", fieldtype: "Data", default: current_price.name, hidden: 1 },
+						{ fieldname: "price_list", fieldtype: "Link", options: "Price List", label: __("销售价目表"), default: current_price.price_list,
+							get_query: () => ({ filters: { enabled: 1, selling: 1, buying: 0 } }),
+							onchange: () => {
+								const name = editor.get_value("price_list");
+								const selected = (detail.prices || []).find(row => row.price_list === name);
+								editor.set_value("price_name", selected?.name || "");
+								editor.set_value("price", selected?.price_list_rate ?? null);
+								load_price_list_currency(editor);
+							} },
+						{ fieldtype: "Column Break" },
+						{ fieldname: "currency", fieldtype: "Data", label: __("币种"), read_only: 1 },
+						{ fieldtype: "Column Break" },
+						{ fieldname: "price", fieldtype: "Currency", options: "currency", label: __("销售价格"), default: current_price.price_list_rate },
+					]),
 					{ fieldtype: "Section Break" },
 					{ fieldname: "brand", fieldtype: "Link", options: "Brand", label: __("品牌"), default: product.brand },
 					{ fieldname: "is_stock_item", fieldtype: "Check", label: __("维护库存"), default: product.is_stock_item === undefined ? 1 : product.is_stock_item },
@@ -156,7 +158,7 @@
 			return `<tr><td>${escape(row.price_list)}</td><td>${escape(format_currency(row.price_list_rate, row.currency))}</td>
 				<td class="text-right">${edit}</td></tr>`;
 		}).join("");
-		const price_section = sellable ? `<div class="sales-product-detail-section"><h5>${escape(__("销售价格"))}</h5><div class="table-responsive"><table class="table table-bordered"><thead><tr><th>${escape(__("销售价目表"))}</th><th>${escape(__("价格"))}</th><th></th></tr></thead><tbody>${price_rows || `<tr><td colspan="3" class="text-muted">${escape(__("暂无销售价格"))}</td></tr>`}</tbody></table></div></div>` : "";
+		const price_section = sellable && !frappe.boot.aki_order_pricing ? `<div class="sales-product-detail-section"><h5>${escape(__("销售价格"))}</h5><div class="table-responsive"><table class="table table-bordered"><thead><tr><th>${escape(__("销售价目表"))}</th><th>${escape(__("价格"))}</th><th></th></tr></thead><tbody>${price_rows || `<tr><td colspan="3" class="text-muted">${escape(__("暂无销售价格"))}</td></tr>`}</tbody></table></div></div>` : "";
 		dialog.fields_dict.detail.$wrapper.html(`
 			<div class="sales-product-detail-grid">
 				${product.image ? `<div class="sales-product-detail-image"><img src="${escape(product.image)}" alt="${escape(product.item_name)}"></div>` : ""}
@@ -225,16 +227,18 @@
 				{ fieldname: "custom_internal_model", fieldtype: "Data", label: __("内部型号"), reqd: 1 },
 				{ fieldname: "custom_external_model", fieldtype: "Data", label: __("外部型号"), reqd: 1 },
 				{ fieldname: "custom_product_category", fieldtype: "Data", label: __("产品分类") },
-				{ fieldtype: "Section Break", label: __("销售定价") },
-				{ fieldname: "price_list", fieldtype: "Link", options: "Price List", label: __("销售价目表"),
-					get_query: () => ({ filters: { enabled: 1, selling: 1, buying: 0 } }),
-						onchange: () => {
-							load_price_list_currency(dialog);
-						} },
-				{ fieldtype: "Column Break" },
-				{ fieldname: "currency", fieldtype: "Data", label: __("币种"), read_only: 1 },
-				{ fieldtype: "Column Break" },
-				{ fieldname: "price", fieldtype: "Currency", options: "currency", label: __("销售价格") },
+				...(frappe.boot.aki_order_pricing ? [] : [
+					{ fieldtype: "Section Break", label: __("销售定价") },
+					{ fieldname: "price_list", fieldtype: "Link", options: "Price List", label: __("销售价目表"),
+						get_query: () => ({ filters: { enabled: 1, selling: 1, buying: 0 } }),
+							onchange: () => {
+								load_price_list_currency(dialog);
+							} },
+					{ fieldtype: "Column Break" },
+					{ fieldname: "currency", fieldtype: "Data", label: __("币种"), read_only: 1 },
+					{ fieldtype: "Column Break" },
+					{ fieldname: "price", fieldtype: "Currency", options: "currency", label: __("销售价格") },
+				]),
 				{ fieldtype: "Section Break" },
 				{ fieldname: "brand", fieldtype: "Link", options: "Brand", label: __("品牌") },
 				{ fieldname: "is_stock_item", fieldtype: "Check", label: __("维护库存"), default: 1 },

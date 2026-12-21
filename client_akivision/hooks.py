@@ -47,6 +47,7 @@ required_apps = ["erpnext", "custom_filters"]
 
 # include js, css files in header of desk.html
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
+manual_sales_order_pricing = True
 app_include_js = [
 	"/assets/client_akivision/js/inventory_navigation.js?v=2026122101",
 	"/assets/client_akivision/js/job_home.js?v=2026122103",
@@ -175,6 +176,7 @@ _item_scripts = doctype_js.get("Item", [])
 _item_scripts = [_item_scripts] if isinstance(_item_scripts, str) else list(_item_scripts)
 doctype_js["Item"] = _item_scripts + ["public/js/item_purchase_average.js", "public/js/sales_product_stock.js", "public/js/item_role_view.js", "public/js/item_form_layout.js"]
 doctype_js["Sales Order"].append("public/js/sales_product_stock.js")
+doctype_js["Sales Order"].append("public/js/sales_order_pricing.js")
 doctype_js["Sales Order"].append("public/js/sales_order_export.js")
 doctype_list_js = {
 	"UOM": "public/js/uom_list.js",
@@ -894,6 +896,10 @@ def _aki_add_event(doctype, event, handler):
 	mapping = doc_events.setdefault(doctype, {})
 	previous = mapping.get(event, [])
 	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
+
+
+for _dt in ("Delivery Note", "Sales Invoice"):
+	_aki_add_event(_dt, "before_mapping", "client_akivision.utils.sales_order_fields.keep_target_pricing_policy")
 
 
 for _dt in ("Sales Order", "Purchase Order"):

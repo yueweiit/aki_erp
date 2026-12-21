@@ -7,7 +7,7 @@ const vm = require("node:vm");
 const script = readFileSync(path.join(__dirname, "../sales_product_item_list.js"), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup({is_sales_item = 1, read_only = false} = {}) {
+function setup({is_sales_item = 1, read_only = false, aki_order_pricing = false, can_edit = true} = {}) {
 	const lookups = [];
 	const saves = [];
 	const messages = [];
@@ -59,7 +59,7 @@ function setup({is_sales_item = 1, read_only = false} = {}) {
 
 	const window = {};
 	const frappe = {
-		boot: {read_only},
+		boot: {read_only, aki_order_pricing},
 		listview_settings: {},
 		ui: {Dialog},
 		utils: {escape_html: String},
@@ -79,7 +79,7 @@ function setup({is_sales_item = 1, read_only = false} = {}) {
 		async call({method, args}) {
 			if (method.endsWith(".get_sales_product_detail")) {
 				return {message: {
-						product: {item_code: "ITEM", is_sales_item},
+						can_edit, product: {item_code: "ITEM", is_sales_item},
 					prices: [{name: "PRICE-1", price_list: "Local", currency: "CNY", price_list_rate: 5}],
 				}};
 			}
@@ -111,17 +111,28 @@ function setup({is_sales_item = 1, read_only = false} = {}) {
 		async edit() {
 			await window.client_akivision_show_sales_product("ITEM");
 			active_dialog.save();
-			active_dialog.select_price_list(active_dialog.values.price_list);
+			if (!aki_order_pricing) active_dialog.select_price_list(active_dialog.values.price_list);
 			return active_dialog;
 		},
 	};
 }
 
 test("purchase-only products and read-only sites offer no product editor", async () => {
-	for (const options of [{is_sales_item: 0}, {read_only: true}]) {
+	for (const options of [{is_sales_item: 0}, {read_only: true}, {can_edit: false}]) {
 		const dialog = await setup(options).detail();
 		assert.equal(dialog.primary_action, undefined);
 	}
+});
+
+test("order pricing removes selling prices from both product editors", async () => {
+	const form = setup({aki_order_pricing: true});
+	for (const editor of [form.create(), await form.edit()]) {
+		assert.equal(editor.fields.some(field => ["price_list", "price_name", "price", "currency"].includes(field.fieldname)), false);
+		await editor.save();
+	}
+	assert.equal(form.lookups.length, 0);
+	assert.equal(form.saves.length, 2);
+	assert.equal(form.saves.some(save => "price" in save.args), false);
 });
 
 test("zero is a sales price and pricing can be omitted only as a pair", async () => {

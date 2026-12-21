@@ -29,6 +29,11 @@
 		const { frm: ignored_form, ...source } = frm.meta.__dashboard || {};
 		dashboard.data = JSON.parse(JSON.stringify(source));
 		dashboard.filter_permissions();
+		if (frappe.boot?.aki_order_pricing) {
+			dashboard.data.transactions = (dashboard.data.transactions || []).map(group => ({
+				...group, items: group.items.filter(dt => dt !== "Item Price"),
+			})).filter(group => group.items.length);
+		}
 		const policy = frm._module_item_policy;
 		if (policy) {
 			dashboard.data.transactions = (dashboard.data.transactions || []).map((group) => ({ ...group, items: group.items.filter((dt) => policy.links.includes(dt)) })).filter((group) => group.items.length);

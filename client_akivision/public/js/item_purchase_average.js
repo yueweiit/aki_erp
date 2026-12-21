@@ -6,7 +6,7 @@ function installItemSellingPriceRenderer() {
 		const requestedItem = frm.doc.name;
 		const $container = frm.fields_dict.prices_html?.$wrapper;
 		if (!$container?.length) return;
-		if (!frappe.model.can_read("Item Price")) {
+		if (frappe.boot?.aki_order_pricing || !frappe.model.can_read("Item Price")) {
 			$container.empty();
 			return;
 		}
@@ -43,6 +43,9 @@ installItemSellingPriceRenderer();
 frappe.ui.form.on("Item", {
 	refresh(frm) {
 		installItemSellingPriceRenderer();
+		if (frappe.boot?.aki_order_pricing) {
+			frm.toggle_display(["prices_html", "standard_rate"], false);
+		}
 		erpnext.item.render_item_prices?.(frm);
 		if (frm.is_new()) return;
 		if (frm.get_active_tab()?.df?.fieldname === "purchasing_tab") render_item_purchase_average(frm);

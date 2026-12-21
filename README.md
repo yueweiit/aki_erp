@@ -48,6 +48,14 @@ akivision
 
 浏览器回归入口为 `docs/playwright_desk_layout.mjs`，通过环境变量 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD` 提供测试站点登录信息；可用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE_PATH` 选择已有工具，`ERP_LAYOUT_RESULT_PATH` 指定结果文件。脚本仅创建浏览器内存中的 45 行表格，覆盖双向缩放、侧栏切换、滚动条显隐、末列可达、表头/汇总行对齐和移除清理，不创建或保存业务单据。
 
+### 销售订单成交价
+
+销售侧隐藏物料价格入口、物料价格卡片及产品表的固定定价控件。销售主页的卡片由 `utils/inventory_navigation.py:get_desktop_page` 在原生权限判断后筛选。保留已有价目数据和采购取价。通过本 App 的 `manual_sales_order_pricing` 钩子启用订单明细定价。ERPNext 的 `stock/get_item_details.py`、`utilities/transaction_base.py` 和 `public/js/controllers/transaction.js` 在选择物料、切换批次或价目表及保存时跳过订单自动取价和价格回写。修改汇率仍会重算本币金额和税费。未安装本 App 的站点保持原取价流程。
+
+销售订单转送货单或销售发票时，`utils/sales_order_fields.py:keep_target_pricing_policy` 保留目标单据自己的“忽略定价规则”设置。关联订单的行沿用成交价，独立行根据目标单据设置参与明细定价。ERPNext 的 `accounts/doctype/pricing_rule/` 和交易表单同时保护订单行，其他行触发的折扣、赠品或延迟返回的价格不能改写订单行。整单自动促销会分摊到所有行，因此含订单行的送货单和销售发票跳过整单自动促销。
+
+`public/js/sales_order_pricing.js` 在桌面复制订单时清除旧成交价、折扣和报价关联，修订保留原条款。可手填含税单价或明确采用报价。草稿允许空价，桌面提交时列出空价和零价行，确认后可按零元提交。启用临时金额保护或订单待核价时，仍由核价流程校验价格和赠品。导入及接口继续使用明确传入的单价。此改动不修改历史订单，不放宽同一订单重复物料的校验。
+
 ### 销售订单客户订单号
 
 `utils/sales_order_fields.py:ensure_sales_order_layout` 在迁移时将原生 `Sales Order.po_no` 放回“详细信息”的客户信息表头，兼容旧 Excel 布局中该字段被排到“更多信息”的情况。`public/js/sales_order_delivery.js` 在表头网格中把现有控件排在客户旁边，并同步原生页签、区块及导航顺序，移除旧区块中的控件引用，保证 Tab、反向 Tab 和字段定位仍能找到表头输入框。旧元数据下也复用同一控件；重复刷新不复制字段，沿用原标签、权限、只读规则和历史值，无新增数据库字段。

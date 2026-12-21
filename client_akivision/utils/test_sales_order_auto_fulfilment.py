@@ -100,13 +100,14 @@ class TestSalesOrderAutoFulfilment(IntegrationTestCase):
 			conversion_factor=1,
 			stock_reserved_qty=0,
 		)
-		sales_order = SimpleNamespace(
-			name="SAL-ORD-TEST",
+		sales_order = frappe.get_doc(dict(
+			doctype="Sales Order", name="SAL-ORD-TEST",
 			docstatus=1,
 			status="To Deliver and Bill",
 			company="Test Company",
 			items=[item],
-		)
+		))
+		item = sales_order.items[0]
 		delivery_note = SimpleNamespace(name="DN-TEST", items=[frappe._dict(so_detail=item.name, stock_qty=60)])
 		work_order = frappe._dict(name="WO-TEST")
 

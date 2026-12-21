@@ -203,14 +203,12 @@ def get_sales_product_detail(item_code, product_scope=None):
 	if not items:
 		frappe.throw(_("产品不存在或无权查看。"), frappe.PermissionError)
 	from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
-	from client_akivision.utils.item_purchase_average import get_item_selling_prices
 	product = items[0]
-	prices = get_item_selling_prices(item_code)["prices"] if frappe.utils.cint(product.is_sales_item) else []
 	return {"product": product,
 		"stock": get_item_list_stock_context([item_code], include_zero_qty=1, view="sales_product",
 			product_scope=product_scope)["items"].get(item_code, {}),
-		"prices": [{"name": row.name, "price_list": row.price_list, "price_list_rate": row.price_list_rate, "currency": row.currency}
-			for row in prices]}
+		"can_edit": bool(frappe.has_permission("Item", "write", doc=item_code)),
+		"prices": []}
 
 
 @frappe.whitelist()
