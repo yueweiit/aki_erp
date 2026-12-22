@@ -45,9 +45,8 @@
 
 .akv-stock-entry-form [data-fieldname="posting_time"] .time-zone,
 .akv-stock-entry-form [data-fieldname="posting_time"] .timezone,
-.akv-stock-entry-form [data-fieldname="posting_time"] .text-muted,
-.akv-stock-entry-form [data-fieldname="posting_time"] .text-extra-muted,
-.akv-stock-entry-form [data-fieldname="posting_time"] .help-box {
+.akv-stock-entry-form [data-fieldname="posting_time"] .text-muted:not(.help-box),
+.akv-stock-entry-form [data-fieldname="posting_time"] .text-extra-muted:not(.help-box) {
 	display: none !important;
 }
 

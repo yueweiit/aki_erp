@@ -265,16 +265,6 @@ function arrange_bom_identity_fields(frm) {
 				control.$wrapper.toggleClass("hide-control", control.disp_status === "None");
 				control.$wrapper.toggle(control.disp_status !== "None");
 			}
-			const description = control.df.description;
-			if (description) {
-				frm.set_df_property(name, "description", "");
-				const label = control.$wrapper.find(".control-label").first();
-				if (!label.find(".bom-field-help").length) {
-					$("<span class='bom-field-help text-muted' tabindex='0' style='margin-left:6px'>ⓘ</span>")
-						.attr("title", $("<div>").html(description).text())
-						.attr("aria-label", $("<div>").html(description).text()).appendTo(label);
-				}
-			}
 			if (name === "custom_first_activated_at") {
 				// Preserve field permissions, while showing an empty read-only timestamp.
 				control.df.get_status = c => frappe.perm.get_field_display_status(c.df, frm.doc, frm.perm);
@@ -282,7 +272,6 @@ function arrange_bom_identity_fields(frm) {
 				const placeholder = frm.doc.docstatus === 0 ? "尚未启用" : "未记录";
 				control.$wrapper.find("input").attr("placeholder", placeholder);
 				if (!frm.doc.custom_first_activated_at) control.$disp_area?.text(placeholder);
-				control.$wrapper.find(".help-box, .help small, .field-description").hide();
 			}
 		});
 	});

@@ -63,7 +63,7 @@ function apply_material_request_layout(frm) {
 		$(`<style id="akv-material-request-layout-style">
 		.akv-material-request-form .akv-mr-field-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px 24px; width:100%; padding:4px 15px 14px; }
 		.akv-material-request-form .akv-mr-field-grid > .frappe-control { min-width:0; max-width:none; margin:0; }
-		.akv-material-request-form .akv-mr-field-grid .help-box, .akv-material-request-form .akv-mr-field-grid .field-description { display:none!important; }
+		.akv-material-request-form .akv-mr-field-grid .field-description { display:none!important; }
 		.akv-material-request-form .akv-mr-full-width { grid-column:1/-1; }
 		.akv-material-request-form [data-fieldname="custom_shortage_source_allocations"] { width:100%; max-width:none; }
 		.akv-material-request-form [data-fieldname="custom_shortage_source_allocations"] .grid-field { width:100%; }

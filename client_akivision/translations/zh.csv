@@ -2883,3 +2883,7 @@ Pending emails will be held for review. Turning protection off will not resend t
 Held by temporary amount protection. Review before retrying.,临时金额保护已暂停此邮件，请核对后再决定是否重发。
 Controlled email could not be prepared.,无法生成受控邮件，请检查发件配置。
 Controlled email was not sent. Check the email queue.,受控邮件未发送，请检查邮件队列。
+Show document sidebar,展开单据信息栏
+Hide document sidebar,收起单据信息栏
+Help for {0},{0}的填写说明
+View Documentation,查看使用文档

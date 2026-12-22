@@ -44,9 +44,17 @@ akivision
 
 规则限定在 `.content.page-container` 内，登录页、独立打印页及挂在 body 下的弹窗继续使用各自尺寸。此改动仅涉及样式和资源引用，不改变字段、数据、权限或单据流程。
 
+标准表单的右侧信息栏由 `client_akivision/public/js/form_layout.js` 管理。每次打开另一张单据默认收起，点右上角「展开单据信息栏」可查看分配、附件、标签和共享等原生功能。同一单据切换页签或保存刷新保留展开状态。手机沿用原生浮层。新建单据及原本没有信息栏的表单不显示切换按钮。角色勾选区、左侧导航和列表筛选栏保持原来的交互。
+
+完整表单、展开的明细行及快速新建窗口共用字段说明图标。悬停或键盘聚焦可查看，点击固定，再点图标、点空白处或按 Esc 关闭。悬停后按 Esc 会保留原输入焦点。滚动使图标离开可视区域时，提示自动关闭。
+
+普通说明应配置在字段的 `description`，独立的 HTML 说明可参考 `public/js/customer_quick_entry.js` 的 `.aki-field-note`。校验反馈、密码强度和分区说明继续直接显示。页面样式应避免整块隐藏 `.help-box` 或 `.grid-description`。Frappe 会复用这些元素显示校验消息，将说明标记为 `role="alert"` 或设置 `aria-live="assertive"` 时，即使文字不变也会直接显示。
+
 `public/js/list_horizontal_scroll.js` 使用 ResizeObserver 同步报表固定滚动条的位置、显示状态、可滚动范围和当前偏移；表格移除后取消观察并移除对应滚动条。`public/css/data_import.css` 为列表及报表滚动条复用 16px 高度和横向滚动样式。
 
 浏览器回归入口为 `docs/playwright_desk_layout.mjs`，通过环境变量 `ERP_SITE_URL`、`ERP_USER`、`ERP_PASSWORD` 提供测试站点登录信息；可用 `PLAYWRIGHT_MODULE`、`CHROMIUM_EXECUTABLE_PATH` 选择已有工具，`ERP_LAYOUT_RESULT_PATH` 指定结果文件。脚本仅创建浏览器内存中的 45 行表格，覆盖双向缩放、侧栏切换、滚动条显隐、末列可达、表头/汇总行对齐和移除清理，不创建或保存业务单据。
+
+`docs/playwright_form_layout.mjs` 复用上述登录和浏览器环境变量。另用 `ERP_LAYOUT_USER`、`ERP_LAYOUT_SECOND_USER`、`ERP_LAYOUT_CUSTOMER`、`ERP_LAYOUT_ORDER` 指定两个不同的测试用户、一条测试客户和一张带明细的测试销售订单。请使用能打开这些资料和新建销售订单、物料库存汇总清点单、出入库单、生产工单、物料需求的测试账号。测试在浏览器内临时设置字段说明和警告，不保存业务记录。
 
 ### 销售订单成交价
 

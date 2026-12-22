@@ -22,7 +22,7 @@
 				this.docfields.splice(position, 0, {
 					fieldname: "aki_customer_code_note",
 					fieldtype: "HTML",
-					options: `<div class="form-group"><div class="control-label">${label}</div><div class="text-muted">${description}</div></div>`,
+					options: `<div class="form-group"><div class="control-label">${label}</div><div class="text-muted aki-field-note">${description}</div></div>`,
 				});
 				position += 1;
 			}

@@ -6,6 +6,134 @@
 	--page-max-width: 100%;
 }
 
+/* Keep the document menu, sidebar switch and Save reachable on busy forms. */
+.aki-document-form .page-head-content {
+	height: auto;
+	min-height: var(--page-head-height);
+	flex-wrap: wrap !important;
+	row-gap: 4px;
+}
+
+.aki-document-form .page-head .page-title {
+	width: auto;
+	max-width: 100%;
+}
+
+.aki-document-form .page-head .standard-items-section {
+	flex: 1 1 auto;
+	max-width: 100%;
+}
+
+.aki-document-form .page-head .standard-items-section,
+.aki-document-form .page-head .page-actions,
+.aki-document-form .page-head .custom-actions {
+	min-width: 0;
+}
+
+@media (min-width: 991px) {
+	/* Let busy forms use a second row before they run out of button space. */
+	.aki-document-form .standard-items-section:has(.custom-actions > :nth-child(4)) {
+		flex-basis: 700px;
+	}
+}
+
+@media (max-width: 990px) {
+	.aki-document-form .layout-main > .layout-side-section.right {
+		width: 0;
+		min-width: 0;
+		border: 0;
+	}
+}
+
+/* The native toolbar switches to inline mode at 991px. Frappe's overlay
+ * styles extend through 992px, leaving an empty column at these widths. */
+@media (min-width: 991px) and (max-width: 992px) {
+	.aki-document-form .layout-side-section.right .form-sidebar.overlay-sidebar {
+		position: static;
+		transform: none;
+		height: auto;
+		box-shadow: none;
+	}
+}
+
+.aki-document-form .page-head .custom-actions {
+	justify-content: flex-end;
+	flex-wrap: wrap;
+	row-gap: 4px;
+}
+
+.aki-document-form .page-head .standard-actions {
+	flex-shrink: 0;
+	align-items: center;
+}
+
+.aki-document-form .aki-sidebar-toggle[aria-expanded="true"] {
+	background: var(--control-bg-on-gray);
+	box-shadow: inset 0 0 0 1px var(--border-color);
+}
+
+.frappe-control .aki-description-source {
+	display: none !important;
+}
+
+.frappe-control .control-label:has(+ .aki-field-help) {
+	display: inline-block;
+	width: auto;
+	max-width: calc(100% - 24px);
+}
+
+.frappe-control button.aki-field-help {
+	display: inline-flex;
+	vertical-align: middle;
+	justify-content: center;
+	align-items: center;
+	height: 18px;
+	width: 18px;
+	padding: 0;
+	margin-inline-start: 2px;
+	border: 0;
+	background: transparent;
+	color: var(--text-muted);
+	border-radius: 50%;
+	cursor: help;
+	--icon-stroke: currentColor;
+}
+
+.frappe-control .aki-field-help:is(:hover, :focus-visible, [aria-expanded="true"]) {
+	color: var(--text-color);
+	background: var(--control-bg);
+	outline: 1px solid var(--gray-400);
+}
+
+.aki-help-popup {
+	z-index: 1100;
+	width: max-content;
+	max-width: min(340px, calc(100vw - 24px));
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.aki-help-popup .sidebar-card {
+	background: var(--fg-color);
+	box-shadow: var(--shadow-md);
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius);
+	max-height: min(40vh, 320px);
+	max-width: 100%;
+	overflow: auto;
+}
+
+.aki-help-popup .card-title-container,
+.aki-help-popup .sidebar-card-actions {
+	display: none !important;
+}
+
+.aki-help-popup .sidebar-card-description {
+	font-size: var(--text-sm);
+	line-height: 1.6;
+	color: var(--text-color);
+}
+
 .content.page-container .layout-main-section-wrapper,
 .content.page-container .layout-main-section,
 .content.page-container .std-form-layout,

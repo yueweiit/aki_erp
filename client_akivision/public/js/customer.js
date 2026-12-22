@@ -51,7 +51,6 @@ function apply_customer_details_layout(frm) {
 			.customer-details-compact .customer-details-grid .control-value { width: 100%; max-width: none; }
 			.customer-details-compact .customer-details-grid > .customer-details-full { grid-column: 1 / -1; }
 			.customer-details-compact .customer-details-full textarea { height: 64px; min-height: 64px; }
-			.customer-details-compact .customer-description-tip { margin-left: 6px; color: var(--text-muted); cursor: help; font-weight: normal; }
 			@media (max-width: 991px) { .customer-details-compact .customer-details-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 			@media (max-width: 575px) { .customer-details-compact .customer-details-grid { grid-template-columns: minmax(0, 1fr); } }
 		</style>`).appendTo(document.head);
@@ -82,16 +81,6 @@ function apply_customer_details_layout(frm) {
 	if (frm.fields_dict.customer_name_in_arabic) {
 		frm.set_df_property("customer_name_in_arabic", "hidden", 1);
 	}
-	["custom_excel_contact_name", "custom_excel_contact_phone", "custom_excel_address"].forEach((name) => {
-		const field = frm.fields_dict[name];
-		if (!field?.df.description) return;
-		field.$wrapper.find(".help-box").hide();
-		const label = field.$wrapper.find(".control-label").first();
-		if (!label.find(".customer-description-tip").length) {
-			$("<span class='customer-description-tip' tabindex='0'>ⓘ</span>")
-				.attr({ title: field.df.description, "aria-label": field.df.description }).appendTo(label);
-		}
-	});
 }
 
 function place_customer_payment_terms(frm) {

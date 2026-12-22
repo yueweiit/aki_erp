@@ -1,11 +1,5 @@
 frappe.ui.form.on("Material Stocktake Summary", {
 	refresh(frm) {
-		// Hide only this field's automatic timezone hint, including after field refreshes.
-		if (!frm.wrapper.find("style[data-stocktake-time-hint]").length) {
-			frm.wrapper.append(`<style data-stocktake-time-hint>
-				[data-fieldname="posting_time"] .help-box { display: none !important; }
-			</style>`);
-		}
 		frm.set_query("warehouse", "warehouses", () => ({ filters: { company: frm.doc.company, is_group: 0, disabled: 0 } }));
 		frm.set_query("warehouse", "items", () => ({ filters: { company: frm.doc.company, is_group: 0, disabled: 0 } }));
 		frm.set_query("item_code", "items", () => ({ filters: { is_stock_item: 1, disabled: 0 } }));
