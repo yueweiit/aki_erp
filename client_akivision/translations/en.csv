@@ -63,3 +63,10 @@ Territory Wise Sales,Converted Opportunity Amount by Territory
 正常,Normal,Project
 关注,Needs Attention,Project
 延期,Overdue,Project
+待处理,Pending,Project Workbench
+进行中,In Progress,Project Workbench
+已逾期,Overdue,Project Workbench
+业务异常,Business Exceptions,Project Workbench
+未来节点,Future Nodes,Project Workbench
+已完成,Completed,Project Workbench
+已暂停,Paused,Project Workbench

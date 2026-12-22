@@ -120,7 +120,10 @@ web_include_css = "/assets/client_akivision/css/company_login_logo.css?v=2026110
 
 # include js in page
 # page_js = {"page" : "public/js/file.js"}
-page_js = {"supplier-purchase-consolidation": "public/js/supplier_purchase_consolidation.js"}
+page_js = {
+	"supplier-purchase-consolidation": "public/js/supplier_purchase_consolidation.js",
+	"project-workbench": "public/js/project_completion_time.js",
+}
 
 # include js in doctype views
 doctype_js = {
@@ -146,7 +149,7 @@ doctype_js = {
 	"Stock Entry": "public/js/stock_entry_labor.js",
 	"Purchase Receipt": "public/js/purchase_receipt_quality_gate.js",
 	"Engineering Drawing": "public/js/engineering_drawing.js",
-	"Project": ["public/js/project_cost_detail.js", "public/js/project_progress.js", "public/js/project_files.js", "public/js/project_development_application_visibility.js"],
+	"Project": ["public/js/project_cost_detail.js", "public/js/project_completion_time.js", "public/js/project_progress.js", "public/js/project_files.js", "public/js/project_development_application_visibility.js"],
 	"Timesheet": "public/js/timesheet_hide_company_customer.js?v=2026102101",
 }
 

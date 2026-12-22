@@ -80,6 +80,25 @@ def checked_node(node, *, for_update=False):
 	return row, project
 
 
+def _workbench_state(project, row):
+	"""Share the same permitted status and summary between the list and the process dialog."""
+	unlocked = node_is_unlocked(project, row)
+	if row.status == "已完成":
+		bucket = "已完成"
+	elif project.custom_project_stage in ("暂停", "已取消", "已完成") or project.status in ("Completed", "Cancelled"):
+		bucket = "已暂停"
+	elif not unlocked or project.custom_project_stage != "进行中":
+		bucket = "未来节点"
+	else:
+		bucket = "待处理" if row.status == "待开始" else "进行中"
+	return {
+		"bucket": bucket,
+		"unlocked": unlocked,
+		"business_summary": (row.business_summary or "") if checks_enabled(project)
+		else _("Manual completion; business condition checks are disabled."),
+	}
+
+
 @frappe.whitelist()
 def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	require_user()
@@ -91,7 +110,8 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	# Scope and project permission are applied before totals or pagination.
 	rows = frappe.get_all("Project Progress Item", filters=filters, fields=[
 		"name", "parent", "milestone_code", "predecessor_codes", "subject", "progress_category", "responsible_user",
-		"status", "expected_end_date", "actual_started_on", "business_summary", "business_details", "business_exception",
+		"status", "expected_end_date", "actual_started_on", "actual_completed_on",
+		"business_summary",
 		"last_synced_on", "idx",
 	], order_by="expected_end_date asc, parent asc, idx asc")
 	visible = []
@@ -104,14 +124,10 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 			continue
 		row.project_name = project.project_name
 		row.check_completion_conditions = checks_enabled(project)
-		details = frappe.parse_json(row.pop("business_details", None) or "[]")
-		# Return only the precomputed collaboration summary, never raw source details.
-		row.business_summary = (row.business_summary or "") if checks_enabled(project) else _("Manual completion; business condition checks are disabled.")
+		row.update(_workbench_state(project, row))
 		row.business_exception = 0
 		row.project_stage = project.custom_project_stage
-		row.unlocked = node_is_unlocked(project, row)
 		row.overdue = bool(row.status != "已完成" and row.expected_end_date and getdate(row.expected_end_date) < getdate(today()))
-		row.bucket = "已完成" if row.status == "已完成" else "已暂停" if project.custom_project_stage in ("暂停", "已取消", "已完成") or project.status in ("Completed", "Cancelled") else "未来节点" if not row.unlocked or project.custom_project_stage != "进行中" else "待处理" if row.status == "待开始" else "进行中"
 		visible.append(row)
 	counts = {key: sum(1 for r in visible if r.bucket == key) for key in ("待处理", "进行中", "未来节点", "已完成", "已暂停")}
 	counts["已逾期"] = sum(1 for r in visible if r.overdue and r.bucket in ("待处理", "进行中"))
@@ -228,9 +244,15 @@ def _act_on_node(node, action, reason, actual_completed_on, actual_started_on, a
 
 @frappe.whitelist()
 def refresh_node(node):
-	row, project = checked_node(node)
-	refresh_project(project.name)
-	return {"ok": True}
+	row, project = checked_node(node, for_update=True)
+	_refresh_locked_project(project)
+	# A sync can complete the node and remove it from the current page.
+	return {"ok": True, "node": {
+		"name": row.name,
+		"actual_started_on": row.actual_started_on,
+		"actual_completed_on": row.actual_completed_on,
+		**_workbench_state(project, row),
+	}}
 
 
 @frappe.whitelist()

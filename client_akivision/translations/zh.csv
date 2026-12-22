@@ -1308,8 +1308,39 @@ Eight business stages and 38 activities. Stages have equal weights and use the p
 "For templates scheduled by stage, set the project planned start and end dates first. Template settings apply when the project has no nodes.",按阶段排期的模板需要先保存项目计划起止日期。项目尚无节点时会同时采用模板的推进顺序和完成条件校验设置。
 Initial Assignee (adjust each node after applying),初始负责人（应用后可逐节点调整）
 Completion Note,完成说明
+Project Workbench,项目工作台
+Node Summary,待办统计
+View project nodes by assignee,按负责人查看项目节点
+Showing only project nodes assigned to me,仅显示分配给我的项目节点
+Reset Filters,重置筛选
+No linked business details,暂无关联业务明细
+Enter a completion note.,请填写完成说明。
+The node could not be updated. Please try again.,节点更新失败，请重试。
+The node changed. Your completion note has not been submitted.,节点状态已变更，你填写的完成说明尚未提交。
+Could not load project nodes.,项目节点加载失败。
+The completion time is recorded automatically when you confirm.,确认后系统自动记录实际完成时间。
+Business Progress,业务进展
+Awaiting first sync,等待首次同步
+{0}: {1},{0}：{1},Project Workbench
+Sync Business Progress,同步业务进展
+Start Node,开始节点
+Mark as Complete,手工确认完成,Project Workbench
+Completed Nodes,已完成节点
+Pending Nodes,待办节点
+{0} records,共 {0} 条,Project Workbench
+No pending nodes,暂无待办节点
+No matching project nodes,暂无符合当前筛选条件的项目节点
+View Future Nodes,查看未来节点
+Project / Node,项目 / 节点
+Completion Time,完成时间
+Unassigned,未分配,Project Workbench
+Planned {0},计划 {0},Project Workbench
+Actual {0},实际 {0},Project Workbench
+Exception: {0},异常：{0}
+Process,处理,Project Workbench
 Confirm Completion,确认完成
 Actual Completion Time,实际完成时间
+Actual Start Time,实际开始时间
 Record Historical Completion,补录历史完成
 Enter times in the site time zone ({0}).,请按站点时区（{0}）填写时间。
 Leave blank if the actual start time is unknown.,不知道实际开始时间时可留空。

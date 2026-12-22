@@ -189,7 +189,7 @@ async function load_progress_template(frm, {restoreSavedTemplate = false} = {}) 
 		frappe.msgprint(__("Node selection and dependencies cannot change after nodes have started."));
 		return;
 	}
-	if ((frm.doc.custom_project_progress_items || []).some(row => row.reference_name || frm.__progress_references?.get(row.name)?.length)) {
+	if ((frm.doc.custom_project_progress_items || []).some(row => row.reference_name || frm.__progress_references?.get(row.name)?.references.length)) {
 		restore();
 		frappe.msgprint(__("This project has linked documents. Use Apply Progress Template to preserve linked nodes."));
 		return;
@@ -378,8 +378,9 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 	}
 	// Only show documents from the permission-filtered response for this refresh.
 	if (fetchReferences || frappe.boot?.aki_amount_protection?.enabled) frm.__progress_references = new Map();
+	// Use the latest read-only execution state across stage changes, never modifying a draft.
 	const rows = (frm.doc.custom_project_progress_items || []).map(row => ({
-		...row, references: frm.__progress_references?.get(row.name) || [],
+		...row, references: [], ...frm.__progress_references?.get(row.name),
 	}));
 	const canWrite = !frm.read_only && !frappe.boot?.read_only && frm.has_perm("write") && frm.doc.docstatus === 0;
 	const filling = canWrite && !!frm.__progress_filling;
@@ -413,19 +414,28 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 		if (frm.__progress_editing) field.wrapper.scrollIntoView({block: "nearest", behavior: "smooth"});
 	});
 	if (frm.is_new() || !fetchReferences || frappe.boot?.aki_amount_protection?.enabled) return;
-	const project = frm.doc.name;
+	const project = frm.doc;
 	const request = frm.__progress_reference_request = (frm.__progress_reference_request || 0) + 1;
 	frappe.call({
 		method: "client_akivision.utils.project_progress.get_project_progress_reference_summary",
-		args: {project},
+		args: {project: project.name},
 		callback(response) {
-			if (frm.doc.name !== project || frm.__progress_reference_request !== request || frappe.boot?.aki_amount_protection?.enabled) return;
-			frm.__progress_references = new Map((response.message || []).map(row => [row.name, row.references || []]));
+			if (frm.doc !== project || frm.__progress_reference_request !== request || frappe.boot?.aki_amount_protection?.enabled) return;
+			frm.__progress_references = new Map((response.message || []).map(row => [row.name, {
+				references: row.references || [], status: row.status, actual_completed_on: row.actual_completed_on,
+			}]));
 			// Requests can finish after a stage switch or while a field is being edited.
 			for (const button of wrapper.querySelectorAll("[data-progress-toggle]")) {
-				const links = frm.__progress_references.get(button.dataset.progressToggle) || [];
+				const latest = frm.__progress_references.get(button.dataset.progressToggle);
+				const links = latest?.references || [];
+				const tr = button.closest("tr");
+				const details = tr.nextElementSibling;
 				button.querySelector(".client-progress-count").innerHTML = progress_reference_count(links);
-				button.closest("tr").nextElementSibling.querySelector(".client-progress-links").innerHTML = progress_reference_links(links);
+				details.querySelector(".client-progress-links").innerHTML = progress_reference_links(links);
+				if (latest) {
+					tr.querySelector('[data-column="status"]').textContent = progress_node_status(latest);
+					details.querySelector(".client-progress-completion dd").textContent = format_project_completion_time(latest.actual_completed_on);
+				}
 			}
 		},
 	});
@@ -579,6 +589,10 @@ function progress_reference_links(links) {
 	}).join("") || "—";
 }
 
+function progress_node_status(row) {
+	return __(row.status || "待开始", null, "Project Progress Item");
+}
+
 function build_progress_reference_summary_html(rows, checksEnabled = true, filling = false, canWrite = false, selectedStage, editing = false, expanded = new Set()) {
 	const escape = frappe.utils.escape_html;
 	const text = value => escape(String(value || "—"));
@@ -642,13 +656,13 @@ function build_progress_reference_summary_html(rows, checksEnabled = true, filli
 				${cell("weight", escape(String(flt(row.weight, 2))) + "%")}
 				${cell("expected_start_date", date(row.expected_start_date))}
 				${cell("expected_end_date", date(row.expected_end_date))}
-				${cell("status", text(__(row.status || "待开始", null, "Project Progress Item")))}
+				${cell("status", text(progress_node_status(row)))}
 				${cell("remarks", text(row.remarks))}
 			</tr>
 			<tr class="client-progress-detail" id="client-progress-details-${index}" ${open ? "" : "hidden"}>
 				<td colspan="7"><dl>
 					${checksEnabled ? progress_business_summary(row) : ""}
-					<div><dt>${escape(__("实际完成日期"))}</dt><dd>${date(row.actual_completed_on)}</dd></div>
+					<div class="client-progress-completion"><dt>${escape(__("Actual Completion Time"))}</dt><dd>${escape(format_project_completion_time(row.actual_completed_on))}</dd></div>
 					<div><dt>${escape(__("Linked Documents"))}</dt><dd class="client-progress-links">${progress_reference_links(references)}</dd></div>
 				</dl></td>
 			</tr>`;

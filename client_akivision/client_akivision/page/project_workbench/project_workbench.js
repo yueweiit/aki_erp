@@ -1,20 +1,21 @@
 frappe.pages["project-workbench"].on_page_load = function (wrapper) {
-	const page = frappe.ui.make_app_page({ parent: wrapper, title: "项目工作台", single_column: true });
+	const page = frappe.ui.make_app_page({ parent: wrapper, title: __("Project Workbench"), single_column: true });
 	const api = "client_akivision.utils.project_workbench.";
 	const esc = frappe.utils.escape_html;
 	const buckets = ["待处理", "进行中", "已逾期", "业务异常", "未来节点", "已完成", "已暂停"];
+	const pageLength = 30;
 	let start = 0;
 	let owner;
 	let total = 0;
 	let isAdmin = false;
-	let loading = false;
+	let latestRequest = 0;
 	const status = page.add_field({
-		fieldname: "status", label: "状态", fieldtype: "Select", options: buckets.join("\n"),
-		change: () => { start = 0; load(); },
+		fieldname: "status", label: __("Status"), fieldtype: "Select", default: buckets[0],
+		options: buckets.join("\n"), context: "Project Workbench",
+		change: () => load(0),
 	});
 	const body = $('<main class="project-workbench-page"></main>').appendTo(page.body);
-	page.set_primary_action("刷新", () => load(), "refresh");
-	status.set_value("待处理");
+	page.set_primary_action(__("Refresh"), () => load(), "refresh");
 
 	function chooseStatus(value) {
 		if (status.get_value() !== value) status.set_value(value);
@@ -23,20 +24,20 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 	function addOwnerFilter() {
 		if (owner || !isAdmin) return;
 		owner = page.add_field({
-			fieldname: "responsible_user", label: "负责人", fieldtype: "Link", options: "User",
-			change: () => { start = 0; load(); },
+			fieldname: "responsible_user", label: __("Assignee"), fieldtype: "Link", options: "User",
+			change: () => load(0),
 		});
 	}
 
 	function renderSummary(data) {
-		const summary = $('<section class="project-workbench-summary" aria-label="待办统计"></section>').appendTo(body);
+		const summary = $('<section class="project-workbench-summary"></section>').attr("aria-label", __("Node Summary")).appendTo(body);
 		buckets.forEach((bucket) => {
 			const count = data.counts[bucket] || 0;
 			$('<button type="button" class="project-workbench-stat"></button>')
 				.toggleClass("is-active", status.get_value() === bucket)
 				.toggleClass("is-alert", ["已逾期", "业务异常"].includes(bucket) && count > 0)
 				.attr("aria-pressed", status.get_value() === bucket)
-				.append($('<span class="project-workbench-stat-label"></span>').text(bucket))
+				.append($('<span class="project-workbench-stat-label"></span>').text(__(bucket, null, "Project Workbench")))
 				.append($('<strong></strong>').text(count))
 				.on("click", () => chooseStatus(bucket)).appendTo(summary);
 		});
@@ -45,23 +46,23 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 	function renderFilterBar() {
 		const bar = $('<div class="project-workbench-filter-bar"></div>').appendTo(body);
 		$('<span class="project-workbench-filter-note"></span>')
-			.text(isAdmin ? "按负责人查看项目节点" : "仅显示分配给我的项目节点").appendTo(bar);
+			.text(isAdmin ? __("View project nodes by assignee") : __("Showing only project nodes assigned to me")).appendTo(bar);
 		if (isAdmin && owner?.get_value()) {
-			$('<button type="button" class="btn btn-default btn-sm">重置筛选</button>')
-				.on("click", () => { owner.set_value(""); start = 0; load(); }).appendTo(bar);
+			$('<button type="button" class="btn btn-default btn-sm"></button>').text(__("Reset Filters"))
+				.on("click", () => owner.set_value("")).appendTo(bar);
 		}
 	}
 
 	function openDetails(row) {
 		frappe.call({ method: api + "get_node_details", args: { node: row.name } }).then((response) => {
 			const detail = response.message;
-			const dialog = new frappe.ui.Dialog({ title: row.subject, fields: [{ fieldtype: "HTML", fieldname: "content" }] });
+			const dialog = new frappe.ui.Dialog({ title: esc(row.subject), fields: [{ fieldtype: "HTML", fieldname: "content" }] });
 			const entries = detail.details.map((item) => {
 				const lines = [...(item.lines || []), ...(item.quality || [])].map((line) => `<p>${esc(line)}</p>`).join("");
-				const link = item.doctype && item.name ? `<button class="btn btn-default btn-sm open-doc" data-dt="${esc(item.doctype)}" data-name="${esc(item.name)}">打开单据</button>` : "";
+				const link = item.doctype && item.name ? `<button class="btn btn-default btn-sm open-doc" data-dt="${esc(item.doctype)}" data-name="${esc(item.name)}">${esc(__("Open Document"))}</button>` : "";
 				return `<article class="project-workbench-detail"><strong>${esc(item.name || "")}</strong><p>${esc(item.summary || "")}</p>${lines}${link}</article>`;
 			}).join("");
-			dialog.fields_dict.content.$wrapper.html(`${detail.exception ? `<p class="text-danger">${esc(detail.exception)}</p>` : ""}${entries || '<p class="text-muted">暂无关联业务明细</p>'}`);
+			dialog.fields_dict.content.$wrapper.html(`${detail.exception ? `<p class="text-danger">${esc(detail.exception)}</p>` : ""}${entries || `<p class="text-muted">${esc(__("No linked business details"))}</p>`}`);
 			dialog.fields_dict.content.$wrapper.find(".open-doc").on("click", function () {
 				frappe.set_route("Form", $(this).attr("data-dt"), $(this).attr("data-name"));
 				dialog.hide();
@@ -70,57 +71,91 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 		});
 	}
 
-	function completeNode(row, historical = false) {
+	function completionNote() {
+		return { fieldname: "reason", fieldtype: "Small Text", label: __("Completion Note"), reqd: 1 };
+	}
+
+	function invalidateProject(name) {
+		const doc = frappe.get_doc("Project", name);
+		if (!doc || doc.__islocal) return;
+		// Follow Desk's doc_update handling without discarding an unsaved form.
+		const current = frappe.get_route()[0] === "Form" && window.cur_frm?.doc === doc;
+		if (doc.__unsaved || current) {
+			doc.__needs_refresh = true;
+			if (current) cur_frm.show_conflict_message();
+		} else {
+			frappe.model.remove_from_locals("Project", name);
+		}
+	}
+
+	async function updateNode(dialog, row, method, args = {}) {
+		if (dialog.saving) return;
+		if (args.action === "complete" && !args.reason?.trim()) {
+			dialog.set_alert(__("Enter a completion note."), "danger");
+			dialog.fields_dict.reason.set_focus();
+			return;
+		}
+		dialog.saving = true;
+		dialog.clear_alert();
+		const buttons = dialog.footer.find("button:enabled").prop("disabled", true);
+		// Frappe displays server errors. Keep the note and times for a retry.
+		const result = await frappe.call({
+			method: api + method, args: { node: row.name, ...args }, freeze: true,
+		}).catch(() => null);
+		if (!result?.message?.ok || method === "refresh_node") {
+			dialog.saving = false;
+			buttons.prop("disabled", false);
+		}
+		if (!result?.message?.ok) {
+			dialog.set_alert(__("The node could not be updated. Please try again."), "danger");
+			return;
+		}
+		invalidateProject(row.parent);
+		load();
+		return result.message;
+	}
+
+	async function submitNodeAction(dialog, row, args) {
+		if (await updateNode(dialog, row, "act_on_node", args)) dialog.hide();
+	}
+
+	function recordHistoricalCompletion(row, note) {
 		// Keep these wall-clock values in the site time zone, including dates that
 		// fall in a daylight-saving gap on the user's device.
 		const inputTime = value => {
 			const time = (value || "").replace(" ", "T").slice(0, 19);
 			return time.length === 16 ? time + ":00" : time;
 		};
-		const defaultCompletion = historical ? "" : inputTime(frappe.datetime.system_datetime());
 		const recordedStart = inputTime(row.actual_started_on);
 		const timeZone = frappe.boot.time_zone?.system || frappe.sys_defaults.time_zone;
-		let saving = false;
 		const dialog = new frappe.ui.Dialog({
-			title: historical ? __("Record Historical Completion") : __("Confirm Completion"),
+			title: __("Record Historical Completion"),
 			fields: [
 				{
 					fieldname: "actual_completed_on", fieldtype: "Data", label: __("Actual Completion Time"),
-					default: defaultCompletion, reqd: 1, description: __("Enter times in the site time zone ({0}).", [esc(timeZone)]),
+					reqd: 1, description: __("Enter times in the site time zone ({0}).", [esc(timeZone)]),
 				},
 				{
 					fieldname: "actual_started_on", fieldtype: "Data", label: __("Actual Start Time"), default: recordedStart,
 					description: __("Leave blank if the actual start time is unknown."),
 				},
-				{ fieldname: "reason", fieldtype: "Small Text", label: __("Completion Note"), reqd: 1 },
+				completionNote(),
 			],
 			primary_action_label: __("Confirm Completion"),
-			async primary_action(values) {
-				if (saving || !dialog.fields_dict.actual_started_on.input.reportValidity()) return;
+			primary_action(values) {
+				if (!dialog.fields_dict.actual_completed_on.input.reportValidity() ||
+					!dialog.fields_dict.actual_started_on.input.reportValidity()) return;
 				const completedOn = inputTime(values.actual_completed_on);
+				if (!completedOn) return;
 				const startedOn = inputTime(values.actual_started_on);
-				const args = { node: row.name, action: "complete", reason: values.reason };
-				if (completedOn !== defaultCompletion) args.actual_completed_on = completedOn;
+				const args = { action: "complete", reason: values.reason, actual_completed_on: completedOn };
 				if (startedOn && startedOn !== recordedStart) args.actual_started_on = startedOn;
 				if (!startedOn && recordedStart) args.actual_start_unknown = 1;
-				saving = true;
-				dialog.disable_primary_action();
-				try {
-					await frappe.call({
-						method: api + "act_on_node",
-						args,
-						freeze: true,
-					});
-					dialog.hide();
-					load();
-				} catch {
-					// Frappe displays the server error. Keep the values available for correction.
-				} finally {
-					saving = false;
-					dialog.enable_primary_action();
-				}
+				return submitNodeAction(dialog, row, args);
 			},
 		});
+		// A field default would interpret literal notes like "user" as Frappe keywords.
+		if (note) dialog.set_value("reason", note);
 		for (const fieldname of ["actual_completed_on", "actual_started_on"]) {
 			const $input = dialog.fields_dict[fieldname].$input;
 			$input.attr({ type: "datetime-local", step: 1 });
@@ -145,74 +180,141 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 		dialog.show();
 	}
 
+	function renderProcessSummary(summary, row) {
+		summary.empty();
+		const entries = [
+			[__("Project"), row.project_name || row.parent],
+			[__("Current Status"), __(row.bucket, null, "Project Workbench")],
+			[__("Business Progress"), row.business_summary || __("Awaiting first sync")],
+		];
+		if (row.bucket === "已完成") {
+			entries.push([__("Actual Completion Time"), format_project_completion_time(row.actual_completed_on)]);
+		}
+		for (const [label, value] of entries) {
+			$("<div></div>").text(__("{0}: {1}", [label, value], "Project Workbench")).appendTo(summary);
+		}
+	}
+
 	function openProcess(row) {
-		const dialog = new frappe.ui.Dialog({ title: row.subject, fields: [{ fieldtype: "HTML", fieldname: "summary" }] });
-		dialog.fields_dict.summary.$wrapper.html(`<div class="project-workbench-process-summary"><div>项目：${esc(row.project_name || row.parent)}</div><div>当前状态：${esc(row.bucket)}</div><div>业务进展：${esc(row.business_summary || "等待首次同步")}</div></div>`);
-		dialog.set_secondary_action_label("同步业务进展");
-		dialog.set_secondary_action(async () => {
-			await frappe.call({ method: api + "refresh_node", args: { node: row.name }, freeze: true });
-			dialog.hide();
-			load();
+		const pending = row.bucket === "待处理";
+		const fields = [{ fieldtype: "HTML", fieldname: "summary" }];
+		if (!pending) fields.push({
+			...completionNote(),
+			description: __("The completion time is recorded automatically when you confirm."),
 		});
-		if (row.bucket === "待处理") {
-			dialog.add_custom_action(__("Record Historical Completion"), () => { dialog.hide(); completeNode(row, true); });
-			dialog.set_primary_action("开始节点", async () => {
-				await frappe.call({ method: api + "act_on_node", args: { node: row.name, action: "start" }, freeze: true });
-				dialog.hide();
-				load();
-			});
+		const dialog = new frappe.ui.Dialog({ title: esc(row.subject), fields });
+		dialog.footer.addClass("project-workbench-process-actions");
+		const summary = $('<div class="project-workbench-process-summary"></div>').appendTo(dialog.fields_dict.summary.$wrapper);
+		renderProcessSummary(summary, row);
+		dialog.set_secondary_action_label(__("Sync Business Progress"));
+		dialog.set_secondary_action(async () => {
+			const result = await updateNode(dialog, row, "refresh_node");
+			if (!result || !dialog.is_visible) return;
+			const current = result.node;
+			if (current?.name === row.name) {
+				const previous = row.bucket;
+				row = { ...row, ...current };
+				renderProcessSummary(summary, row);
+				if (row.bucket === previous) return;
+			}
+			// The original action no longer applies. Leave any draft text available to copy.
+			dialog.get_primary_btn().prop("disabled", true).hide();
+			dialog.custom_actions.hide();
+			dialog.set_secondary_action_label(__("Close"));
+			dialog.set_secondary_action(() => dialog.hide());
+			if (!pending && dialog.get_value("reason")) {
+				dialog.set_alert(__("The node changed. Your completion note has not been submitted."), "warning");
+			}
+		});
+		dialog.add_custom_action(__("Record Historical Completion"), () => {
+			const note = pending ? "" : dialog.get_value("reason");
+			dialog.hide();
+			recordHistoricalCompletion(row, note);
+		});
+		if (pending) {
+			dialog.set_primary_action(__("Start Node"), () => submitNodeAction(dialog, row, {action: "start"}));
 		} else {
-			dialog.set_primary_action("手工确认完成", () => { dialog.hide(); completeNode(row); });
+			// Omit both timestamps so the locked server action records the confirmation time.
+			dialog.set_primary_action(__("Mark as Complete", null, "Project Workbench"), values => submitNodeAction(dialog, row, {
+				action: "complete", reason: values.reason,
+			}));
 		}
 		dialog.show();
 	}
 
 	function renderRows(rows) {
 		const section = $('<section class="project-workbench-list"></section>').appendTo(body);
-		$('<div class="project-workbench-list-heading"><h4>待办节点</h4><span></span></div>').find("span").text(`共 ${total} 条`).end().appendTo(section);
+		const completed = status.get_value() === "已完成";
+		const heading = $('<div class="project-workbench-list-heading"></div>').appendTo(section);
+		$("<h4></h4>").text(completed ? __("Completed Nodes") : __("Pending Nodes")).appendTo(heading);
+		$("<span></span>").text(__("{0} records", [total], "Project Workbench")).appendTo(heading);
 		if (!rows.length) {
 			const empty = $('<div class="project-workbench-empty"></div>').appendTo(section);
-			$('<strong></strong>').text("暂无待办节点").appendTo(empty);
-			$('<span></span>').text(status.get_value() === "待处理" ? "当前没有需要处理的项目节点" : "暂无符合当前筛选条件的项目节点").appendTo(empty);
-			if (status.get_value() === "待处理") $('<button type="button" class="btn btn-default btn-sm">查看未来节点</button>').on("click", () => chooseStatus("未来节点")).appendTo(empty);
+			$('<strong></strong>').text(status.get_value() === "待处理" ? __("No pending nodes") : __("No matching project nodes")).appendTo(empty);
+			if (status.get_value() === "待处理") $('<button type="button" class="btn btn-default btn-sm"></button>').text(__("View Future Nodes")).on("click", () => chooseStatus("未来节点")).appendTo(empty);
 			return;
 		}
-		const table = $('<div class="table-responsive"><table class="table project-workbench-table"><thead><tr><th>项目 / 节点</th><th>负责人</th><th>计划完成</th><th>业务进展</th><th>操作</th></tr></thead><tbody></tbody></table></div>').appendTo(section).find("tbody");
+		const table = $('<div class="table-responsive"><table class="table project-workbench-table"><thead><tr></tr></thead><tbody></tbody></table></div>').appendTo(section).find("table");
+		table.toggleClass("project-workbench-completed", completed);
+		const header = table.find("thead tr");
+		for (const label of [__("Project / Node"), __("Assignee"), completed ? __("Completion Time") : __("Planned Finish"), __("Business Progress"), __("Action")]) {
+			$("<th></th>").text(label).appendTo(header);
+		}
+		const tbody = table.find("tbody");
 		rows.forEach((row) => {
-			const tr = $('<tr></tr>').appendTo(table);
+			const tr = $('<tr></tr>').appendTo(tbody);
 			$('<td class="project-workbench-node"></td>')
 				.append($('<a href="#"></a>').text(row.project_name || row.parent).on("click", (event) => { event.preventDefault(); frappe.set_route("Form", "Project", row.parent); }))
 				.append($('<strong></strong>').text(row.subject))
 				.append($('<span class="text-muted"></span>').text(__(row.progress_category || "")))
-				.append($('<span class="project-workbench-status"></span>').toggleClass("is-overdue", row.overdue).text(row.overdue ? "已逾期" : row.bucket)).appendTo(tr);
-			$('<td></td>').text(row.responsible_user || "未分配").appendTo(tr);
-			$('<td></td>').text(row.expected_end_date || "未设置").appendTo(tr);
-			$('<td class="project-workbench-progress"></td>').text((row.business_summary || "等待首次同步") + (row.business_exception ? `；异常：${row.business_exception}` : "")).appendTo(tr);
+				.append($('<span class="project-workbench-status"></span>').toggleClass("is-overdue", row.overdue).text(__(row.overdue ? "已逾期" : row.bucket, null, "Project Workbench"))).appendTo(tr);
+			$('<td></td>').attr("data-label", __("Assignee")).text(row.responsible_user || __("Unassigned", null, "Project Workbench")).appendTo(tr);
+			const planned = row.expected_end_date ? frappe.datetime.str_to_user(row.expected_end_date) : __("Not Set");
+			const dates = $("<td></td>").appendTo(tr);
+			if (completed) {
+				$('<div class="text-muted"></div>').text(__("Planned {0}", [planned], "Project Workbench")).appendTo(dates);
+				$("<div></div>").text(__("Actual {0}", [format_project_completion_time(row.actual_completed_on)], "Project Workbench")).appendTo(dates);
+			} else {
+				dates.attr("data-label", __("Planned Finish")).text(planned);
+			}
+			const progress = $('<td class="project-workbench-progress"></td>').text(row.business_summary || __("Awaiting first sync")).appendTo(tr);
+			if (row.business_exception) $("<div></div>").text(__("Exception: {0}", [row.business_exception])).appendTo(progress);
 			const actions = $('<td class="project-workbench-actions"></td>').appendTo(tr);
-			$('<button type="button" class="btn btn-default btn-sm">查看</button>').on("click", () => openDetails(row)).appendTo(actions);
-			if (["待处理", "进行中"].includes(row.bucket)) $('<button type="button" class="btn btn-primary btn-sm">处理</button>').on("click", () => openProcess(row)).appendTo(actions);
+			$('<button type="button" class="btn btn-default btn-sm"></button>').text(__("View")).on("click", () => openDetails(row)).appendTo(actions);
+			if (["待处理", "进行中"].includes(row.bucket)) $('<button type="button" class="btn btn-primary btn-sm"></button>').text(__("Process", null, "Project Workbench")).on("click", () => openProcess(row)).appendTo(actions);
 		});
 		const pager = $('<div class="project-workbench-pager"></div>').appendTo(section);
-		$('<button class="btn btn-default btn-sm">上一页</button>').prop("disabled", start === 0).on("click", () => { start = Math.max(0, start - 30); load(); }).appendTo(pager);
-		$('<button class="btn btn-default btn-sm">下一页</button>').prop("disabled", start + 30 >= total).on("click", () => { start += 30; load(); }).appendTo(pager);
+		$('<button class="btn btn-default btn-sm"></button>').text(__("Previous")).prop("disabled", start === 0).on("click", () => load(Math.max(0, start - pageLength))).appendTo(pager);
+		$('<button class="btn btn-default btn-sm"></button>').text(__("Next")).prop("disabled", start + pageLength >= total).on("click", () => load(start + pageLength)).appendTo(pager);
 	}
 
-	async function load() {
-		if (loading) return;
-		loading = true;
-		try {
-			const response = await frappe.call({ method: api + "get_nodes", args: { start, status: status.get_value(), responsible_user: owner?.get_value(), page_length: 30 } });
-			const data = response.message;
-			isAdmin = data.is_admin;
-			addOwnerFilter();
-			total = data.total;
+	async function load(offset = start) {
+		const request = ++latestRequest;
+		body.find(".project-workbench-pager button").prop("disabled", true);
+		const response = await frappe.call({
+			method: api + "get_nodes",
+			args: { start: offset, status: status.get_value(), responsible_user: owner?.get_value(), page_length: pageLength },
+		}).catch(() => null);
+		if (request !== latestRequest) return;
+		const data = response?.message;
+		if (!data) {
 			body.empty();
-			renderSummary(data);
-			renderFilterBar();
-			renderRows(data.rows);
-		} finally {
-			loading = false;
+			$("<p></p>").text(__("Could not load project nodes.")).appendTo(body);
+			$('<button class="btn btn-default btn-sm"></button>').text(__("Retry")).on("click", () => load(offset)).appendTo(body);
+			return;
 		}
+		// Commit the new offset only when the latest request has a valid page.
+		if (data.total > 0 && offset >= data.total) {
+			return load(Math.floor((data.total - 1) / pageLength) * pageLength);
+		}
+		start = data.total ? offset : 0;
+		isAdmin = data.is_admin;
+		addOwnerFilter();
+		total = data.total;
+		body.empty();
+		renderSummary(data);
+		renderFilterBar();
+		renderRows(data.rows);
 	}
 	load();
 };

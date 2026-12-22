@@ -7,7 +7,7 @@ import frappe
 from frappe.utils import get_datetime, now_datetime
 from client_akivision.utils.project_business_progress import refresh_project
 from client_akivision.utils.project_progress_events import on_business_change
-from client_akivision.utils.project_workbench import act_on_node, get_node_details, get_nodes, close_project
+from client_akivision.utils.project_workbench import act_on_node, close_project, get_node_details, get_nodes, refresh_node
 from client_akivision.utils.project_business_progress import evaluate, reached
 from client_akivision.utils.project_lifecycle import DEFAULT_TEMPLATE, STAGE_PARALLEL, SEQUENTIAL, ensure_default_template
 from client_akivision.utils.project_progress import _update_row_status, apply_progress_template, complete_project_from_last_step, save_project_progress_as_template, start_project
@@ -101,6 +101,7 @@ class TestProjectWorkbench(unittest.TestCase):
 					frappe.db.set_value("Project Progress Item", self.first.name, "responsible_user", assignee)
 					for call in (
 						lambda: get_node_details(self.first.name),
+						lambda: refresh_node(self.first.name),
 						lambda: act_on_node(self.first.name, "start"),
 						lambda: act_on_node(
 							self.first.name, "complete", "historical entry",
@@ -191,6 +192,86 @@ class TestProjectWorkbench(unittest.TestCase):
 		self.assertEqual(self.first.actual_completed_on, confirmed_on)
 		self.assertEqual(self.first.actual_started_on, confirmed_on)
 
+	def _workbench_row(self, status):
+		start = 0
+		while True:
+			page = get_nodes(start=start, status=status, responsible_user="Administrator", page_length=100)
+			for row in page["rows"]:
+				if row.name == self.first.name:
+					return row
+			start += len(page["rows"])
+			if not page["rows"] or start >= page["total"]:
+				self.fail(f"{self.first.name} missing from {status}")
+
+	def test_sync_returns_current_node_even_when_it_leaves_the_active_list(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 1)
+		progress = {
+			"doctype": "Purchase Order", "name": "TEST-SOURCE", "complete": False, "summary": "80%",
+			"exception": "", "lines": ["source details"],
+		}
+		with patch("client_akivision.utils.project_business_progress.evaluate", return_value=progress):
+			act_on_node(self.first.name, "start")
+			active = refresh_node(self.first.name)
+			self.assertTrue(active["ok"])
+			self.assertEqual(active["node"]["bucket"], "进行中")
+			self.assertIsNone(active["node"]["actual_completed_on"])
+			self.assertIn("80%", active["node"]["business_summary"])
+			self.assertNotIn("source details", str(active))
+			progress.update(complete=True, summary="100%")
+			completed = refresh_node(self.first.name)["node"]
+		self.assertEqual(completed["bucket"], "已完成")
+		self.assertTrue(completed["actual_completed_on"])
+		self.assertIn("100%", completed["business_summary"])
+		row = self._workbench_row("已完成")
+		for key, value in completed.items():
+			self.assertEqual(row[key], value, key)
+		self.assertNotIn("business_details", row)
+
+	def test_sync_preserves_manual_node_and_rechecks_assignment_after_lock(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+		act_on_node(self.first.name, "start")
+		result = refresh_node(self.first.name)["node"]
+		self.assertEqual(result["bucket"], "进行中")
+		self.assertEqual(result["business_summary"], self._workbench_row("进行中").business_summary)
+		stale_row = self.first.reload()
+		frappe.db.set_value("Project Progress Item", self.first.name, "responsible_user", "Guest")
+		get_doc = frappe.get_doc
+
+		def read_doc(*args, **kwargs):
+			if args[:2] == ("Project Progress Item", stale_row.name):
+				return stale_row
+			return get_doc(*args, **kwargs)
+
+		with (
+			patch("client_akivision.utils.project_workbench.is_admin", return_value=False),
+			patch("frappe.get_doc", side_effect=read_doc),
+			self.assertRaisesRegex(frappe.PermissionError, "节点负责人已变更"),
+		):
+			refresh_node(self.first.name)
+
+	def test_workbench_shows_confirmation_second_and_preserves_start_and_plan(self):
+		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
+		confirmed_on = get_datetime("2026-12-04 13:10:11")
+		started_on = confirmed_on - timedelta(days=1)
+		with patch("client_akivision.utils.project_workbench.now_datetime", return_value=started_on):
+			act_on_node(self.first.name, "start")
+		with self.assertRaises(frappe.ValidationError):
+			act_on_node(self.first.name, "complete", "  ")
+		self.assertIsNone(self._workbench_row("进行中").actual_completed_on)
+
+		with patch("client_akivision.utils.project_workbench.now_datetime", return_value=confirmed_on):
+			act_on_node(self.first.name, "complete", "confirmed in the process dialog")
+		refresh_project(self.project.name)
+		row = self._workbench_row("已完成")
+		self.assertEqual(row.actual_completed_on, confirmed_on)
+		self.assertEqual(row.actual_started_on, started_on)
+		self.assertEqual(str(row.expected_end_date), "2026-12-01")
+		self.assertFalse(row.overdue)
+		self.first.reload()
+		self.assertEqual(self.first.remarks, "confirmed in the process dialog")
+		self.assertEqual(self.first.completed_by, "Administrator")
+		self.assertEqual(self.first.duration_days, 2)
+
 	def test_historical_completion_records_actual_times_and_confirmation_separately(self):
 		frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
 		act_on_node(self.first.name, "start")
@@ -209,6 +290,7 @@ class TestProjectWorkbench(unittest.TestCase):
 		self.assertEqual(self.first.actual_started_on, started_on)
 		self.assertEqual(self.first.actual_completed_on, completed_on)
 		self.assertEqual(self.first.duration_days, 3)
+		self.assertEqual(self._workbench_row("已完成").actual_completed_on, completed_on)
 		comment = frappe.db.get_value(
 			"Comment", {"reference_doctype": "Project", "reference_name": self.project.name, "comment_type": "Info"},
 			"content", order_by="creation desc",

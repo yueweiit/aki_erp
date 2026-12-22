@@ -21,7 +21,17 @@ function setup(language) {
 				if (doctype === "Project") Object.assign(project_handlers, handlers);
 			}}},
 			throw: message => { throw new Error(message); },
-			datetime: {str_to_user: value => value},
+			datetime: {
+				str_to_user: value => value,
+				get_user_date_fmt: () => "yyyy-mm-dd",
+				convert_to_user_tz: (value, format) => {
+					assert.equal(format, false);
+					return {isValid: () => true, format: pattern => {
+						assert.equal(pattern, "YYYY-MM-DD HH:mm:ss");
+						return value.slice(0, 19);
+					}};
+				},
+			},
 			utils: {
 				get_form_link: (doctype, name) => `/desk/${doctype.toLowerCase().replace(/ /g, "-")}/${encodeURIComponent(name)}`,
 				escape_html: value => String(value).replace(/[&<>"']/g, char => ({
@@ -30,7 +40,9 @@ function setup(language) {
 			},
 		},
 	};
-	vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../project_progress.js"), "utf8"), context);
+	for (const file of ["project_completion_time.js", "project_progress.js"]) {
+		vm.runInNewContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), context);
+	}
 	return context;
 }
 
@@ -69,6 +81,7 @@ test("English project statuses stay scoped so the Sales Order List can filter by
 	}
 	context.__ = (key, args, scope) => translations.get(key + ":" + scope) || translations.get(key) || key;
 	assert.equal(context.__("已完成"), "已完成");
+	assert.equal(context.__("已完成", null, "Project Workbench"), "Completed");
 	assert.equal(context.format_progress_status("已完成", {parent: "Project"}), "Completed");
 	assert.equal(context.format_progress_status("延期", {parent: "Project Progress Item"}), "Overdue");
 	const html = context.build_progress_reference_summary_html([{status: "已完成"}]);
@@ -485,11 +498,11 @@ test("stage navigation keeps later-stage edits bound to their original row", () 
 	assert(!closure.includes("data-progress-jump"));
 });
 
-test("manual completion is explained only once while actual dates stay in expandable details", () => {
+test("manual completion is explained once and expandable details show the actual second", () => {
 	const context = setup("zh");
 	const rows = Array.from({length: 38}, (_, i) => ({
 		name: "node-" + i, progress_category: "stage-" + Math.floor(i / 5),
-		business_summary: hint, actual_completed_on: "2027-01-02 11:23:00",
+		business_summary: hint, actual_completed_on: "2027-01-02 11:23:37.295000",
 	}));
 	const html = context.build_progress_reference_summary_html(rows, false, true, true, null);
 	assert.equal(html.split(zh).length - 1, 1);
@@ -498,8 +511,28 @@ test("manual completion is explained only once while actual dates stay in expand
 	assert.equal(html.match(/data-progress-group=/g).length, 8);
 	assert.equal(html.match(/aria-expanded="false" aria-controls=/g).length, 38);
 	assert.equal(html.match(/id="client-progress-details-\d+" hidden/g).length, 38);
-	assert.equal(html.match(/<dd>2027-01-02<\/dd>/g).length, 38);
+	assert.equal(html.match(/<dt>Actual Completion Time<\/dt><dd>2027-01-02 11:23:37<\/dd>/g).length, 38);
 	assert.equal(html.match(/data-progress-field=/g).length, 38 * 5);
+});
+
+test("completion times use the viewer's date and time zone without changing planned dates", () => {
+	const context = setup("en");
+	context.frappe.datetime.get_user_date_fmt = () => "dd/mm/yyyy";
+	context.frappe.datetime.convert_to_user_tz = (value, format) => {
+		assert.equal(format, false);
+		assert.equal(value, "2027-01-02 01:02:03");
+		return {isValid: () => true, format(pattern) {
+			assert.equal(pattern, "DD/MM/YYYY HH:mm:ss");
+			return "01/01/2027 17:02:03";
+		}};
+	};
+	const html = context.build_progress_reference_summary_html([
+		{expected_end_date: "2027-01-03", actual_completed_on: "2027-01-02 01:02:03"},
+		{actual_completed_on: null},
+	]);
+	assert.match(html, /2027-01-03<\/td>/);
+	assert.match(html, /<dd>01\/01\/2027 17:02:03<\/dd>/);
+	assert.match(html, /<dt>Actual Completion Time<\/dt><dd>—<\/dd>/);
 });
 
 test("only server-visible documents are counted, escaped and linked, including during filling", () => {
