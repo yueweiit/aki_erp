@@ -1096,6 +1096,12 @@ def insert_item_price(ctx: ItemDetailsCtx):
 	"""Insert Item Price if Price List and Price List Rate are specified and currency is the same"""
 	if uses_manual_order_price(ctx):
 		return
+	# In company-scoped buying, only the supplier-price and quotation
+	# workflows publish prices. An order negotiation stays on that order.
+	if (ctx.get("parenttype") or ctx.get("doctype")) in ("Purchase Order", "Purchase Order Item") and any(
+		frappe.get_hooks("company_scoped_supplier_prices")
+	):
+		return
 	# Supplier Quotation prices are synchronized by client_akivision after
 	# submission.  Do not let the generic buying price helper create a flat
 	# Item Price while the quotation form is being edited; quantity-tier quotes
