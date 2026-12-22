@@ -300,8 +300,11 @@ def _create_supplier_purchase_order(supplier, allocations):
 		if row.quote_valid_till and getdate(row.quote_valid_till) < getdate(nowdate()):
 			frappe.throw(_("{0} 的供应商报价已过期，请重新比价。" ).format(row.item_code))
 		if row.item_supplier_pricing_rule:
-			from custom_filters.pricing_formula import evaluate_supplier_rule, get_active_rule
-			rule = get_active_rule(row.item_code, supplier, row.company, nowdate())
+			from custom_filters.pricing_formula import evaluate_supplier_rule
+
+			from client_akivision.utils.purchase_comparison import comparison_formula
+
+			rule = comparison_formula(row.item_code, supplier, row.company, nowdate(), qty, row.uom)
 			if not rule or rule.name != row.item_supplier_pricing_rule:
 				frappe.throw(_("{0} 的供应商价格规则已变化，请重新比价。" ).format(row.item_code))
 			verified = evaluate_supplier_rule(rule, qty)
@@ -319,12 +322,13 @@ def _create_supplier_purchase_order(supplier, allocations):
 			for name in names:
 				planned_orders[name] = {"supplier": supplier, "company": company, "purchase_order": name}
 			continue
+		currency = frappe.get_cached_value("Company", company, "default_currency")
 		key = (company, row.supplier)
 		if key not in drafts_by_company:
 			drafts_by_company[key] = []
 			existing = frappe.db.get_value(
 				"Purchase Order",
-				{"supplier": supplier, "company": company, "docstatus": 0, "custom_supplier_consolidation": 1},
+				{"supplier": supplier, "company": company, "currency": currency, "docstatus": 0, "custom_supplier_consolidation": 1},
 				"name", order_by="creation desc", for_update=True,
 			)
 			if existing:
@@ -340,6 +344,7 @@ def _create_supplier_purchase_order(supplier, allocations):
 		if po is None:
 			po = frappe.get_doc({
 				"doctype": "Purchase Order", "supplier": supplier, "company": company, "transaction_date": nowdate(),
+				"currency": currency, "conversion_rate": 1,
 				"custom_preferred_supplier": supplier, "custom_supplier_consolidation": 1,
 			})
 			drafts.append(po)

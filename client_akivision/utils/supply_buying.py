@@ -534,13 +534,14 @@ def priced_draft(mr, source, remaining, supplier, confirmation, *, owner=None):
 	comp = frappe.copy_doc(confirmation) if completed else confirmation
 	comp.date = nowdate()
 	comp.set("items", [])
+	factor = flt(source.conversion_factor) or 1
 	comp.append(
 		"items",
 		dict(
 			item_code=source.item_code,
 			item_name=source.item_name,
-			qty=remaining,
-			uom=source.stock_uom,
+			qty=remaining / factor,
+			uom=source.uom or source.stock_uom,
 			warehouse=source.warehouse,
 			material_request_item=source.name,
 		),
@@ -560,7 +561,7 @@ def priced_draft(mr, source, remaining, supplier, confirmation, *, owner=None):
 		{"name": price.supplier_quotation, "supplier": supplier, "company": mr.company, "docstatus": 1},
 	):
 		frappe.throw(_("A valid supplier price is required for this purchase request."))
-	if abs(flt(price.recommended_qty) - remaining) > EPSILON:
+	if abs(flt(price.recommended_qty) * factor - remaining) > EPSILON:
 		frappe.throw(
 			_("The supplier quantity or price break differs from the shortage. Review purchasing terms.")
 		)
@@ -595,7 +596,7 @@ def priced_draft(mr, source, remaining, supplier, confirmation, *, owner=None):
 	if po.currency != currency:
 		frappe.throw(_("Confirm the supplier price in the purchase order currency."))
 	row.qty = remaining / (flt(row.conversion_factor) or 1)
-	row.rate = flt(price.recommended_rate) * (flt(row.conversion_factor) or 1)
+	row.rate = flt(price.recommended_rate) * (flt(row.conversion_factor) or 1) / factor
 	row.price_list_rate = row.rate
 	row.schedule_date = source.schedule_date
 	row.supplier_quotation = price.supplier_quotation

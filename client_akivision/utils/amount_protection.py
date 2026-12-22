@@ -123,6 +123,7 @@ def pending_names(doctype):
 
 
 def context():
+	from client_akivision.utils import purchase_price_entry
 	from client_akivision.utils.kpi_page_permissions import protected_dashboard_grants
 
 	active = enabled()
@@ -135,6 +136,7 @@ def context():
 	}
 	return {
 		"enabled": active,
+		"purchase_entry": purchase_price_entry.access(),
 		"grants": visible if active else {},
 		"dashboard_companies": list(protected_dashboard_grants()) if active else [],
 		"review": {dt: [company for company in visible if reviewer(dt, company)] for dt in ORDERS},

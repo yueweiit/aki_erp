@@ -515,17 +515,22 @@ class TestAmountProtection(TestCase):
 		self.assertEqual(len(result["columns"]), 1)
 
 	def test_role_entry_then_reviewer_on_original_draft(self):
+		from client_akivision.utils import access_policy, job_profiles
 		from client_akivision.utils import order_record_permissions as scope
 
 		users = policy.inspect_access()["rows"]
 		self.activate()
 		for role, dt in (("Sales User", "Sales Order"), ("Purchase User", "Purchase Order")):
-			user = next(
-				(r["user"] for r in users if role in r["roles"] and r["user"] != "Administrator"), None
-			)
-			if not user:
-				self.skipTest("Requires both AKI sales and purchasing role fixtures")
 			template = frappe.get_doc(dt, frappe.db.get_value(dt, {"docstatus": 1, "company": self.company}))
+			# A multi-company fixture may start with administrators and unrelated
+			# employees. Exercise the original blind workflow with an ordinary role.
+			user = next((r["user"] for r in users if role in r["roles"]
+				and not access_policy.is_admin(r["user"])
+				and job_profiles.BUY not in job_profiles.assigned(r["user"])
+				and frappe.has_permission(dt, "read", doc=template, user=r["user"])
+				and frappe.has_permission("Company", "read", doc=self.company, user=r["user"])), None)
+			if not user:
+				self.skipTest("Requires ordinary sales and purchasing users assigned to this company")
 			frappe.set_user(user)
 			party = "customer" if dt == "Sales Order" else "supplier"
 			future = add_days(today(), 30)

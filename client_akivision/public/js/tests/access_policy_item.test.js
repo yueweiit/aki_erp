@@ -46,7 +46,26 @@ async function run() {
 	context.frappe.boot.aki_permission_policy.enabled = false;
 	handler(frm);
 	assert.equal(button, undefined);
-	console.log("Supplier price entry UI: 4 scenarios passed");
+	context.frappe.defaults = { get_default: () => "Other" };
+	context.frappe.boot.aki_amount_protection = {
+		enabled: true, purchase_entry: { "Item Supplier Pricing Rule": ["A"] },
+	};
+	frm.doc.is_purchase_item = 1;
+	handler(frm);
+	await button();
+	assert.equal(dialog.options.fields[0].default, "A");
+	assert.equal(dialog.options.fields[0].read_only, true);
+	assert.equal(dialog.options.fields[1].options, "Supplier");
+	assert.equal(dialog.options.fields[1].only_select, 1);
+	await dialog.options.primary_action({ company: "A", supplier: "NEW-LINK" });
+	assert.equal(selected.supplier, "NEW-LINK");
+	assert.equal(selected.entry_company, "A");
+	assert.equal(calls, 2);
+	button = undefined;
+	frm.doc.disabled = 1;
+	handler(frm);
+	assert.equal(button, undefined);
+	console.log("Supplier price entry UI: 6 scenarios passed");
 }
 
 run().catch((error) => { console.error(error); process.exitCode = 1; });

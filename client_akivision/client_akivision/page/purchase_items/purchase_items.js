@@ -152,6 +152,9 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 	}
 	async function open_rule_dialog(item_code, data, selected_supplier) {
 			const item = data.item;
+			const preferred = frappe.defaults.get_default('company');
+			const company = data.price_companies?.length && !data.price_companies.includes(preferred)
+				? data.price_companies[0] : preferred;
 			const d = new frappe.ui.Dialog({ title: __('采购物料维护：') + item.name, size: 'extra-large', fields: [
 				{ fieldtype: 'Section Break', label: __('物料信息') },
 				{ fieldname: 'item_code', fieldtype: 'Data', label: __('物料编码'), read_only: 1, default: item.name },
@@ -159,8 +162,8 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 				{ fieldname: 'stock_uom', fieldtype: 'Data', label: __('库存单位'), read_only: 1, default: item.stock_uom },
 				{ fieldtype: 'Section Break', label: __('供应商') },
 				{ fieldname: 'supplier_rows', fieldtype: 'HTML' },
-				{ fieldname: 'supplier', fieldtype: 'Link', options: 'Supplier', label: __('供应商'), reqd: 1, read_only: !data.can_write },
-				{ fieldname: 'supplier_part_no', fieldtype: 'Data', label: __('供应商物料号'), read_only: !data.can_write },
+				{ fieldname: 'supplier', fieldtype: 'Link', options: 'Supplier', label: __('供应商'), reqd: 1, read_only: !data.can_write, only_select: 1, get_query: () => ({filters: {disabled: 0}}) },
+				{ fieldname: 'supplier_part_no', fieldtype: 'Data', label: __('供应商物料号'), read_only: !data.can_edit_item },
 				{ fieldtype: 'Section Break', label: __('报价规则') },
 				{ fieldname: 'rule_type', fieldtype: 'Select', label: __('规则类型'), options: '\nFixed Rate\nQuantity Range\nTier Table\nStep Discount\nProgressive Discount', reqd: 1, read_only: !data.can_write, onchange() { toggle(); } },
 				{ fieldname: 'rate', fieldtype: 'Currency', label: __('固定单价'), read_only: !data.can_write },
@@ -176,7 +179,8 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 				], data: [] },
 				{ fieldname: 'uom', fieldtype: 'Link', options: 'UOM', label: __('计价单位'), default: item.stock_uom, reqd: 1, read_only: !data.can_write },
 				{ fieldname: 'currency', fieldtype: 'Link', options: 'Currency', label: __('币种'), default: frappe.defaults.get_default('currency') || 'CNY', reqd: 1, read_only: !data.can_write },
-				{ fieldname: 'company', fieldtype: 'Link', options: 'Company', label: __('公司'), default: frappe.defaults.get_default('company'), read_only: !data.can_write },
+				{ fieldname: 'company', fieldtype: 'Link', options: 'Company', label: __('公司'), default: company, reqd: !!data.price_companies?.length, read_only: !data.can_write || data.price_companies?.length === 1,
+					get_query: () => data.price_companies?.length ? {filters: {name: ['in', data.price_companies]}} : {} },
 				{ fieldname: 'minimum_order_qty', fieldtype: 'Float', label: __('最小起订量'), read_only: !data.can_write },
 				{ fieldname: 'valid_from', fieldtype: 'Date', label: __('生效日期'), default: frappe.datetime.get_today(), read_only: !data.can_write },
 				{ fieldname: 'valid_upto', fieldtype: 'Date', label: __('失效日期'), read_only: !data.can_write },
@@ -214,9 +218,10 @@ frappe.pages['purchase-items'].on_page_load = function (wrapper) {
 			if (selected_supplier) {
 				const s = selected_supplier;
 				d.set_value('supplier', s.supplier); d.set_value('supplier_part_no', s.supplier_part_no);
-				if (!s.pricing_rule) return;
-				const res = await frappe.call({ method: 'custom_filters.item_supplier_pricing.get_pricing_dialog_context', args: { item_code, supplier: s.supplier, item_supplier_row: s.name } });
-				const active = res.message.active_rule || {};
+				if (!s.pricing_rule && !data.price_companies?.length) return;
+				const res = await frappe.call({ method: 'custom_filters.item_supplier_pricing.get_pricing_dialog_context', args: { item_code, supplier: s.supplier, item_supplier_row: s.name, company: d.get_value('company') } });
+				const active = res.message.active_rule;
+				if (!active) return;
 				for (const name of ['rule_type', 'uom', 'currency', 'company', 'minimum_order_qty', 'valid_from', 'valid_upto']) d.set_value(name, active[name] || '');
 				for (const name of ['rate', 'base_rate', 'start_qty', 'step_qty', 'discount_percent', 'minimum_rate']) d.set_value(name, active.parameters?.[name] || 0);
 				d.fields_dict.tiers.df.data = active.tiers || []; d.fields_dict.tiers.grid.refresh(); toggle();

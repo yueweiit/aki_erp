@@ -7,6 +7,24 @@ import json
 from client_akivision.utils.order_record_permissions import get_current_employee, is_scoped_user
 
 
+def ensure_price_fields():
+	"""Store an explicit per-line price choice across native PO recalculation and reload."""
+	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
+
+	create_custom_fields({"Purchase Order Item": [
+		{
+			"fieldname": "custom_aki_manual_price", "label": "Negotiated Price",
+			"fieldtype": "Check", "insert_after": "rate", "read_only": 1,
+			"permlevel": 7, "no_copy": 1, "print_hide": 1, "default": "0",
+		},
+		{
+			"fieldname": "custom_aki_agreed_rate", "label": "Agreed Unit Price",
+			"fieldtype": "Currency", "options": "currency", "insert_after": "custom_aki_manual_price",
+			"hidden": 1, "read_only": 1, "permlevel": 7, "no_copy": 1, "print_hide": 1,
+		},
+	]}, update=True)
+
+
 def ensure_schema():
 	"""Create the procurement specialist field and sync PO section behavior."""
 	path = frappe.get_app_path("client_akivision", "config", "excel_form_fields.json")
@@ -22,6 +40,7 @@ def ensure_schema():
 	from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
 	create_custom_fields({"Purchase Order": fields}, update=True)
+	ensure_price_fields()
 	from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 	make_property_setter(
 		"Purchase Order", "taxes_section", "collapsible", 1, "Check", is_system_generated=True

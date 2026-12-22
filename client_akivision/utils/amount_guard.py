@@ -14,6 +14,16 @@ from client_akivision.utils import amount_fields as money
 from client_akivision.utils import amount_protection as policy
 from client_akivision.utils import kpi_page_permissions as kpi
 
+PRICE_DIALOG = "custom_filters.item_supplier_pricing.get_pricing_dialog_context"
+PRICE_SAVE = "custom_filters.item_supplier_pricing.save_item_supplier_pricing_rule"
+PRICE_PREVIEW = "custom_filters.item_supplier_pricing.preview_item_supplier_rule"
+ITEM_TAX = "erpnext.stock.get_item_details.get_item_tax_template"
+PO_PREVIEW = "client_akivision.utils.purchase_order_pricing.preview_aggregate_item_pricing"
+QUOTE_CHECKS = {
+	"custom_filters.supplier_quotation_price_check.get_higher_price_items",
+	"custom_filters.supplier_quotation_price_check.get_tier_shrinkage",
+}
+PRICE_METHODS = {PRICE_DIALOG, PRICE_SAVE, PRICE_PREVIEW, PO_PREVIEW} | QUOTE_CHECKS
 SAVE = "frappe.desk.form.save.savedocs"
 LOAD = "frappe.desk.form.load.getdoc"
 ROUTE_HISTORY = "frappe.desk.doctype.route_history.route_history.deferred_insert"
@@ -304,6 +314,36 @@ def _route(request):
 	deny()
 
 
+def _authorize_price_method(cmd, request, form):
+	from client_akivision.utils import purchase_price_entry as entry
+
+	if request.path not in {f"/api/method/{cmd}", f"/api/v1/method/{cmd}", f"/api/v2/method/{cmd}"}:
+		deny()
+	if cmd == PO_PREVIEW:
+		data = frappe.parse_json(form.get("purchase_order"))
+		if not isinstance(data, dict) or data.get("doctype") != "Purchase Order":
+			deny()
+		company = data.get("company")
+		if not policy.allowed(company, "purchase"):
+			entry.require_company("Purchase Order", company)
+	elif cmd in QUOTE_CHECKS:
+		company = form.get("company")
+		if not company:
+			deny()
+		if not policy.allowed(company, "purchase"):
+			entry.require_company("Supplier Quotation", company)
+		entry.check_supplier(form.get("supplier"), company)
+	else:
+		if not entry.companies(entry.RULE):
+			deny()
+		# Only our company-checked wrappers can read or write stored prices.
+		if cmd != PRICE_PREVIEW:
+			handler = "dialog_context" if cmd == PRICE_DIALOG else "save_price"
+			if frappe.override_whitelisted_method(cmd) != "client_akivision.utils.access_policy_pricing." + handler:
+				deny()
+	frappe.flags.aki_price_method = cmd
+
+
 def authorize():
 	if not policy.enabled():
 		return
@@ -421,6 +461,33 @@ def authorize():
 			or doc.get("doctype") not in money.BUYING | money.SALES
 		):
 			deny()
+		elif doc.get("doctype") in ("Purchase Order", "Supplier Quotation"):
+			# Native internal transfers can substitute inventory valuation for
+			# the price on the returned line. Entry permission never grants cost.
+			if (doc.get("is_internal_supplier") or doc.get("is_internal_customer")) and (
+				frappe.db.get_single_value("Accounts Settings", "fetch_valuation_rate_for_internal_transaction")
+				and not policy.allowed(doc.get("company"), "cost")
+			):
+				deny()
+	elif cmd == ITEM_TAX:
+		# Editing a unit price rechecks the tax template. The native method
+		# returns only its name. Never accept a caller-supplied item document.
+		from client_akivision.utils import purchase_price_entry as entry
+
+		ctx = frappe.parse_json(form.get("ctx"))
+		if request.path not in {f"/api/method/{cmd}", f"/api/v1/method/{cmd}", f"/api/v2/method/{cmd}"}:
+			deny()
+		if not isinstance(ctx, dict) or form.get("item") or form.get("out"):
+			deny()
+		company = ctx.get("company")
+		if not company or not (policy.allowed(company, "purchase")
+			or any(company in entry.companies(dt) for dt in entry.ORDERS)):
+			deny()
+		if not isinstance(ctx.get("item_code"), str) or not ctx.get("item_code"):
+			deny()
+		frappe.has_permission("Item", "read", doc=ctx["item_code"], throw=True)
+	elif cmd in PRICE_METHODS:
+		_authorize_price_method(cmd, request, form)
 	elif cmd in QUERY:
 		guard_query(form, cmd)
 	elif cmd in DATA:
@@ -582,7 +649,7 @@ def _rows(result, dt):
 			owner = row[company] if company is not None else None
 			for i, key in enumerate(keys):
 				required = rules.get(key) or money.classify(dt, key)
-				if money.private_field(dt, key) or (required and not policy.allowed(owner, *required)):
+				if money.private_field(dt, key) or (required and not money.permitted(owner, dt, dt, key, required)):
 					row[i] = None
 		return result
 	if isinstance(result, list):
@@ -639,6 +706,11 @@ def _stock_quantities(report):
 
 def filter_payload(payload, cmd):
 	dt = frappe.flags.get("aki_amount_dt")
+	if cmd in PRICE_METHODS:
+		if frappe.flags.get("aki_price_method") != cmd:
+			deny()
+		key = "message" if "message" in payload else "data"
+		return {key: payload[key]}
 	if cmd == ROUTE_HISTORY:
 		return {}
 	if cmd == BADGE_STATE:

@@ -3071,3 +3071,22 @@ Data scope,数据范围
 Price visibility,价格权限
 Role Profile,角色配置文件
 Can operate,可操作
+Select an active supplier available to this company.,请选择本公司可用且已启用的供应商。
+Select an existing supplier.,请选择已有供应商。
+This item is not available for purchasing.,此物料不可用于采购。
+The selected supplier row does not belong to this item.,所选供应商行不属于此物料。
+Saving the first price links this supplier to the item.,首次保存报价时，系统会将该供应商关联到此物料。
+Enter the negotiated unit prices and save. A price reviewer will submit this order.,请录入议定单价并保存，采购订单由核价人提交。
+Negotiated Price,手工议价
+Agreed Unit Price,议定单价
+Restore Automatic Pricing,恢复自动报价
+Select the negotiated lines to reprice.,请先勾选需要恢复自动报价的手工议价明细。
+No matching automatic price for some lines. Their negotiated prices were kept.,部分明细未匹配到有效报价，已保留原议定单价。
+Update the purchase order price fields before entering a negotiated price.,请先同步采购订单价格字段，再录入议定单价。
+Enter a valid negotiated unit price for row {0}.,请在第 {0} 行填写有效的议定单价。
+Select a draft purchase order.,请选择采购订单草稿。
+Negotiated lines: {0},手工议价行号 {0}
+Select a pricing unit configured for this item.,请选择此物料已配置的计价单位。
+Row {0}: The pricing details changed. Re-enter the unit price or restore automatic pricing.,第 {0} 行的计价条件已变更，请重新填写单价或恢复自动报价。
+Row {0}: No matching supplier price. Enter a unit price.,第 {0} 行未匹配到有效的供应商报价，请填写单价。
+Supplier prices changed. Save and review this purchase order before submitting.,供应商报价已变更，请先保存采购订单并核对价格后再提交。

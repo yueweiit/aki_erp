@@ -1,5 +1,9 @@
 // Install after ERPNext's Item script defines its renderer.
 function installItemSellingPriceRenderer() {
+	if (frappe.boot?.aki_amount_protection?.enabled && window.erpnext?.item?.make_dashboard) {
+		// This native card includes valuation. Quantity lookup stays in Realtime Inventory.
+		erpnext.item.make_dashboard = frm => frm.toggle_display("stock_levels_html", false);
+	}
 	if (window.erpnext?.item?.render_item_prices && !erpnext.item.render_item_prices.__selling_only) {
 		const renderSellingPrices = function (frm) {
 		if (frm.doc.__islocal) return;
@@ -56,6 +60,7 @@ frappe.ui.form.on("Item", {
 });
 
 async function render_item_purchase_average(frm) {
+	if (frappe.boot?.aki_amount_protection?.enabled || frappe.boot?.aki_permission_policy?.can_view_costs === false) return;
 	const $target = frm.fields_dict.custom_purchase_average_cost_html?.$wrapper;
 	if (!$target?.length || frm._purchase_average_item === frm.doc.name) return;
 	frm._purchase_average_item = frm.doc.name;

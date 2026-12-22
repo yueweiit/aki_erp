@@ -8,6 +8,7 @@ from frappe.utils import cint
 from frappe.utils.caching import request_cache
 
 from client_akivision.utils import amount_protection as policy
+from client_akivision.utils import purchase_price_entry as entry
 
 SALES = {"Sales Order", "Quotation", "Delivery Note", "Sales Invoice", "Blanket Order", "Opportunity"}
 BUYING = {
@@ -94,6 +95,7 @@ def private_field(parent, key):
 
 
 INPUT_FLAGS = {
+	"custom_aki_manual_price",
 	"is_free_item",
 	"allow_zero_valuation_rate",
 	"set_basic_rate_manually",
@@ -320,10 +322,21 @@ def fields(doctype, parent):
 	return values
 
 
+def permitted(company, parent, dt, key, required, *, allow_entry=True):
+	return policy.allowed(company, *required) or (
+		allow_entry and required == ("purchase",)
+		and entry.entry_field(parent, dt, key)
+		and company in entry.companies(parent)
+	)
+
+
 def field_map(dt):
 	"""Supply the exact same rules as the HTTP response filter to the Desk."""
 	return {
-		child: fields(child, dt)
+		child: {
+			key: ("purchase_entry",) if required == ("purchase",) and entry.entry_field(dt, child, key) else required
+			for key, required in fields(child, dt).items()
+		}
 		for child in {dt, *(df.options for df in frappe.get_meta(dt).get_table_fields())}
 	}
 
@@ -342,7 +355,7 @@ def scrub(value, parent=None, company=None, dt=None, *, typed=False):
 		if private_field(parent, k):
 			continue
 		required = rules.get(k) or classify(parent, k)
-		if required and not policy.allowed(company, *required):
+		if required and not permitted(company, parent, dt if typed else None, k, required):
 			continue
 		df = meta.get_field(k) if meta else None
 		child = df.options if df and df.fieldtype in {"Table", "Table MultiSelect"} else None
@@ -383,7 +396,8 @@ def protect_inputs(doc, method=None):
 		):
 			old = None
 		for k, required in fields(row.doctype, doc.doctype).items():
-			if policy.allowed(company, *required):
+			if permitted(company, doc.doctype, row.doctype, k, required,
+				allow_entry=not (previous and previous.docstatus)):
 				continue
 			df = row.meta.get_field(k)
 			if df.fieldtype in {"Table", "Table MultiSelect"}:
@@ -391,7 +405,7 @@ def protect_inputs(doc, method=None):
 					row.set(k, [child.as_dict() for child in (old.get(k) or [])] if old else [])
 				continue
 			row.set(k, old.get(k) if old else (cint(df.default) if df.fieldtype == "Check" else None))
-	if doc.doctype in SALES | BUYING and not policy.allowed(company, category(doc.doctype)):
+	if doc.doctype in SALES | BUYING and not permitted(company, doc.doctype, doc.doctype, "conversion_rate", (category(doc.doctype),)):
 		# Conversion rates never come from the browser for blind entry.
 		if previous and previous.get("currency") != doc.get("currency"):
 			policy.reject(_("Ask a price reviewer to change the currency."))

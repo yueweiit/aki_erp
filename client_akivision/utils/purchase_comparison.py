@@ -1,14 +1,17 @@
 """Purchase Comparison: MR entry point, basket comparison, and PO draft creation.
 
 The pricing engine is reused from the Purchase Recommendation report module so
-report and document stay consistent; the report file itself is not modified.
+report and document stay consistent.
 """
 
 import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate, today
 
+from erpnext.stock.get_item_details import get_conversion_factor
+
 from custom_filters.pricing_formula import evaluate_supplier_rule, get_active_rule
+from custom_filters.quote_pricing import TIER_RULE_MARKER_PREFIXES
 
 from client_akivision.client_akivision.report.purchase_recommendation import (
 	purchase_recommendation as engine,
@@ -143,7 +146,7 @@ def run_comparison(doc, *, for_supply_plan=False):
 	if doc.material_request and not for_supply_plan:
 		_sync_remaining_mr_items(doc)
 	items = [
-		{"item_code": row.item_code, "item_name": row.item_name, "qty": flt(row.qty)}
+		{"item_code": row.item_code, "item_name": row.item_name, "qty": flt(row.qty), "uom": row.uom}
 		for row in doc.get("items", [])
 	]
 	doc.set("rows", [])
@@ -157,16 +160,11 @@ def run_comparison(doc, *, for_supply_plan=False):
 		frappe.get_cached_value("Company", doc.company, "default_currency") if doc.company else None
 	)
 	item_codes = [item["item_code"] for item in items]
-	if not for_supply_plan:
-		rules_by_item = engine._get_tier_rules_by_item(item_codes, doc.company, on_date)
-		quotes = engine._get_quotation_rows_by_item(item_codes)
-		prices = engine._get_item_prices_by_item(item_codes, on_date)
-		po_rates = engine._get_po_rates_by_item(item_codes)
-	else:
-		rules_by_item = engine._get_tier_rules_by_item(item_codes, doc.company, on_date, stock_units=True)
-		quotes = engine._get_quotation_rows_by_item(item_codes, company=doc.company, currency=company_currency, on_date=on_date)
-		prices = engine._get_item_prices_by_item(item_codes, on_date, stock_currency=company_currency)
-		po_rates = {}  # Historical transaction rates do not authorize an automatic purchase.
+	rules_by_item = engine._get_tier_rules_by_item(item_codes, doc.company, on_date)
+	quotes = engine._get_quotation_rows_by_item(item_codes, company=doc.company, currency=company_currency, on_date=on_date)
+	prices = engine._get_item_prices_by_item(item_codes, on_date, stock_currency=company_currency)
+	# Historical transaction rates do not authorize an automatic purchase.
+	po_rates = {} if for_supply_plan else engine._get_po_rates_by_item(item_codes)
 	suppliers = engine._get_suppliers_universe(rules_by_item, quotes, prices)
 	formula_suppliers = _get_formula_supplier_names(item_codes, doc.company, on_date)
 	for supplier in frappe.get_all(
@@ -180,27 +178,42 @@ def run_comparison(doc, *, for_supply_plan=False):
 	item_rows_by_index = {}
 	for item_index, item in enumerate(items):
 		item_rows = []
+		code = item["item_code"]
+		stock_uom = frappe.get_cached_value("Item", code, "stock_uom")
+		unit = item["uom"] or stock_uom
+		factor = get_conversion_factor(code, unit)["conversion_factor"] if unit != stock_uom else 1
+		rules = [r for r in rules_by_item.get(code, []) if (r.uom or stock_uom) == unit]
+		stock_rules = [r for r in rules_by_item.get(code, []) if not r.uom or r.uom == stock_uom]
 		for name, supplier in suppliers.items():
-			formula_rule = get_active_rule(item["item_code"], name, doc.company, on_date)
-			row_data = _build_formula_supplier_row(formula_rule, supplier, item, company_currency) if formula_rule else engine._build_supplier_row(
-				name,
-				supplier,
-				item["item_code"],
-				item["qty"],
-				rules_by_item.get(item["item_code"], []),
-				quotes.get((item["item_code"], name)),
-				prices.get((item["item_code"], name)),
-				po_rates.get((item["item_code"], name)),
-				company_currency,
-				on_date,
-			)
-			if for_supply_plan and row_data.get("price_source") == _("Supplier Quotation"):
-				quote = quotes[(item["item_code"], name)]
-				eligible = [r for r in quote["rows"] if flt(r.rate) == flt(row_data["recommended_rate"])
-					and (len(quote["rows"]) == 1 or flt(r.qty) <= flt(row_data["recommended_qty"]))]
-				if eligible:
-					source = max(eligible, key=lambda r: flt(r.qty))
-					row_data.update(supplier_quotation=source.quotation, quote_valid_till=source.valid_till)
+			formula = comparison_formula(code, name, doc.company, on_date, item["qty"], unit, rules=rules)
+			if formula:
+				row_data = _build_formula_supplier_row(formula, supplier, item, company_currency)
+			else:
+				# Quote and Item Price fallbacks are in stock units. Prefer an
+				# exact purchase-unit rule, then convert both quantity and rate once.
+				exact = unit != stock_uom and any(
+					r.supplier == name and r.currency == company_currency for r in rules
+				)
+				scale = 1 if exact else factor
+				row_data = engine._build_supplier_row(
+					name, supplier, code, item["qty"] * scale, rules if exact else stock_rules,
+					None if exact else quotes.get((code, name)), None if exact else prices.get((code, name)),
+					po_rates.get((code, name)), company_currency, on_date,
+				)
+				if for_supply_plan and row_data.get("price_source") == _("Supplier Quotation"):
+					quote = quotes[(code, name)]
+					eligible = [r for r in quote["rows"] if flt(r.rate) == flt(row_data["recommended_rate"])
+						and (len(quote["rows"]) == 1 or flt(r.qty) <= flt(row_data["recommended_qty"]))]
+					if eligible:
+						source = max(eligible, key=lambda r: flt(r.qty))
+						row_data.update(supplier_quotation=source.quotation, quote_valid_till=source.valid_till)
+				if scale != 1:
+					for field in ("demanded_qty", "recommended_qty", "min_order_qty", "baseline_qty"):
+						if row_data.get(field) is not None:
+							row_data[field] /= scale
+					for field in ("direct_rate", "recommended_rate"):
+						if row_data.get(field) is not None:
+							row_data[field] *= scale
 			if row_data.get("price_source") and row_data.get("recommended_total") is not None:
 				item_rows.append(row_data)
 
@@ -393,6 +406,25 @@ def _get_formula_supplier_names(item_codes, company, on_date):
 	return {row.supplier for row in rows if not row.valid_upto or getdate(row.valid_upto) >= on_date}
 
 
+def comparison_formula(item_code, supplier, company, on_date, qty, uom, *, rules=None):
+	"""Use a formula only for this demand unit and while no published quotation takes priority."""
+	stock_uom = frappe.get_cached_value("Item", item_code, "stock_uom")
+	uom = uom or stock_uom
+	currency = frappe.get_cached_value("Company", company, "default_currency") if company else None
+	rule = get_active_rule(item_code, supplier, company, on_date, uom=uom, currency=currency)
+	if not rule:
+		return None
+	if rules is None:
+		rules = engine._get_tier_rules_by_item([item_code], company, getdate(on_date)).get(item_code, [])
+	tiers = engine._normalize_tiers([
+		r for r in rules if r.supplier == supplier and r.currency == rule.currency and (r.uom or stock_uom) == uom
+	])
+	hit = engine._hit_tier(tiers, qty)
+	if hit and hit["rule_description"].startswith(TIER_RULE_MARKER_PREFIXES):
+		return None
+	return rule
+
+
 def _build_formula_supplier_row(rule, supplier, item, company_currency):
 	if company_currency and rule.currency != company_currency:
 		return {"supplier": supplier.name, "supplier_name": supplier.supplier_name, "price_source": "", "recommended_total": None}
@@ -524,7 +556,10 @@ def _create_po_drafts(comparison_name):
 				continue
 			unit = {"uom": request_item.uom, "conversion_factor": conversion}
 
-		verified_rate = _verify_formula_row(row, qty, doc.company)
+		elif demand and demand.uom and demand.uom != frappe.get_cached_value("Item", row.item_code, "stock_uom"):
+			unit = {"uom": demand.uom, **get_conversion_factor(row.item_code, demand.uom)}
+
+		verified_rate = _verify_formula_row(row, qty, doc.company, unit.get("uom"))
 		result = _add_item_to_supplier_po_draft(
 			supplier=row.supplier,
 			item_code=row.item_code,
@@ -594,7 +629,8 @@ def recalculate_comparison_row(comparison_name, row_name, order_qty):
 		doc.save()
 		return {"order_qty": qty, "recommended_rate": row.recommended_rate, "order_total": row.order_total}
 
-	rule = get_active_rule(row.item_code, row.supplier, doc.company, doc.date)
+	demand = next((d for d in doc.items if d.item_code == row.item_code and d.material_request_item == row.material_request_item), None)
+	rule = comparison_formula(row.item_code, row.supplier, doc.company, doc.date, qty, demand and demand.uom)
 	if not rule or rule.name != row.item_supplier_pricing_rule:
 		frappe.throw(_("The supplier pricing rule has changed. Please run the comparison again."))
 	result = evaluate_supplier_rule(rule, qty)
@@ -617,10 +653,10 @@ def recalculate_comparison_row(comparison_name, row_name, order_qty):
 	}
 
 
-def _verify_formula_row(row, qty, company):
+def _verify_formula_row(row, qty, company, uom=None):
 	if not row.item_supplier_pricing_rule:
 		return row.recommended_rate
-	rule = get_active_rule(row.item_code, row.supplier, company, today())
+	rule = comparison_formula(row.item_code, row.supplier, company, today(), qty, uom)
 	if not rule or rule.name != row.item_supplier_pricing_rule:
 		frappe.throw(_("Pricing for {0} / {1} has changed. Run supplier comparison again.").format(row.item_code, row.supplier))
 	result = evaluate_supplier_rule(rule, qty)

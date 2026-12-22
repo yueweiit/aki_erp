@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate, today
 
+from custom_filters.quote_pricing import TIER_RULE_MARKER
+
 STAR = "⭐"
 
 
@@ -121,6 +123,9 @@ def _normalize_tiers(rules):
 				"max_qty": flt(rule.get("max_qty")),
 				"rate": flt(rule.get("rate")),
 				"priority": cint(rule.get("priority")),
+				"rule_description": rule.get("rule_description") or "",
+				"quotation": rule.get("quotation"),
+				"valid_upto": rule.get("valid_upto"),
 			}
 		)
 	tiers.sort(key=lambda tier: (tier["min_qty"], -tier["priority"]))
@@ -128,7 +133,7 @@ def _normalize_tiers(rules):
 
 
 def _hit_tier(tiers, qty):
-	"""Return the tier covering qty: highest min_qty <= qty whose max_qty covers it; priority breaks ties."""
+	"""Use the same priority as ERPNext, then the most specific eligible price break."""
 	candidates = [
 		tier
 		for tier in tiers
@@ -136,7 +141,7 @@ def _hit_tier(tiers, qty):
 	]
 	if not candidates:
 		return None
-	return max(candidates, key=lambda tier: (tier["min_qty"], tier["priority"]))
+	return max(candidates, key=lambda tier: (tier["priority"], tier["min_qty"]))
 
 
 def _best_purchase(tiers, demanded_qty):
@@ -209,9 +214,9 @@ def get_recommendation_rows(filters):
 	)
 	item_codes = [filters.item_code]
 
-	rules_by_item = _get_tier_rules_by_item(item_codes, filters.get("company"), on_date)
-	quotes = _get_quotation_rows_by_item(item_codes)
-	prices = _get_item_prices_by_item(item_codes, on_date)
+	rules_by_item = _get_tier_rules_by_item(item_codes, filters.get("company"), on_date, stock_units=True)
+	quotes = _get_quotation_rows_by_item(item_codes, company=filters.get("company"), currency=company_currency, on_date=on_date)
+	prices = _get_item_prices_by_item(item_codes, on_date, stock_currency=company_currency)
 	po_rates = _get_po_rates_by_item(item_codes)
 	suppliers = _get_suppliers_universe(rules_by_item, quotes, prices, filters.get("supplier"))
 
@@ -243,9 +248,9 @@ def get_basket_rows(filters, items):
 	)
 	item_codes = [item["item_code"] for item in items]
 
-	rules_by_item = _get_tier_rules_by_item(item_codes, filters.get("company"), on_date)
-	quotes = _get_quotation_rows_by_item(item_codes)
-	prices = _get_item_prices_by_item(item_codes, on_date)
+	rules_by_item = _get_tier_rules_by_item(item_codes, filters.get("company"), on_date, stock_units=True)
+	quotes = _get_quotation_rows_by_item(item_codes, company=filters.get("company"), currency=company_currency, on_date=on_date)
+	prices = _get_item_prices_by_item(item_codes, on_date, stock_currency=company_currency)
 	po_rates = _get_po_rates_by_item(item_codes)
 	suppliers = _get_suppliers_universe(rules_by_item, quotes, prices, filters.get("supplier"))
 	if not suppliers:
@@ -395,7 +400,7 @@ def _get_basket_items(filters):
 		if mr.docstatus == 2:
 			return None, _("The selected Material Request is cancelled.")
 		items = [
-			{"item_code": row.item_code, "item_name": row.item_name, "qty": flt(row.qty)}
+			{"item_code": row.item_code, "item_name": row.item_name, "qty": flt(row.stock_qty or row.qty)}
 			for row in mr.items
 			if row.item_code
 		]
@@ -458,6 +463,7 @@ def _build_supplier_row(
 	def currency_ok(currency):
 		return not currency or not company_currency or currency == company_currency
 
+	rules = [rule for rule in rules if currency_ok(rule.get("currency"))]
 	direct_rules = [rule for rule in rules if rule.supplier == name]
 	group_rules = [
 		rule
@@ -487,11 +493,14 @@ def _build_supplier_row(
 	}
 	notes = []
 
-	if tier_rules and all(currency_ok(rule.get("currency")) for rule in tier_rules):
+	if tier_rules:
 		tiers = _normalize_tiers(tier_rules)
 		row.update(_best_purchase(tiers, demanded_qty))
 		row["price_source"] = _("Pricing Rule")
 		row["min_order_qty"] = min((tier["min_qty"] for tier in tiers), default=None)
+		hit = _hit_tier(tiers, row.get("recommended_qty") or demanded_qty)
+		if hit and hit["quotation"]:
+			row.update(supplier_quotation=hit["quotation"], quote_valid_till=hit["valid_upto"])
 		if not direct_rules:
 			notes.append(_("Group-level pricing rule"))
 	elif quote and currency_ok(quote.get("currency")):
@@ -546,9 +555,24 @@ def _build_supplier_row(
 
 
 def _get_tier_rules_by_item(item_codes, company, on_date, *, stock_units=False):
+	matched = frappe.get_all(
+		"Pricing Rule Item Code",
+		filters={"parenttype": "Pricing Rule", "item_code": ("in", item_codes)},
+		fields=["parent", "item_code", "uom"],
+	)
+	items_by_parent = {}
+	for row in matched:
+		if stock_units and row.uom and row.uom != frappe.get_cached_value("Item", row.item_code, "stock_uom"):
+			continue
+		items_by_parent.setdefault(row.parent, []).append(row)
+
+	if not items_by_parent:
+		return {}
+
 	rules = frappe.get_all(
 		"Pricing Rule",
 		filters={
+			"name": ("in", list(items_by_parent)),
 			"buying": 1,
 			"disable": 0,
 			"apply_on": "Item Code",
@@ -564,6 +588,7 @@ def _get_tier_rules_by_item(item_codes, company, on_date, *, stock_units=False):
 			"max_qty",
 			"rate",
 			"priority",
+			"rule_description",
 			"valid_from",
 			"valid_upto",
 		],
@@ -575,30 +600,38 @@ def _get_tier_rules_by_item(item_codes, company, on_date, *, stock_units=False):
 		and (not rule.valid_from or getdate(rule.valid_from) <= on_date)
 		and (not rule.valid_upto or getdate(rule.valid_upto) >= on_date)
 	]
+	# A submitted quotation may have expired or been cancelled since its last
+	# sync. Check its current state before using a mirror for automatic purchasing.
+	prefix = TIER_RULE_MARKER + " "
+	sources = {r.name: r.rule_description[len(prefix):] for r in rules if (r.rule_description or "").startswith(prefix)}
+	if sources:
+		quotes = {q.name: q for q in frappe.get_all("Supplier Quotation",
+			filters={"name": ["in", list(set(sources.values()))]},
+			fields=["name", "company", "supplier", "currency", "docstatus", "transaction_date", "valid_till"])}
+		current = []
+		for rule in rules:
+			quote = quotes.get(sources.get(rule.name))
+			if quote:
+				if (quote.docstatus != 1 or quote.supplier != rule.supplier or quote.company != rule.company
+					or quote.currency != rule.currency or getdate(quote.transaction_date) > on_date
+					or (quote.valid_till and getdate(quote.valid_till) < on_date)):
+					continue
+				rule.quotation, rule.valid_upto = quote.name, quote.valid_till
+			current.append(rule)
+		rules = current
 	if not rules:
 		return {}
 
-	matched = frappe.get_all(
-		"Pricing Rule Item Code",
-		filters={"parent": ("in", [rule.name for rule in rules]), "item_code": ("in", item_codes)},
-		fields=["parent", "item_code", "uom"],
-	)
-	items_by_parent = {}
-	for row in matched:
-		if stock_units and row.uom and row.uom != frappe.get_cached_value("Item", row.item_code, "stock_uom"):
-			continue
-		items_by_parent.setdefault(row.parent, []).append(row.item_code)
-
 	rules_by_item = {code: [] for code in item_codes}
 	for rule in rules:
-		for code in items_by_parent.get(rule.name, []):
-			rules_by_item[code].append(rule)
+		for line in items_by_parent.get(rule.name, []):
+			rules_by_item[line.item_code].append(frappe._dict(rule, uom=line.uom))
 	return rules_by_item
 
 
 def _get_quotation_rows_by_item(item_codes, *, company=None, on_date=None, currency=None):
 	"""Return quantity price points from every submitted Supplier Quotation, per (item, supplier)."""
-	scoped = "" if not company else """AND sq.company=%(company)s AND sq.currency=%(currency)s
+	scoped = "AND sqi.uom=sqi.stock_uom" if not company else """AND sq.company=%(company)s AND sq.currency=%(currency)s
 		AND sq.transaction_date<=%(on_date)s AND (sq.valid_till IS NULL OR sq.valid_till>=%(on_date)s)
 		AND sqi.uom=sqi.stock_uom"""
 	rows = frappe.db.sql(
@@ -687,8 +720,8 @@ def _get_item_prices_by_item(item_codes, on_date, *, stock_currency=None):
 	)
 	latest = {}
 	for price in prices:
-		if stock_currency and (
-			price.currency != stock_currency or price.uom != frappe.get_cached_value("Item", price.item_code, "stock_uom")
+		if (stock_currency and price.currency != stock_currency) or (
+			price.uom and price.uom != frappe.get_cached_value("Item", price.item_code, "stock_uom")
 		):
 			continue
 		if price.valid_from and getdate(price.valid_from) > on_date:

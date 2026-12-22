@@ -1134,8 +1134,11 @@ _aki_add_event("Delivery Note", "before_print", "client_akivision.utils.customer
 for _dt in ("Sales Order", "Delivery Note", "Quality Inspection"):
 	doctype_js[_dt].append("public/js/customer_documents.js")
 
+# Item Price is global. Use company-bound buying rules on multi-company sites.
+company_scoped_supplier_prices = True
+
 # Temporary rollout guard. No role, field permission or document share changes.
-app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026122201")
+app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026122202")
 app_include_js.append("/assets/client_akivision/js/protected_desk.js?v=2026122204")
 auth_hooks.append("client_akivision.utils.amount_guard.authorize")
 after_request.insert(0, "client_akivision.utils.amount_guard.after_request")
@@ -1145,6 +1148,9 @@ for _dt in ("AKI Temporary Amount Protection", "AKI Amount Grant", "AKI Price Re
 	permission_query_conditions[_dt] = "client_akivision.utils.amount_protection.settings_condition"
 for _event in ("before_validate", "before_update_after_submit", "before_cancel"):
 	_aki_add_event("*", _event, "client_akivision.utils.amount_fields.protect_inputs")
+for _dt in ("Purchase Order", "Supplier Quotation"):
+	extend_doctype_class.setdefault(_dt, []).append("client_akivision.utils.purchase_order_pricing.EnteredPriceMixin")
+_aki_add_event("*", "before_validate", "client_akivision.utils.purchase_order_pricing.prepare_manual_prices")
 for _dt in ("Sales Order", "Purchase Order"):
 	for _event, _handler in (
 		("after_insert", "register_new"), ("on_trash", "remove_pending"), ("before_rename", "prevent_rename"),

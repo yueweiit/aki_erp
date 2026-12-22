@@ -89,7 +89,10 @@ def _add_item_to_supplier_po_draft(
 	if rate < 0:
 		frappe.throw(_("推荐单价不能为负数"))
 
-	draft_filters = {"supplier": supplier, "company": company, "docstatus": 0}
+	# Recommendation and comparison rates are in the company's currency.
+	# A supplier's default or a foreign-currency draft cannot change that unit.
+	currency = frappe.get_cached_value("Company", company, "default_currency")
+	draft_filters = {"supplier": supplier, "company": company, "currency": currency, "docstatus": 0}
 	if purchase_comparison:
 		# Comparison-generated POs only merge into drafts of the same comparison,
 		# so unrelated open drafts are never polluted.
@@ -124,6 +127,8 @@ def _add_item_to_supplier_po_draft(
 			"doctype": "Purchase Order",
 			"supplier": supplier,
 			"company": company,
+			"currency": currency,
+			"conversion_rate": 1,
 			"transaction_date": getdate(),
 			"payment_terms": payment_terms or None,
 			"custom_purchase_comparison": purchase_comparison,

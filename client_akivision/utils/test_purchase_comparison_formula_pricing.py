@@ -91,6 +91,7 @@ class TestPurchaseComparisonFormulaPricing(IntegrationTestCase):
 		self.assertEqual(len(purchase_orders), 1)
 		po = frappe.get_doc("Purchase Order", purchase_orders[0])
 		self.assertEqual(po.custom_purchase_comparison, comparison.name)
+		self.assertEqual((po.currency, po.conversion_rate), (self.currency, 1))
 		self.assertEqual(po.items[0].item_code, self.item.name)
 		self.assertEqual(po.items[0].qty, 100)
 		self.assertEqual(po.items[0].rate, 8)

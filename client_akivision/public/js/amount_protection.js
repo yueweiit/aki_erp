@@ -3,6 +3,7 @@
 	const settings = "AKI Temporary Amount Protection";
 	const policy = () => frappe.boot?.aki_amount_protection || {};
 	const rights = frm => policy().grants?.[frm.doc.company] || [];
+	const priceEntry = frm => policy().purchase_entry?.[frm.doctype]?.includes(frm.doc.company);
 	const sheets = {
 		"Sales Order": "sales", "Delivery Note": "sales", Quotation: "sales",
 		"Purchase Order": "purchase", "Purchase Receipt": "purchase", "Supplier Quotation": "purchase",
@@ -39,7 +40,8 @@
 		}
 		function restricted(df, dt) {
 			const required = map?.[dt]?.[df.fieldname];
-			return required ? required.some(r => !granted.includes(r)) : !map && df.fieldtype === "Currency";
+			return required ? required.some(r => r === "purchase_entry"
+				? !granted.includes("purchase") && !priceEntry(frm) : !granted.includes(r)) : !map && df.fieldtype === "Currency";
 		}
 		for (const control of Object.values(frm.fields_dict)) {
 			const df = control.df;
@@ -102,15 +104,56 @@
 		const authorized = status?.can_review ?? policy().review?.[frm.doctype]?.includes(frm.doc.company);
 		frm.set_intro(authorized
 			? __("Awaiting price review. Check each line price and submit this order directly.")
-			: __("Awaiting price review. Save the party, items, quantities and dates. A reviewer will submit the order."),
+			: priceEntry(frm)
+				? __("Enter the negotiated unit prices and save. A price reviewer will submit this order.")
+				: __("Awaiting price review. Save the party, items, quantities and dates. A reviewer will submit the order."),
 			authorized ? "blue" : "orange");
 		if (!authorized && !frm.is_new() && !frm.is_dirty()) frm.page.clear_primary_action();
 	}
 
+	// Native quantity changes request price lists and discounts independently.
+	// Keep the purchase controller's tax calculation, but leave manual rows
+	// and protected previews to the scoped buyer workflow.
+	function purchasePricing(frm) {
+		if (!["Purchase Order", "Supplier Quotation"].includes(frm.doctype)) return;
+		const controller = frm.cscript;
+		if (!controller?._get_args || controller.__akiPriceChoice) return;
+		controller.__akiPriceChoice = true;
+		// ERPNext adds these actions after Desk has run the form event handlers.
+		const refresh = controller.refresh;
+		if (policy().enabled && frm.doctype === "Purchase Order" && refresh) {
+			controller.refresh = function (...params) {
+				const result = refresh.apply(this, params);
+				if (frm.doc.docstatus === 0) {
+					frm.remove_custom_button(__("Update Rate as per Last Purchase"), __("Tools"));
+				} else if (frm.doc.docstatus === 1) {
+					frm.remove_custom_button(__("Update Items"));
+				}
+				return result;
+			};
+		}
+		const keep = row => {
+			const line = row?.name && locals[frm.doctype + " Item"]?.[row.name];
+			return policy().enabled || Number(line?.custom_aki_manual_price) === 1
+				|| (frm.doctype === "Supplier Quotation" && priceEntry(frm) && line?.rate);
+		};
+		const args = controller._get_args;
+		controller._get_args = function (...params) {
+			const data = args.apply(this, params);
+			data.items = data.items.filter(row => !keep(row));
+			return data;
+		};
+		const remove = controller.remove_pricing_rule_for_item;
+		if (remove) controller.remove_pricing_rule_for_item = function (item) {
+			if (!keep(item)) return remove.call(this, item);
+		};
+	}
+
 	for (const dt of formTypes) {
 		frappe.ui.form.on(dt, {
-			onload: fields, company: fields,
+			setup: purchasePricing, onload: fields, company: fields,
 			async refresh(frm) {
+				purchasePricing(frm);
 				if (policy().enabled) {
 					await fields(frm);
 					output(frm);
@@ -127,6 +170,7 @@
 		const grants = access.grants || {};
 		return JSON.stringify([
 			access.enabled,
+			access.purchase_entry || {},
 			Object.keys(grants).sort().map(company => [company, grants[company]]),
 			[...(access.dashboard_companies || [])].sort(),
 		]);

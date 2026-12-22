@@ -84,8 +84,10 @@ def get_purchase_item_context(item_code):
 	item.check_permission("read")
 	can_read_rules = frappe.has_permission("Item Supplier Pricing Rule", "read")
 	from client_akivision.utils import access_policy as policy
+	from client_akivision.utils import purchase_price_entry as entry
 
-	if policy.enabled():
+	companies = entry.companies(entry.RULE)
+	if policy.enabled() or policy.protect_amounts() or companies:
 		from client_akivision.utils.access_policy_pricing import purchase_supplier_rows
 		suppliers = purchase_supplier_rows(item)
 	else:
@@ -98,7 +100,9 @@ def get_purchase_item_context(item_code):
 			"safety_stock": item.safety_stock, "safety_stock_remarks": item.get("custom_safety_stock_remarks"),
 			"last_purchase_rate": item.last_purchase_rate, "delivered_by_supplier": item.delivered_by_supplier},
 		"can_edit_item": bool(item.has_permission("write")),
-		"can_write": bool(item.has_permission("write") and frappe.has_permission("Item Supplier Pricing Rule", "create")),
+		"price_companies": list(companies),
+		"can_write": bool((companies and not item.disabled and item.is_purchase_item and not item.has_variants)
+			or (item.has_permission("write") and frappe.has_permission("Item Supplier Pricing Rule", "create"))),
 		"suppliers": suppliers,
 	}
 
@@ -123,6 +127,10 @@ def save_purchase_item_settings(item_code, values):
 
 @frappe.whitelist()
 def save_purchase_item_supplier_pricing(item_code, supplier, values):
+	from client_akivision.utils import access_policy_pricing, purchase_price_entry
+
+	if purchase_price_entry.is_buyer():
+		return access_policy_pricing.save_price(item_code, supplier=supplier, values=values)
 	item = frappe.get_doc("Item", item_code)
 	item.check_permission("write")
 	if item.disabled or not item.is_purchase_item:
