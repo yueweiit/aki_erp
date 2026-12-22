@@ -1,5 +1,6 @@
 import frappe
 
+from client_akivision.utils import access_policy
 from client_akivision.utils.kpi_page_permissions import (
     BUSINESS_FORM_OVERVIEW_VIEWER_ROLE,
     PROJECT_TIMEOUT_VIEWER_ROLE,
@@ -12,19 +13,7 @@ DASHBOARD_SIDEBAR_NAME = ICON_LABEL
 DLP_FRAMEWORK_ICON = "DLP Framework"
 # The version query invalidates clients that cached the earlier dark-blue PNG.
 ICON_URL = "/assets/client_akivision/icons/image.png?v=operations-blue-1"
-ICON_ROLES = (
-    "System Manager",
-    "Accounts Manager",
-    "Accounts User",
-    "Sales Manager",
-    "Sales User",
-    "Purchase Manager",
-    "Purchase User",
-    "Stock Manager",
-    "Stock User",
-    "Manufacturing Manager",
-    "Manufacturing User",
-)
+ICON_ROLES = (access_policy.ADMIN, "System Manager")
 RESTRICTED_PAGE_ROLES = (
     PROJECT_TIMEOUT_VIEWER_ROLE,
     BUSINESS_FORM_OVERVIEW_VIEWER_ROLE,
@@ -286,7 +275,7 @@ def ensure_business_form_overview_page():
 
 def ensure_restricted_page_roles():
     """Create the viewer roles and keep both standard Page records restricted."""
-    for role_name in RESTRICTED_PAGE_ROLES:
+    for role_name in (*RESTRICTED_PAGE_ROLES, access_policy.ADMIN, access_policy.MAINTAINER):
         if not frappe.db.exists("Role", role_name):
             frappe.get_doc({"doctype": "Role", "role_name": role_name}).insert(ignore_permissions=True)
 

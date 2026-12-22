@@ -53,9 +53,7 @@ def _can_access_link(label, target, link_type):
 	if link_type == "Page":
 		if not frappe.db.exists("Page", target):
 			return False
-		page = frappe.get_doc("Page", target)
-		page_roles = [row.role for row in page.roles]
-		return not page_roles or bool(set(page_roles).intersection(frappe.get_roles()))
+		return bool(frappe.get_cached_doc("Page", target).is_permitted())
 	return frappe.db.exists("DocType", target) and frappe.has_permission(target, "read")
 
 

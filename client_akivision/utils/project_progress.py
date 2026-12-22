@@ -914,7 +914,8 @@ def save_project_progress_as_template(project, template_name):
 	from client_akivision.utils.project_lifecycle import SEQUENTIAL, checks_enabled
 	frappe.only_for(("System Manager", "Projects Manager"))
 	doc = frappe.get_doc("Project", project)
-	doc.check_permission("read")
+	# Saving the template also changes this project's template link.
+	doc.check_permission("write")
 	if frappe.db.exists("Project Progress Template", template_name):
 		frappe.throw(_("进度模板 {0} 已存在").format(template_name))
 	start = getdate(doc.expected_start_date or today())

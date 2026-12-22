@@ -9,6 +9,7 @@
  "roles": [
   {"role": "Sales User"},
   {"role": "Sales Manager"},
+  {"role": "AKI Master Data Maintainer"},
   {"role": "System Manager"}
  ]
 }

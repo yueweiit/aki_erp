@@ -48,9 +48,8 @@ def search_sales_order_items(doctype, txt, searchfield, start, page_len, filters
 
 class SalesOrderEntryPageMixin:
 	def is_permitted(self):
-		if self.name == PAGE and not can_create_sales_order():
-			return False
-		return super().is_permitted()
+		from client_akivision.utils.inventory_navigation import page_available
+		return page_available(self.name) and super().is_permitted()
 
 
 def ensure_schema():

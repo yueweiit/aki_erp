@@ -49,8 +49,8 @@ required_apps = ["erpnext", "custom_filters"]
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
 manual_sales_order_pricing = True
 app_include_js = [
-	"/assets/client_akivision/js/inventory_navigation.js?v=2026122101",
-	"/assets/client_akivision/js/job_home.js?v=2026122103",
+	"/assets/client_akivision/js/inventory_navigation.js?v=2026122202",
+	"/assets/client_akivision/js/job_home.js?v=2026122201",
 	"/assets/client_akivision/js/customer_quick_entry.js?v=2026122201",
 	"/assets/client_akivision/js/temporary_customer.js?v=2026121102",
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
@@ -70,7 +70,7 @@ app_include_js = [
 	"/assets/client_akivision/js/project_list_stage.js?v=2026092904",
 	"/assets/client_akivision/js/project_link_create_binding.js?v=2026091601",
 	"/assets/client_akivision/js/data_transfer_fields.js?v=2026121101",
-	"/assets/client_akivision/js/desk_data_export.js?v=2026122102",
+	"/assets/client_akivision/js/desk_data_export.js?v=2026122201",
 	"/assets/client_akivision/js/inline_data_import.js?v=2026121503",
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026121701",
 	"/assets/client_akivision/js/desk_amount_format.js?v=2026121102",
@@ -436,11 +436,17 @@ doc_events = {
 		],
 	},
 	"Item": {
+		"before_rename": "client_akivision.utils.access_policy.require_item_maintenance",
+		"on_trash": "client_akivision.utils.access_policy.require_item_maintenance",
 		"before_validate": [
 			"client_akivision.utils.item_product_identity.validate_item_product_identity",
 			"client_akivision.utils.item_serial_settings.validate_item_serial_settings",
 		],
 		"validate": "client_akivision.utils.inventory_impairment.assess_item",
+	},
+	"Product List": {
+		"before_rename": "client_akivision.utils.access_policy.require_item_maintenance",
+		"on_trash": "client_akivision.utils.access_policy.require_item_maintenance",
 	},
 	"Contact": {
 		"before_validate": "client_akivision.utils.contact.ensure_primary_contact_numbers",

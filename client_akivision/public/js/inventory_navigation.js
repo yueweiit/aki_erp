@@ -2,11 +2,59 @@
 (() => {
 	const access = frappe.boot?.aki_inventory;
 	if (!access) return;
+	const policy = frappe.boot.aki_permission_policy;
+	const denied = new Set(policy?.denied_pages || []);
+	const hidden = new Set(policy?.hidden_doctypes || []);
+	const user = frappe.boot.user;
+	const masters = new Set(["Item", "Product List"]);
+	if (policy?.can_maintain_items === false) {
+		// Native form permissions merge shares and the System Manager import shortcut
+		// after boot. Keep those overrides from reintroducing maintenance actions.
+		const getPerm = frappe.perm.get_perm;
+		frappe.perm.get_perm = function (doctype, ...args) {
+			const result = getPerm.call(this, doctype, ...args);
+			if (!masters.has(doctype) || !result?.[0]) return result;
+			return result.map(row => row && ({...row, create: 0, write: 0, delete: 0, import: 0}));
+		};
+	}
+	if (frappe.boot.aki_amount_protection?.enabled) {
+		// Native System Manager shortcuts ignore the boot lists. The controlled
+		// output buttons use the form's own document permissions instead.
+		frappe.model.can_import = () => false;
+		frappe.model.can_export = () => false;
+	} else if (policy?.can_maintain_items === false) {
+		const canImport = frappe.model.can_import;
+		frappe.model.can_import = function (doctype, ...args) {
+			return !masters.has(doctype) && canImport.call(this, doctype, ...args);
+		};
+	}
+	function blockedDoc(doctype, creating) {
+		if (!doctype) return false;
+		if (hidden.has(doctype)) return true;
+		const allowed = creating ? user?.can_create : user?.can_read;
+		return Array.isArray(allowed) && !allowed.includes(doctype);
+	}
+
+	function blockedRoute(path) {
+		const [first, second, third] = path.replace(/^\/?(?:app|desk)\//, "").split("/");
+		if (denied.has(first) || (first === "page" && denied.has(second))) return true;
+		if (first === "query-report" && second && frappe.boot.allowed_reports) {
+			return !Object.hasOwn(frappe.boot.allowed_reports, second);
+		}
+		if (["Form", "List", "Tree"].includes(first)) return blockedDoc(second, first === "Form" && /^new-/.test(third));
+		const doctype = frappe.router.routes?.[first]?.doctype || policy?.restricted_routes?.[first];
+		return blockedDoc(doctype, second === "new" || /^new-/.test(second));
+	}
 	// Desk's "new" search reads can_create directly. Do not change the real
 	// purchase permissions or the ability to open a linked document.
 	const search = frappe.search?.utils;
 	function visible(option) {
 		const [kind, target] = Array.isArray(option.route) ? option.route : [];
+		if (denied.has(kind) || denied.has(option.match) || hidden.has(option.match)) return false;
+		if (typeof option.route === "string" && blockedRoute(option.route)) return false;
+		if (["Form", "List", "Tree"].includes(kind) &&
+			blockedDoc(target, kind === "Form" && /^new-/.test(option.route[2]))) return false;
+		if (option.type === "New" && blockedDoc(option.match, true)) return false;
 		if (option.match === "Item Price" || target === "Item Price") return false;
 		if (!access.details && target === "Bin") return false;
 		if (kind === "query-report" && !frappe.boot.allowed_reports?.[target]) return false;
@@ -29,9 +77,10 @@
 		item => item.link_type === "DocType" && item.link_to === "Sales Order"
 	);
 	const redirectStock = !access.details && access.report;
-	if (!ordersOnly && !redirectStock) return;
+	if (!ordersOnly && !redirectStock && !policy) return;
 	const router = frappe.router;
 	const route = router.route;
+	let notified = false;
 
 	function exact(value) {
 		if (typeof value === "string" && value.startsWith("[")) {
@@ -64,6 +113,15 @@
 			frappe.route_options = null;
 			const url = this.make_url(["query-report", "Realtime Inventory"]);
 			history.replaceState(history.state, "", url + (params.size ? "?" + params : ""));
+		} else if (policy && blockedRoute(path)) {
+			frappe.route_options = null;
+			const home = window.client_akivision?.job_home?.fallback_route?.() || ["desktop"];
+			const fallback = blockedRoute(home.join("/")) ? ["desktop"] : home;
+			history.replaceState(history.state, "", this.make_url(fallback));
+			if (!notified) {
+				notified = true;
+				frappe.show_alert({message: __("This page is unavailable for your role. Your home page has been opened."), indicator: "blue"});
+			}
 		}
 		return route.apply(this, args);
 	};

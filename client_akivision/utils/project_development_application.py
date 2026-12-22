@@ -207,6 +207,7 @@ def download_project_development_application(document_names):
 	files = []
 	for name in parse_names(document_names):
 		doc = read_doc("Project", name)
+		doc.check_permission("print")
 		context = _context(doc)
 		base = _safe_filename(doc.get("custom_project_code") or doc.name)
 		project = _safe_filename(doc.get("project_name") or doc.name)

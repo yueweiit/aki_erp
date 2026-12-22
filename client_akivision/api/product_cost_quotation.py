@@ -28,6 +28,8 @@ def get_source_context(source_type="Direct", source_name=None, item_code=None):
 @frappe.whitelist()
 def set_default_product_quote(name):
     """Bind a submitted costing quote to its Item without exposing costing rows."""
+    from client_akivision.utils.access_policy import require_item_maintenance
+    require_item_maintenance()
     if not APPROVERS.intersection(frappe.get_roles()):
         frappe.throw("只有系统管理员或财务经理可以设定产品默认成本报价。", frappe.PermissionError)
     doc = _document(name)
@@ -36,6 +38,7 @@ def set_default_product_quote(name):
     if not doc.item_code:
         frappe.throw("成本报价单尚未关联产品。")
     item = frappe.get_doc("Item", doc.item_code)
+    item.check_permission("write")
     project = item.get("custom_development_project")
     if project and doc.project and project != doc.project:
         frappe.throw("报价单主项目与产品关联项目不一致，请先核对项目归属。")

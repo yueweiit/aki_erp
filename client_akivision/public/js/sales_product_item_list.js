@@ -81,7 +81,9 @@
 		if (!detail) return;
 		const product = detail.product;
 		const sellable = Number(product.is_sales_item) === 1;
-		const can_edit = sellable && !frappe.boot.read_only && detail.can_edit !== false;
+		const maintainer = frappe.boot.aki_permission_policy?.can_maintain_items;
+		const can_edit = !frappe.boot.read_only && detail.can_edit === true && maintainer !== false &&
+			(sellable || maintainer === true);
 		const escape = value => frappe.utils.escape_html(String(value ?? ""));
 		const open_editor = () => {
 			dialog.hide();
@@ -91,7 +93,7 @@
 				fields: [
 					{ fieldname: "item_code", fieldtype: "Data", label: __("产品编码"), default: product.item_code, read_only: 1 },
 					{ fieldname: "item_name", fieldtype: "Data", label: __("物料名称"), default: product.item_name, reqd: 1 },
-					{ fieldname: "item_group", fieldtype: "Link", options: "Item Group", label: __("物料组"), default: product.item_group, reqd: 1 },
+					{ fieldname: "item_group", fieldtype: "Link", options: "Item Group", label: __("物料组"), default: product.item_group, read_only: true },
 					{ fieldname: "stock_uom", fieldtype: "Link", options: "UOM", label: __("库存单位"), default: product.stock_uom, reqd: 1 },
 					{ fieldtype: "Column Break" },
 					{ fieldname: "custom_product_name", fieldtype: "Data", label: __("对外产品名"), default: product.custom_product_name, reqd: 1 },
@@ -132,7 +134,7 @@
 					try {
 						await frappe.call({
 							method: "client_akivision.utils.item_product_identity.update_sales_product",
-							args: { ...values, item_code }, freeze: true,
+							args: { ...values, item_code, item_group: product.item_group }, freeze: true,
 						});
 						editor.hide();
 						await window.client_akivision_show_sales_product(item_code, product_scope);
@@ -162,7 +164,7 @@
 		dialog.fields_dict.detail.$wrapper.html(`
 			<div class="sales-product-detail-grid">
 				${product.image ? `<div class="sales-product-detail-image"><img src="${escape(product.image)}" alt="${escape(product.item_name)}"></div>` : ""}
-				<div class="sales-product-detail-fields">${cell("产品编码", product.item_code)}${cell("物料名称", product.item_name)}${cell("对外产品名", product.custom_product_name)}${cell("产品分类", product.custom_product_category)}${cell("产品状态", product.custom_product_status)}${cell("曾用名/备注", product.custom_remarks)}${cell("物料组", product.item_group)}${cell("品牌", product.brand)}${cell("内部型号", product.custom_internal_model)}${cell("外部型号", product.custom_external_model)}${cell("库存单位", product.stock_uom)}${cell("授权仓库实际库存", `${quantities} ${product.stock_uom || ""}`)}${product_scope === "all" ? cell("Allow Sales", sellable ? __("Yes") : __("No")) : ""}</div>
+				<div class="sales-product-detail-fields">${cell("产品编码", product.item_code)}${cell("物料名称", product.item_name)}${cell("对外产品名", product.custom_product_name)}${cell("产品分类", product.custom_product_category)}${cell("产品状态", product.custom_product_status)}${cell("曾用名/备注", product.custom_remarks)}${cell("物料组", product.item_group)}${cell("品牌", product.brand)}${cell("内部型号", product.custom_internal_model)}${cell("外部型号", product.custom_external_model)}${cell("库存单位", product.stock_uom)}${detail.can_view_stock ? cell("授权仓库实际库存", `${quantities} ${product.stock_uom || ""}`) : ""}${product_scope === "all" ? cell("Allow Sales", sellable ? __("Yes") : __("No")) : ""}</div>
 			</div>
 			<div class="sales-product-detail-section"><h5>${escape(__("详细描述 / 规格"))}</h5><div class="sales-product-detail-description">${escape(product.description || "-")}</div></div>
 			${price_section}
@@ -213,6 +215,7 @@
 		}
 	};
 	window.client_akivision_create_sales_product = function (listview, item_group) {
+		if (frappe.boot.read_only || frappe.boot.aki_permission_policy?.can_maintain_items === false) return;
 		const aki = window.client_akivision;
 		const dialog = new frappe.ui.Dialog({
 			title: __("新增产品"), size: "large",

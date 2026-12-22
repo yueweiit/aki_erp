@@ -47,23 +47,8 @@ frappe.ui.form.on("Project", {
 		expand_progress_grid(frm);
 		setup_progress_reference_query(frm);
 		render_progress_reference_summary(frm);
-		if (!frm.is_new() && frm.doc.docstatus === 0) {
-			if (!["进行中", "已完成", "已取消"].includes(frm.doc.custom_project_stage)) {
-				const start_button = frm.add_custom_button(__("项目开始"), () => start_project(frm));
-				start_button.prependTo(frm.page.inner_toolbar);
-			}
-			frm.add_custom_button(__("应用进度模板"), () => apply_progress_template(frm), __("进度"));
-			frm.add_custom_button(__("保存为进度模板"), () => save_progress_template(frm), __("进度"));
-			frm.add_custom_button(__("重新同步进度"), () => invoke_progress(frm, "recalculate_project_progress"), __("进度"));
-			if (frm.doc.custom_progress_mode !== "业务完成模式") frm.add_custom_button(__("开始进度节点"), () => start_progress_step(frm), __("进度"));
-			frm.add_custom_button(__("项目工作台"), () => frappe.set_route("project-workbench"), __("进度"));
-			if (can_complete_project(frm)) {
-				frm.add_custom_button(__("完成项目"), () => complete_project(frm), __("进度"));
-			}
-			if (frm.doc.custom_progress_mode !== "业务完成模式") frm.add_custom_button(__("手工更新节点"), () => update_manual_progress(frm), __("进度"));
-			frm.add_custom_button(__("查看节点关联单据"), () => {
-				frappe.set_route("List", "Project Progress Reference", { project: frm.doc.name });
-			}, __("进度"));
+		if (!frm.is_new() && frm.doc.docstatus === 0 && !frappe.boot?.aki_amount_protection?.enabled) {
+			add_project_progress_actions(frm);
 		}
 		if (frm.doc.custom_progress_health && frm.doc.custom_progress_health !== "未配置") {
 			const color = { 延期: "red", 关注: "orange", 已完成: "green" }[frm.doc.custom_progress_health] || "blue";
@@ -80,6 +65,36 @@ frappe.ui.form.on("Project", {
 	},
 });
 
+function add_project_progress_actions(frm) {
+	if (!frm.read_only && !frappe.boot.read_only && frm.has_perm("write")) {
+		if (!["进行中", "已完成", "已取消"].includes(frm.doc.custom_project_stage)) {
+			const start_button = frm.add_custom_button(__("项目开始"), () => start_project(frm));
+			start_button.prependTo(frm.page.inner_toolbar);
+		}
+		if (frappe.model.can_read("Project Progress Template")) {
+			frm.add_custom_button(__("应用进度模板"), () => apply_progress_template(frm), __("进度"));
+		}
+		if (frappe.model.can_create("Project Progress Template") &&
+			(frappe.session.user === "Administrator" || ["System Manager", "Projects Manager"].some(role => frappe.user.has_role(role)))) {
+			frm.add_custom_button(__("保存为进度模板"), () => save_progress_template(frm), __("进度"));
+		}
+		frm.add_custom_button(__("重新同步进度"), () => invoke_progress(frm, "recalculate_project_progress"), __("进度"));
+		if (frm.doc.custom_progress_mode !== "业务完成模式") frm.add_custom_button(__("开始进度节点"), () => start_progress_step(frm), __("进度"));
+		if (can_complete_project(frm)) {
+			frm.add_custom_button(__("完成项目"), () => complete_project(frm), __("进度"));
+		}
+		if (frm.doc.custom_progress_mode !== "业务完成模式") frm.add_custom_button(__("手工更新节点"), () => update_manual_progress(frm), __("进度"));
+	}
+	if (frappe.boot.page_info?.["project-workbench"]) {
+		frm.add_custom_button(__("项目工作台"), () => frappe.set_route("project-workbench"), __("进度"));
+	}
+	if (frappe.model.can_read("Project Progress Reference")) {
+		frm.add_custom_button(__("查看节点关联单据"), () => {
+			frappe.set_route("List", "Project Progress Reference", { project: frm.doc.name });
+		}, __("进度"));
+	}
+}
+
 function progress_has_started(frm) {
 	return (frm.doc.custom_project_progress_items || []).some(row => row.actual_started_on || ![undefined, null, "", "待开始"].includes(row.status));
 }
@@ -90,6 +105,7 @@ function restore_saved_progress_template(frm) {
 	frm.__progress_template_checked_doc = doc;
 	if (
 		frm.is_new() || frm.is_dirty() || frm.read_only || frappe.boot?.read_only ||
+		frappe.boot?.aki_amount_protection?.enabled || !frappe.model.can_read("Project Progress Template") ||
 		doc.docstatus !== 0 || ["Completed", "Cancelled"].includes(doc.status) ||
 		(doc.custom_project_stage && doc.custom_project_stage !== "待处理") ||
 		!doc.custom_progress_template || doc.custom_project_progress_items?.length || !frm.has_perm("write")
@@ -297,7 +313,7 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 	}
 	const scrollLeft = previousTable?.scrollLeft || 0;
 	const scrollTop = previousTable?.scrollTop || 0;
-	const canWrite = frm.has_perm("write") && frm.doc.docstatus === 0;
+	const canWrite = !frm.read_only && !frappe.boot?.read_only && frm.has_perm("write") && frm.doc.docstatus === 0;
 	const filling = canWrite && !!frm.__progress_filling;
 	const editing = canWrite && !!frm.__progress_editing;
 	const checksEnabled = frm.doc.custom_progress_mode !== "业务完成模式" || frm.doc.custom_check_progress_conditions == null || !!cint(frm.doc.custom_check_progress_conditions);
@@ -334,7 +350,7 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 			frappe.set_route("Form", link.dataset.referenceDoctype, link.dataset.referenceName);
 		});
 	});
-	if (frm.is_new() || !fetchReferences) return;
+	if (frm.is_new() || !fetchReferences || frappe.boot?.aki_amount_protection?.enabled) return;
 	const project = frm.doc.name;
 	const request = frm.__progress_reference_request = (frm.__progress_reference_request || 0) + 1;
 	frappe.call({

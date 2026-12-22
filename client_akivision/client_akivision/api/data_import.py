@@ -45,7 +45,7 @@ from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
 from client_akivision.utils import customer_excel_import, item_excel_import, supplier_excel_import
 from client_akivision.utils import import_rows, legacy_ledger, sample_loan_excel
-from client_akivision.utils import temporary_customer
+from client_akivision.utils import access_policy, temporary_customer
 from client_akivision.utils.customer_numbering import CODE_FIELD as CUSTOMER_CODE
 from client_akivision.utils.data_import_template import (
 	DOCUMENT_TEMPLATE_CATEGORY,
@@ -1186,6 +1186,7 @@ def _normalize_import_doc(doctype, doc, filename="", *, resolve_sales_warehouses
 			item_code = f"FA-{asset_code}" if asset_code else f"FA-{frappe.generate_hash(length=10)}"
 		asset_category = doc.get("asset_category") or _first_existing("Asset Category")
 		if not frappe.db.exists("Item", item_code):
+			access_policy.require_item_maintenance()
 			item_group = _first_existing("Item Group", {"is_group": 0}) or _first_existing("Item Group")
 			uom = _first_existing("UOM") or "Nos"
 			frappe.get_doc({
@@ -1197,14 +1198,18 @@ def _normalize_import_doc(doctype, doc, filename="", *, resolve_sales_warehouses
 				"is_stock_item": 0,
 				"is_fixed_asset": 1,
 				"asset_category": asset_category,
-			}).insert(ignore_permissions=True)
+			}).insert()
 		doc.item_code = item_code
-		if frappe.db.has_column("Item", "is_fixed_asset"):
+		if frappe.db.has_column("Item", "is_fixed_asset") and not frappe.db.get_value("Item", item_code, "is_fixed_asset"):
+			access_policy.require_item_maintenance()
+			frappe.has_permission("Item", "write", doc=item_code, throw=True)
 			frappe.db.set_value("Item", item_code, "is_fixed_asset", 1)
 		doc.asset_name = asset_name
 		doc.company = doc.get("company") or _first_existing("Company")
 		doc.asset_category = asset_category
 		if frappe.db.has_column("Item", "asset_category") and not frappe.db.get_value("Item", item_code, "asset_category"):
+			access_policy.require_item_maintenance()
+			frappe.has_permission("Item", "write", doc=item_code, throw=True)
 			frappe.db.set_value("Item", item_code, "asset_category", asset_category)
 		doc.location = doc.get("location") or _first_existing("Location")
 		if not doc.location:
@@ -1291,11 +1296,14 @@ def _normalize_import_doc(doctype, doc, filename="", *, resolve_sales_warehouses
 				if warehouse and not frappe.db.exists("Warehouse", warehouse):
 					item[warehouse_field] = _default_warehouse()
 	if doctype == "Finished Goods Status":
-		item_code = doc.get("item_code") or "1141-AKY-55R5-CGTC"
+		item_code = doc.get("item_code")
+		if not item_code:
+			frappe.throw(_("Item Code is required."))
 		if not frappe.db.exists("Item", item_code):
+			access_policy.require_item_maintenance()
 			group = _first_existing("Item Group", {"is_group": 0}) or _first_existing("Item Group")
 			uom = frappe.db.get_value("UOM", "Nos", "name") or _first_existing("UOM")
-			frappe.get_doc({"doctype": "Item", "item_code": item_code, "item_name": item_code, "item_group": group, "stock_uom": uom, "is_stock_item": 1}).insert(ignore_permissions=True)
+			frappe.get_doc({"doctype": "Item", "item_code": item_code, "item_name": item_code, "item_group": group, "stock_uom": uom, "is_stock_item": 1}).insert()
 		doc.item_code = item_code
 		doc.warehouse = doc.get("warehouse") if doc.get("warehouse") and frappe.db.exists("Warehouse", doc.get("warehouse")) else _default_warehouse()
 		if not doc.get("serial_no"):
@@ -2291,6 +2299,7 @@ def _ensure_excel_item(row):
 		return None
 	if frappe.db.exists("Item", code):
 		return code
+	access_policy.require_item_maintenance()
 	group = _first_existing("Item Group", {"is_group": 0}) or _first_existing("Item Group")
 	if not group:
 		return None
@@ -2305,7 +2314,7 @@ def _ensure_excel_item(row):
 	for fieldname, source_name in (("custom_version", "版本"), ("custom_applicable_model", "适用机种")):
 		if frappe.get_meta("Item").has_field(fieldname):
 			setattr(item, fieldname, _excel_text(_row_value(row, source_name)))
-	item.insert(ignore_permissions=True)
+	item.insert()
 	return item.name
 
 
@@ -2793,6 +2802,8 @@ def _make_legacy_purchase_return(company, supplier, item_code, qty_source, index
 
 
 def _can_import(doctype):
+	if doctype in access_policy.ITEM_MASTERS and not access_policy.can_maintain_items():
+		return False
 	if not doctype or not frappe.db.exists("DocType", doctype):
 		return False
 	meta = frappe.get_meta(doctype)
@@ -2808,6 +2819,8 @@ def _validate_inline_import_target(doctype):
 	meta = frappe.get_meta(doctype)
 	if not cint(meta.allow_import):
 		frappe.throw(_("表单 {0} 未开启数据导入。").format(doctype))
+	if doctype in access_policy.ITEM_MASTERS:
+		access_policy.require_item_maintenance()
 	if not frappe.has_permission(doctype, "import"):
 		frappe.throw(_("当前用户没有 {0} 的导入权限。").format(doctype), frappe.PermissionError)
 	return meta
@@ -3050,6 +3063,7 @@ def _ensure_flat_bom_item(row):
 	existing = frappe.db.get_value("Item", item_code, ["name", "item_code", "item_name", "stock_uom"], as_dict=True)
 	if existing:
 		return existing
+	access_policy.require_item_maintenance()
 	group = _first_existing("Item Group", {"is_group": 0}) or _first_existing("Item Group")
 	uom = _first_existing("UOM", "Nos") or _first_existing("UOM") or "Nos"
 	doc = frappe.get_doc({
@@ -3067,7 +3081,7 @@ def _ensure_flat_bom_item(row):
 		_clean_flat_bom_value(row.get("drawing_no")).rsplit("-", 1)[-1]
 		if "-" in _clean_flat_bom_value(row.get("drawing_no")) else None
 	)
-	doc.insert(ignore_permissions=True)
+	doc.insert()
 	return frappe.db.get_value("Item", doc.name, ["name", "item_code", "item_name", "stock_uom"], as_dict=True)
 
 
@@ -3812,6 +3826,8 @@ def _validate_master_identity(importer, values):
 
 
 def _import_item_row(importer, values):
+	access_policy.require_item_maintenance()
+	frappe.has_permission("Item", "import", throw=True)
 	item_code = values.get("item_code")
 	if importer.import_type == "Insert New Records":
 		if item_code and frappe.db.exists("Item", {"item_code": item_code}):
@@ -3911,6 +3927,7 @@ def import_sample_loan_excel(import_file, company=None, doctype=None, use_sniffe
 			if not item_code:
 				frappe.throw(_("Item Code is required."))
 			if not frappe.db.exists("Item", item_code):
+				access_policy.require_item_maintenance()
 				item = frappe.get_doc(dict(doctype="Item",item_code=item_code,item_name=model,is_stock_item=1,
 					item_group=_first_existing("Item Group", {"is_group": 0}),stock_uom=_first_existing("UOM", {"name":"Nos"}) or _first_existing("UOM"),
 					custom_internal_model=_excel_text(_row_value(row, "机种", "对应阿基型号")),custom_external_model=model))
@@ -4265,6 +4282,8 @@ def get_import_fields(sheet_id, import_type="Insert New Records", fixed_template
 	meta = frappe.get_meta(doctype)
 	if not meta.allow_import:
 		frappe.throw(_("{0} 尚未开启数据导入").format(doctype))
+	if doctype in access_policy.ITEM_MASTERS:
+		access_policy.require_item_maintenance()
 	if not frappe.has_permission(doctype, "import"):
 		frappe.throw(_("当前角色没有 {0} 的导入权限").format(doctype), frappe.PermissionError)
 	if import_type not in config.get("allowed_import_types", ["Insert New Records", "Update Existing Records"]):
@@ -4420,6 +4439,8 @@ def preview_reference_resolution(sheet_id, file_url):
 	if not config or not config.get("reference_resolver", {}).get("enabled"):
 		frappe.throw(_("该业务表暂不支持关联数据预检"))
 	doctype = config.get("doctype")
+	if doctype in access_policy.ITEM_MASTERS:
+		access_policy.require_item_maintenance()
 	if not frappe.has_permission(doctype, "import"):
 		frappe.throw(_("当前用户没有 {0} 的导入权限").format(doctype), frappe.PermissionError)
 	plan = excel_reference_resolver.preview_customer_references(file_url, sheet_id=sheet_id)

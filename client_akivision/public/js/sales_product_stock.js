@@ -1,7 +1,9 @@
 (function () {
 	if (window.client_akivision_sales_product_stock_installed) return;
 	window.client_akivision_sales_product_stock_installed = true;
-	const can_view = () => ["Sales User", "Sales Manager", "System Manager"].some(role => frappe.user_roles.includes(role));
+	const can_view = () => !frappe.boot.aki_amount_protection?.enabled &&
+		frappe.model.can_read("Warehouse") && frappe.model.can_read("Item") &&
+		["Sales User", "Sales Manager", "System Manager"].some(role => frappe.user_roles.includes(role));
 	async function show_stock(item_codes) {
 		if (!item_codes.length) return frappe.msgprint(__("请先选择产品。"));
 		const response = await frappe.call({

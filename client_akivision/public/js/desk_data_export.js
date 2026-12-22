@@ -140,7 +140,10 @@
 		proto.get_actions_menu_items = function () {
 			const items = original_actions.call(this);
 			const label = __("Export", null, "Button in list view actions menu");
-			const item = items.find(i => i.standard && i.label === label);
+			// Frappe adds the bulk action unconditionally, even for read-only users.
+			const is_export = i => i.standard && i.label === label;
+			if (!frappe.model.can_export(this.doctype)) return items.filter(i => !is_export(i));
+			const item = items.find(is_export);
 			if (item) item.action = () => ns.open_list_export(this);
 			return items;
 		};

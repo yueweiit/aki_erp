@@ -7,12 +7,15 @@ ROLES = {"System Manager", "Accounts Manager", "Accounts User"}
 APPROVERS = {"System Manager", "Accounts Manager"}
 
 
-def require_cost_user():
+def can_use_cost_quotes():
     from client_akivision.utils import access_policy as policy
     if policy.enabled():
-        policy.require_costs()
-        return
-    if frappe.session.user == "Guest" or not ROLES.intersection(frappe.get_roles()):
+        return policy.can_view_costs()
+    return frappe.session.user == "Administrator" or bool(ROLES.intersection(frappe.get_roles()))
+
+
+def require_cost_user():
+    if not can_use_cost_quotes():
         frappe.throw("仅内部成本核算人员可访问", frappe.PermissionError)
 
 

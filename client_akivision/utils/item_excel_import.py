@@ -89,6 +89,9 @@ def preview(file_url, import_type, *, use_sniffer=False):
 
 
 def save_row(row, import_type):
+	from client_akivision.utils.access_policy import require_item_maintenance
+	require_item_maintenance()
+	frappe.has_permission("Item", "import", throw=True)
 	code = row["物料编码"]
 	item = frappe.get_doc("Item", code) if (import_type == "Update Existing Records" or (import_type == INSERT_OR_UPDATE and frappe.db.exists("Item", code))) else frappe.new_doc("Item")
 	if item.is_new():

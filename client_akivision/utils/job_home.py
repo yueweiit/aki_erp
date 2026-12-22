@@ -5,7 +5,7 @@ from typing import NamedTuple
 import frappe
 from frappe import _
 
-from client_akivision.utils import access_policy, custom_module_navigation
+from client_akivision.utils import custom_module_navigation, kpi_page_permissions
 from client_akivision.utils.master_data_sidebar import SIDEBAR_NAME as MASTER_DATA
 from client_akivision.utils.operations_management import DASHBOARD_SIDEBAR_NAME
 from client_akivision.utils.workspace_sidebar import is_plain_link
@@ -21,7 +21,7 @@ class Destination(NamedTuple):
 	view: str = ""
 
 
-DASHBOARD = Destination(DASHBOARD_SIDEBAR_NAME, "operations-kpi-dashboard", "Page")
+DASHBOARD = Destination(DASHBOARD_SIDEBAR_NAME, kpi_page_permissions.DASHBOARD_PAGE, "Page")
 SALES = Destination("Selling", "Sales Order", view="pending")
 JOB_HOMES = {
 	"AKI Sales": SALES,
@@ -49,19 +49,6 @@ def validate_default(doc, profiles):
 	frappe.throw(_("Select a default job from this user's assigned business profiles."))
 
 
-def _dashboard_access():
-	from client_akivision.client_akivision.api.operations_kpi import KPI_ROLES
-
-	roles = access_policy.roles()
-	if not roles.intersection(KPI_ROLES):
-		return False
-	if access_policy.is_admin() and access_policy.can_view_costs():
-		return True
-	# With the responsibility policy enabled, the aggregate API also requires
-	# business administrator access, even for a native System Manager.
-	return "System Manager" in roles and (access_policy.is_admin() or not access_policy.enabled())
-
-
 def _available(destination, bootinfo, blocked):
 	sidebar = bootinfo.get("workspace_sidebar_item", {}).get(destination.sidebar.lower())
 	if not sidebar or destination.sidebar in blocked or sidebar.get("module") in blocked:
@@ -83,7 +70,7 @@ def _resolve(user, bootinfo):
 		from client_akivision.utils.inventory_navigation import REPORT
 		return {"target": Destination("Stock", REPORT, "Report")._asdict(), "jobs": []}
 	blocked = custom_module_navigation.blocked_modules(user)
-	if _dashboard_access() and _available(DASHBOARD, bootinfo, blocked):
+	if kpi_page_permissions.can_open_dashboard() and _available(DASHBOARD, bootinfo, blocked):
 		return {"target": DASHBOARD._asdict(), "jobs": []}
 
 	profiles = {row.role_profile for row in user.role_profiles}

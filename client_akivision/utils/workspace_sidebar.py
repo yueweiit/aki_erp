@@ -295,6 +295,7 @@ def ensure_operations_management_sidebar(sidebars):
     from client_akivision.utils.kpi_page_permissions import (
         can_view_business_form_overview,
         can_view_project_timeout,
+        has_dashboard_roles,
     )
     from client_akivision.utils.operations_management import (
         DASHBOARD_SIDEBAR_NAME,
@@ -304,8 +305,9 @@ def ensure_operations_management_sidebar(sidebars):
     )
 
     user_roles = set(frappe.get_roles())
-    has_base_access = bool(user_roles & set(ICON_ROLES))
-    if not (user_roles & set((*ICON_ROLES, *RESTRICTED_PAGE_ROLES))):
+    # Boot is cached across grant changes. Apply current grants in inventory_navigation.configure.
+    has_base_access = has_dashboard_roles()
+    if not has_base_access and not (user_roles & set((*ICON_ROLES, *RESTRICTED_PAGE_ROLES))):
         return
     key = DASHBOARD_SIDEBAR_NAME.lower()
     if sidebars.get(key, {}).get("items"):

@@ -27,5 +27,6 @@ def download_work_order_material_pdf(document_names):
 	files = []
 	for name in parse_names(document_names):
 		doc = read_doc("Work Order", name)
+		doc.check_permission("print")
 		files.append((f"产品组装领料单-{doc.name}", render_pdf("templates/work_order_material_issue_pdf.html", _context(doc), "Landscape")))
 	download_documents(files, "产品组装领料单")

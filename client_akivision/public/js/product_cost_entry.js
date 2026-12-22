@@ -1,6 +1,5 @@
 // Independent entry points; never changes Item / Project / Work Order saves.
 (() => {
-    const costing_roles = ["System Manager", "Accounts Manager", "Accounts User"];
     frappe.ui.form.on("Item", {
         setup(frm) {
             frm.set_query("custom_default_cost_quotation", () => ({
@@ -11,9 +10,8 @@
     ["Item", "Project", "Work Order"].forEach((doctype) => {
         frappe.ui.form.on(doctype, {
             refresh(frm) {
-                if (frappe.boot.aki_permission_policy?.enabled && !frappe.boot.aki_permission_policy.can_view_costs) return;
-                if (frm.is_new() || !costing_roles.some((role) => frappe.user.has_role(role))) return;
-                frm.add_custom_button(__("新建成本报价单"), async () => {
+                if (frm.is_new() || !frappe.boot.aki_permission_policy?.cost_quotes) return;
+                if (!frappe.boot.read_only && frappe.model.can_create("Product Cost Quotation")) frm.add_custom_button(__("新建成本报价单"), async () => {
                     let item_code;
                     if (doctype === "Project") {
                         const dialog = new frappe.ui.Dialog({
@@ -37,7 +35,7 @@
                         await create(frm, item_code);
                     }
                 }, __("产品成本报价"));
-                frm.add_custom_button(__("查看成本报价单"), () => {
+                if (frappe.model.can_read("Product Cost Quotation")) frm.add_custom_button(__("查看成本报价单"), () => {
                     if (frm.is_new() || !frm.doc.name || String(frm.doc.name).startsWith("new-")) {
                         frappe.msgprint(__("当前单据尚未保存，请先保存后再查看关联的产品成本报价单"));
                         return;

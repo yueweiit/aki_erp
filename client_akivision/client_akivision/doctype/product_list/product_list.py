@@ -16,6 +16,8 @@ class ProductList(Document):
 	def sync_sales_item(self):
 		"""Mirror the inventory product into the canonical Item used by sales."""
 		import frappe
+		from client_akivision.utils.access_policy import require_item_maintenance
+		require_item_maintenance()
 		if not self.product_code:
 			return
 		item = frappe.db.exists("Item", self.product_code)
@@ -34,5 +36,4 @@ class ProductList(Document):
 			doc.custom_product_name = self.product_name
 		if self.description and hasattr(doc, "description"):
 			doc.description = self.description
-		doc.flags.ignore_permissions = True
-		doc.save(ignore_permissions=True)
+		doc.save()

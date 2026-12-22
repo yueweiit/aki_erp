@@ -22,9 +22,9 @@ def _parse_item_codes(item_codes):
 def get_item_list_stock_context(item_codes=None, warehouse=None, include_zero_qty=0, view=None, product_scope=None):
 	"""Return read-only warehouse stock and reorder context for Item List rows."""
 	if view == "sales_product":
-		roles = set(frappe.get_roles(frappe.session.user))
-		if not roles.intersection({"Sales User", "Sales Manager", "System Manager"}):
-			frappe.throw(_("仅销售角色可访问销售产品库存视图。"), frappe.PermissionError)
+		from client_akivision.utils.item_product_identity import can_view_products
+		if not can_view_products():
+			frappe.throw(_("You do not have access to the product list."), frappe.PermissionError)
 	item_codes = _parse_item_codes(item_codes)
 	if not item_codes:
 		return {"items": {}}

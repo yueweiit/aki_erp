@@ -86,6 +86,10 @@
 
 	function sync_editor_actions(frm) {
 		sync_default_job(frm);
+		if (can_assign(frm) && frm.fields_dict.role_profiles) {
+			frm.set_df_property("role_profiles", "description",
+				__("Assign AKI Master Data to maintain items and products. Other jobs can select existing items within their access."));
+		}
 		const modules_ready = supports_modules(frm) && Array.isArray(frm.doc.__onload?.all_modules);
 		const job = modules_ready && job_modules(frm);
 		const automatic = Boolean(job && frm.doc[mode_field] === by_profile);

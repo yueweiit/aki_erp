@@ -347,6 +347,89 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertEqual(fields["Sales Order Item"], ["item_code", "rate"])
 
 
+	def test_receipt_workbook_respects_field_permissions_and_desk_filters(self):
+		from io import BytesIO
+		from openpyxl import load_workbook
+		from client_akivision.utils import document_export as export
+
+		def workbook(**kwargs):
+			with patch.object(export, "provide_binary_file") as send:
+				export.download_document_export("Purchase Receipt", **kwargs)
+				book = load_workbook(BytesIO(send.call_args.args[2]), read_only=True)
+				try:
+					return list(book.worksheets[0].values)
+				finally:
+					book.close()
+
+		user = frappe.get_doc(doctype="User", email="aki-export-qa@example.invalid", first_name="Export",
+			enabled=1, send_welcome_email=0, user_type="System User").insert()
+		user.add_roles("Stock User", "System Manager", policy.ADMIN)
+		names = [PREFIX + "RECEIPT-A", PREFIX + "RECEIPT-B"]
+		for n, name in enumerate(names):
+			record("Purchase Receipt", name, company=PREFIX+"COMPANY", supplier=PREFIX+"SUPPLIER1",
+				posting_date=f"2026-12-0{n+1}", owner=user.name)
+			for idx in (1, 2):
+				record("Purchase Receipt Item", name + str(idx), parent=name,
+					parenttype="Purchase Receipt", parentfield="items", idx=idx, qty=2,
+					item_code=PREFIX+"ITEM", warehouse=PREFIX+"W1", rate=123, amount=246)
+		filters = [["Purchase Receipt", "posting_date", "between", ["2026-12-01", "2026-12-01"], False],
+			["Purchase Receipt Item", "item_code", "=", PREFIX+"ITEM"]]
+		frappe.set_user(user.name)
+		self.assertFalse(policy.can_view_costs())
+		self.assertTrue(frappe.permissions.can_export("Purchase Receipt"))
+		self.assertNotIn(7, frappe.get_meta("Purchase Receipt Item").get_permlevel_access(
+			"read", parenttype="Purchase Receipt"))
+		for request in ({"document_names": [names[0]]}, {"filters": json.dumps(filters)},
+				{"filters": {"name": names[0]}}, {"filters": {"item_code": PREFIX+"ITEM", "to_date": "2026-12-01"}}):
+			with self.subTest(request=request):
+				rows = workbook(**request)
+				self.assertEqual([r[0] for r in rows[1:]], [names[0], names[0]])
+				self.assertIn(2, rows[1])
+				self.assertNotIn(123, rows[1])
+				self.assertNotIn(246, rows[1])
+		with self.assertRaises(frappe.PermissionError):
+			workbook(filters=[["Purchase Receipt Item", "rate", ">", 0]])
+		frappe.set_user("Administrator")
+		authorized = workbook(filters=filters)
+		self.assertEqual(len(authorized[0]), len(rows[0]) + 2)
+		self.assertIn(123, authorized[1])
+		self.assertIn(246, authorized[1])
+
+
+	def test_document_export_validates_filters_and_applies_owner_before_limit(self):
+		from client_akivision.utils import document_export as export
+
+		for invalid in ("invalid", [["Customer", "name", "=", PREFIX+"CUSTOMER1"]],
+				[["Work Order", "name"]], {"not_a_field": "x"}, {"name": []}):
+			with self.subTest(filters=invalid), self.assertRaises(frappe.ValidationError):
+				export.download_document_export("Work Order", filters=invalid)
+		for invalid in ([], "[]", "invalid", {"name": "unknown"}):
+			with self.subTest(document_names=invalid), self.assertRaises(frappe.ValidationError):
+				export.download_document_export("Work Order", document_names=invalid)
+		for n, owner in enumerate(("Administrator", self.users["buyer"])):
+			name = PREFIX + f"EXPORT-WO{n}"
+			record("Work Order", name, owner=owner, company=PREFIX+"COMPANY",
+				planned_start_date=f"2026-12-0{n+1} 23:59:59")
+			record("Work Order Item", name+"-ITEM", parent=name, parenttype="Work Order",
+				parentfield="required_items", item_code=PREFIX+"ITEM", required_qty=1)
+		filters = [["Work Order", "name", "like", PREFIX+"EXPORT-WO%"]]
+		with patch.object(export, "MAX_DOCUMENTS", 1), patch.object(export, "_response") as response:
+			with self.assertRaises(frappe.ValidationError):
+				export.download_document_export("Work Order", filters=filters)
+			with self.assertRaises(frappe.ValidationError):
+				export.download_document_export("Work Order", document_names=[PREFIX+"EXPORT-WO0", PREFIX+"EXPORT-WO1"])
+			response.assert_not_called()
+			export.download_document_export("Work Order", filters={
+				"name": ["like", PREFIX+"EXPORT-WO%"], "from_date": "2026-12-01", "to_date": "2026-12-01",
+			})
+			self.assertEqual([row[0] for row in response.call_args.args[0][1:]], [PREFIX+"EXPORT-WO0"])
+			with patch("frappe.permissions.can_export", side_effect=lambda dt, is_owner=False, **kw: is_owner):
+				export.download_document_export("Work Order", filters=filters)
+				self.assertEqual([row[0] for row in response.call_args.args[0][1:]], [PREFIX+"EXPORT-WO0"])
+				with self.assertRaises(frappe.ValidationError):
+					export.download_document_export("Work Order", filters={"owner": self.users["buyer"]})
+
+
 	def test_response_cost_redaction_does_not_mutate_database(self):
 		frappe.set_user(self.users["buyer"])
 		payload = {"docs": [{"doctype": "Item", "name": PREFIX+"ITEM", "valuation_rate": 97},

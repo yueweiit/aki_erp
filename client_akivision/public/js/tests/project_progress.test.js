@@ -16,6 +16,7 @@ function setup(language) {
 		flt: value => Number(value) || 0,
 		cint: value => Number(value) || 0,
 		frappe: {
+			model: {can_read: () => true},
 			ui: {form: {on: (doctype, handlers) => {
 				if (doctype === "Project") Object.assign(project_handlers, handlers);
 			}}},

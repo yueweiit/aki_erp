@@ -1201,6 +1201,7 @@ Assign an enabled master data maintainer before centralizing creation.,请先为
 Select the finished goods item groups before enabling the policy.,启用权限前请选择成品物料组。
 Invalid export field selection.,导出字段选择无效。
 Products added from the Product List must use the {0} item group.,从产品表新增的产品必须使用“{0}”物料组。
+Use the Item form to change the item group.,如需更改物料组，请在物料表中编辑该物料。
 Export the parent document to preserve responsibility checks.,请从主单据导出，以保留负责范围检查。
 Use the permission-aware document export for existing records.,导出现有记录请使用遵循权限的单据导出功能。
 Invalid price parameters.,价格参数无效。
@@ -1249,7 +1250,13 @@ AKI Production,AKI生产岗位
 AKI Warehouse,AKI仓库岗位
 AKI Quality,AKI品质岗位
 AKI Master Data,AKI主数据录入岗位
-AKI Item Creator,AKI物料新增员
+AKI Item Creator,AKI物料新增员（旧角色，已停用新增权限）
+AKI Fulfilment Inspection Draft Service,AKI履约质检草稿服务（系统专用）
+Assign AKI Master Data to maintain items and products. Other jobs can select existing items within their access.,需要新增、修改或导入物料和产品时，请分配「AKI主数据录入岗位」。其他岗位可按权限选用已有物料。
+Contact the master data maintainer to add or change an item or product.,请联系主数据维护员新增或修改物料和产品。
+You do not have access to the product list.,您没有查看产品表的权限。
+Item Code is required.,物料编码必填。
+This page is unavailable for your role. Your home page has been opened.,当前岗位无法访问此页面，已返回首页。
 Invalid inventory sort order.,库存排序条件无效。
 Business Stage,业务阶段
 All Stages,全部阶段
@@ -2384,6 +2391,17 @@ Invalid export purpose.,导出用途无效。
 You do not have access to populated update templates.,当前权限不支持导出带数据的更新模板。
 Invalid export scope.,导出范围无效。
 Invalid export filters.,导出筛选条件无效。
+Invalid document selection.,单据选择参数无效。
+Select at least one record.,请至少选择一条记录。
+Unsupported document type for export.,暂不支持该单据类型导出。
+Document Number,单据号,Document Export
+Document is unavailable or access is denied.,无权限或记录不存在
+Document Details,数据明细
+Product Details,产品明细
+Export Notes,导出说明
+Exported By,导出人
+Exported At,导出时间
+Record,记录
 Download recommended template,下载推荐模板
 Recommended template: {0},推荐模板：{0}
 Standard template,使用标准模板

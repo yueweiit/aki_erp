@@ -1,8 +1,12 @@
 """Derive Desk entry points after native permissions and AKI module opt-outs."""
 
+from copy import deepcopy
+from urllib.parse import parse_qs, unquote, urlsplit
+
 import frappe
 
 from client_akivision.utils import access_policy as policy
+from client_akivision.utils import amount_protection
 from client_akivision.utils import kpi_page_permissions as kpi
 from client_akivision.utils.operations_management import DASHBOARD_SIDEBAR_NAME
 from client_akivision.utils.workspace_sidebar import is_plain_link
@@ -14,6 +18,111 @@ READER_ROLES = {
 }
 COMMON = {"All", "Guest", "Desk User", "Employee", "System User", policy.WAREHOUSE_SCOPE}
 HEADINGS = {"Section Break", "Card Break", "Sidebar Item Group"}
+JOB_PAGES = {"operations-kpi-dashboard", "project-progress-timeout", "business-form-overview",
+	"sales-products", "sales-order-entry", "project-workbench"}
+
+
+def page_available(name):
+	"""Additional AKI constraints, shared with Page.is_permitted and the route guard."""
+	if name == "sales-order-entry":
+		from client_akivision.utils.sales_order_entry import can_create_sales_order
+		return can_create_sales_order()
+	if name not in JOB_PAGES:
+		return True
+	if name == kpi.DASHBOARD_PAGE:
+		return kpi.can_open_dashboard()
+	if amount_protection.enabled():
+		return False
+	if name == "project-progress-timeout":
+		return kpi.can_open_project_timeout()
+	if name == "business-form-overview":
+		return kpi.can_open_business_form_overview()
+	if name == "sales-products":
+		from client_akivision.utils.item_product_identity import can_view_products
+		return can_view_products() and frappe.has_permission("Item", "read")
+	return frappe.has_permission("Project", "read")
+
+
+def _apply_job_rules(bootinfo):
+	"""Recheck current permissions after loading a cached boot payload."""
+	from client_akivision.utils.product_cost_permissions import can_use_cost_quotes
+	from client_akivision.utils.project_permissions import is_project_finance_user
+
+	user = bootinfo["user"]
+	maintains = policy.can_maintain_items()
+	protected = amount_protection.enabled()
+	hidden = set()
+	if policy.enabled() and not policy.can_view_costs():
+		hidden.update(policy.COST_DOCUMENTS)
+	if not can_use_cost_quotes():
+		hidden.add("Product Cost Quotation")
+	if protected:
+		from client_akivision.utils import amount_guard
+		available = amount_guard.TYPES
+		if frappe.session.user == "Administrator":
+			available = available | amount_guard.ADMIN_FORMS | amount_guard.ADMIN_READ | amount_protection.INTERNAL
+		hidden.update(set(user.get("can_read", ())) - available)
+		# The guard only accepts controlled, per-document output during protection.
+		hidden.update({"Data Import", "Data Export"})
+		user["can_import"] = []
+		user["can_export"] = []
+	for key in ("can_read", "can_create", "in_create", "can_write", "can_delete", "can_import",
+			"can_export", "can_print", "can_get_report"):
+		blocked = hidden
+		if not maintains and key in {"can_create", "in_create", "can_write", "can_delete", "can_import"}:
+			blocked = hidden | policy.ITEM_MASTERS
+		if key in user:
+			user[key] = [dt for dt in user[key] if dt not in blocked]
+	access = bootinfo.setdefault("aki_permission_policy", {})
+	from client_akivision.utils.job_home import JOB_HOMES
+	known = hidden | policy.ITEM_MASTERS | {"Bin", "Project", "BOM", "User", "Role", "Stock Entry",
+		"Delivery Note", "Purchase Order", "Purchase Receipt", "Sales Invoice", "Purchase Invoice"}
+	known.update(job.entity for job in JOB_HOMES.values() if job.kind == "DocType")
+	access.update({
+		"can_maintain_items": maintains,
+		"project_finance": is_project_finance_user(),
+		"cost_quotes": not protected and "Product Cost Quotation" not in hidden,
+		"hidden_doctypes": sorted(hidden),
+		"restricted_routes": {dt.lower().replace(" ", "-"): dt for dt in sorted(known)
+			if dt in hidden or dt not in user.get("can_read", ())},
+	})
+	return hidden
+
+
+def _allowed_url(url, user, pages):
+	"""AKI sidebar links to list views and new documents use both Desk prefixes."""
+	parts = urlsplit(url or "")
+	if parts.netloc or not parts.path.startswith(("/app/", "/desk/")):
+		return True
+	path = unquote(parts.path).strip("/").split("/")[1:]
+	if not path:
+		return True
+	if path[0] in JOB_PAGES:
+		return path[0] in pages
+	target = {"item": "Item", "stock-entry": "Stock Entry"}.get(path[0])
+	if not target:
+		return True
+	if target == "Item" and parse_qs(parts.query).get("item_view") == ["full"]:
+		from client_akivision.utils.item_module_view import FULL_ROLE
+		if not policy.roles() & {FULL_ROLE, "System Manager"}:
+			return False
+	creating = len(path) > 1 and (path[1] == "new" or path[1].startswith("new-"))
+	return target in user.get("can_create" if creating else "can_read", ())
+
+
+def _workspace_permissions():
+	"""Apply the same menu rules without running every login hook on every workspace visit."""
+	from frappe.boot import get_bootinfo
+
+	source = None if frappe.conf.disable_session_cache else frappe.cache.hget("bootinfo", frappe.session.user)
+	if not source:
+		source = get_bootinfo()
+	# Never prune the shared session object or run the job-home resolver here.
+	boot = {key: deepcopy(source[key]) for key in (
+		"sysdefaults", "user", "page_info", "allowed_reports", "workspace_sidebar_item",
+	) if key in source}
+	configure(boot)
+	return boot
 
 
 @frappe.whitelist()
@@ -23,22 +132,63 @@ def get_desktop_page(page):
 	from frappe.desk.desktop import get_desktop_page as original
 
 	data = original(page)
-	if not data or frappe.parse_json(page).get("name") != "Selling":
+	if not data:
 		return data
+
+	workspace = frappe.parse_json(page).get("name")
+	boot = _workspace_permissions()
+	pages = boot.get("page_info", {})
+	user = boot.get("user", {})
+	permissions = boot.get("aki_permission_policy", {})
+	hidden = set(permissions.get("hidden_doctypes", ()))
+	if workspace == "Selling":
+		hidden.add("Item Price")
+	inventory = boot.get("aki_inventory", {})
+	if not inventory.get("details"):
+		hidden.add("Bin")
+
+	def visible(link, field="link_to"):
+		target = link.get(field)
+		kind = link.get("link_type") or link.get("type")
+		if target in hidden or (target in JOB_PAGES and target not in pages):
+			return False
+		if workspace == "Stock" and not inventory.get("details"):
+			return target == REPORT and inventory.get("report")
+		if kind == "URL":
+			return _allowed_url(target or link.get("url"), user, pages)
+		if kind == "Report":
+			return target in boot.get("allowed_reports", {})
+		if inventory.get("reader"):
+			return target in user.get("can_search", ()) or target in pages
+		return True
 
 	cards = data.get("cards", {}).get("items", [])
 	for card in cards:
-		card["links"] = [link for link in card.get("links", []) if link.get("link_to") != "Item Price"]
-	data["cards"]["items"] = [card for card in cards if card["links"]]
+		card["links"] = [link for link in card.get("links", []) if visible(link)]
+	if "cards" in data:
+		data["cards"]["items"] = [card for card in cards if card["links"]]
 	for key, field in (("shortcuts", "link_to"), ("quick_lists", "document_type")):
 		if key in data:
-			data[key]["items"] = [row for row in data[key]["items"] if row.get(field) != "Item Price"]
+			data[key]["items"] = [row for row in data[key]["items"] if visible(row, field)]
+	numbers = data.get("number_cards", {}).get("items", [])
+	if numbers and (amount_protection.enabled() or kpi.DASHBOARD_PAGE not in pages):
+		denied = set(frappe.get_all("Number Card", filters={"name": ["in", [n.get("number_card_name") for n in numbers]],
+			"method": ["like", "client_akivision.client_akivision.api.operations_kpi.%"]}, pluck="name"))
+		data["number_cards"]["items"] = [n for n in numbers if n.get("number_card_name") not in denied]
+	if inventory.get("reader") or (workspace == "Stock" and not inventory.get("details")):
+		for key in ("number_cards", "charts", "custom_blocks"):
+			if key in data:
+				data[key]["items"] = []
 	return data
 
 
 def has_report(bootinfo):
 	if REPORT not in bootinfo.get("allowed_reports", {}):
 		return False
+	return can_view_realtime_inventory()
+
+
+def can_view_realtime_inventory():
 	doc = frappe.get_cached_doc("Report", REPORT)
 	return (
 		not doc.disabled and doc.is_permitted() and frappe.has_permission(doc.ref_doctype, "report")
@@ -68,6 +218,7 @@ def configure(bootinfo):
 	if frappe.session.user == "Guest" or not bootinfo.get("sysdefaults", {}).get("setup_complete"):
 		return
 	user = bootinfo["user"]
+	hidden = _apply_job_rules(bootinfo)
 	roles = policy.roles()
 	full = policy.can_view_inventory_value()
 	warehouse = full or bool(roles & {"Stock User", "Stock Manager"})
@@ -91,26 +242,26 @@ def configure(bootinfo):
 	if policy.SALES_READER in roles:
 		allowed_targets.add("Sales Order")
 	pages = bootinfo.get("page_info", {})
-	block_aggregates = policy.enabled() and not policy.is_admin()
-	for target, allowed in (
-		("project-progress-timeout", kpi.can_view_project_timeout()),
-		("business-form-overview", kpi.can_view_business_form_overview()),
-		("operations-kpi-dashboard", full or "System Manager" in roles),
-	):
-		if allowed and (target == "project-progress-timeout" or not block_aggregates):
+	protected = amount_protection.enabled()
+	for target in JOB_PAGES:
+		standalone = target in {"project-progress-timeout", "business-form-overview"}
+		if target in pages and (not limited or standalone) and page_available(target):
 			allowed_targets.add(target)
 		else:
 			pages.pop(target, None)
 
-	hidden = {"Item Price"}
+	hidden.add("Item Price")
 	if not warehouse:
 		hidden.add("Bin")
 	can_report = set(user.get("can_get_report", ()))
-	block_reports = policy.enabled() and not policy.can_view_costs()
+	block_reports = protected or (policy.enabled() and not policy.can_view_costs())
+
 	def visible_report(name, doc):
 		if name == REPORT:
 			return available
 		if not warehouse and name in {"Stock Balance", "Stock Ledger", "Stock Projected Qty"}:
+			return False
+		if name == "High-tech Revenue Analysis" and not bootinfo["aki_permission_policy"]["project_finance"]:
 			return False
 		return (not limited and not block_reports and doc.get("ref_doctype") not in hidden
 			and (not doc.get("ref_doctype") or doc["ref_doctype"] in can_report))
@@ -121,10 +272,11 @@ def configure(bootinfo):
 				reports.pop(name)
 	user["can_search"] = [dt for dt in user.get("can_search", [])
 		if dt not in hidden and (not limited or dt in allowed_targets)]
-	if limited:
+	if limited or protected:
 		for name in list(pages):
-			if name not in allowed_targets and name != "query-report":
+			if name not in allowed_targets and name not in {"query-report", "desktop"}:
 				pages.pop(name)
+	bootinfo["aki_permission_policy"]["denied_pages"] = sorted(JOB_PAGES - pages.keys())
 
 	def allowed(row, key):
 		target, kind = row.get("link_to"), row.get("link_type")
@@ -140,6 +292,8 @@ def configure(bootinfo):
 			return target in bootinfo.get("allowed_reports", {})
 		if kind == "Page":
 			return target in pages
+		if kind == "URL":
+			return _allowed_url(target, user, pages)
 		return True
 
 	removed = set()
@@ -160,6 +314,8 @@ def configure(bootinfo):
 			sidebar["items"] = items
 	icons = [icon for icon in bootinfo.get("desktop_icons", [])
 		if (not limited or (icon.get("label") or "").lower() in sidebars)
+		and (icon.get("link_type") != "Page" or icon.get("link_to") in pages)
+		and (icon.get("link_type") != "Workspace Sidebar" or (icon.get("link_to") or "").lower() in sidebars)
 		and not any((icon.get(field) or "").lower() in removed for field in ("label", "parent_icon", "link_to"))]
 	parents = {icon.get("parent_icon") for icon in icons if icon.get("parent_icon")}
 	bootinfo["desktop_icons"] = [icon for icon in icons

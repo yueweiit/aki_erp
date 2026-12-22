@@ -1,5 +1,11 @@
 总订单数,Total Orders
 总销售额,Total Sales Amount
+导出已选数据,Export selected records
+导出已选的 {0} 条记录？,Export the {0} selected records?
+请至少选择一条记录。,Select at least one record.
+导出筛选结果,Export filtered results
+请先设置筛选条件。,Set filters before exporting.
+导出当前筛选条件下的全部结果？,Export all records matching the current filters?
 整单已完成,Fully Delivered and Billed Orders
 Won Opportunity (Last 1 Month),Opportunities Created Last Month and Now Converted
 Territory Wise Sales,Converted Opportunity Amount by Territory

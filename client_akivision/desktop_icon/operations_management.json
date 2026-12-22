@@ -19,16 +19,9 @@
  "restrict_removal": 0,
  "roles": [
   {"role": "System Manager"},
-  {"role": "Accounts Manager"},
-  {"role": "Accounts User"},
-  {"role": "Sales Manager"},
-  {"role": "Sales User"},
-  {"role": "Purchase Manager"},
-  {"role": "Purchase User"},
-  {"role": "Stock Manager"},
-  {"role": "Stock User"},
-  {"role": "Manufacturing Manager"},
-  {"role": "Manufacturing User"}
+  {"role": "AKI Business Administrator"},
+  {"role": "项目节点超时表查看者"},
+  {"role": "业务表单总表查看者"}
  ],
  "sidebar": "KPI Dashboard",
  "standard": 1

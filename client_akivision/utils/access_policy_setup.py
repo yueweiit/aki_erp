@@ -17,10 +17,10 @@ PROFILES = {
 	"AKI Finance": [policy.ADMIN, policy.COST, "Accounts Manager", "Sales User", "Purchase User", "Stock User", "Manufacturing User", "Projects Manager", "Quality Manager"],
 	"AKI Sales Lead": ["Sales User", policy.SALES_READER, "AKI Stock Reader", "Projects User"],
 	"AKI Sales": ["Sales User", policy.FINISHED_STOCK, "AKI Stock Reader", "Projects User"],
-	"AKI Purchasing": ["Purchase User", policy.PRICE_ENTRY, "AKI Item Creator", "AKI Stock Reader", "Projects User"],
-	"AKI Engineering": ["Projects User", "AKI Project Contributor", "Manufacturing User", "AKI Item Creator", "AKI Stock Reader"],
+	"AKI Purchasing": ["Purchase User", policy.PRICE_ENTRY, "AKI Stock Reader", "Projects User"],
+	"AKI Engineering": ["Projects User", "AKI Project Contributor", "Manufacturing User", "AKI Stock Reader"],
 	"AKI Production": ["Manufacturing User", "AKI Stock Reader", policy.WAREHOUSE_SCOPE, "AKI Production Operator"],
-	"AKI Warehouse": ["Stock User", "AKI Item Creator", policy.WAREHOUSE_SCOPE, "AKI Warehouse Operator"],
+	"AKI Warehouse": ["Stock User", policy.WAREHOUSE_SCOPE, "AKI Warehouse Operator"],
 	"AKI Quality": ["Quality Manager", "AKI Quality Operator", "AKI Stock Reader"],
 	"AKI Master Data": [policy.MAINTAINER],
 }
@@ -80,6 +80,8 @@ def _grant(doctype, role, level=0, **rights):
 	# Explicitly clear defaults (notably export=1) on new permission rows.
 	for right in ("select", "read", "write", "create", "delete", "submit", "cancel", "amend", "report", "export", "print", "email", "share"):
 		doc.set(right, int(bool(rights.get(right))))
+	if "import" in rights:
+		doc.set("import", int(bool(rights["import"])))
 	doc.save(ignore_permissions=True)
 	frappe.clear_cache(doctype=doctype)
 
@@ -161,12 +163,65 @@ def ensure_inventory_access():
 		frappe.clear_cache(user=user)
 
 
+LEGACY_CREATOR = "AKI Item Creator"
+OLD_ITEM_PROFILES = ("AKI Purchasing", "AKI Engineering", "AKI Warehouse")
+
+
+def item_maintenance_status():
+	"""Deployment check. Report counts only, without identifying individual users."""
+	active = set(frappe.get_all("User", filters={"enabled": 1, "user_type": "System User"}, pluck="name"))
+	maintainers = set(frappe.get_all("Has Role", filters={"parenttype": "User", "role": policy.MAINTAINER}, pluck="parent"))
+	conflicts = {p.role for p in frappe.get_meta("Item").permissions
+		if not p.permlevel and (p.create or p.write or p.get("import")) and p.role != policy.MAINTAINER}
+	grants = set(frappe.get_all("Has Role", filters={"parenttype": "User",
+		"role": ["in", sorted(conflicts | {LEGACY_CREATOR})]}, pluck="parent"))
+	return {"maintainers": len((maintainers & active) - {"Administrator"}),
+		"conflicting_users": len((grants & active) - maintainers - {"Administrator"})}
+
+
+def ensure_item_maintenance():
+	"""Retire only the former AKI grants. Leave other profiles and manual grants intact."""
+	from client_akivision.utils.user_form import JOB_ROLE_FIELD
+
+	if not item_maintenance_status()["maintainers"]:
+		frappe.logger().warning("No active AKI master data maintainer. Administrator can still maintain items.")
+	members = frappe.get_all("User Role Profile", filters={"parenttype": "User"},
+		fields=["parent", "role_profile"])
+	affected = {m.parent for m in members if m.role_profile in OLD_ITEM_PROFILES}
+	other_profiles = set(frappe.get_all("Has Role", filters={"parenttype": "Role Profile",
+		"role": LEGACY_CREATOR, "parent": ["not in", OLD_ITEM_PROFILES]}, pluck="parent"))
+	affected -= {m.parent for m in members if m.role_profile in other_profiles}
+	frappe.db.delete("Has Role", {"parenttype": "Role Profile", "parent": ["in", OLD_ITEM_PROFILES],
+		"role": LEGACY_CREATOR})
+	for name in OLD_ITEM_PROFILES:
+		frappe.clear_document_cache("Role Profile", name)
+	if affected and frappe.db.has_column("Has Role", JOB_ROLE_FIELD):
+		# Saving a Role Profile would overwrite other grants on every linked account.
+		inherited = frappe.get_all("Has Role", filters={"parenttype": "User", "role": LEGACY_CREATOR,
+			"parent": ["in", sorted(affected)], JOB_ROLE_FIELD: 1}, fields=["name", "parent"])
+		if inherited:
+			frappe.db.delete("Has Role", {"name": ["in", [r.name for r in inherited]]})
+			for row in inherited:
+				frappe.clear_document_cache("User", row.parent)
+				frappe.clear_cache(user=row.parent)
+	setup_custom_perms("Item")
+	for role in ("Sales User", "Sales Manager", LEGACY_CREATOR, policy.ADMIN):
+		filters = {"parent": "Item", "role": role, "permlevel": 0, "if_owner": 0}
+		frappe.db.set_value("Custom DocPerm", filters, {"create": 0, "write": 0, "import": 0})
+	_grant("Item", policy.MAINTAINER, read=1, create=1, write=1, **{"import": 1})
+	status = item_maintenance_status()
+	if status["conflicting_users"]:
+		frappe.logger().warning("AKI Item write grants superseded by job restrictions: %d users", status["conflicting_users"])
+	return status
+
+
 def ensure_schema():
 	for role in sorted({r for rows in PROFILES.values() for r in rows}):
 		if not frappe.db.exists("Role", role):
 			frappe.get_doc({"doctype": "Role", "role_name": role, "desk_access": 1}).insert(ignore_permissions=True)
 	create_custom_fields({"Supplier": [{"fieldname": "custom_responsible_buyer", "label": "Responsible Buyer",
 		"fieldtype": "Link", "options": "User", "insert_after": "supplier_name", "in_list_view": 1}]}, update=True)
+	ensure_item_maintenance()
 	for name, roles in PROFILES.items():
 		# Existing profiles may have been deliberately adjusted by the administrator.
 		if not frappe.db.exists("Role Profile", name):
@@ -194,14 +249,14 @@ def ensure_schema():
 	_grant("Sales Order", policy.SALES_READER, read=1, print=1, export=1)
 	for dt in ("Project", "Task"):
 		_grant(dt, "AKI Project Contributor", read=1, write=1, create=1)
-	for dt in ("Customer", "Supplier", "Item", "Item Group", "UOM", "Company"):
+	_grant("Item", policy.ADMIN, read=1)
+	for dt in ("Customer", "Supplier", "Item Group", "UOM", "Company"):
 		_grant(dt, policy.ADMIN, read=1, write=1, create=1)
-	for dt in policy.MASTERS:
+	for dt in policy.MASTERS - {"Item"}:
 		_grant(dt, policy.MAINTAINER, read=1, create=1, write=1)
 	for dt in ("Item Supplier Pricing Rule", "Item Price", "Pricing Rule"):
 		_grant(dt, policy.PRICE_ENTRY, read=1, create=1, write=1)
 	_grant("Supplier", policy.PRICE_ENTRY, read=1, create=1, write=1)
-	_grant("Item", "AKI Item Creator", read=1, create=1)
 	if frappe.db.exists("Report", "Realtime Inventory"):
 		_report_roles("Realtime Inventory", {"Stock User", "Stock Manager", "Accounts User", "Accounts Manager", "AKI Stock Reader"})
 	ensure_inventory_access()

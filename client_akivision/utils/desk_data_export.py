@@ -3,7 +3,7 @@
 import frappe
 from frappe import _
 from frappe.core.doctype.data_import.importer import get_id_field, template_field_label
-from frappe.model import default_fields, no_value_fields, optional_fields
+from frappe.model import default_fields, get_permitted_fields, no_value_fields, optional_fields
 from frappe.utils import cint
 
 from client_akivision.utils import access_policy, bom_cost_permissions, excel_record_presentation
@@ -37,7 +37,7 @@ def _can_update(meta):
 	)
 
 
-def _blocked_columns(meta):
+def blocked_columns(meta):
 	restricted = access_policy.enabled() and not access_policy.can_view_costs()
 	operations = operation_doctypes() if restricted else set()
 	common = common_cost_fields(operations) if restricted else set()
@@ -51,13 +51,26 @@ def _blocked_columns(meta):
 	return result
 
 
+def readable_columns(meta, excluded, parenttype=None):
+	"""Use parent permission levels for fields in child tables, including fixed-column exports."""
+	return set(get_permitted_fields(
+		meta.name, parenttype=parenttype, permission_type="read", ignore_virtual=True
+	)) - excluded[meta.name]
+
+
+def can_read_table(meta, table):
+	return not table.hidden and (
+		not table.permlevel or frappe.session.user == "Administrator"
+		or table.permlevel in meta.get_permlevel_access("read")
+	)
+
+
 def _groups(meta, purpose, excluded):
 	if purpose not in ("view", "update"):
 		frappe.throw(_("Invalid export purpose."))
 	update = purpose == "update"
 	if update and not _can_update(meta):
 		frappe.throw(_("You do not have access to populated update templates."), frappe.PermissionError)
-	parent_levels = meta.get_permlevel_access("read")
 	write_levels = meta.get_permlevel_access("write") if update else ()
 	admin = frappe.session.user == "Administrator"
 	registry = excel_record_presentation.get_registry()["records"]
@@ -65,9 +78,7 @@ def _groups(meta, purpose, excluded):
 	defaults = set(business.get("list_fields") or [f.fieldname for f in meta.fields if f.in_list_view])
 	result = []
 	for table in [None, *meta.get_table_fields()]:
-		if table and (
-			table.hidden or (not admin and table.permlevel and table.permlevel not in parent_levels)
-		):
+		if table and not can_read_table(meta, table):
 			continue
 		if (
 			update
@@ -78,8 +89,7 @@ def _groups(meta, purpose, excluded):
 		group_meta = frappe.get_meta(table.options) if table else meta
 		key = table.fieldname if table else meta.name
 		parenttype = meta.name if table else None
-		blocked = excluded[group_meta.name]
-		allowed = set(group_meta.get_permitted_fieldnames(parenttype=parenttype, with_virtual_fields=False))
+		allowed = readable_columns(group_meta, excluded, parenttype)
 		if update:
 			allowed &= set(
 				group_meta.get_permitted_fieldnames(
@@ -99,8 +109,7 @@ def _groups(meta, purpose, excluded):
 		id_field = get_id_field(group_meta.name).fieldname if update else None
 		for df in group_meta.fields:
 			if (
-				df.fieldname in blocked
-				or df.fieldname not in allowed
+				df.fieldname not in allowed
 				or df.hidden
 				or df.is_virtual
 				or df.fieldtype in (*no_value_fields, "Password")
@@ -135,7 +144,7 @@ def _groups(meta, purpose, excluded):
 @frappe.whitelist()
 def get_export_options(doctype, purpose="view"):
 	meta = _context(doctype)
-	return {"groups": _groups(meta, purpose, _blocked_columns(meta)), "can_update": _can_update(meta)}
+	return {"groups": _groups(meta, purpose, blocked_columns(meta)), "can_update": _can_update(meta)}
 
 
 class BusinessExporter(DeskWorkbookExporter):
@@ -165,20 +174,10 @@ class BusinessExporter(DeskWorkbookExporter):
 		self.csv_array.append(headers)
 
 
-def _scope_filters(meta, scope, filters, names, product_table, excluded, product_scope=None):
-	filters = [] if filters is None else frappe.parse_json(filters)
-	names = [] if names is None else frappe.parse_json(names)
-	if (
-		scope not in ("all", "filtered", "selected")
-		or not isinstance(filters, list)
-		or not isinstance(names, list)
-	):
-		frappe.throw(_("Invalid export scope."))
-	if (scope == "selected") != bool(names) or (scope == "filtered") != bool(filters):
-		frappe.throw(_("Invalid export scope."))
-	if any(not isinstance(name, str) or not name for name in names):
-		frappe.throw(_("Invalid export scope."))
-	related = {meta.name, *(df.options for df in meta.get_table_fields())}
+def validate_export_filters(meta, filters, excluded):
+	"""A restricted field must not be usable as a filter to infer its value."""
+	related = {meta.name, *(df.options for df in meta.get_table_fields() if can_read_table(meta, df))}
+	readable = {}
 	for row in filters:
 		if (
 			not isinstance(row, list)
@@ -192,8 +191,27 @@ def _scope_filters(meta, scope, filters, names, product_table, excluded, product
 		df = frappe.get_meta(row[0]).get_field(row[1])
 		if row[1] not in (*default_fields, *optional_fields) and (not df or df.fieldtype == "Password"):
 			frappe.throw(_("Invalid export filters."))
-		if row[1] in excluded[row[0]]:
+		if row[0] not in readable:
+			parent = meta.name if row[0] != meta.name else None
+			readable[row[0]] = readable_columns(frappe.get_meta(row[0]), excluded, parent)
+		if row[1] not in readable[row[0]]:
 			frappe.throw(_("Invalid export filters."), frappe.PermissionError)
+
+
+def _scope_filters(meta, scope, filters, names, product_table, excluded, product_scope=None):
+	filters = [] if filters is None else frappe.parse_json(filters)
+	names = [] if names is None else frappe.parse_json(names)
+	if (
+		scope not in ("all", "filtered", "selected")
+		or not isinstance(filters, list)
+		or not isinstance(names, list)
+	):
+		frappe.throw(_("Invalid export scope."))
+	if (scope == "selected") != bool(names) or (scope == "filtered") != bool(filters):
+		frappe.throw(_("Invalid export scope."))
+	if any(not isinstance(name, str) or not name for name in names):
+		frappe.throw(_("Invalid export scope."))
+	validate_export_filters(meta, filters, excluded)
 	if names:
 		filters.append([meta.name, "name", "in", names])
 	if cint(product_table):
@@ -211,7 +229,7 @@ def download_desk_export(
 	product_table=0, product_scope=None,
 ):
 	meta = _context(doctype)
-	excluded = _blocked_columns(meta)
+	excluded = blocked_columns(meta)
 	groups = _groups(meta, purpose, excluded)
 	selected = frappe.parse_json(fields)
 	if file_type not in ("Excel", "CSV") or not isinstance(selected, dict) or not selected.get(doctype):

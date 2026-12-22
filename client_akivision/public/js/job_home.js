@@ -47,6 +47,11 @@
 	});
 
 	frappe.provide("client_akivision.job_home");
+	client_akivision.job_home.fallback_route = () => {
+		if (!home.target) return ["desktop"];
+		const route = prepare(home.target);
+		return Array.isArray(route) ? route : [route];
+	};
 	client_akivision.job_home.take_view = (doctype, view) => {
 		if (!matches(frappe.get_route()) || landing.entity !== doctype || landing.view !== view) return false;
 		landing.view = "";

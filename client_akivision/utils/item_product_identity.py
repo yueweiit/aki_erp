@@ -2,6 +2,7 @@ import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 
+from client_akivision.utils import access_policy as policy
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP, product_table_filters
 
 
@@ -21,21 +22,19 @@ def _sales_only_user(user=None):
 
 def sales_item_query_conditions(user=None):
 	"""Apply to permission-aware Item queries, including the native list and exports."""
-	from client_akivision.utils import access_policy as policy
 	if policy.enabled():
 		return ""  # The central policy supplies the matching list and document predicates.
-	if _sales_only_user(user):
+	if _sales_only_user(user) and not policy.can_maintain_items(user):
 		return "`tabItem`.`is_sales_item` = 1 AND `tabItem`.`disabled` = 0"
 	return ""
 
 
 def sales_item_has_permission(doc, ptype=None, user=None, debug=False):
-	from client_akivision.utils import access_policy as policy
+	if ptype in {"create", "write", "import", "delete"} and not policy.can_maintain_items(user):
+		return False
 	if policy.enabled():
 		return policy.has_permission(doc, ptype, user)
-	if ptype == "create" and _sales_only_user(user) and not doc.is_sales_item:
-		return False
-	if ptype in ("read", "select", "export", "print", "write", "delete") and _sales_only_user(user):
+	if ptype in ("read", "select", "export", "print") and _sales_only_user(user) and not policy.can_maintain_items(user):
 		if not doc.is_sales_item or doc.disabled:
 			return False
 	return True
@@ -106,14 +105,15 @@ def ensure_schema():
 
 
 def ensure_sales_product_permissions():
-	"""Grant standard Item creation; the controller still enforces sales-only scope."""
+	"""Sales may select products. Keep the existing separate price grants."""
 	from frappe.permissions import add_permission, update_permission_property
 	for role in ("Sales User", "Sales Manager"):
 		for doctype in ("Item", "Item Price"):
 			if not frappe.db.exists("Custom DocPerm", {"parent": doctype, "role": role, "permlevel": 0}) and not frappe.db.exists("DocPerm", {"parent": doctype, "role": role, "permlevel": 0}):
 				add_permission(doctype, role)
 			for ptype in ("read", "create", "write"):
-				update_permission_property(doctype, role, 0, ptype, 1, validate=False)
+				value = int(doctype != "Item" or ptype == "read")
+				update_permission_property(doctype, role, 0, ptype, value, validate=False)
 	frappe.clear_cache()
 
 
@@ -170,10 +170,20 @@ def _require_sales_role():
 		frappe.throw(_("仅销售角色可访问销售产品视图。"), frappe.PermissionError)
 
 
+def can_view_products():
+	return policy.can_maintain_items() or bool(SALES_ROLES & policy.roles())
+
+
+def _require_products():
+	if not can_view_products():
+		frappe.throw(_("You do not have access to the product list."), frappe.PermissionError)
+	frappe.has_permission("Item", "read", throw=True)
+
+
 @frappe.whitelist()
 def get_sales_products(search="", limit=20, start=0):
 	"""Sales-safe Item view. Cost, buying and valuation fields are intentionally absent."""
-	_require_sales_role()
+	_require_products()
 	limit = min(max(int(limit or 20), 1), 501)
 	filters = {"is_sales_item": 1, "disabled": 0}
 	if search:
@@ -189,7 +199,7 @@ def get_sales_products(search="", limit=20, start=0):
 
 @frappe.whitelist()
 def get_sales_product_detail(item_code, product_scope=None):
-	_require_sales_role()
+	_require_products()
 	filters = [["Item", "name", "=", item_code]]
 	filters.extend(
 		product_table_filters(product_scope) if product_scope
@@ -203,11 +213,11 @@ def get_sales_product_detail(item_code, product_scope=None):
 	if not items:
 		frappe.throw(_("产品不存在或无权查看。"), frappe.PermissionError)
 	from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
-	product = items[0]
-	return {"product": product,
-		"stock": get_item_list_stock_context([item_code], include_zero_qty=1, view="sales_product",
-			product_scope=product_scope)["items"].get(item_code, {}),
-		"can_edit": bool(frappe.has_permission("Item", "write", doc=item_code)),
+	can_stock = all(frappe.has_permission(dt, "read") for dt in ("Bin", "Warehouse"))
+	stock = get_item_list_stock_context([item_code], include_zero_qty=1, view="sales_product",
+		product_scope=product_scope)["items"].get(item_code, {}) if can_stock else {}
+	return {"product": items[0], "stock": stock, "can_view_stock": can_stock,
+		"can_edit": policy.can_maintain_items() and bool(frappe.has_permission("Item", "write", doc=item_code)),
 		"prices": []}
 
 
@@ -267,13 +277,18 @@ def update_sales_product(item_code, item_name, item_group, stock_uom, brand=None
 		custom_product_category=None, custom_product_status=None, custom_remarks=None,
 		description=None, image=None, is_stock_item=1, is_sales_item=1,
 		price_list=None, price=None, currency=None, price_name=None):
-	"""Update product fields from the sales detail dialog."""
-	_require_sales_role()
+	"""Editing an active finished item must not implicitly enable sales."""
+	policy.require_item_maintenance()
 	item = frappe.get_doc("Item", item_code)
 	item.check_permission("write")
-	if not item.is_sales_item or item.disabled:
+	if item.disabled or (not item.is_sales_item and item.item_group != FINISHED_GOODS_ITEM_GROUP):
 		frappe.throw(_("产品不存在或已停用。"), frappe.PermissionError)
+	if item_group != item.item_group:
+		frappe.throw(_("Use the Item form to change the item group."))
 	if price_list or price is not None:
+		_require_sales_role()
+		if not item.is_sales_item:
+			frappe.throw(_("产品不存在或已停用。"), frappe.PermissionError)
 		if not price_list or price is None or price == "":
 			frappe.throw(_("销售价目表与销售价格必须同时填写。"))
 		# Validate before changing the Item; Frappe rolls back the request if either save fails.
@@ -282,7 +297,7 @@ def update_sales_product(item_code, item_name, item_group, stock_uom, brand=None
 		if not values or not values.enabled or not values.selling or values.buying or (currency and currency != values.currency):
 			frappe.throw(_("只能使用已启用且币种匹配的纯销售价目表。"))
 	item.update({
-		"item_name": item_name, "item_group": item_group, "stock_uom": stock_uom,
+		"item_name": item_name, "stock_uom": stock_uom,
 		"brand": brand if brand is not None else item.brand,
 		"custom_product_name": custom_product_name if custom_product_name is not None else item.custom_product_name,
 		"custom_product_category": custom_product_category if custom_product_category is not None else item.custom_product_category,
@@ -292,12 +307,11 @@ def update_sales_product(item_code, item_name, item_group, stock_uom, brand=None
 		"custom_external_model": custom_external_model if custom_external_model is not None else item.custom_external_model,
 		"description": description if description is not None else item.description,
 		"image": image, "is_stock_item": frappe.utils.cint(is_stock_item),
-		"is_sales_item": 1,
 	})
 	item.save()
 	if price_list:
 		_save_sales_product_price(item_code, price_list, price, currency, price_name)
-	return get_sales_product_detail(item_code)
+	return get_sales_product_detail(item_code, product_scope=None if item.is_sales_item else "all")
 
 
 @frappe.whitelist()
@@ -307,7 +321,7 @@ def create_sales_product(item_code, item_name, item_group, stock_uom, descriptio
 		custom_internal_model=None, custom_external_model=None, brand=None, image=None,
 		is_stock_item=1, product_table=0, has_serial_no=0, serial_no_series: str | None = None):
 	"""Create one Item and its optional selling price atomically."""
-	_require_sales_role()
+	policy.require_item_creation()
 	if frappe.utils.cint(product_table) and item_group != FINISHED_GOODS_ITEM_GROUP:
 		frappe.throw(
 			_("Products added from the Product List must use the {0} item group.").format(FINISHED_GOODS_ITEM_GROUP)
@@ -318,6 +332,7 @@ def create_sales_product(item_code, item_name, item_group, stock_uom, descriptio
 	if (price_list is None) != (price is None):
 		frappe.throw(_("销售价目表与价格必须同时填写。"))
 	if price_list:
+		_require_sales_role()
 		from frappe.utils import flt
 		if flt(price) < 0:
 			frappe.throw(_("销售价格不能为负数。"))

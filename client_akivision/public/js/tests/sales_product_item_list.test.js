@@ -7,7 +7,8 @@ const vm = require("node:vm");
 const script = readFileSync(path.join(__dirname, "../sales_product_item_list.js"), "utf8");
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup({is_sales_item = 1, read_only = false, aki_order_pricing = false, can_edit = true} = {}) {
+function setup({is_sales_item = 1, read_only = false, aki_order_pricing = false, can_edit = true,
+	can_maintain_items, can_view_stock = true} = {}) {
 	const lookups = [];
 	const saves = [];
 	const messages = [];
@@ -20,7 +21,7 @@ function setup({is_sales_item = 1, read_only = false, aki_order_pricing = false,
 			this.primary_action = primary_action;
 			this.values = Object.fromEntries(fields.filter(field => field.default !== undefined)
 				.map(field => [field.fieldname, field.default]));
-			this.fields_dict = {detail: {$wrapper: {html() {}, on() {}}}};
+			this.fields_dict = {detail: {$wrapper: {html: html => { this.html = html; }, on() {}}}};
 		}
 
 		show() {
@@ -59,7 +60,7 @@ function setup({is_sales_item = 1, read_only = false, aki_order_pricing = false,
 
 	const window = {};
 	const frappe = {
-		boot: {read_only, aki_order_pricing},
+		boot: {read_only, aki_order_pricing, aki_permission_policy: {can_maintain_items}},
 		listview_settings: {},
 		ui: {Dialog},
 		utils: {escape_html: String},
@@ -79,7 +80,7 @@ function setup({is_sales_item = 1, read_only = false, aki_order_pricing = false,
 		async call({method, args}) {
 			if (method.endsWith(".get_sales_product_detail")) {
 				return {message: {
-						can_edit, product: {item_code: "ITEM", is_sales_item},
+					can_edit, can_view_stock, product: {item_code: "ITEM", item_group: "成品", is_sales_item},
 					prices: [{name: "PRICE-1", price_list: "Local", currency: "CNY", price_list_rate: 5}],
 				}};
 			}
@@ -117,11 +118,36 @@ function setup({is_sales_item = 1, read_only = false, aki_order_pricing = false,
 	};
 }
 
-test("purchase-only products and read-only sites offer no product editor", async () => {
+test("purchase-only products without master access and read-only sites offer no product editor", async () => {
 	for (const options of [{is_sales_item: 0}, {read_only: true}, {can_edit: false}]) {
 		const dialog = await setup(options).detail();
 		assert.equal(dialog.primary_action, undefined);
 	}
+});
+
+test("a sales-only user cannot open product creation or edit, even with an old detail response", async () => {
+	const sales = setup({can_maintain_items: false});
+	assert.equal(sales.create(), undefined);
+	assert.equal((await sales.detail()).primary_action, undefined);
+});
+
+test("master data can edit a non-selling finished item without seeing a fake stock balance", async () => {
+	const master = setup({can_maintain_items: true, can_view_stock: false, is_sales_item: 0, aki_order_pricing: true});
+	const detail = await master.detail();
+	assert.doesNotMatch(detail.html, /授权仓库实际库存/);
+	assert.equal(typeof detail.primary_action, "function");
+	const editor = await master.edit();
+	assert.equal(editor.fields.find(field => field.fieldname === "item_group").read_only, true);
+	assert.match((await setup({can_view_stock: true}).detail()).html, /授权仓库实际库存/);
+});
+
+test("editing a sellable product retains its original group when read-only values are omitted", async () => {
+	const form = setup({can_maintain_items: true, aki_order_pricing: true});
+	const editor = await form.edit();
+	assert.equal(editor.fields.find(field => field.fieldname === "item_group").read_only, true);
+	delete editor.values.item_group;
+	await editor.save();
+	assert.equal(form.saves[0].args.item_group, "成品");
 });
 
 test("order pricing removes selling prices from both product editors", async () => {

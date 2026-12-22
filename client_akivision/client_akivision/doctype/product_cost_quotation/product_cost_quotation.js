@@ -58,7 +58,7 @@
             render_quote(frm);
             render_actual(frm);
             exchange_buttons(frm);
-            if (frm.doc.docstatus === 0) {
+            if (frm.doc.docstatus === 0 && !frappe.boot.read_only && frm.has_perm(frm.is_new() ? "create" : "write")) {
                 frm.add_custom_button(__("读取来源 / 刷新预览"), () => refresh_sources(frm));
                 frm.add_custom_button(__("保存并核算"), async () => {
                     await frm.save();
@@ -69,6 +69,7 @@
                 }
             }
             if (frm.doc.docstatus === 1 && frm.doc.item_code
+                && !frappe.boot.read_only && frappe.boot.aki_permission_policy?.can_maintain_items && frappe.model.can_write("Item")
                 && ["System Manager", "Accounts Manager"].some((role) => frappe.user.has_role(role))) {
                 frm.add_custom_button(__("设为产品默认成本报价"), async () => {
                     const {message} = await frappe.call({
@@ -79,7 +80,7 @@
                 }, __("产品成本报价"));
             }
             if (!frm.is_new()) {
-                frm.add_custom_button(__("复制为新版本"), async () => {
+                if (!frappe.boot.read_only && frappe.model.can_create(frm.doctype)) frm.add_custom_button(__("复制为新版本"), async () => {
                     if (frm.is_dirty()) {
                         frappe.msgprint(__("请先保存当前修改"));
                         return;
@@ -92,7 +93,7 @@
                     copied.snapshot_hash = "";
                     frappe.set_route("Form", copied.doctype, copied.name);
                 });
-                if (frm.doc.docstatus !== 2) {
+                if (frm.doc.docstatus !== 2 && frappe.model.can_export(frm.doctype, frm)) {
                     [["内部完整核算表", "internal"], ["客户报价单", "customer"]].forEach(([label, audience]) => {
                         frm.add_custom_button(__(label), () => {
                             if (frm.is_dirty()) return frappe.msgprint(__("请先保存后导出"));

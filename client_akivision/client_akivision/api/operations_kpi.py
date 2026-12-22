@@ -6,7 +6,10 @@ import frappe
 from frappe import _
 from frappe.utils import add_days, add_months, cint, create_batch, date_diff, flt, get_first_day, getdate, nowdate
 
-from client_akivision.utils.kpi_page_permissions import check_project_timeout_access
+from client_akivision.utils.kpi_page_permissions import (
+	can_view_dashboard,
+	check_project_timeout_access,
+)
 from client_akivision.utils.receivable_aging import (
 	AGING_CATEGORY_LABELS,
 	get_receivable_invoice_balances,
@@ -15,20 +18,6 @@ from client_akivision.utils.receivable_aging import (
 )
 from client_akivision.utils.sales_order_completion import get_sales_order_invoice_payment_details
 
-
-KPI_ROLES = {
-	"System Manager",
-	"Accounts Manager",
-	"Accounts User",
-	"Sales Manager",
-	"Sales User",
-	"Purchase Manager",
-	"Purchase User",
-	"Stock Manager",
-	"Stock User",
-	"Manufacturing Manager",
-	"Manufacturing User",
-}
 DEFAULT_AGING_RULES = [
 	{"label": "1-30 Days Overdue", "from_days": 1, "to_days": 30, "risk_level": "低风险"},
 	{"label": "31-60天逾期", "from_days": 31, "to_days": 60, "risk_level": "低风险"},
@@ -59,13 +48,16 @@ OPERATION_DRILLDOWNS = {
 }
 
 
-def normalise_filters(filters=None):
+def normalise_filters(filters=None, *, dashboard=False):
 	filters = frappe._dict(frappe.parse_json(filters) if isinstance(filters, str) else (filters or {}))
 	filters.company = filters.get("company") or frappe.defaults.get_user_default("Company")
 	if not filters.company:
-		filters.company = frappe.db.get_value("Company", {}, "name")
+		filters.company = next(iter(frappe.get_list("Company", pluck="name", limit_page_length=1)), None)
 	if not filters.company:
 		frappe.throw(_("请先选择公司。"))
+	if dashboard:
+		from client_akivision.utils.operations_kpi_cost_permissions import check_cost_company
+		check_cost_company(filters.company)
 	filters.from_date = getdate(filters.get("from_date") or get_first_day(nowdate()))
 	filters.to_date = getdate(filters.get("to_date") or nowdate())
 	requested_sales_person = filters.get("sales_person") or ""
@@ -141,14 +133,14 @@ def get_sales_order_comparison(filters):
 
 
 def check_dashboard_access():
-	if not (set(frappe.get_roles()) & KPI_ROLES):
+	if not can_view_dashboard():
 		frappe.throw(_("您没有查看运营指标看板的权限。"), frappe.PermissionError)
 
 
 @frappe.whitelist()
 def get_kpi_dashboard_data(filters=None):
 	check_dashboard_access()
-	filters = normalise_filters(filters)
+	filters = normalise_filters(filters, dashboard=True)
 	invoice_balances = get_receivable_invoice_balances(filters)
 	aging_rows = get_receivable_aging_rows(filters, invoice_balances)
 	purchase_delay_rows = get_purchase_delay_rows(filters)
@@ -247,15 +239,17 @@ def _workspace_card(metric_data, route, filters, route_options=None):
 
 def _get_workspace_metric(section, key, route, filters=None):
 	check_dashboard_access()
-	filters = normalise_filters(filters)
-	aging_rows = get_receivable_aging_rows(filters) if section == "receivable" else None
-	data = {
-		"sales": get_sales_kpis(filters),
-		"delivery": get_delivery_kpis(filters),
-		"receivable": get_receivable_kpis(filters, aging_rows),
-		"operations": get_operations_kpis(filters),
-		"high_tech": get_high_tech_kpis(filters),
-	}[section]
+	filters = normalise_filters(filters, dashboard=True)
+	# A single Number Card must not compute all other dashboard sections.
+	if section == "receivable":
+		data = get_receivable_kpis(filters, get_receivable_aging_rows(filters))
+	else:
+		data = {
+			"sales": get_sales_kpis,
+			"delivery": get_delivery_kpis,
+			"operations": get_operations_kpis,
+			"high_tech": get_high_tech_kpis,
+		}[section](filters)
 	return _workspace_card(data[key], route, filters)
 
 
@@ -272,7 +266,7 @@ def workspace_sales_orders(filters=None):
 @frappe.whitelist()
 def workspace_delivery_completed(filters=None):
 	check_dashboard_access()
-	filters = normalise_filters(filters)
+	filters = normalise_filters(filters, dashboard=True)
 	return _workspace_card(
 		get_delivery_kpis(filters)["completed_orders"],
 		["query-report", "Sales Order List"],
@@ -496,10 +490,25 @@ def get_monthly_collection_completion(month_received, target):
 	return metric(percent(month_received, target["target_value"]) if target else None, "Percent", target)
 
 
+def _can_open_report(name):
+	if not frappe.db.exists("Report", name):
+		return False
+	if name == "Realtime Inventory":
+		from client_akivision.utils.inventory_navigation import can_view_realtime_inventory
+		return can_view_realtime_inventory()
+	report = frappe.get_cached_doc("Report", name)
+	if report.disabled or not report.is_permitted() or not frappe.has_permission(report.ref_doctype, "report"):
+		return False
+	if name == "High-tech Revenue Analysis":
+		from client_akivision.utils.project_permissions import is_project_finance_user
+		return is_project_finance_user()
+	return True
+
+
 def get_drilldown_permissions():
 	"""Expose report access flags without duplicating role rules in the browser."""
 	return {
-		key: bool(frappe.db.exists("Report", report_name) and frappe.get_cached_doc("Report", report_name).is_permitted())
+		key: _can_open_report(report_name)
 		for key, report_name in DRILLDOWN_REPORTS.items()
 	}
 
@@ -509,9 +518,7 @@ def get_operations_drilldowns(filters):
 	result = {}
 	for metric_key, definition in OPERATION_DRILLDOWNS.items():
 		if definition.get("report"):
-			permitted = frappe.db.exists("Report", definition["report"]) and frappe.get_cached_doc(
-				"Report", definition["report"]
-			).is_permitted()
+			permitted = _can_open_report(definition["report"])
 		else:
 			permitted = frappe.has_permission(definition["doctype"], "read")
 		if not permitted:
@@ -1003,8 +1010,9 @@ def get_high_tech_trend(filters):
 
 
 def get_high_tech_project_rows(filters):
-	from client_akivision.utils.project_permissions import require_project_finance
-	require_project_finance()
+	if not can_view_dashboard():
+		from client_akivision.utils.project_permissions import require_project_finance
+		require_project_finance()
 	person_clause = sales_person_exists_clause("so", filters)
 	rows = frappe.db.sql(
 		f"""SELECT so.project, COALESCE(p.project_name, so.project) AS project_name,

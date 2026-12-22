@@ -80,11 +80,11 @@ class TestJobHome(unittest.TestCase):
 		self.roles.return_value = ["Accounts Manager", access_policy.ADMIN]
 		self.assertIsNone(self.resolve("AKI Finance")["target"])
 		self.roles.return_value = [access_policy.ADMIN, access_policy.COST]
-		self.assertIsNone(self.resolve("AKI Finance")["target"])
+		self.assertEqual(self.resolve("AKI Finance")["target"]["entity"], "operations-kpi-dashboard")
 		self.roles.return_value = ["System Manager"]
 		self.assertIsNone(self.resolve()["target"])
 		self.policy.return_value = False
-		self.assertEqual(self.resolve()["target"]["sidebar"], "KPI Dashboard")
+		self.assertIsNone(self.resolve()["target"])
 		self.roles.return_value = ["Sales User"]
 		self.assertIsNone(self.resolve()["target"])
 		frappe.session.user = "Administrator"

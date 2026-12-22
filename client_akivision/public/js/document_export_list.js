@@ -40,33 +40,35 @@
 			setTimeout(() => listview.refresh(), 0);
 		}
 		if (listview._client_akivision_document_export) return;
-		if (doctype === "Item" && !frappe.model.can_export(doctype)) return;
+		if (frappe.boot.aki_amount_protection?.enabled) return;
 		listview._client_akivision_document_export = true;
-		const download = (filters) => {
-			open_url_post("/api/method/client_akivision.utils.document_export.download_document_export", {
-				document_type: doctype,
-				document_names: filters ? "" : JSON.stringify(listview.get_checked_items(true)),
-				filters: filters ? JSON.stringify(filters) : "",
-				product_table: listview._sales_product_view ? 1 : 0,
-				...(listview.product_scope ? {product_scope: listview.product_scope} : {}),
+		const supported = ["Item", "Stock Entry", "Material Stocktake Summary", "Work Order",
+			"Purchase Order", "Purchase Receipt", "Sales Order", "Delivery Note", "BOM"];
+		if (supported.includes(doctype) && frappe.model.can_export(doctype)) {
+			const download = ({names, filters}) => {
+				open_url_post("/api/method/client_akivision.utils.document_export.download_document_export", {
+					document_type: doctype,
+					document_names: names ? JSON.stringify(names) : "",
+					filters: filters ? JSON.stringify(filters) : "",
+					product_table: listview._sales_product_view ? 1 : 0,
+					...(listview.product_scope ? {product_scope: listview.product_scope} : {}),
+				});
+			};
+			listview.page.add_action_item(__("导出已选数据"), () => {
+				const names = listview.get_checked_items(true);
+				if (!names.length) return frappe.msgprint(__("请至少选择一条记录。"));
+				frappe.confirm(__("导出已选的 {0} 条记录？", [names.length]), () => download({names}));
 			});
-		};
-		listview.page.add_action_item(__("导出已选数据"), () => {
-			const names = listview.get_checked_items(true);
-			if (!names.length) return frappe.msgprint(__("请至少选择一条记录。"));
-			frappe.confirm(__("导出已选的 {0} 条记录？", [names.length]), () => download());
-		});
-		listview.page.add_action_item(__("导出筛选结果"), () => {
-			const filters = listview.filter_area?.get();
-			if (!listview._sales_product_view && (!filters || !Object.keys(filters).length)) {
-				return frappe.msgprint(__("请先设置筛选条件。"));
-			}
-			const query_filters = listview._sales_product_view
-				? (filters || []).map(filter => filter.slice(0, 4))
-				: filters;
-			frappe.confirm(__("导出当前筛选条件下的全部结果？", []), () => download(query_filters));
-		});
-		if (doctype === "Project") {
+			listview.page.add_action_item(__("导出筛选结果"), () => {
+				const filters = listview.get_filters_for_args();
+				if (!listview._sales_product_view && !filters.length) {
+					return frappe.msgprint(__("请先设置筛选条件。"));
+				}
+				frappe.confirm(__("导出当前筛选条件下的全部结果？"), () => download({filters}));
+			});
+		}
+		if (!frappe.model.can_print(doctype)) return;
+		if (doctype === "Project" && frappe.boot.aki_permission_policy?.project_finance) {
 			listview.page.add_action_item(__("导出项目开发申请表 PDF"), () => {
 				const names = listview.get_checked_items(true);
 				if (!names.length) return frappe.msgprint(__("请至少选择一条项目。"));

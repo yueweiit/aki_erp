@@ -1,7 +1,7 @@
 """AKI business responsibility policy. Native role/company permissions still apply.
 
-Only an explicitly enabled site uses this policy. Ownership is resolved from
-stored responsibility records, never from display names or client-side filters.
+Responsibility scoping is opt-in. Item maintenance and inventory valuation
+have independent role requirements even when that scoping is disabled.
 """
 
 import re
@@ -17,6 +17,8 @@ INVENTORY_VALUE_FIELDS = ("valuation_rate", "stock_value")
 STOCK_READER = "AKI Stock Reader"
 SALES_READER = "AKI Sales Order Reader"
 MAINTAINER = "AKI Master Data Maintainer"
+ITEM_MASTERS = {"Item", "Product List"}
+CREATE_PRODUCT = "client_akivision.utils.item_product_identity.create_sales_product"
 PRICE_ENTRY = "AKI Purchase Price Entry"
 FINISHED_STOCK = "AKI Finished Stock Reader"
 WAREHOUSE_SCOPE = "AKI Warehouse Scoped User"
@@ -63,6 +65,22 @@ def can_view_costs(user=None):
 def can_view_inventory_value(user=None):
 	"""Inventory is stricter than general costing, even with responsibility scoping off."""
 	return is_admin(user) and can_view_costs(user)
+
+
+def can_maintain_items(user=None):
+	"""A management or sales role never substitutes for the master data job."""
+	user = user or frappe.session.user
+	return user == "Administrator" or MAINTAINER in roles(user)
+
+
+def require_item_maintenance(doc=None, method=None, *args, **kwargs):
+	if not can_maintain_items():
+		frappe.throw(_("Contact the master data maintainer to add or change an item or product."), frappe.PermissionError)
+
+
+def require_item_creation():
+	require_item_maintenance()
+	frappe.has_permission("Item", "create", throw=True)
 
 
 def _stale_inventory_grant(user):
@@ -355,7 +373,7 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		if doctype != "Warehouse" and FINISHED_STOCK in roles(user):
 			return f"({wc}) AND EXISTS (SELECT 1 FROM `tabItem` i WHERE i.name={a}.item_code AND ({finished_condition('i')}))"
 		return wc
-	if doctype == "Item" and FINISHED_STOCK in roles(user):
+	if doctype == "Item" and FINISHED_STOCK in roles(user) and not can_maintain_items(user):
 		return finished_condition(a)
 	if doctype in {"Work Order", "Job Card", "Quality Inspection"}:
 		# Ownership and explicit assignment are operational responsibility, not Manager roles.
@@ -392,6 +410,8 @@ def matches(doctype, name, user=None, ptype="read"):
 
 
 def has_permission(doc, ptype=None, user=None, debug=False):
+	if doc.doctype in ITEM_MASTERS and ptype in {"create", "write", "delete", "import"} and not can_maintain_items(user):
+		return False
 	if doc.doctype == "Bin" and _stale_inventory_grant(user):
 		return False
 	if not enabled():
@@ -415,6 +435,9 @@ def has_permission(doc, ptype=None, user=None, debug=False):
 
 
 def validate(doc, method=None):
+	# Also covers legacy imports and synchronizers that save with ignore_permissions.
+	if doc.doctype in ITEM_MASTERS or (doc.doctype == "Data Import" and doc.get("reference_doctype") in ITEM_MASTERS):
+		require_item_maintenance()
 	if not enabled():
 		return
 	if doc.doctype == "DocShare" and doc.get("share_doctype") in SCOPED | COST_DOCUMENTS:
@@ -522,7 +545,8 @@ def before_request():
 	if frappe.session.user in {"Administrator", "Guest"}:
 		return
 	form = frappe.form_dict
-	cmd = form.get("cmd") or getattr(getattr(frappe.local, "request", None), "path", "").split("/method/")[-1]
+	path = getattr(getattr(frappe.local, "request", None), "path", "")
+	cmd = form.get("cmd") or path.split("/method/")[-1]
 	if cmd.startswith("frappe.desk.query_report.") and not can_view_inventory_value():
 		# Never reuse prepared data or a saved custom layout with linked cost columns.
 		report = form.get("report_name")
@@ -542,6 +566,12 @@ def before_request():
 	if not enabled():
 		return
 	if not is_admin():
+		# Only this RPC takes a new Item identifier. A caller-supplied cmd must
+		# never reclassify a link on a different route, or inside nested args.
+		creating_product = cmd == CREATE_PRODUCT and path in {
+			"", "/", f"/api/method/{CREATE_PRODUCT}", f"/api/v1/method/{CREATE_PRODUCT}",
+			f"/api/v2/method/{CREATE_PRODUCT}",
+		}
 		payloads = [form]
 		if form.get("args"):
 			args = frappe.parse_json(form.args) if isinstance(form.args, str) else form.args
@@ -554,6 +584,9 @@ def before_request():
 			if payload.get("party_type") in {"Customer", "Supplier"}:
 				links.append((payload.get("party_type"), payload.get("party")))
 			for dt, name in links:
+				if dt == "Item" and payload is form and creating_product:
+					require_item_creation()
+					continue
 				if name and not matches(dt, name):
 					frappe.throw(_("The linked party or project is outside your responsibility scope."), frappe.PermissionError)
 				if name and dt in {"Item", "Warehouse"}:
@@ -573,7 +606,12 @@ def before_request():
 		if form.get("print_format") not in (None, "", "Standard") or form.get("format") not in (None, "", "Standard"):
 			frappe.throw(_("Only the standard permission-aware print format is available."), frappe.PermissionError)
 	if not is_admin():
-		if ".operations_kpi" in cmd or ".business_form_overview." in cmd:
+		# The dedicated timeout endpoints check the viewer role and select only
+		# readable projects. Keep the broader aggregate restriction everywhere else.
+		if (".operations_kpi" in cmd or ".business_form_overview." in cmd) and cmd not in {
+			"client_akivision.client_akivision.api.operations_kpi.get_project_progress_timeout_data",
+			"client_akivision.client_akivision.api.operations_kpi_export.export_project_progress_timeouts",
+		}:
 			frappe.throw(_("This aggregate endpoint requires business administrator access."), frappe.PermissionError)
 
 

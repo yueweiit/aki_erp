@@ -19,11 +19,12 @@ from client_akivision.utils.sales_product_field_permissions import ensure_schema
 
 
 class TestSalesProductNativeList(FrappeTestCase):
-	def test_sales_editor_can_create_and_update_item_price(self):
+	@patch("client_akivision.utils.access_policy.enabled", new=lambda: False)
+	def test_sales_and_master_data_user_can_create_and_update_item_price(self):
 		ensure_sales_product_permissions()
 		user = "product-price-" + uuid4().hex[:12] + "@example.test"
 		frappe.get_doc({"doctype": "User", "email": user, "first_name": "Product price",
-			"send_welcome_email": 0, "roles": [{"role": "Sales User"}]}).insert(ignore_permissions=True)
+			"send_welcome_email": 0, "roles": [{"role": "Sales User"}, {"role": "AKI Master Data Maintainer"}]}).insert(ignore_permissions=True)
 		group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
 		uom = frappe.db.get_value("UOM", {}, "name")
 		price_list = frappe.db.get_value("Price List", {"enabled": 1, "selling": 1, "buying": 0}, "name")
@@ -62,6 +63,7 @@ class TestSalesProductNativeList(FrappeTestCase):
 		self.assertNotIn("last_purchase_rate", result)
 		self.assertNotIn("gross_profit", result)
 
+	@patch("client_akivision.utils.access_policy.enabled", new=lambda: False)
 	@patch("erpnext.stock.utils.get_stock_balance")
 	@patch("client_akivision.api.sales_product_item_details._sales_only_user", return_value=True)
 	@patch("frappe.has_permission", return_value=True)
@@ -80,13 +82,14 @@ class TestSalesProductNativeList(FrappeTestCase):
 		native.return_value = frappe._dict(rate=123, valuation_rate=30)
 		self.assertEqual(get_item_details({"doctype": "Purchase Order", "item_code": "PRODUCT"}), native.return_value)
 
-	def test_real_sales_role_can_create_but_cannot_read_cost_fields(self):
+	@patch("client_akivision.utils.access_policy.enabled", new=lambda: False)
+	def test_sales_and_master_data_user_can_create_but_cannot_read_cost_fields(self):
 		from frappe.model import get_permitted_fields
 		ensure_sales_product_permissions()
 		ensure_schema()
 		user = "product-test-" + uuid4().hex[:12] + "@example.test"
 		frappe.get_doc({"doctype": "User", "email": user, "first_name": "Product test",
-			"send_welcome_email": 0, "roles": [{"role": "Sales User"}]}).insert(ignore_permissions=True)
+			"send_welcome_email": 0, "roles": [{"role": "Sales User"}, {"role": "AKI Master Data Maintainer"}]}).insert(ignore_permissions=True)
 		original_user = frappe.session.user
 		group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
 		uom = frappe.db.get_value("UOM", {}, "name")
@@ -313,6 +316,7 @@ class TestSalesProductNativeList(FrappeTestCase):
 			*selected,
 		], "CSV")
 
+	@patch("client_akivision.utils.access_policy.enabled", new=lambda: False)
 	@patch("frappe.get_roles", return_value=["Sales User"])
 	def test_sales_only_user_cannot_remove_sales_filter(self, get_roles):
 		self.assertIn("`tabItem`.`is_sales_item` = 1", sales_item_query_conditions("sales@example.test"))
@@ -322,6 +326,7 @@ class TestSalesProductNativeList(FrappeTestCase):
 		self.assertTrue(sales_item_has_permission(frappe._dict(is_sales_item=1, disabled=0), ptype="read", user="sales@example.test"))
 		self.assertFalse(sales_item_has_permission(frappe._dict(is_sales_item=0, disabled=0), ptype="write", user="sales@example.test"))
 
+	@patch("client_akivision.utils.access_policy.enabled", new=lambda: False)
 	@patch("frappe.get_roles", return_value=["Sales User", "Stock User"])
 	def test_stock_sales_user_keeps_existing_item_access(self, get_roles):
 		self.assertEqual(sales_item_query_conditions("stock@example.test"), "")
