@@ -1280,6 +1280,33 @@ Planned Start,计划开始
 Planned Finish,计划完成
 Progress Details,进度说明
 Linked Documents,关联单据
+Manual task,手工事项,Project Progress Item
+No linked documents yet,尚未关联单据,Project Progress Item
+Progress details unavailable,暂时无法读取进度说明,Project Progress Item
+Completed {0} of {1} linked documents,关联单据已完成 {0}/{1} 份,Project Progress Item
+{0} linked documents,已关联 {0} 份单据,Project Progress Item
+{0} · Produced {1}/{2} · Process loss {3} · Received {4},{0} · 生产 {1}/{2} · 过程损耗 {3} · 入库 {4},Project Progress Item
+Delivered {0}% · Billed {1}%,送货 {0}% · 开票 {1}%,Project Progress Item
+Accepted {0}/{1} lines · Inspections {2},合格入库完成 {0}/{1} 行 · 质检 {2} 单,Project Progress Item
+Accepted {0}/{1} lines,合格入库完成 {0}/{1} 行,Project Progress Item
+Row {0} {1} · Net accepted {2}/{3} {4},行{0} {1} · 合格净入库 {2}/{3} {4},Project Progress Item
+{0} · {1} · Inspected {2} · Accepted {3} · Rejected {4},{0} · {1} · 检验 {2} · 合格 {3} · 不合格 {4},Project Progress Item
+Not submitted,未提交,Project Progress Item
+"Submitted, awaiting assignee confirmation",单据已提交，待负责人确认,Project Progress Item
+Business exception,业务异常,Project Progress Item
+You cannot change this node's linked document.,您无权更改该节点的关联单据。,Project Progress Item
+Draft,草稿,Work Order
+Submitted,已提交,Work Order
+Not Started,未开始,Work Order
+In Process,进行中,Work Order
+Stock Reserved,已预留库存,Work Order
+Stock Partially Reserved,已部分预留库存,Work Order
+Completed,已完成,Work Order
+Stopped,已停止,Work Order
+Closed,已关闭,Work Order
+Cancelled,已取消,Work Order
+Accepted,合格,Quality Inspection
+Rejected,不合格,Quality Inspection
 No Stage,未分类
 Progress Sequencing,节点推进顺序
 Sequential Nodes,逐节点顺序推进

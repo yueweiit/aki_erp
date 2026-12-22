@@ -16,6 +16,8 @@ async function checkLayout(root, count) {
 		const levels = tops.filter((top, index) => !index || top - tops[index - 1] > 10);
 		return {
 			available, rows: rows.length, levels: levels.length,
+			actual: table.querySelectorAll('td[data-column="actual_completed_on"]').length,
+			editableTime: !!table.querySelector('[data-progress-field="actual_completed_on"]'),
 			clipped: [...el.querySelectorAll('[data-progress-field^="expected_"] input')].some(input =>
 				input.scrollWidth > input.clientWidth + 1),
 			overflow: [el.closest(".section-body"), el, table, table.tBodies[0], ...rows].some(node =>
@@ -24,6 +26,8 @@ async function checkLayout(root, count) {
 		};
 	});
 	assert.equal(result.rows, count);
+	assert.equal(result.actual, count);
+	assert(!result.editableTime);
 	assert(!result.overflow, "Unexpected inner scrolling at " + result.available);
 	assert(!result.clipped, "A date is clipped at " + result.available);
 	if (result.available < 600) assert(result.levels >= 3, "Expected a node card");
@@ -59,12 +63,10 @@ export async function verifyProjectProgressLayout(page) {
 		const first = row(0).locator("textarea");
 		const originalInput = await first.elementHandle();
 		await first.fill("Stage 1");
-		const toggle = row(0).locator("[data-progress-toggle]");
-		await toggle.click();
-		assert.equal(await toggle.getAttribute("aria-expanded"), "true");
-		assert.equal(await root.locator(".client-progress-detail:visible").count(), 1);
-		await toggle.press("Enter");
-		assert.equal(await root.locator(".client-progress-detail:visible").count(), 0);
+		assert.equal(await root.locator("[data-progress-toggle], .client-progress-detail, .client-progress-badge").count(), 0);
+		assert.equal(await row(0).locator('[data-column="actual_completed_on"]').innerText(), "—");
+		assert.equal(await root.locator('th[scope="col"]').count(), 8);
+		await row(0).locator('[data-column="subject"]').click();
 		assert(await originalInput.evaluate(el => el.isConnected && el.value === "Stage 1"));
 		await stages.nth(1).click();
 		await checkLayout(root, 6);
@@ -87,7 +89,7 @@ export async function verifyProjectProgressLayout(page) {
 			assert(await input.evaluate(el => el.isConnected));
 		}
 		await row(10).locator("textarea").fill("Stage 3");
-		await row(10).locator("[data-progress-toggle]").click();
+		await row(10).locator('[data-column="actual_completed_on"]').click();
 		await resize(1366, 768, true);
 		await stages.nth(0).click();
 		assert.equal(await first.inputValue(), "Stage 1");
@@ -170,15 +172,81 @@ export async function verifyProjectProgressReferences(page, {expectedLinks, read
 	assert.equal(await root.locator("[data-fill-progress], [data-edit-progress]").count(), readOnly ? 0 : 2);
 	assert.equal(await root.locator(".client-progress-links a").count(), expectedLinks);
 	const badges = root.locator(".client-progress-badge");
+	assert.equal(await root.locator("[data-progress-toggle]").count(), await badges.count());
+	assert.equal(await root.locator(".client-progress-detail").count(), await badges.count());
+	assert.equal(await root.locator(".client-progress-detail:visible").count(), 0);
 	let total = 0;
 	for (const badge of await badges.all()) {
 		const count = await badge.evaluate(el => Number(el.lastChild.textContent));
 		await badge.click();
-		const links = root.locator(".client-progress-detail:visible a");
+		const detail = root.locator(".client-progress-detail:visible");
+		assert.equal(await detail.locator("dt").count(), 1);
+		assert.equal(await detail.locator("td").getAttribute("colspan"), "8");
+		const links = detail.locator("a");
 		assert.equal(await links.count(), count);
 		for (const link of await links.all()) assert.match(await link.getAttribute("href"), /^\/desk\/[^/]+\/.+/);
 		total += count;
-		await badge.click();
+		await badge.locator("..").press("Enter");
+		assert.equal(await detail.count(), 0);
 	}
 	assert.equal(total, expectedLinks);
+}
+
+// Use a disposable tab on a saved QA project with checks off and at least one readable link.
+// The response is delayed until a stage has changed and an unsaved input is live.
+export async function verifyProjectProgressLateSummary(page, base, project) {
+	const api = "**/api/method/client_akivision.utils.project_progress.get_project_progress_reference_summary";
+	let release;
+	const gate = new Promise(resolve => { release = resolve; });
+	const mock = async route => {
+		const response = await route.fetch();
+		const data = await response.json();
+		const row = data.message.find(item => item.references.length);
+		assert(row);
+		row.progress_summary = "QA <80%>";
+		row.references = Array.from({length: 12}, (_, index) => ({
+			...row.references[0], reference_name: "QA-" + index, progress_summary: "QA <" + (12 - index) + "%>",
+		}));
+		await gate;
+		await route.fulfill({response, json: data});
+	};
+	await page.route(api, mock);
+	try {
+		await page.goto(base + "/desk/project/" + encodeURIComponent(project));
+		await page.waitForFunction(name => window.cur_frm?.doc?.name === name && cur_frm.__progress_reference_request, project);
+		await page.evaluate(() => cur_frm.layout.tabs.find(t => t.df.fieldname === "custom_progress_tab").set_active());
+		const root = section(page);
+		await root.locator("[data-progress-all-stages]").click();
+		await root.locator("[data-fill-progress]").click();
+		const input = root.locator("textarea").first();
+		await input.fill("Draft");
+		const original = await input.elementHandle();
+		const checks = page.locator('[data-fieldname="custom_check_progress_conditions"] input:visible').first();
+		await checks.check();
+		assert.equal(await root.locator("[data-progress-toggle]").count(), 0);
+		release();
+		const label = root.locator('[data-column="subject"] .client-progress-business').first();
+		await label.filter({hasText: "QA <80%>"}).waitFor();
+		assert.equal(await root.locator(".client-progress-detail:visible").count(), 0);
+		const toggle = root.locator("[data-progress-toggle]").first();
+		await toggle.press("Enter");
+		const details = root.locator(".client-progress-detail:visible");
+		assert.equal(await details.locator("a").count(), 12);
+		assert.equal(await details.locator(".client-progress-link-summary:visible").count(), 12);
+		const first = details.locator(".client-progress-links > div").first();
+		assert((await first.locator("a").innerText()).endsWith("QA-0"));
+		assert.equal(await first.locator(".client-progress-link-summary").innerText(), "QA <12%>");
+		assert(!(await details.innerText()).includes("QA <80%>"));
+		await checks.uncheck();
+		assert.equal(await details.locator(".client-progress-link-summary:visible").count(), 0);
+		assert.equal(await root.locator(".client-progress-business").count(), 0);
+		assert.equal(await root.locator(".client-progress-manual").count(), 1);
+		await checks.check();
+		assert(await label.isVisible());
+		assert.equal(await details.locator(".client-progress-link-summary:visible").count(), 12);
+		assert(await original.evaluate(el => el.isConnected && el.value === "Draft"));
+	} finally {
+		release();
+		await page.unroute(api, mock);
+	}
 }

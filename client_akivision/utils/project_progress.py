@@ -8,11 +8,10 @@ from frappe.permissions import get_allowed_docs_for_doctype, has_user_permission
 from frappe.utils import add_days, date_diff, flt, getdate, now_datetime, today
 
 from client_akivision.utils.project_business_progress import MANUAL_COMPLETION_SOURCE
-
-
-SUPPORTED_REFERENCE_DOCTYPES = (
-	"Sales Order", "Purchase Order", "Material Request", "BOM", "Work Order",
-	"Delivery Note", "Purchase Receipt", "Sales Invoice", "Purchase Invoice", "Stock Entry",
+from client_akivision.utils.project_progress_summary import (
+	SUPPORTED_REFERENCE_DOCTYPES,
+	progress_views,
+	restore_progress_fields,
 )
 
 PROGRESS_REFERENCE_FIELDS = [
@@ -272,7 +271,7 @@ def remove_progress_selection(doc, method=None):
 		_delete_progress_references(doc.doctype, doc.name)
 
 
-def _validate_reference(row):
+def _validate_reference(row, *, missing_sources=()):
 	if row.completion_rule != "Document Submitted":
 		return
 	if row.reference_doctype and row.reference_doctype not in SUPPORTED_REFERENCE_DOCTYPES:
@@ -281,6 +280,10 @@ def _validate_reference(row):
 		frappe.throw(_("节点 {0} 的关联表单必须支持提交").format(row.subject))
 	if row.reference_name and not row.reference_doctype:
 		frappe.throw(_("节点 {0} 选择关联单据前必须先选择表单").format(row.subject))
+	# A refresh already recorded this deleted source as a blocking exception.
+	# Ordinary form saves always validate the binding, including missing documents.
+	if (row.name, row.reference_doctype, row.reference_name) in missing_sources:
+		return
 	if row.reference_name and not frappe.db.exists(row.reference_doctype, row.reference_name):
 		frappe.throw(_("节点 {0} 的关联单据不存在").format(row.subject))
 	if row.reference_name and frappe.get_meta(row.reference_doctype).has_field("project"):
@@ -351,7 +354,7 @@ def _ensure_milestone_codes(rows):
 		next_number += 1
 
 
-def calculate_project_progress(doc, as_of=None):
+def calculate_project_progress(doc, as_of=None, *, missing_sources=()):
 	rows = list(doc.get("custom_project_progress_items") or [])
 	_ensure_milestone_codes(rows)
 	as_of = getdate(as_of or today())
@@ -373,7 +376,7 @@ def calculate_project_progress(doc, as_of=None):
 			frappe.throw(_("节点 {0} 必须填写计划完成日期").format(row.subject))
 		if row.expected_start_date and getdate(row.expected_end_date) < getdate(row.expected_start_date):
 			frappe.throw(_("节点 {0} 的计划完成日期不能早于计划开始日期").format(row.subject))
-		_validate_reference(row)
+		_validate_reference(row, missing_sources=missing_sources)
 		has_new_references = row.name and frappe.db.exists("Project Progress Reference", {"progress_item": row.name})
 		if doc.get("custom_progress_mode") != "业务完成模式" and row.completion_rule == "Document Submitted" and row.reference_doctype and row.reference_name and not has_new_references:
 			submitted = frappe.db.get_value(row.reference_doctype, row.reference_name, "docstatus") == 1
@@ -410,6 +413,7 @@ def calculate_project_progress(doc, as_of=None):
 
 def validate_project_progress(doc, method=None):
 	from client_akivision.utils.project_workbench import validate_project
+	restore_progress_fields(doc)
 	validate_project(doc)
 	if not doc.get("custom_project_stage"):
 		doc.custom_project_stage = "待处理"
@@ -516,7 +520,7 @@ def _start_progress_row(row, started_on=None):
 	return started_on
 
 
-def _persist_project_totals(project):
+def _persist_project_totals(project, *, missing_sources=()):
 	doc = frappe.get_doc("Project", project) if isinstance(project, str) else project
 	# Once a project is running, only start the very first node automatically.
 	# Later nodes must be explicitly started, so the previous node can be closed
@@ -534,7 +538,7 @@ def _persist_project_totals(project):
 	for row in doc.get("custom_project_progress_items") or []:
 		if row.status == "已完成":
 			_sync_row_duration(row, row.get("actual_completed_on"))
-	result = calculate_project_progress(doc)
+	result = calculate_project_progress(doc, missing_sources=missing_sources)
 	project_stage = doc.get("custom_project_stage") or "待处理"
 	if result["actual"] >= 100 - 0.01 and doc.get("custom_progress_mode") != "业务完成模式":
 		project_stage = "已完成"
@@ -625,44 +629,23 @@ def get_project_progress_reference_summary(project):
 	rows = frappe.get_all(
 		"Project Progress Item",
 		filters={"parent": project, "parenttype": "Project"},
-		fields=["name", "milestone_code", "subject", "status", "actual_completed_on", "idx"],
+		fields=[
+			"name", "parent", "milestone_code", "subject", "status", "actual_completed_on", "idx",
+			"reference_doctype", "reference_name", "business_details", "business_summary", "completion_rule",
+		],
 		order_by="idx asc",
 	)
-	if not rows:
-		return []
-	links = frappe.get_all(
-		"Project Progress Reference",
-		filters={"project": project},
-		fields=[
-			"progress_item", "reference_doctype", "reference_name", "status",
-			"actual_completed_on", "completed_by",
-		],
-		order_by="modified asc",
-	)
-	links_by_row = {}
-	for link in links:
-		if not frappe.has_permission(link.reference_doctype, "read", doc=link.reference_name):
-			continue
-		link.status_label = {
-			"Draft": _("草稿"),
-			"Completed": _("已完成"),
-			"Cancelled": _("已取消"),
-		}.get(link.status, link.status)
-		link.doctype_label = _(link.reference_doctype)
-		links_by_row.setdefault(link.progress_item, []).append(link)
-	for row in rows:
-		row.references = links_by_row.get(row.name, [])
-		# Older nodes may only have the original single-document binding.
-		legacy = frappe.db.get_value("Project Progress Item", row.name, ["reference_doctype", "reference_name"], as_dict=True)
-		if legacy.reference_doctype and legacy.reference_name and not any(
-			link.reference_doctype == legacy.reference_doctype and link.reference_name == legacy.reference_name
-			for link in row.references
-		) and frappe.has_permission(legacy.reference_doctype, "read", doc=legacy.reference_name):
-			row.references.append(frappe._dict(reference_doctype=legacy.reference_doctype,
-				reference_name=legacy.reference_name, doctype_label=_(legacy.reference_doctype)))
-		row.reference_count = len(row.references)
-		row.completed_reference_count = len([link for link in row.references if link.status == "Completed"])
-	return rows
+	views = progress_views(rows)
+	return [
+		frappe._dict(
+			name=row.name, milestone_code=row.milestone_code, subject=row.subject, status=row.status,
+			actual_completed_on=row.actual_completed_on, idx=row.idx, references=views[row.name].references,
+			progress_summary=views[row.name].progress_summary,
+			reference_count=len(views[row.name].references),
+			completed_reference_count=sum(link.status == "Completed" for link in views[row.name].references),
+		)
+		for row in rows
+	]
 
 
 def scheduled_recalculate_project_progress():

@@ -256,11 +256,16 @@
 	color: inherit;
 }
 
-.client-project-progress-overview col[data-column="subject"] { width: 19%; }
-.client-project-progress-overview col[data-column="responsible_user"] { width: 20%; }
-.client-project-progress-overview col[data-column="weight"] { width: 8%; }
-.client-project-progress-overview col[data-column^="expected_"] { width: 13%; }
-.client-project-progress-overview col[data-column="status"] { width: 9%; }
+.client-project-progress-overview col[data-column="subject"] { width: 16%; }
+.client-project-progress-overview col[data-column="responsible_user"] { width: 16%; }
+.client-project-progress-overview col[data-column="weight"] { width: 7.5%; }
+.client-project-progress-overview col[data-column^="expected_"] { width: 12.5%; }
+.client-project-progress-overview col[data-column="actual_completed_on"] { width: 16.5%; }
+.client-project-progress-overview col[data-column="status"] { width: 7%; }
+
+.client-project-progress-overview td[data-column="actual_completed_on"] {
+	font-variant-numeric: tabular-nums;
+}
 
 .client-project-progress-overview thead {
 	position: sticky;
@@ -315,7 +320,7 @@
 	overflow-wrap: anywhere;
 }
 
-.client-progress-subject::before {
+button.client-progress-subject::before {
 	content: "";
 	width: 7px;
 	height: 7px;
@@ -332,6 +337,7 @@
 
 .client-progress-badge {
 	display: inline-block;
+	flex: none;
 	padding: 0 6px;
 	border-radius: 10px;
 	font-size: var(--text-xs);
@@ -339,9 +345,15 @@
 	background: var(--blue-50);
 }
 
+.client-progress-business {
+	font-size: var(--text-sm);
+	white-space: pre-line;
+}
+
 .client-progress-detail dl {
 	display: flex;
-	gap: 10px 24px;
+	align-items: baseline;
+	gap: 4px 16px;
 	flex-wrap: wrap;
 	margin: 0;
 	padding: 4px 16px;
@@ -349,11 +361,6 @@
 
 .client-progress-detail td {
 	background: var(--subtle-fg);
-}
-
-.client-progress-detail dl > div {
-	flex: 1 1 220px;
-	min-width: 0;
 }
 
 .client-progress-detail dt {
@@ -368,9 +375,17 @@
 }
 
 .client-progress-links {
+	display: grid;
+	min-width: 0;
+	gap: 4px;
+	overflow-wrap: anywhere;
+}
+
+.client-progress-links > div {
 	display: flex;
+	min-width: 0;
 	flex-wrap: wrap;
-	gap: 4px 16px;
+	gap: 2px 12px;
 }
 
 .client-progress-links a {
@@ -442,7 +457,6 @@
 	.client-project-progress-overview td[data-column="responsible_user"] { grid-column: span 4; }
 	.client-project-progress-overview td[data-column="weight"] { grid-column: span 2; }
 	.client-project-progress-overview td[data-column="status"] { grid-column: 11 / span 2; grid-row: 1; }
-	.client-project-progress-overview td[data-column="remarks"] { grid-column: span 6; }
 
 	.client-project-progress-overview td[data-label]::before {
 		content: attr(data-label);
@@ -473,7 +487,6 @@
 	.client-project-progress-overview td[data-column="subject"] { grid-column: span 8; }
 	.client-project-progress-overview td[data-column="status"] { grid-column: 9 / span 4; text-align: end; }
 	.client-project-progress-overview td[data-column="status"]::before { display: none; }
-	.client-project-progress-overview td[data-column="remarks"] { grid-column: 1 / -1; }
 	.client-progress-detail dl { padding: 4px; }
 }
 
@@ -493,7 +506,7 @@
 	.client-project-progress-overview td[data-column="subject"] { grid-column: 1; }
 	.client-project-progress-overview td[data-column="status"] { grid-column: 2; }
 
-	.client-project-progress-overview td:is([data-column="weight"], [data-column^="expected_"]) {
+	.client-project-progress-overview td:is([data-column="weight"], [data-column^="expected_"], [data-column="actual_completed_on"]) {
 		display: flex;
 		align-items: center;
 		gap: 4px 8px;

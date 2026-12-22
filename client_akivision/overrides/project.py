@@ -33,6 +33,12 @@ class TimesheetProjectUpdateMixin:
 
 
 class ProjectProgressMixin:
+	def apply_fieldlevel_read_permissions(self):
+		from client_akivision.utils.project_progress_summary import filter_project_progress
+
+		super().apply_fieldlevel_read_permissions()
+		filter_project_progress(self)
+
 	def update_percent_complete(self):
 		from client_akivision.utils.project_business_progress import MODE
 

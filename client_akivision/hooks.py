@@ -88,7 +88,7 @@ app_include_css = [
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
 	"/assets/client_akivision/css/hide_fieldname_tooltips.css?v=2026102201",
 	"/assets/client_akivision/css/company_header_logo.css?v=2026122202",
-	"/assets/client_akivision/css/project_form_layout.css?v=2026122202",
+	"/assets/client_akivision/css/project_form_layout.css?v=2026122204",
 	"/assets/client_akivision/css/purchase_order_form.css?v=2026101312",
 	"/assets/client_akivision/css/stock_entry_form.css?v=2026122201",
 	"/assets/client_akivision/css/purchase_return_form.css?v=2026101301",
@@ -584,7 +584,10 @@ doc_events = {
 			"client_akivision.utils.project_progress.validate_project_progress",
 			"client_akivision.utils.project_files.validate_project_files",
 		],
-		"before_print": "client_akivision.utils.project_permissions.filter_project_print_fields",
+		"before_print": [
+			"client_akivision.utils.project_permissions.filter_project_print_fields",
+			"client_akivision.utils.project_progress_summary.filter_project_progress",
+		],
 		"on_update": [
 			"client_akivision.utils.project_files.log_project_file_changes",
 			"client_akivision.utils.project_permissions._sync_auto_members",
@@ -863,6 +866,7 @@ for _event in ("before_insert", "validate", "before_submit", "before_cancel"):
 doc_events["*"].setdefault("before_validate", []).append("client_akivision.utils.access_policy.protect_cost_inputs")
 before_request.append("client_akivision.utils.access_policy.before_request")
 after_request.append("client_akivision.utils.access_policy_output.after_request")
+after_request.append("client_akivision.utils.project_progress_summary.after_request")
 after_migrate.append("client_akivision.utils.access_policy_setup.ensure_schema")
 after_install.append("client_akivision.utils.access_policy_setup.ensure_schema")
 for _event in ("before_print",):

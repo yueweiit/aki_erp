@@ -339,9 +339,10 @@ function progress_manual_hint() {
 	return `<div class="client-progress-manual text-muted">${frappe.utils.escape_html(__("Manual completion; business condition checks are disabled."))}</div>`;
 }
 
-function progress_business_summary(row) {
+function progress_business_summary(summary) {
+	if (!summary) return "";
 	const escape = frappe.utils.escape_html;
-	return `<div class="client-progress-business"><dt>${escape(__("Progress Details"))}</dt><dd>${escape(row.business_summary || "—")}</dd></div>`;
+	return `<div class="client-progress-business text-muted"><span class="sr-only">${escape(__("Progress Details"))} </span>${escape(summary)}</div>`;
 }
 
 function refresh_progress_conditions(frm) {
@@ -352,11 +353,12 @@ function refresh_progress_conditions(frm) {
 	const enabled = progress_checks_enabled(frm.doc);
 	wrapper.querySelector(".client-progress-manual")?.remove();
 	if (!enabled) wrapper.querySelector("table").insertAdjacentHTML("beforebegin", progress_manual_hint());
+	for (const text of wrapper.querySelectorAll(".client-progress-link-summary")) text.hidden = !enabled;
 	for (const tr of wrapper.querySelectorAll("[data-progress-row]")) {
-		const details = tr.nextElementSibling.querySelector("dl");
-		details.querySelector(".client-progress-business")?.remove();
-		const row = frm.doc.custom_project_progress_items[Number(tr.dataset.progressRow)];
-		if (enabled && row) details.insertAdjacentHTML("afterbegin", progress_business_summary(row));
+		const subject = tr.querySelector('[data-column="subject"]');
+		subject.querySelector(".client-progress-business")?.remove();
+		const latest = frm.__progress_references?.get(tr.dataset.progressName);
+		if (enabled && latest) subject.insertAdjacentHTML("beforeend", progress_business_summary(latest.progress_summary));
 	}
 }
 
@@ -380,7 +382,7 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 	if (fetchReferences || frappe.boot?.aki_amount_protection?.enabled) frm.__progress_references = new Map();
 	// Use the latest read-only execution state across stage changes, never modifying a draft.
 	const rows = (frm.doc.custom_project_progress_items || []).map(row => ({
-		...row, references: [], ...frm.__progress_references?.get(row.name),
+		...row, references: [], progress_summary: "", ...frm.__progress_references?.get(row.name),
 	}));
 	const canWrite = !frm.read_only && !frappe.boot?.read_only && frm.has_perm("write") && frm.doc.docstatus === 0;
 	const filling = canWrite && !!frm.__progress_filling;
@@ -423,19 +425,26 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 			if (frm.doc !== project || frm.__progress_reference_request !== request || frappe.boot?.aki_amount_protection?.enabled) return;
 			frm.__progress_references = new Map((response.message || []).map(row => [row.name, {
 				references: row.references || [], status: row.status, actual_completed_on: row.actual_completed_on,
+				progress_summary: row.progress_summary,
 			}]));
+			for (const name of frm.__progress_expanded) {
+				if (!frm.__progress_references.get(name)?.references.length) frm.__progress_expanded.delete(name);
+			}
 			// Requests can finish after a stage switch or while a field is being edited.
-			for (const button of wrapper.querySelectorAll("[data-progress-toggle]")) {
-				const latest = frm.__progress_references.get(button.dataset.progressToggle);
-				const links = latest?.references || [];
-				const tr = button.closest("tr");
-				const details = tr.nextElementSibling;
-				button.querySelector(".client-progress-count").innerHTML = progress_reference_count(links);
-				details.querySelector(".client-progress-links").innerHTML = progress_reference_links(links);
-				if (latest) {
-					tr.querySelector('[data-column="status"]').textContent = progress_node_status(latest);
-					details.querySelector(".client-progress-completion dd").textContent = format_project_completion_time(latest.actual_completed_on);
-				}
+			const enabled = progress_checks_enabled(project);
+			for (const tr of wrapper.querySelectorAll("[data-progress-row]")) {
+				const index = Number(tr.dataset.progressRow);
+				const row = project.custom_project_progress_items[index];
+				const latest = frm.__progress_references.get(tr.dataset.progressName);
+				if (!latest || row?.name !== tr.dataset.progressName) continue;
+				tr.querySelector('[data-column="status"]').textContent = progress_node_status(latest);
+				tr.querySelector('[data-column="actual_completed_on"]').textContent = format_project_completion_time(latest.actual_completed_on);
+				const open = frm.__progress_expanded.has(row.name);
+				const subject = tr.querySelector('[data-column="subject"]');
+				subject.innerHTML = progress_subject_html({...row, ...latest}, index, enabled, open);
+				if (tr.nextElementSibling?.classList.contains("client-progress-detail")) tr.nextElementSibling.remove();
+				if (latest.references.length) tr.insertAdjacentHTML("afterend",
+					progress_detail_html(latest.references, index, open, tr.cells.length, enabled));
 			}
 		},
 	});
@@ -464,15 +473,16 @@ function bind_progress_navigation(frm, wrapper) {
 			target.scrollIntoView({block: "start"});
 		}
 	});
-	for (const button of wrapper.querySelectorAll("[data-progress-toggle]")) {
-		button.addEventListener("click", () => {
-			const detail = button.closest("tr").nextElementSibling;
-			detail.hidden = !detail.hidden;
-			button.setAttribute("aria-expanded", String(!detail.hidden));
-			if (detail.hidden) frm.__progress_expanded.delete(button.dataset.progressToggle);
-			else frm.__progress_expanded.add(button.dataset.progressToggle);
-		});
-	}
+	// Permission-filtered links may arrive after the editable cells are already in use.
+	wrapper.querySelector("tbody").addEventListener("click", ({target}) => {
+		const button = target.closest("[data-progress-toggle]");
+		if (!button) return;
+		const detail = button.closest("tr").nextElementSibling;
+		detail.hidden = !detail.hidden;
+		button.setAttribute("aria-expanded", String(!detail.hidden));
+		if (detail.hidden) frm.__progress_expanded.delete(button.dataset.progressToggle);
+		else frm.__progress_expanded.add(button.dataset.progressToggle);
+	});
 	wrapper.querySelector("[data-progress-jump]")?.addEventListener("change", ({target}) => {
 		if (!target.value) return;
 		const group = wrapper.querySelector(`[data-progress-group="${Number(target.value)}"]`);
@@ -575,18 +585,34 @@ function get_progress_reference_summary_wrapper(frm) {
 	return wrapper;
 }
 
-function progress_reference_count(links) {
-	if (!links.length) return "";
-	const label = frappe.utils.escape_html(__("Linked Documents"));
-	return `<span class="client-progress-badge" title="${label}"><span class="sr-only">${label} </span>${links.length}</span>`;
+function progress_subject_html(row, index, checksEnabled, open) {
+	const escape = frappe.utils.escape_html;
+	const subject = escape(row.subject || "—");
+	const count = row.references?.length;
+	const label = escape(__("Linked Documents"));
+	const title = count ? `<button type="button" class="client-progress-subject" data-progress-toggle="${escape(row.name)}"
+		aria-expanded="${open}" aria-controls="client-progress-details-${index}" title="${label}">
+		<span>${subject}</span>
+		<span class="client-progress-badge"><span class="sr-only">${label} </span>${count}</span>
+	</button>` : `<span class="client-progress-subject">${subject}</span>`;
+	return title + (checksEnabled ? progress_business_summary(row.progress_summary) : "");
 }
 
-function progress_reference_links(links) {
+function progress_detail_html(links, index, open, columnCount, checksEnabled) {
+	if (!links?.length) return "";
 	const escape = frappe.utils.escape_html;
-	return links.map(({reference_doctype, reference_name, doctype_label}) => {
+	const anchors = links.map(({reference_doctype, reference_name, doctype_label, progress_summary}) => {
 		const url = frappe.utils.get_form_link(reference_doctype, reference_name);
-		return `<a href="${escape(url)}">${escape(doctype_label || reference_doctype)} ${escape(reference_name)}</a>`;
-	}).join("") || "—";
+		const link = `<a href="${escape(url)}">${escape(doctype_label || reference_doctype)} ${escape(reference_name)}</a>`;
+		const summary = links.length > 1 && progress_summary
+			? `<span class="client-progress-link-summary text-muted"${checksEnabled ? "" : " hidden"}>${escape(progress_summary)}</span>` : "";
+		return `<div>${link}${summary}</div>`;
+	}).join("");
+	return `<tr class="client-progress-detail" id="client-progress-details-${index}" ${open ? "" : "hidden"}>
+		<td colspan="${columnCount}"><dl>
+			<dt>${escape(__("Linked Documents"))}</dt><dd class="client-progress-links">${anchors}</dd>
+		</dl></td>
+	</tr>`;
 }
 
 function progress_node_status(row) {
@@ -617,55 +643,46 @@ function build_progress_reference_summary_html(rows, checksEnabled = true, filli
 			${stageButton(null, escape(__("All Stages")), rows.length)}
 		</div>` : "";
 	const showGroups = activeStage === null && stages.size > 1;
-	const jump = showGroups ? `
-		<tr><th colspan="7" class="client-progress-jump">
-			<select data-progress-jump aria-label="${escape(__("Jump to Stage"))}">
-				<option value="">${escape(__("Jump to Stage"))}</option>
-				${[...stages].map(([stage, {first}]) => `<option value="${first}">${stageLabel(stage)}</option>`).join("")}
-			</select>
-		</th></tr>` : "";
 	const columns = {
 		subject: __("节点名称", null, "Project Progress Item"),
 		responsible_user: __("负责人", null, "Project Progress Item"),
 		weight: __("权重", null, "Project Progress Item"),
 		expected_start_date: __("Planned Start"), expected_end_date: __("Planned Finish"),
+		actual_completed_on: __("Actual Completion Time"),
 		status: __("状态", null, "Project Progress Item"),
 		remarks: __("备注", null, "Project Progress Item"),
 	};
+	const columnCount = Object.keys(columns).length;
+	const editable = new Set(["responsible_user", "weight", "expected_start_date", "expected_end_date", "remarks"]);
+	const jump = showGroups ? `
+		<tr><th colspan="${columnCount}" class="client-progress-jump">
+			<select data-progress-jump aria-label="${escape(__("Jump to Stage"))}">
+				<option value="">${escape(__("Jump to Stage"))}</option>
+				${[...stages].map(([stage, {first}]) => `<option value="${first}">${stageLabel(stage)}</option>`).join("")}
+			</select>
+		</th></tr>` : "";
 	const body = visibleRows.map(({row, index, stage}, visibleIndex) => {
-		const references = row.references || [];
 		const open = expanded.has(row.name);
 		const group = showGroups && visibleRows[visibleIndex - 1]?.stage !== stage ? `
-			<tr class="client-progress-group"><th colspan="7" tabindex="-1" data-progress-group="${index}">${stageLabel(stage)}</th></tr>` : "";
+			<tr class="client-progress-group"><th colspan="${columnCount}" tabindex="-1" data-progress-group="${index}">${stageLabel(stage)}</th></tr>` : "";
 		const cell = (fieldname, value) => {
-			const content = filling && canWrite && fieldname !== "status"
+			const content = filling && canWrite && editable.has(fieldname)
 				? `<div class="client-progress-input" data-progress-index="${index}" data-progress-field="${fieldname}"></div>`
 				: value;
 			return `<td data-column="${fieldname}" data-label="${escape(columns[fieldname])}">${content}</td>`;
 		};
 		return `${group}
-			<tr data-progress-row="${index}">
-				<td data-column="subject">
-					<button type="button" class="client-progress-subject" data-progress-toggle="${escape(row.name || "")}"
-						aria-expanded="${open}" aria-controls="client-progress-details-${index}" title="${escape(__("Node Details"))}">
-						<span>${text(row.subject)}</span>
-						<span class="client-progress-count">${progress_reference_count(references)}</span>
-					</button>
-				</td>
+			<tr data-progress-row="${index}" data-progress-name="${escape(row.name || "")}">
+				<td data-column="subject">${progress_subject_html(row, index, checksEnabled, open)}</td>
 				${cell("responsible_user", text(row.responsible_user))}
 				${cell("weight", escape(String(flt(row.weight, 2))) + "%")}
 				${cell("expected_start_date", date(row.expected_start_date))}
 				${cell("expected_end_date", date(row.expected_end_date))}
+				${cell("actual_completed_on", escape(format_project_completion_time(row.actual_completed_on)))}
 				${cell("status", text(progress_node_status(row)))}
 				${cell("remarks", text(row.remarks))}
 			</tr>
-			<tr class="client-progress-detail" id="client-progress-details-${index}" ${open ? "" : "hidden"}>
-				<td colspan="7"><dl>
-					${checksEnabled ? progress_business_summary(row) : ""}
-					<div class="client-progress-completion"><dt>${escape(__("Actual Completion Time"))}</dt><dd>${escape(format_project_completion_time(row.actual_completed_on))}</dd></div>
-					<div><dt>${escape(__("Linked Documents"))}</dt><dd class="client-progress-links">${progress_reference_links(references)}</dd></div>
-				</dl></td>
-			</tr>`;
+			${progress_detail_html(row.references, index, open, columnCount, checksEnabled)}`;
 	}).join("");
 	return `
 		<div class="client-progress-toolbar">
@@ -684,7 +701,7 @@ function build_progress_reference_summary_html(rows, checksEnabled = true, filli
 			<thead>${jump}<tr class="client-progress-headings">
 				${Object.values(columns).map(label => `<th scope="col">${escape(label)}</th>`).join("")}
 			</tr></thead>
-			<tbody>${body || `<tr><td colspan="7" class="text-muted">${__("Select a progress template to load all stages and nodes, or add custom nodes in the node editor.")}</td></tr>`}</tbody>
+			<tbody>${body || `<tr><td colspan="${columnCount}" class="text-muted">${__("Select a progress template to load all stages and nodes, or add custom nodes in the node editor.")}</td></tr>`}</tbody>
 		</table>`;
 }
 

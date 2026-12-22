@@ -65,10 +65,14 @@ test("disabled-check overview also switches back to English without rewriting sa
 	assert.equal(row.business_summary, zh);
 });
 
-test("enabled checks preserve actual business progress text", () => {
+test("enabled checks show the permission-filtered summary under the subject without a document number", () => {
 	const context = setup("zh");
-	const html = context.build_progress_reference_summary_html([{business_summary: "PO-001: received 80%"}], true);
-	assert(html.includes("PO-001: received 80%"));
+	const row = {subject: "Receipt", business_summary: "PO-001: received 80%", progress_summary: "received 80%"};
+	const html = context.build_progress_reference_summary_html([row], true);
+	assert.match(html, /data-column="subject">.*Receipt.*client-progress-business.*received 80%.*<\/td>/);
+	assert(!html.includes("PO-001"));
+	assert(!context.build_progress_reference_summary_html([row], false).includes("received 80%"));
+	assert(!context.build_progress_reference_summary_html([{business_summary: "SECRET"}]).includes("SECRET"));
 	assert(!html.includes(zh));
 });
 
@@ -451,7 +455,8 @@ test("grouped filling leaves stage and subject as text and exposes only planning
 	];
 	const html = context.build_progress_reference_summary_html(rows, true, true, true);
 	assert(!html.includes("rowspan"));
-	assert.equal((html.match(/scope="col"/g) || []).length, 7);
+	assert.equal((html.match(/scope="col"/g) || []).length, 8);
+	assert.match(html, /Planned Finish<\/th><th scope="col">Actual Completion Time<\/th><th scope="col">状态/);
 	assert(!html.includes("data-progress-jump"));
 	assert(!html.includes("data-progress-group"));
 	assert(html.includes("Project Initiation (2)"));
@@ -498,7 +503,7 @@ test("stage navigation keeps later-stage edits bound to their original row", () 
 	assert(!closure.includes("data-progress-jump"));
 });
 
-test("manual completion is explained once and expandable details show the actual second", () => {
+test("manual completion is explained once and actual seconds are always read-only with no empty expanders", () => {
 	const context = setup("zh");
 	const rows = Array.from({length: 38}, (_, i) => ({
 		name: "node-" + i, progress_category: "stage-" + Math.floor(i / 5),
@@ -509,9 +514,10 @@ test("manual completion is explained once and expandable details show the actual
 	assert(!html.includes(hint));
 	assert.equal(html.match(/data-progress-row=/g).length, 38);
 	assert.equal(html.match(/data-progress-group=/g).length, 8);
-	assert.equal(html.match(/aria-expanded="false" aria-controls=/g).length, 38);
-	assert.equal(html.match(/id="client-progress-details-\d+" hidden/g).length, 38);
-	assert.equal(html.match(/<dt>Actual Completion Time<\/dt><dd>2027-01-02 11:23:37<\/dd>/g).length, 38);
+	assert(!/data-progress-toggle=|client-progress-detail|client-progress-business/.test(html));
+	assert.equal(html.match(/colspan="8"/g).length, 9);
+	assert.equal(html.match(/data-column="actual_completed_on"[^>]*>2027-01-02 11:23:37<\/td>/g).length, 38);
+	assert(!html.includes('data-progress-field="actual_completed_on"'));
 	assert.equal(html.match(/data-progress-field=/g).length, 38 * 5);
 });
 
@@ -531,21 +537,29 @@ test("completion times use the viewer's date and time zone without changing plan
 		{actual_completed_on: null},
 	]);
 	assert.match(html, /2027-01-03<\/td>/);
-	assert.match(html, /<dd>01\/01\/2027 17:02:03<\/dd>/);
-	assert.match(html, /<dt>Actual Completion Time<\/dt><dd>—<\/dd>/);
+	assert.match(html, /data-column="actual_completed_on"[^>]*>01\/01\/2027 17:02:03<\/td>/);
+	assert.match(html, /data-column="actual_completed_on"[^>]*>—<\/td>/);
 });
 
 test("only server-visible documents are counted, escaped and linked, including during filling", () => {
 	const context = setup("en");
-	const rows = [{name: 'key"1', subject: "Order", business_summary: "<description>",
+	const rows = [{name: 'key"1', subject: "Order", progress_summary: "<description>",
 		reference_name: "HIDDEN", reference_count: 7, references: [
-			{reference_doctype: "Sales Order", reference_name: "SO/1", doctype_label: "<label>"},
-			{reference_doctype: "Work Order", reference_name: 'WO"<2>'},
+			{reference_doctype: "Sales Order", reference_name: "SO/1", doctype_label: "<label>", progress_summary: "20%"},
+			{reference_doctype: "Work Order", reference_name: 'WO"<2>', progress_summary: "<80%>"},
 		]}, {name: "other", reference_name: "SECRET"}];
 	const html = context.build_progress_reference_summary_html(rows, true, true, true, null, false, new Set(['key"1']));
 	assert.match(html, /data-progress-toggle="key&quot;1"\s+aria-expanded="true"/);
 	assert.match(html, /aria-controls="client-progress-details-0"/);
-	assert.match(html, /id="client-progress-details-1" hidden/);
+	assert(!html.includes("client-progress-details-1"));
+	assert.equal(html.match(/data-progress-toggle=/g).length, 1);
+	const detail = html.match(/<tr class="client-progress-detail"[\s\S]+?<\/tr>/)[0];
+	assert.match(detail, /colspan="8"[\s\S]*<dt>Linked Documents<\/dt>/);
+	assert(!/description|Actual Completion Time|Progress Details/.test(detail));
+	assert.match(detail, /SO\/1<\/a><span[^>]+>20%<\/span><\/div>/);
+	assert.match(detail, /WO&quot;&lt;2&gt;<\/a><span[^>]+>&lt;80%&gt;<\/span><\/div>/);
+	assert(!html.split(detail)[0].includes("20%"));
+	assert.match(context.build_progress_reference_summary_html(rows, false), /text-muted" hidden>20%/);
 	assert.equal(html.match(/class="client-progress-badge"/g).length, 1);
 	assert.match(html, /Linked Documents <\/span>2<\/span>/);
 	assert.match(html, /href="\/desk\/sales-order\/SO%2F1"/);
@@ -561,7 +575,9 @@ test("read-only and empty overviews cannot expose inputs or an unusable jump men
 	for (const result of [rows, []]) {
 		const html = context.build_progress_reference_summary_html(result, false, true, false, null);
 		assert(!/data-fill-progress|data-edit-progress|data-progress-field|data-progress-jump/.test(html));
-		assert.equal((html.match(/data-progress-toggle=/g) || []).length, result.length);
+		assert(!html.includes("data-progress-toggle="));
+		assert.equal((html.match(/<td data-column="actual_completed_on"/g) || []).length, result.length);
+		if (!result.length) assert(html.includes('colspan="8"'));
 		if (!result.length) assert(!html.includes(hint));
 	}
 });

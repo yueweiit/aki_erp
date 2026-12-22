@@ -209,7 +209,7 @@ def validate_project_finance_access(doc, method=None):
 			frappe.throw(_("Only finance users may edit project budget and cost inputs."), frappe.PermissionError)
 
 
-def filter_project_print_fields(doc, method=None):
+def filter_project_print_fields(doc, method=None, print_settings=None):
 	"""Keep standard Project print formats from bypassing field-level reads."""
 	if is_project_finance_user():
 		return

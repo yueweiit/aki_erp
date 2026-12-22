@@ -12,6 +12,7 @@ from client_akivision.utils.project_business_progress import (
 	refresh_project,
 )
 from client_akivision.utils.project_lifecycle import checks_enabled, node_is_unlocked, validate_sequence, validate_started_sequence
+from client_akivision.utils.project_progress_summary import progress_views
 
 
 def is_admin():
@@ -48,7 +49,15 @@ def validate_project(doc):
 				frappe.throw("节点负责人必须是启用的系统用户")
 		previous = old_rows.get(row.name)
 		if previous:
-			for field in ("status", "actual_started_on", "actual_completed_on", "completed_by", "completion_source", "business_exception", "business_details", "business_summary"):
+			# Desk serializes timestamps to strings. Compare the same instant, including
+			# microseconds, so an unrelated planning edit cannot move an execution time.
+			for field, label in (
+				("actual_started_on", _("Actual Start Time")),
+				("actual_completed_on", _("Actual Completion Time")),
+			):
+				if isinstance(row.get(field), str):
+					row.set(field, _parse_actual_time(row.get(field), label) if row.get(field) else None)
+			for field in ("status", "actual_started_on", "actual_completed_on", "completed_by", "completion_source"):
 				if row.get(field) != previous.get(field):
 					frappe.throw("节点执行状态请通过工作台操作，不能直接修改")
 		elif row.status not in (None, "", "待开始") or row.actual_completed_on:
@@ -81,7 +90,7 @@ def checked_node(node, *, for_update=False):
 
 
 def _workbench_state(project, row):
-	"""Share the same permitted status and summary between the list and the process dialog."""
+	"""Compute the bucket before pagination, without reading any source document."""
 	unlocked = node_is_unlocked(project, row)
 	if row.status == "已完成":
 		bucket = "已完成"
@@ -91,12 +100,22 @@ def _workbench_state(project, row):
 		bucket = "未来节点"
 	else:
 		bucket = "待处理" if row.status == "待开始" else "进行中"
-	return {
-		"bucket": bucket,
-		"unlocked": unlocked,
-		"business_summary": (row.business_summary or "") if checks_enabled(project)
-		else _("Manual completion; business condition checks are disabled."),
-	}
+	return {"bucket": bucket, "unlocked": unlocked}
+
+
+def _workbench_summaries(page, projects):
+	"""Reuse the loaded project snapshots, and check source access only for the requested page."""
+	names = {row.name for row in page}
+	parents = {row.parent for row in page if row.check_completion_conditions}
+	views = progress_views([
+		item for parent in parents
+		for item in projects[parent].custom_project_progress_items if item.name in names
+	])
+	for row in page:
+		if not row.check_completion_conditions:
+			row.business_summary = _("Manual completion; business condition checks are disabled.")
+		else:
+			row.business_summary = views[row.name].progress_summary if row.name in views else ""
 
 
 @frappe.whitelist()
@@ -111,7 +130,6 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	rows = frappe.get_all("Project Progress Item", filters=filters, fields=[
 		"name", "parent", "milestone_code", "predecessor_codes", "subject", "progress_category", "responsible_user",
 		"status", "expected_end_date", "actual_started_on", "actual_completed_on",
-		"business_summary",
 		"last_synced_on", "idx",
 	], order_by="expected_end_date asc, parent asc, idx asc")
 	visible = []
@@ -135,7 +153,9 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	if status:
 		visible = [r for r in visible if (False if status == "业务异常" else r.overdue and r.bucket in ("待处理", "进行中") if status == "已逾期" else r.bucket == status)]
 	start, length = max(cint(start), 0), min(max(cint(page_length), 1), 100)
-	return {"rows": visible[start:start+length], "total": len(visible), "counts": counts, "is_admin": is_admin()}
+	page = visible[start:start+length]
+	_workbench_summaries(page, projects)
+	return {"rows": page, "total": len(visible), "counts": counts, "is_admin": is_admin()}
 
 
 @frappe.whitelist()
@@ -145,18 +165,8 @@ def get_node_details(node):
 		return {"subject": row.subject, "status": row.status, "exception": "", "details": [
 			{"summary": _("Manual completion; business condition checks are disabled.")}
 		]}
-	details = frappe.parse_json(row.business_details or "[]")
-	# Check source-document access separately; never leak invoice or order details.
-	safe_details = []
-	for detail in details:
-		if not detail.get("doctype") or not frappe.has_permission(detail["doctype"], "read", doc=detail.get("name")):
-			safe_details.append({"summary": "关联单据无查看权限"})
-			continue
-		detail = dict(detail)
-		if detail.get("doctype") == "Purchase Order" and not frappe.has_permission("Quality Inspection", "read"):
-			detail.pop("quality", None)
-		safe_details.append(detail)
-	return {"subject": row.subject, "status": row.status, "exception": "", "details": safe_details}
+	view = progress_views([row], include_details=True)[row.name]
+	return {"subject": row.subject, "status": row.status, "exception": "", "details": view.details}
 
 
 def _parse_actual_time(value, label):
@@ -247,8 +257,13 @@ def refresh_node(node):
 	row, project = checked_node(node, for_update=True)
 	_refresh_locked_project(project)
 	# A sync can complete the node and remove it from the current page.
+	summary = (
+		progress_views([row])[row.name].progress_summary if checks_enabled(project)
+		else _("Manual completion; business condition checks are disabled.")
+	)
 	return {"ok": True, "node": {
 		"name": row.name,
+		"business_summary": summary,
 		"actual_started_on": row.actual_started_on,
 		"actual_completed_on": row.actual_completed_on,
 		**_workbench_state(project, row),

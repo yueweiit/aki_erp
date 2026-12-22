@@ -2,6 +2,58 @@ import assert from "node:assert/strict";
 
 const api = "**/api/method/client_akivision.utils.project_workbench.*";
 
+// Only supply predictable rows. The Desk login, user language and translations must come from the site.
+export async function verifyWorkbenchLanguage(page, base, language) {
+	const zh = language === "zh";
+	const expectLabel = (cn, en) => zh ? cn : en;
+	const mock = async route => {
+		if (!route.request().url().endsWith("get_nodes")) return route.abort();
+		const bucket = new URLSearchParams(route.request().postData()).get("status");
+		const rows = bucket === "待处理" ? Array.from({length: 4}, (_, i) => ({
+			name: "NODE-" + i, parent: "QA", subject: "QA " + i, bucket, responsible_user: "",
+		})) : [];
+		await route.fulfill({json: {message: {rows, total: rows.length, counts: {"待处理": 4}, is_admin: true}}});
+	};
+	await page.route(api, mock);
+	try {
+		for (const visit of ["open", "reload"]) {
+			if (visit === "open") await page.goto(base + "/desk/project-workbench");
+			else await page.reload();
+			const wb = page.locator(".project-workbench-page:visible");
+			const process = wb.locator(".project-workbench-actions .btn-primary").first();
+			await process.waitFor();
+			assert.equal(await page.evaluate(() => frappe.boot.lang), language);
+			assert.equal(await wb.locator(".project-workbench-filter-note").innerText(),
+				expectLabel("按负责人查看项目节点", "View project nodes by assignee"));
+			assert.deepEqual(await wb.locator(".project-workbench-list-heading > *").allTextContents(),
+				[expectLabel("待办节点", "Pending Nodes"), expectLabel("共 4 条", "4 records")]);
+			assert.deepEqual(await wb.locator("th").allTextContents(), zh
+				? ["项目 / 节点", "负责人", "计划完成", "业务进展", "操作"]
+				: ["Project / Node", "Assignee", "Planned Finish", "Business Progress", "Action"]);
+			assert.equal(await wb.locator("tbody td:nth-child(2)").first().innerText(), expectLabel("未分配", "Unassigned"));
+			assert.equal(await process.innerText(), expectLabel("处理", "Process"));
+			assert.deepEqual(await wb.locator(".project-workbench-stat-label").allTextContents(), zh
+				? ["待处理", "进行中", "已逾期", "业务异常", "未来节点", "已完成", "已暂停"]
+				: ["Pending", "In Progress", "Overdue", "Business Exceptions", "Future Nodes", "Completed", "Paused"]);
+			await process.click();
+			const dialog = page.locator(".modal:visible").last();
+			await dialog.locator(".modal-footer .custom-actions button").first().waitFor();
+			if (await dialog.locator("[data-fieldname=reason]").count()) {
+				assert((await dialog.innerText()).includes(expectLabel("代办原因", "Reason for acting on behalf")));
+			}
+			assert((await dialog.innerText()).includes(expectLabel("补录历史完成", "Record Historical Completion")));
+			await dialog.locator(".btn-modal-close").click();
+			await wb.locator(".project-workbench-stat").nth(5).click();
+			assert.equal(await wb.locator(".project-workbench-empty strong").innerText(),
+				expectLabel("暂无符合当前筛选条件的项目节点", "No matching project nodes"));
+			assert.equal(await wb.locator(".project-workbench-list-heading h4").innerText(),
+				expectLabel("已完成节点", "Completed Nodes"));
+		}
+	} finally {
+		await page.unroute(api, mock);
+	}
+}
+
 // Run with a fresh authenticated QA Desk page. Only the workbench API is simulated.
 // test_project_workbench.py checks the locked actions and database rollback.
 export async function verifyWorkbenchCompletion(page, base) {
@@ -211,7 +263,7 @@ export async function verifyProjectCompletionRefresh(page, base, project, dirty)
 		if (request.url().endsWith("get_nodes")) {
 			const bucket = completed ? "已完成" : "进行中";
 			const rows = bucket !== args.status ? [] : [{
-				parent: project, name: "QA-TEST-ONLY", subject: "Budget", bucket,
+				parent: project, name: "QA-TEST-ONLY", subject: "Budget", bucket, responsible_user: "Administrator",
 				actual_completed_on: completed ? initial.actual : null,
 			}];
 			return route.fulfill({json: {message: {rows, total: rows.length, counts: {[bucket]: 1}}}});
@@ -235,17 +287,27 @@ export async function verifyProjectCompletionRefresh(page, base, project, dirty)
 		await wb.locator(".project-workbench-empty").waitFor();
 		await buckets.nth(5).click();
 		const table = wb.locator(".project-workbench-completed");
-		const actual = await table.locator("td:nth-child(3) div").last().innerText();
+		const actual = (await table.locator("td:nth-child(3) div").last().innerText()).trim();
+		// A cached table can already contain the same time before Desk starts refreshing it.
+		const reloaded = page.waitForResponse(response =>
+			response.url().endsWith("client_akivision.utils.project_progress.get_project_progress_reference_summary") &&
+			response.ok());
 		await table.locator(".project-workbench-node a").click();
+		await (await reloaded).finished();
 		await page.waitForFunction(name => frappe.get_route()[0] === "Form" && window.cur_frm?.doc?.name === name, project);
 		await page.evaluate(() => cur_frm.layout.tabs.find(t => t.df.fieldname === "custom_progress_tab").set_active());
 		const root = page.locator(".client-progress-reference-summary:visible");
-		const toggle = root.locator("[data-progress-toggle]").first();
-		if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
-		const completion = root.locator(".client-progress-completion dd").first();
-		await root.locator(".client-progress-completion dd:visible").filter({hasText: /:\d\d:\d\d/}).first().waitFor();
-		const time = await completion.innerText();
-		assert(actual.endsWith(time) && time !== "—");
+		const completion = root.locator('[data-progress-row="0"] td[data-column="actual_completed_on"]');
+		// A dirty form can briefly show the old table while its read-only state is loading.
+		await page.waitForFunction(({name, actual}) => {
+			const cell = cur_frm.wrapper.querySelector('[data-progress-row="0"] td[data-column="actual_completed_on"]');
+			return cur_frm.__progress_references?.get(name)?.actual_completed_on &&
+				cell?.innerText.trim() && actual.endsWith(cell.innerText.trim());
+		}, {name: initial.name, actual});
+		assert.equal(await root.locator(".client-progress-detail:visible").count(), 0);
+		const time = (await completion.innerText()).trim();
+		assert.match(time, /:\d\d:\d\d$/);
+		assert(actual.endsWith(time), "Workbench and Project timestamps disagree: " + JSON.stringify({actual, time}));
 		if (await root.locator("[data-progress-all-stages]").count()) {
 			await root.locator("[data-progress-all-stages]").click();
 			assert.equal(await completion.innerText(), time);

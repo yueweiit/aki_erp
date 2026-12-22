@@ -13,9 +13,14 @@ def reached(actual, expected, precision=6):
 
 
 def evaluate(doctype, name):
-	if not frappe.db.exists(doctype, name):
-		return {"complete": False, "summary": "来源单据不存在", "exception": "来源单据不存在"}
-	doc = frappe.get_doc(doctype, name)
+	before = len(frappe.local.message_log)
+	try:
+		doc = frappe.get_doc(doctype, name) if frappe.db.exists(doctype, name) else None
+	except frappe.DoesNotExistError:
+		del frappe.local.message_log[before:]
+		doc = None
+	if doc is None:
+		return {"complete": False, "missing": True, "summary": "来源单据不存在", "exception": "来源单据不存在"}
 	result = {"doctype": doctype, "name": name, "complete": False, "summary": "", "exception": ""}
 	if doc.docstatus != 1:
 		result.update(summary="已取消" if doc.docstatus == 2 else "未提交", exception="关联单据已取消" if doc.docstatus == 2 else "")
@@ -123,6 +128,7 @@ def _refresh_locked_project(doc, *, auto_complete=True):
 
 	if doc.get("custom_progress_mode") != MODE:
 		return
+	missing_sources = set()
 	for row in sorted(doc.custom_project_progress_items, key=lambda r: r.idx):
 		if not checks_enabled(doc):
 			# The switch is the language-neutral state. Views translate its hint
@@ -136,7 +142,12 @@ def _refresh_locked_project(doc, *, auto_complete=True):
 		links = frappe.get_all("Project Progress Reference", filters={"project": doc.name, "progress_item": row.name}, fields=["reference_doctype", "reference_name"])
 		if not links and row.reference_doctype and row.reference_name:
 			links = [frappe._dict(reference_doctype=row.reference_doctype, reference_name=row.reference_name)]
-		details = [evaluate(link.reference_doctype, link.reference_name) for link in links]
+		details = []
+		for link in links:
+			detail = evaluate(link.reference_doctype, link.reference_name)
+			details.append(detail)
+			if detail.get("missing"):
+				missing_sources.add((row.name, link.reference_doctype, link.reference_name))
 		ready = bool(details) and all(d["complete"] for d in details)
 		exception = "；".join(sorted({d["exception"] for d in details if d.get("exception")}))
 		confirmed_documents = row.completion_source == MANUAL_COMPLETION_SOURCE and bool(links) and all(link.reference_doctype not in ("Purchase Order", "Work Order", "Sales Order") and frappe.db.get_value(link.reference_doctype, link.reference_name, "docstatus") == 1 for link in links)
@@ -151,7 +162,7 @@ def _refresh_locked_project(doc, *, auto_complete=True):
 		frappe.db.set_value("Project Progress Item", row.name, values, update_modified=False)
 		row.update(values)
 		_sync_row_duration(row, row.actual_completed_on if row.status == "已完成" else None)
-	return _persist_project_totals(doc)
+	return _persist_project_totals(doc, missing_sources=missing_sources)
 
 
 def refresh_active_projects():
