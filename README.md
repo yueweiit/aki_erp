@@ -18,7 +18,11 @@ custom filters
 
 `public/js/desk_tabs.js` 支持应用在 Desk 启动前注册 `window.custom_filters_open_desk_home()`。注册后，关闭最后一个标签时由应用打开首页，标签栏按实际路由建标签。首页回调需触发路由更新，当前页已经是首页时也需触发。未注册的站点沿用原来的桌面标签。
 
-标签按站点和账号保存。启动时优先从 `frappe.boot.user.name` 读取当前账号，避免会话初始化前误用访客记录。恢复时先处理旧版自动固定标记，再为已注册首页的站点移除历史 `desktop` 标签，保留手动固定的业务标签。回归入口为 `node --test custom_filters/public/js/tests/desk_tabs_home.test.js`。
+应用可以在 Desk 启动前注册两个可选回调。`window.custom_filters_is_desk_home(route)` 识别唯一剩下的个人首页，隐藏关闭按钮并禁用对应关闭操作。`window.custom_filters_resolve_desk_tab_route(route)` 根据现有访问规则返回可用路由数组，明确不可用时返回 `null`。检查时不跳转、不读取或修改筛选条件。标签组件只负责选择可用页面，服务端仍执行原有权限校验。
+
+标签按站点和账号保存，启动时优先读取 `frappe.boot.user.name`。恢复时先迁移旧版自动固定标记，再移除已失效的页面及已注册应用首页时的旧 `desktop` 标签。相同页面按路由合并，保留手动固定状态，不合并同名单据或不同视图。未保存的新表单只在当前会话保留，保存后按 Frappe 的改名记录更新标签。关闭时立即保存剩余标签，按最终路由选中页面。回归入口为 `node --test custom_filters/public/js/tests/desk_tabs_home.test.js`。
+
+连续关闭时，后续操作等待路由解析完成。浏览器地址已经变化时，单据类型仍可能在加载。若当前表单的 `frappe.desk.form.load.getdoc` 明确返回 403 权限拒绝，系统移除对应标签和浏览器里保存的标签记录，在用户关闭原生提示后转到相邻标签或首页。过期响应、会话失效、网络错误和仍有未保存修改的表单不会触发此清理。识别新单优先使用模型的 `__islocal` 标记，已保存的 `new-` 开头编号可正常保留。
 
 `public/js/sidebar_navigation.js` 通过 App 资源扩展原生 Sidebar 的选择与记忆方法，按站点、用户及内部路由类型/名称记录最近使用的侧栏；物料的列表、表单和报告视图共用稳定的 DocType 标识，不以翻译后的菜单文字作为键。刷新时仅恢复当前 boot 中仍然可见、且包含该路由入口的侧栏，保留当前模块内的连续导航及用户主动切换模块的行为；库存/采购物料列表 URL 的 `item_view` 参数也参与入口匹配，详情表单继承该物料最近使用的模块。
 

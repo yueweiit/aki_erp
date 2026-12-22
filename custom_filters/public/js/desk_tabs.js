@@ -2,7 +2,7 @@
 	if (window.__custom_filters_desk_tabs_loaded) return;
 	window.__custom_filters_desk_tabs_loaded = true;
 
-	const DESK_TABS_VERSION = "2026.12.22.2";
+	const DESK_TABS_VERSION = "2026.12.22.4";
 	const AUTO_PIN_MIGRATION_VERSION = 2;
 	const MAX_TABS = 20;
 	const VISIBLE_TAB_LIMIT = 7;
@@ -20,13 +20,17 @@
 	}
 
 	function normalize_route(route) {
-		return (route || (window.frappe && frappe.get_route ? frappe.get_route() : []) || [])
+		const parts = (route || (window.frappe && frappe.get_route ? frappe.get_route() : []) || [])
 			.map(function (part) {
 				// Frappe route components are already decoded. A document name
 				// may contain a literal percent sign (for example, 13% tax).
 				return String(part || "").trim();
 			})
 			.filter(Boolean);
+		// ListFactory treats a missing view as List. Never collapse a specific
+		// view, a folder or a document just because it has the same title.
+		if (parts[0] === "List" && parts[1] && (!parts[2] || parts[2] === "list")) parts[2] = "List";
+		return parts;
 	}
 
 	function route_key(route) {
@@ -39,6 +43,15 @@
 
 	function has_app_home() {
 		return typeof window.custom_filters_open_desk_home === "function";
+	}
+
+	function is_app_home(route) {
+		return has_app_home() && window.custom_filters_is_desk_home?.(route);
+	}
+
+	function resolve_tab_route(route) {
+		const resolve = window.custom_filters_resolve_desk_tab_route;
+		return resolve ? resolve(route) : route;
 	}
 
 	function is_ignored_route(route) {
@@ -54,9 +67,18 @@
 		return `custom_filters:desk_tabs:v${STORAGE_VERSION}:${site}:${user}`;
 	}
 
+	function is_new_form(doctype, name) {
+		if (!doctype || !name) return false;
+		const doc = frappe.get_doc?.(doctype, name);
+		if (doc) return !!doc.__islocal;
+		// A cold URL can still reference the previous session's temporary ID.
+		// Once the document loads, the model's flag takes precedence.
+		return name === "new" || name.startsWith("new-" + doctype.toLowerCase().replace(/ /g, "-") + "-");
+	}
+
 	function classify_route(route) {
 		const view = route[0];
-		if (view === "Form") return route[2] && route[2].startsWith("new-") ? "form_new" : "form";
+		if (view === "Form") return is_new_form(route[1], get_docname(route)) ? "form_new" : "form";
 		if (view === "Workspaces") return "workspace";
 		if (view === "query-report") return "query_report";
 		if (LIST_VIEWS.includes(view)) return "list";
@@ -70,7 +92,7 @@
 	}
 
 	function get_docname(route) {
-		return route && route[0] === "Form" ? route[2] || null : null;
+		return route && route[0] === "Form" ? route.slice(2).join("/") || null : null;
 	}
 
 	function strip_html(value) {
@@ -81,12 +103,12 @@
 		return tmp.textContent || tmp.innerText || "";
 	}
 
-	function resolve_form_title(route) {
+	function resolve_form_title(route, type) {
 		const doctype = route[1];
-		const docname = route[2];
+		const docname = get_docname(route);
 		const translated_doctype = translate(doctype || "Document");
 
-		if (docname && docname.startsWith("new-")) {
+		if (type === "form_new") {
 			return translate("New {0}", [translated_doctype]);
 		}
 
@@ -116,12 +138,12 @@
 		return translate(title);
 	}
 
-	function resolve_title(route) {
+	function resolve_title(route, type) {
 		const view = route[0];
 		const doctype = route[1];
 		const name = route[2];
 
-		if (view === "Form") return resolve_form_title(route);
+		if (view === "Form") return resolve_form_title(route, type);
 		if (view === "Workspaces") return translate(route[2] || route[1] || "Home");
 		if (view === "query-report") return translate(doctype || "Report");
 
@@ -152,9 +174,9 @@
 		const route = normalize_route();
 		if (route[0] !== "Form" || !window.cur_frm || cur_frm.doctype !== route[1]) return null;
 
-		const route_docname = route[2] || "";
+		const route_docname = get_docname(route);
 		const form_docname = cur_frm.docname || (cur_frm.doc && cur_frm.doc.name) || "";
-		if (route_docname && !route_docname.startsWith("new-") && route_docname !== form_docname) return null;
+		if (route_docname && route_docname !== form_docname) return null;
 		return cur_frm;
 	}
 
@@ -203,15 +225,15 @@
 		});
 	}
 
-	function make_tab(route) {
+	function make_tab(route, type = classify_route(route)) {
 		const normalized = normalize_route(route);
 		const key = route_key(normalized);
 		return {
 			id: key,
 			route: normalized,
 			route_key: key,
-			title: resolve_title(normalized),
-			type: classify_route(normalized),
+			title: resolve_title(normalized, type),
+			type,
 			doctype: get_doctype(normalized),
 			docname: get_docname(normalized),
 			pinned: false,
@@ -266,9 +288,7 @@
 			this.container = null;
 			this.menu = null;
 			this.overflow_menu = null;
-			this.last_route_key = null;
-			this.navigating = false;
-			this.navigation_timer = null;
+			this.navigation = null;
 			this.route_frame = null;
 			this.menu_trigger = null;
 			this.overflow_trigger = null;
@@ -492,6 +512,38 @@
 		}
 
 		bind_route() {
+			window.jQuery?.(document).on("ajaxSend.custom_filters_desk_tabs", (_, xhr, settings) => {
+				if (settings.type !== "GET" || !settings.url.includes("frappe.desk.form.load.getdoc")) return;
+				const url = new URL(settings.url, window.location.href);
+				if (url.origin !== window.location.origin) return;
+				const doctype = url.searchParams.get("doctype");
+				if (url.pathname === "/api/method/frappe.desk.form.load.getdoctype") {
+					const pending = this.navigation;
+					if (!pending) return;
+					const slug = frappe.router.get_sub_path?.().split("/")[0];
+					const target = frappe.router.routes?.[slug]?.doctype || pending.doctype;
+					if (target && target === doctype) {
+						// A failed metadata request stops parse() before the router emits change.
+						const requested = window.location.href;
+						xhr.fail(() => {
+							if (this.navigation !== pending || window.location.href !== requested) return;
+							pending.recover(true);
+						});
+					}
+					return;
+				}
+				if (url.pathname !== "/api/method/frappe.desk.form.load.getdoc") return;
+				const route = normalize_route(frappe.get_route());
+				if (route[0] !== "Form" || route[1] !== doctype || get_docname(route) !== url.searchParams.get("name")) return;
+				this.form_request = xhr;
+				const path = window.location.pathname;
+				xhr.always(() => {
+					// Frappe's own callbacks sync the model or install a "back" action
+					// on the permission dialog later in the same jQuery dispatch.
+					const previous = frappe.msg_dialog?.custom_onhide;
+					queueMicrotask(() => this.form_loaded(xhr, route, path, previous));
+				});
+			});
 			frappe.router.on("change", () => {
 				if (this.route_frame) return;
 				this.route_frame = window.requestAnimationFrame(() => {
@@ -501,17 +553,47 @@
 			});
 		}
 
+		form_loaded(xhr, route, path, previous) {
+			const current = this.form_request === xhr && path === window.location.pathname
+				&& is_same_route(route, frappe.get_route());
+			if (this.form_request === xhr) this.form_request = null;
+			const name = get_docname(route);
+			if (xhr.status === 200) {
+				// Even an ID shaped like a draft can be a real, saved document.
+				if (current && (name === "new" || name.startsWith("new-")) && frappe.get_doc?.(route[1], name)) {
+					this.on_route_change();
+				}
+				return;
+			}
+			const data = xhr.responseJSON;
+			if (xhr.status !== 403 || frappe.session.user === "Guest" || !data
+				|| (data.exc_type ? data.exc_type !== "PermissionError" : !data._error_message)) return;
+			const dialog = data._error_message && frappe.msg_dialog;
+			// Only undo the reroute just installed by this request, including for
+			// stale replies that would take the user away from a newer page.
+			if (dialog && dialog.custom_onhide !== previous) dialog.custom_onhide = previous;
+			if (!current || current_form_dirty()) return;
+			if (this.route_frame) {
+				window.cancelAnimationFrame(this.route_frame);
+				this.route_frame = null;
+			}
+			this.finish_navigation();
+			const key = route_key(route);
+			// A fast denial can precede the first render of this tab.
+			if (!this.find_tab(key)) this.state.tabs.push(make_tab(route));
+			this.close_tab(key, {force: true, skip_dirty_check: true, denied: true, dialog});
+		}
+
 		bind_beforeunload() {
 			window.addEventListener("beforeunload", warn_before_unload);
 		}
 
 		on_route_change() {
-			this.clear_navigation_lock();
+			this.finish_navigation();
 			const route = normalize_route(frappe.get_route());
 			if (route[0]?.toLowerCase() === "desktop" && has_app_home()) {
 				// A chooser may use the desktop shell without having a tab of its own.
 				this.state.active_route_key = null;
-				this.last_route_key = null;
 				this.close_menus();
 				this.render();
 				this.save_state();
@@ -519,37 +601,39 @@
 			}
 			if (is_ignored_route(route)) return;
 
-			const key = route_key(route);
-			if (!key || key === this.last_route_key) return;
+			// A hard reload of a new form briefly routes through an expired local
+			// name. FormFactory replaces it with a fresh document in this session.
+			const type = classify_route(route);
+			const docname = get_docname(route);
+			if (type === "form_new" && frappe.get_doc && !frappe.get_doc(route[1], docname)) return;
 
-			const previous_active_key = this.state.active_route_key;
-			const previous_active_tab = this.find_tab(previous_active_key);
-			this.last_route_key = key;
+			// Even a redirect to the same URL can follow a close. Reconcile with
+			// the actual route instead of trusting the requested destination.
+			const key = route_key(route);
 			this.state.active_route_key = key;
 			this.container = this.ensure_container();
 			this.close_menus();
 
 			let tab = this.find_tab(key);
-			const can_upgrade_draft = previous_active_tab
-				&& previous_active_tab.route_key !== key
-				&& previous_active_tab.type === "form_new"
-				&& route[0] === "Form"
-				&& route[2]
-				&& !route[2].startsWith("new-")
-				&& previous_active_tab.doctype === route[1];
-
-			if (can_upgrade_draft && tab) {
-				this.state.tabs = this.state.tabs.filter((item) => item.route_key !== previous_active_key);
-				this.update_tab_from_route(tab, route, true);
-			} else if (can_upgrade_draft) {
-				tab = previous_active_tab;
-				this.update_tab_from_route(tab, route, false);
-			} else if (!tab) {
-				tab = make_tab(route);
+			// Only the model's rename mapping proves a save. Visiting another
+			// record of the same type must leave independent drafts alone.
+			const draft = route[0] === "Form" && this.state.tabs.find(item =>
+				item.type === "form_new" && item.doctype === route[1]
+				&& frappe.model?.new_names?.[item.docname] === docname);
+			if (draft && draft !== tab) {
+				if (tab) {
+					tab.pinned ||= draft.pinned;
+					this.state.tabs = this.state.tabs.filter(item => item !== draft);
+				} else {
+					tab = draft;
+				}
+			}
+			if (!tab) {
+				tab = make_tab(route, type);
 				this.state.tabs.push(tab);
 				this.entering_key = tab.route_key;
 			} else {
-				this.update_tab_from_route(tab, route, true);
+				Object.assign(tab, make_tab(route, type), {pinned: tab.pinned});
 			}
 
 			this.trim_tabs();
@@ -563,139 +647,159 @@
 			});
 		}
 
-		update_tab_from_route(tab, route, refresh_accessed) {
-			const normalized = normalize_route(route);
-			const key = route_key(normalized);
-			tab.id = key;
-			tab.route = normalized;
-			tab.route_key = key;
-			tab.title = resolve_title(normalized);
-			tab.type = classify_route(normalized);
-			tab.doctype = get_doctype(normalized);
-			tab.docname = get_docname(normalized);
-			if (refresh_accessed) tab.last_accessed = Date.now();
-		}
-
 		async activate_tab(key) {
+			while (this.navigation) await this.navigation.done;
 			const tab = this.find_tab(key);
 			if (!tab || key === route_key(frappe.get_route())) return;
 
-			const ok = await confirm_leave_if_dirty();
-			if (!ok) return;
-
-			this.navigate(tab.route);
+			const target = resolve_tab_route(tab.route);
+			if (!target) {
+				this.state.tabs = this.state.tabs.filter(item => item !== tab);
+				this.render();
+				this.persist();
+				return;
+			}
+			if (!await confirm_leave_if_dirty() || this.navigation || !this.find_tab(key)) return;
+			this.navigate(target);
 		}
 
-		async close_tab(key, options) {
-			const opts = options || {};
-			const tab = this.find_tab(key);
-			if (!tab || (tab.pinned && !opts.force)) return false;
+		can_close(tab) {
+			return !tab.pinned && !(this.state.tabs.length === 1 && is_app_home(tab.route));
+		}
 
-			const is_current = key === route_key(frappe.get_route());
-			if (is_current && !opts.skip_dirty_check) {
-				const ok = await confirm_leave_if_dirty();
-				if (!ok) return false;
+		close_tab(key, options) {
+			return this.close_tabs([key], options);
+		}
+
+		async close_tabs(keys, options = {}) {
+			// A second click may arrive while the first destination is still
+			// loading. Wait for the router before deciding which tab is current.
+			while (this.navigation) await this.navigation.done;
+			const current = route_key(frappe.get_route());
+			const requested = new Set(keys);
+			const closing = new Set(this.state.tabs
+				.filter(tab => requested.has(tab.route_key) && (options.force || this.can_close(tab)))
+				.map(tab => tab.route_key));
+			if (!closing.size) return false;
+			if (closing.has(current) && !options.skip_dirty_check) {
+				if (!await confirm_leave_if_dirty()) return false;
+				if (this.navigation || current !== route_key(frappe.get_route())) return false;
 			}
 
-			await this.animate_tabs_out([key]);
-
-			const closing_index = this.state.tabs.findIndex((item) => item.route_key === key);
-			this.state.tabs = this.state.tabs.filter(function (item) {
-				return item.route_key !== key;
-			});
-
-			if (is_current) {
-				const next = this.get_adjacent_tab(closing_index);
-				if (next) {
-					this.state.active_route_key = next.route_key;
-					this.navigate(next.route);
+			const tabs = this.state.tabs;
+			const remaining = [];
+			const index = tabs.findIndex(tab => tab.route_key === current);
+			let nearest = Infinity;
+			let next;
+			for (const [position, tab] of tabs.entries()) {
+				if (closing.has(tab.route_key)) continue;
+				// Closing a background tab never replaces the active page.
+				const target = tab.route_key === current ? tab.route : resolve_tab_route(tab.route);
+				if (!target) continue;
+				remaining.push(tab);
+				// Original positions still work after a bulk close. Prefer the right on a tie.
+				const distance = Math.abs(position - index);
+				if (distance <= nearest) {
+					nearest = distance;
+					next = target;
 				}
-				else this.ensure_desktop_tab();
+			}
+			if (closing.has(current) && !next && !options.denied && is_app_home(tabs[index].route)) {
+				// Closing all tabs while already home should not reload that page.
+				closing.delete(current);
+				remaining.push(tabs[index]);
+			}
+			const animation = this.animate_tabs_out([...closing]);
+			this.state.tabs = remaining;
+			if (closing.has(current)) this.state.active_route_key = null;
+			// A reload can happen before the animation or the debounced save.
+			this.persist();
+
+			if (closing.has(current)) {
+				const open = () => {
+					if (current !== route_key(frappe.get_route()) || this.navigation) return;
+					if (options.denied && frappe.route_flags) frappe.route_flags.replace_route = true;
+					if (next) this.navigate(next);
+					else this.ensure_desktop_tab();
+				};
+				// During the opening animation display is still false. Dialog.show()
+				// marks is_visible synchronously, before shown.bs.modal fires.
+				if (options.dialog && (options.dialog.is_visible || options.dialog.display !== false)) {
+					const previous = options.dialog.custom_onhide;
+					options.dialog.custom_onhide = () => {
+						previous?.call(options.dialog);
+						open();
+					};
+				} else open();
 			}
 
+			await animation;
 			this.render();
-			this.save_state();
 			return true;
-		}
-
-		async close_tabs(keys) {
-			const current_key = route_key(frappe.get_route());
-			const includes_current = keys.includes(current_key);
-			const current_index = this.state.tabs.findIndex((tab) => tab.route_key === current_key);
-			if (includes_current) {
-				const ok = await confirm_leave_if_dirty();
-				if (!ok) return;
-			}
-
-			const closing_keys = this.state.tabs
-				.filter((tab) => !tab.pinned && keys.includes(tab.route_key))
-				.map((tab) => tab.route_key);
-			await this.animate_tabs_out(closing_keys);
-
-			const key_set = new Set(keys);
-			this.state.tabs = this.state.tabs.filter(function (tab) {
-				return tab.pinned || !key_set.has(tab.route_key);
-			});
-
-			if (includes_current) {
-				const next = this.get_adjacent_tab(current_index);
-				if (next) {
-					this.state.active_route_key = next.route_key;
-					this.navigate(next.route);
-				}
-				else this.ensure_desktop_tab();
-			}
-
-			this.render();
-			this.save_state();
-		}
-
-		get_adjacent_tab(previous_index) {
-			if (!this.state.tabs.length) return null;
-			return this.state.tabs[previous_index] || this.state.tabs[previous_index - 1] || null;
 		}
 
 		ensure_desktop_tab() {
 			// An app may resolve home to a list, a report or a page. Let the
 			// resulting route create its own tab, including a same-page refresh.
 			if (has_app_home()) {
-				this.state.active_route_key = null;
-				this.last_route_key = null;
-				window.custom_filters_open_desk_home();
+				this.start_navigation(() => window.custom_filters_open_desk_home());
 				return;
 			}
 			const route = ["desktop"];
 			const key = route_key(route);
-			let tab = this.find_tab(key);
-			if (!tab) {
-				tab = make_tab(route);
-				this.state.tabs.push(tab);
-			}
+			if (!this.find_tab(key)) this.state.tabs.push(make_tab(route));
 			this.state.active_route_key = key;
-
-			if (is_same_route(route, frappe.get_route())) {
-				this.last_route_key = key;
-				return;
-			}
-
-			this.last_route_key = null;
 			this.navigate(route);
 		}
 
 		navigate(route) {
 			const target = normalize_route(route);
-			if (!target.length || is_same_route(target, frappe.get_route()) || this.navigating) return;
-
-			this.navigating = true;
-			window.clearTimeout(this.navigation_timer);
-			this.navigation_timer = window.setTimeout(() => this.clear_navigation_lock(), 3000);
-			Promise.resolve(frappe.set_route(target)).catch(() => this.clear_navigation_lock());
+			if (is_same_route(target, frappe.get_route())) {
+				this.on_route_change();
+				return;
+			}
+			this.start_navigation(() => frappe.set_route(target), get_doctype(target));
 		}
 
-		clear_navigation_lock() {
-			this.navigating = false;
-			if (this.navigation_timer) window.clearTimeout(this.navigation_timer);
-			this.navigation_timer = null;
+		start_navigation(open, doctype) {
+			const source = window.location.href;
+			const source_key = route_key(frappe.get_route());
+			const pending = {doctype};
+			pending.done = new Promise(resolve => { pending.finish = resolve; });
+			this.navigation = pending;
+			// set_route can resolve before rendering, or without a change event.
+			// Only the active request may recover a failed or stalled navigation.
+			pending.recover = failed => {
+				if (this.navigation !== pending) return;
+				// URL changes precede metadata loading. Keep queued closes waiting
+				// until the router identifies the destination or loading fails.
+				if (window.location.href !== source && route_key(frappe.get_route()) === source_key) {
+					if (!failed) return;
+					// Keep the original URL usable. Otherwise retrying the failed
+					// destination is a no-op in Frappe's push_state.
+					window.history?.replaceState(window.history.state, "", source);
+				}
+				this.on_route_change();
+			};
+			const reject = error => {
+				if (this.navigation !== pending) return;
+				console.warn("[custom_filters desk_tabs] navigation failed", error?.name);
+				pending.recover(true);
+			};
+			pending.timer = window.setTimeout(() => pending.recover(false), 3000);
+			try {
+				Promise.resolve(open()).catch(reject);
+			} catch (error) {
+				reject(error);
+				throw error;
+			}
+		}
+
+		finish_navigation() {
+			if (!this.navigation) return;
+			window.clearTimeout(this.navigation.timer);
+			this.navigation.finish();
+			this.navigation = null;
 		}
 
 		trim_tabs() {
@@ -1032,7 +1136,7 @@
 			title.textContent = display_title(tab);
 			item.appendChild(title);
 
-			if (!tab.pinned) {
+			if (this.can_close(tab)) {
 				const close = document.createElement("span");
 				close.className = "custom-filters-desk-tab-close";
 				close.setAttribute("aria-label", translate("Close"));
@@ -1075,11 +1179,13 @@
 			this.menu_trigger = trigger || null;
 			this.menu.replaceChildren();
 
+			const closable = this.state.tabs.filter(other => this.can_close(other));
+			const right = this.state.tabs.slice(this.state.tabs.indexOf(tab) + 1);
 			const actions = [
-				{ action: "close", label: translate("Close"), disabled: tab.pinned },
-				{ action: "close_others", label: translate("Close Others") },
-				{ action: "close_right", label: translate("Close Tabs to the Right") },
-				{ action: "close_all", label: translate("Close All Unpinned") },
+				{ action: "close", label: translate("Close"), disabled: !this.can_close(tab) },
+				{ action: "close_others", label: translate("Close Others"), disabled: !closable.some(other => other !== tab) },
+				{ action: "close_right", label: translate("Close Tabs to the Right"), disabled: !right.some(other => this.can_close(other)) },
+				{ action: "close_all", label: translate("Close All Unpinned"), disabled: !closable.length },
 				{ action: "toggle_pin", label: tab.pinned ? translate("Unpin Tab") : translate("Pin Tab") },
 				{ action: "copy_link", label: translate("Copy Link") },
 			];
@@ -1228,7 +1334,7 @@
 			if (action === "toggle_pin") {
 				tab.pinned = !tab.pinned;
 				this.render();
-				this.save_state();
+				this.persist();
 				return;
 			}
 
@@ -1254,11 +1360,13 @@
 
 		persist() {
 			try {
+				const saved = this.state.tabs.filter(tab => tab.type !== "form_new");
+				const active = saved.find(tab => tab.route_key === this.state.active_route_key);
 				localStorage.setItem(storage_key(), JSON.stringify({
 					version: STORAGE_VERSION,
 					auto_pin_migration_version: AUTO_PIN_MIGRATION_VERSION,
-					active_route_key: this.state.active_route_key,
-					tabs: this.state.tabs.map(compact_tab),
+					active_route_key: active?.route_key || null,
+					tabs: saved.map(compact_tab),
 				}));
 			} catch (error) {
 				console.warn("[custom_filters desk_tabs] persist failed", error);
@@ -1266,47 +1374,52 @@
 		}
 
 		restore() {
+			let data;
 			try {
-				const raw = localStorage.getItem(storage_key());
-				if (!raw) return;
-
-				const data = JSON.parse(raw);
-				if (!data || data.version !== STORAGE_VERSION || !Array.isArray(data.tabs)) return;
-
-				this.state.tabs = data.tabs
-					.filter(function (tab) {
-						return tab && Array.isArray(tab.route) && tab.route_key && !is_ignored_route(tab.route);
-					})
-					.map(function (tab) {
-						const normalized = normalize_route(tab.route);
-						const type = tab.type || classify_route(normalized);
-						return {
-							id: route_key(normalized),
-							route: normalized,
-							route_key: route_key(normalized),
-							title: type === "form" || type === "form_new" ? tab.title || resolve_title(normalized) : resolve_title(normalized),
-							type,
-							doctype: tab.doctype || get_doctype(normalized),
-							docname: tab.docname || get_docname(normalized),
-							pinned: !!tab.pinned,
-							last_accessed: tab.last_accessed || Date.now(),
-						};
-					});
-
-				// The old auto-pin could belong to the desktop itself. Migrate it
-				// before removing that tab so a user's next pinned tab stays pinned.
-				if (data.auto_pin_migration_version !== AUTO_PIN_MIGRATION_VERSION) {
-					const legacy_auto_pinned_tab = this.state.tabs.find((tab) => tab.pinned);
-					if (legacy_auto_pinned_tab) legacy_auto_pinned_tab.pinned = false;
-				}
-				if (has_app_home()) {
-					this.state.tabs = this.state.tabs.filter(tab => tab.route[0]?.toLowerCase() !== "desktop");
-				}
-				this.state.active_route_key = this.find_tab(data.active_route_key)?.route_key || null;
-				this.trim_tabs();
+				data = JSON.parse(localStorage.getItem(storage_key()));
 			} catch (error) {
-				localStorage.removeItem(storage_key());
+				// Storage may be disabled. Keep the in-memory tab bar usable.
+				return;
 			}
+			if (!data || data.version !== STORAGE_VERSION || !Array.isArray(data.tabs)) return;
+
+			// A legacy automatic pin can be on a desktop or a now-forbidden tab.
+			// Migrate before filtering so we keep the next genuine manual pin.
+			if (data.auto_pin_migration_version !== AUTO_PIN_MIGRATION_VERSION) {
+				const legacy = data.tabs.find(tab => tab?.pinned);
+				if (legacy) legacy.pinned = false;
+			}
+
+			const unique = new Map();
+			for (const saved of data.tabs) {
+				if (!Array.isArray(saved?.route) || !saved.route.every(part => typeof part === "string")) continue;
+				const route = resolve_tab_route(normalize_route(saved.route));
+				if (is_ignored_route(route) || (has_app_home() && route[0].toLowerCase() === "desktop")) continue;
+				// Older versions marked every new-* record as form_new. Recheck it
+				// against its DocType, but keep confirmed saved IDs across cold loads.
+				const type = route[0] === "Form" && saved.type === "form" ? "form" : classify_route(route);
+				if (type === "form_new" || (type === "form" && !saved.type && route[2]?.startsWith("new-"))) continue;
+
+				const key = route_key(route);
+				if (saved.route_key && saved.route_key === data.active_route_key) this.state.active_route_key = key;
+				let tab = unique.get(key);
+				if (!tab) {
+					tab = make_tab(route, type);
+					tab.last_accessed = 0;
+					unique.set(key, tab);
+				}
+				tab.pinned ||= !!saved.pinned;
+				const accessed = Number(saved.last_accessed) || 0;
+				if (accessed >= tab.last_accessed) {
+					tab.last_accessed = accessed;
+					if (tab.type === "form" && saved.type !== "form_new" && typeof saved.title === "string" && saved.title) {
+						tab.title = saved.title;
+					}
+				}
+			}
+			this.state.tabs = [...unique.values()];
+			this.trim_tabs();
+			this.persist();
 		}
 	}
 
