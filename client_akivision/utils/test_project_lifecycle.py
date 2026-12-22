@@ -165,7 +165,15 @@ class TestProgressTemplatePreview(unittest.TestCase):
 				"weight": 100, "start_day_offset": 0, "end_day_offset": 2, "completion_rule": "Manual",
 			}],
 		})
-		with patch.object(frappe, "get_doc", return_value=template), patch.object(frappe, "has_permission", return_value=True), patch.object(template, "check_permission"):
+		# The undated preview reads System Settings for today's date, even on a cold cache.
+		get_doc = frappe.get_doc
+
+		def load_doc(doctype, *args, **kwargs):
+			if doctype == "Project Progress Template":
+				return template
+			return get_doc(doctype, *args, **kwargs)
+
+		with patch.object(frappe, "get_doc", side_effect=load_doc), patch.object(frappe, "has_permission", return_value=True), patch.object(template, "check_permission"):
 			incompatible = get_progress_template_preview(template.name, project_sequence_mode=STAGE_PARALLEL)
 			compatible = get_progress_template_preview(template.name, project_sequence_mode=SEQUENTIAL)
 		self.assertEqual(incompatible["items"], [])

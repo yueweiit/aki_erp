@@ -22,9 +22,12 @@ function setup(language) {
 			}}},
 			throw: message => { throw new Error(message); },
 			datetime: {str_to_user: value => value},
-			utils: {escape_html: value => String(value).replace(/[&<>"']/g, char => ({
-				"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-			}[char]))},
+			utils: {
+				get_form_link: (doctype, name) => `/desk/${doctype.toLowerCase().replace(/ /g, "-")}/${encodeURIComponent(name)}`,
+				escape_html: value => String(value).replace(/[&<>"']/g, char => ({
+					"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+				}[char])),
+			},
 		},
 	};
 	vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../project_progress.js"), "utf8"), context);
@@ -57,6 +60,21 @@ test("enabled checks preserve actual business progress text", () => {
 	assert(!html.includes(zh));
 });
 
+test("English project statuses stay scoped so the Sales Order List can filter by its stored value", () => {
+	const context = setup("en");
+	const translations = new Map();
+	for (const line of fs.readFileSync(path.join(__dirname, "../../../translations/en.csv"), "utf8").split(/\r?\n/)) {
+		const [source, label, scope] = line.split(",");
+		translations.set(scope ? source + ":" + scope : source, label);
+	}
+	context.__ = (key, args, scope) => translations.get(key + ":" + scope) || translations.get(key) || key;
+	assert.equal(context.__("已完成"), "已完成");
+	assert.equal(context.format_progress_status("已完成", {parent: "Project"}), "Completed");
+	assert.equal(context.format_progress_status("延期", {parent: "Project Progress Item"}), "Overdue");
+	const html = context.build_progress_reference_summary_html([{status: "已完成"}]);
+	assert.match(html, /data-column="status"[^>]*>Completed<\/td>/);
+});
+
 function template_form(context, rows = []) {
 	context.frappe.session = {user: "planner@example.com"};
 	context.frappe.show_alert = () => {};
@@ -73,6 +91,87 @@ function template_form(context, rows = []) {
 		dirty() { this.changed = true; },
 	};
 }
+
+function assignee_form() {
+	const context = setup("en");
+	const row = {responsible_user: "original"};
+	const frm = template_form(context, [row]);
+	const calls = [], writes = [], warnings = [];
+	context.frappe.msgprint = message => warnings.push(message);
+	context.frappe.validated = true;
+	const control = {
+		doc: row, get_model_value: () => row.responsible_user,
+		set_input(value) { this.input = value; },
+		set_model_value(value) { writes.push(value); row.responsible_user = value; },
+		async validate_and_set_in_model(value) {
+			if (this.inside_change_event || value === this.get_model_value()) return;
+			this.inside_change_event = true;
+			const checked = value && await new Promise((resolve, reject) => calls.push({value, resolve, reject}));
+			this.inside_change_event = false;
+			return this.set_model_value(checked);
+		},
+	};
+	frm.__progress_detail_controls = [control];
+	context.track_progress_assignee(frm, control);
+	return {context, frm, row, control, calls, writes, warnings};
+}
+
+test("a late assignee check cannot overwrite a newer choice and saving waits for the last change", async () => {
+	const {context, frm, control, calls, writes} = assignee_form();
+	const first = control.validate_and_set_in_model("A");
+	assert.equal(control.validate_and_set_in_model("A"), first); // native change and blur
+	await new Promise(setImmediate);
+	let saved = false;
+	const saving = context.project_handlers.before_save(frm).then(() => { saved = true; });
+	await new Promise(setImmediate);
+	control.validate_and_set_in_model("B");
+	control.validate_and_set_in_model("C");
+	calls[0].resolve("A");
+	await new Promise(setImmediate);
+	assert.deepEqual(calls.map(call => call.value), ["A", "C"]);
+	assert.deepEqual(writes, []);
+	assert(!saved);
+	calls[1].resolve("C");
+	await saving;
+	assert.deepEqual(writes, ["C"]);
+	assert.equal(context.pending_progress_assignees(frm).length, 0);
+});
+
+test("clearing the assignee or replacing the project or row invalidates an earlier lookup", async () => {
+	for (const action of ["clear", "replace", "reload"]) {
+		const {frm, control, calls, writes} = assignee_form();
+		const pending = control.validate_and_set_in_model("A");
+		await new Promise(setImmediate);
+		let clearing;
+		if (action === "clear") clearing = control.validate_and_set_in_model("");
+		if (action === "replace") frm.doc.custom_project_progress_items = [{...control.doc}];
+		if (action === "reload") frm.doc = {...frm.doc};
+		calls[0].resolve("A");
+		await Promise.all([pending, clearing]);
+		assert.deepEqual(writes, action === "clear" ? [""] : []);
+	}
+});
+
+test("a failed or invalid assignee cannot silently clear a previous assignment and can be retried", async () => {
+	for (const failure of ["invalid", "network"]) {
+		const {context, frm, control, calls, writes, warnings} = assignee_form();
+		control.validate_and_set_in_model("unverified");
+		const saving = context.project_handlers.before_save(frm);
+		await new Promise(setImmediate);
+		if (failure === "invalid") calls[0].resolve(undefined);
+		else calls[0].reject(new Error("offline"));
+		await saving;
+		assert.equal(context.frappe.validated, false);
+		assert.equal(warnings.length, 1);
+		assert.equal(control.input, "original");
+		assert.deepEqual(writes, []);
+		const retry = control.validate_and_set_in_model("B");
+		await new Promise(setImmediate);
+		calls[1].resolve("B");
+		await retry;
+		assert.deepEqual(writes, ["B"]);
+	}
+});
 
 function template_preview(name = "Full Flow") {
 	return {template: name, sequence_mode: "Parallel Within Stage", check_completion_conditions: 0, can_change_completion_conditions: true, items: [
@@ -338,7 +437,11 @@ test("grouped filling leaves stage and subject as text and exposes only planning
 		{subject: "two", progress_category: "Project Initiation"},
 	];
 	const html = context.build_progress_reference_summary_html(rows, true, true, true);
-	assert.equal((html.match(/rowspan="2"/g) || []).length, 1);
+	assert(!html.includes("rowspan"));
+	assert.equal((html.match(/scope="col"/g) || []).length, 7);
+	assert(!html.includes("data-progress-jump"));
+	assert(!html.includes("data-progress-group"));
+	assert(html.includes("Project Initiation (2)"));
 	assert(html.includes("&lt;one&gt;"));
 	assert(!html.includes('data-progress-field="subject"'));
 	assert(!html.includes('data-progress-field="progress_category"'));
@@ -374,7 +477,60 @@ test("stage navigation keeps later-stage edits bound to their original row", () 
 	assert(!ungrouped.includes("Shipment"));
 	const all = context.build_progress_reference_summary_html(rows, true, false, true, null);
 	assert.match(all, /data-progress-all-stages\s+aria-pressed="true"/);
-	assert.equal((all.match(/<tbody>[\s\S]*<\/tbody>/)[0].match(/<tr>/g) || []).length, rows.length);
+	assert.equal((all.match(/data-progress-row=/g) || []).length, rows.length);
+	assert.equal((all.match(/data-progress-group=/g) || []).length, 3);
+	assert.match(all, /<option value="2">Project &amp; Closure<\/option>/);
+	assert.match(all, /<option value="3">No Stage<\/option>/);
+	assert.match(all, /data-progress-group="2">Project &amp; Closure/);
+	assert(!closure.includes("data-progress-jump"));
+});
+
+test("manual completion is explained only once while actual dates stay in expandable details", () => {
+	const context = setup("zh");
+	const rows = Array.from({length: 38}, (_, i) => ({
+		name: "node-" + i, progress_category: "stage-" + Math.floor(i / 5),
+		business_summary: hint, actual_completed_on: "2027-01-02 11:23:00",
+	}));
+	const html = context.build_progress_reference_summary_html(rows, false, true, true, null);
+	assert.equal(html.split(zh).length - 1, 1);
+	assert(!html.includes(hint));
+	assert.equal(html.match(/data-progress-row=/g).length, 38);
+	assert.equal(html.match(/data-progress-group=/g).length, 8);
+	assert.equal(html.match(/aria-expanded="false" aria-controls=/g).length, 38);
+	assert.equal(html.match(/id="client-progress-details-\d+" hidden/g).length, 38);
+	assert.equal(html.match(/<dd>2027-01-02<\/dd>/g).length, 38);
+	assert.equal(html.match(/data-progress-field=/g).length, 38 * 5);
+});
+
+test("only server-visible documents are counted, escaped and linked, including during filling", () => {
+	const context = setup("en");
+	const rows = [{name: 'key"1', subject: "Order", business_summary: "<description>",
+		reference_name: "HIDDEN", reference_count: 7, references: [
+			{reference_doctype: "Sales Order", reference_name: "SO/1", doctype_label: "<label>"},
+			{reference_doctype: "Work Order", reference_name: 'WO"<2>'},
+		]}, {name: "other", reference_name: "SECRET"}];
+	const html = context.build_progress_reference_summary_html(rows, true, true, true, null, false, new Set(['key"1']));
+	assert.match(html, /data-progress-toggle="key&quot;1"\s+aria-expanded="true"/);
+	assert.match(html, /aria-controls="client-progress-details-0"/);
+	assert.match(html, /id="client-progress-details-1" hidden/);
+	assert.equal(html.match(/class="client-progress-badge"/g).length, 1);
+	assert.match(html, /Linked Documents <\/span>2<\/span>/);
+	assert.match(html, /href="\/desk\/sales-order\/SO%2F1"/);
+	assert(html.includes("&lt;label&gt; SO/1"));
+	assert(html.includes("WO&quot;&lt;2&gt;"));
+	assert(html.includes("&lt;description&gt;"));
+	assert(!/HIDDEN|SECRET/.test(html));
+});
+
+test("read-only and empty overviews cannot expose inputs or an unusable jump menu", () => {
+	const context = setup("en");
+	const rows = [{subject: "one", status: "已完成"}, {subject: "two", status: "进行中"}];
+	for (const result of [rows, []]) {
+		const html = context.build_progress_reference_summary_html(result, false, true, false, null);
+		assert(!/data-fill-progress|data-edit-progress|data-progress-field|data-progress-jump/.test(html));
+		assert.equal((html.match(/data-progress-toggle=/g) || []).length, result.length);
+		if (!result.length) assert(!html.includes(hint));
+	}
 });
 
 test("project dates entered while a template is loading still schedule the newly loaded nodes", async () => {

@@ -1274,6 +1274,12 @@ This page is unavailable for your role. Your home page has been opened.,当前�
 Invalid inventory sort order.,库存排序条件无效。
 Business Stage,业务阶段
 All Stages,全部阶段
+Jump to Stage,跳至阶段
+Node Details,节点详情
+Planned Start,计划开始
+Planned Finish,计划完成
+Progress Details,进度说明
+Linked Documents,关联单据
 No Stage,未分类
 Progress Sequencing,节点推进顺序
 Sequential Nodes,逐节点顺序推进
@@ -1608,6 +1614,8 @@ This project has linked documents. Use Apply Progress Template to preserve linke
 Replace the current unstarted nodes with all nodes from this template? Unsaved node details will be replaced.,确定使用此模板的全部节点替换当前未开始的节点吗？当前填写的节点信息将被替换。
 All {0} template nodes are ready. Fill in the details and save the project.,已带出模板全部 {0} 个节点，请填写节点信息后保存项目。
 Finish Filling,完成填写
+Select a valid system user for the node assignee.,请为节点选择有效的系统用户作为负责人。
+Could not verify the node assignee. Please select the user again.,未能校验节点负责人，请重新选择用户。
 Fill Node Details,填写节点信息
 Configure Nodes,配置节点
 Close Node Configuration,收起节点配置

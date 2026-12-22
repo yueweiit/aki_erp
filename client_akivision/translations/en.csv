@@ -25,3 +25,41 @@ Territory Wise Sales,Converted Opportunity Amount by Territory
 物料编码,Item Code
 目标库位,Target Location
 订单金额,Order Amount
+流程进度,Process Progress
+进度计划与执行,Progress Planning and Execution
+项目阶段,Project Stage
+项目阶段：{0},Project Stage: {0},Project
+进度模板,Progress Template
+节点推进模式,Node Progression Mode
+业务完成模式,Business Completion
+旧交接模式,Legacy Handover
+预期进度,Expected Progress
+流程实际进度,Actual Progress
+进度偏差,Progress Variance
+进度状态,Progress Status
+当前进度节点,Current Node
+当前节点耗时,Time on Node
+最近同步时间,Last Synced
+项目节点进度,Project Node Progress
+节点名称,Node Name,Project Progress Item
+负责人,Assignee,Project Progress Item
+权重,Weight,Project Progress Item
+计划开始日期,Planned Start Date,Project Progress Item
+计划完成日期,Planned Finish Date,Project Progress Item
+实际完成日期,Actual Completion Date
+状态,Status,Project Progress Item
+备注,Remarks,Project Progress Item
+待开始,Not Started,Project Progress Item
+待交接,Awaiting Handover,Project Progress Item
+进行中,In Progress,Project Progress Item
+已完成,Completed,Project Progress Item
+延期,Overdue,Project Progress Item
+待处理,Pending,Project
+进行中,In Progress,Project
+已完成,Completed,Project
+已取消,Cancelled,Project
+暂停,On Hold,Project
+未配置,Not Configured,Project
+正常,Normal,Project
+关注,Needs Attention,Project
+延期,Overdue,Project
