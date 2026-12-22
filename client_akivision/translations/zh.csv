@@ -2920,3 +2920,45 @@ Show document sidebar,展开单据信息栏
 Hide document sidebar,收起单据信息栏
 Help for {0},{0}的填写说明
 View Documentation,查看使用文档
+Employee record,员工档案
+Sales person record,业务人员档案
+Set up employee on save,同步建立员工档案
+Set up sales person on save,同步建立业务人员档案
+Setup method,建档方式
+New employee,新建员工
+Link existing employee,关联已有员工
+New sales person,新建业务人员
+Link existing sales person,关联已有业务人员
+Date of Joining,入职日期
+Gender,性别
+Date of Birth,出生日期
+Mobile No,手机号码
+Designation,职位
+Create User Permission,创建用户权限限制
+Sales Person Name,业务员姓名
+Parent Sales Person,上级业务人员
+Adds user permissions for this employee and company. This may limit which records the user can see.,为此员工和所属公司创建用户权限限制，可能影响账号可查看的单据范围。
+The employee's existing details and permission settings will be used.,沿用员工原有资料及权限设置，员工的性别和出生日期会同步到用户。
+Employee setup requires permission to create or edit employees. Contact HR to link this account.,当前账号缺少员工新增或编辑权限，请联系人事人员关联员工。
+Check the existing employee link with HR.,请联系人事人员核对现有员工关联。
+Contact a sales data manager to link the sales person.,请联系有业务人员维护权限的管理员关联业务人员。
+Please complete {0} in the employee section.,请在员工档案区域填写{0}。
+Staff setup is loading. Please try again.,正在加载员工建档信息，请稍后重试。
+Invalid staff setup request.,员工建档参数无效，请检查后重试。
+Please select an existing {0}.,请选择已有的{0}。
+Select an active employee without another user account.,请选择未关联其他用户的在职员工。
+"Enter the employee name, gender, date of birth, company and date of joining.",请填写员工姓名、性别、出生日期、所属公司和入职日期。
+The department must belong to the selected company.,所选部门必须属于该员工的公司。
+This account already has an active employee. Reload the user and check the link.,该账号已有在职员工，请刷新用户页面并核对关联。
+Select an AKI sales job before setting up a sales person.,请先选择 AKI 销售岗位，再设置业务人员。
+Select an enabled sales person without another employee.,请选择未关联其他员工的已启用业务人员，不能选择分组。
+Select an enabled sales group.,请选择已启用的业务人员分组。
+This employee already has a sales person. Check the existing link.,该员工已有业务人员档案，请核对原关联。
+Staff setup requires an enabled system user with a Desk role.,请先启用系统用户并分配有桌面访问权限的岗位或角色，再办理员工建档。
+Check the employee's existing user permissions before linking this account.,该员工已有用户权限限制，请先核对后再关联，避免移除原有权限。
+Create or link an employee,补建员工或关联已有员工
+Create or link a sales person,补建业务人员或关联已有业务人员
+Could not check the employee's sales person. Please try again.,未能核对员工的业务人员档案，请重试。
+The employee's sales person has changed. Reselect the employee or reload the user.,员工的业务人员关联或启用状态已变更，请重新选择员工或刷新用户页面后再保存。
+Check the employee's sales person assignments before linking this user.,该员工的业务人员关联异常，请先核对原档案再关联用户。
+This sales person is disabled. You can link the employee. Review and enable the existing sales person before entering sales orders.,该业务人员已停用。可以先关联员工，销售开单前请打开上方原档案，核对后再启用。

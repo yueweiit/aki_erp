@@ -437,7 +437,14 @@ def search_document_names(doctype, txt, searchfield, start, page_len, filters, a
 
 def guard_query(form, cmd):
 	dt = form.get("doctype")
-	if dt == "Logs To Clear":
+	if dt == "Gender" and cmd in {
+		"frappe.desk.search.search_link",
+		"frappe.client.validate_link_and_fetch",
+		"frappe.desk.search.get_link_title",
+	}:
+		# A protected User form needs the native Gender link for employee setup.
+		policy.require_admin()
+	elif dt == "Logs To Clear":
 		# The native queue list displays the retention period in its sidebar.
 		policy.require_admin()
 		if (

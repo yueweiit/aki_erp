@@ -7,10 +7,16 @@ import frappe
 from frappe.desk.form.load import run_onload
 from frappe.utils.modules import get_modules_from_all_apps_for_user
 
+from client_akivision.utils.access_policy import INVENTORY_VALUE
 from client_akivision.utils.access_policy_setup import PROFILES
 from client_akivision.utils.custom_module_navigation import configure_entries
 from client_akivision.utils.user_form import (
-	BY_PROFILE, JOB_ROLE_FIELD, MANUAL, MODE_FIELD, PROFILE_MODULES, get_module_options,
+	BY_PROFILE,
+	JOB_ROLE_FIELD,
+	MANUAL,
+	MODE_FIELD,
+	PROFILE_MODULES,
+	get_module_options,
 )
 
 
@@ -112,7 +118,11 @@ class TestUserModuleSelection(unittest.TestCase):
 
 	def test_last_job_removes_grants_but_keeps_explicit_manual_rows(self):
 		doc = self.new_user("AKI Finance").insert()
-		self.assertTrue(all(r.get(JOB_ROLE_FIELD) for r in doc.roles))
+		profile_roles = {row.role for row in frappe.get_doc("Role Profile", "AKI Finance").roles}
+		self.assertEqual({r.role for r in doc.roles if r.get(JOB_ROLE_FIELD)}, profile_roles)
+		# The inventory reader is derived after profile processing, then revoked on loss of its sources.
+		derived = {INVENTORY_VALUE} if frappe.db.exists("Role", INVENTORY_VALUE) else set()
+		self.assertEqual({r.role for r in doc.roles if not r.get(JOB_ROLE_FIELD)}, derived - profile_roles)
 		doc.set("role_profiles", [])
 		doc.append("roles", {"role": "Sales Master Manager"})
 		doc.save()

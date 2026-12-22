@@ -84,10 +84,121 @@ try {
 			await page.waitForLoadState("networkidle");
 		}
 
+		async function checkStaffDraft(staff) {
+			const field = (key) => staff.locator('input[data-fieldname="aki_staff_' + key + '"]');
+			const details = () => page.evaluate(() => cur_frm.layout.tabs.find(
+				(tab) => tab.df.fieldname === "user_details_tab").set_active());
+			const draft = await page.evaluate(() => cur_frm.doc.name);
+			const date = await page.evaluate(() => frappe.datetime.str_to_user("2020-03-01"));
+			await details();
+			await field("date_of_joining").fill(date);
+			await field("date_of_joining").press("Tab");
+			await field("sales_name").fill("QA-Sales-Draft");
+			await field("sales_name").press("Tab");
+			await field("restrict").uncheck();
+			await field("setup_sales").uncheck();
+			await field("setup").uncheck();
+			await openExisting(existingUser);
+			await openExisting(draft);
+			await details();
+			assert.equal(await field("setup").isChecked(), false);
+			await field("setup").check();
+			assert.equal(await field("date_of_joining").inputValue(), date);
+			assert.equal(await field("restrict").isChecked(), false);
+			assert.equal(await field("setup_sales").isChecked(), false);
+			await field("setup_sales").check();
+			assert.equal(await field("sales_name").inputValue(), "QA-Sales-Draft");
+			result.checks.push({ label: "staff settings survive switching users on an unsaved draft" });
+		}
+
+		async function checkDuplicateIdentity() {
+			// Use only synthetic identities and keep both documents in the browser.
+			await page.evaluate(() => frappe.new_doc("User"));
+			await page.waitForFunction(() => cur_frm.is_new() && cur_frm.__aki_staff_panel?.doc === cur_frm.doc);
+			const original = await page.evaluate(() => {
+				const doc = cur_frm.doc;
+				Object.assign(doc, { first_name: "QA", phone: "5551000", mobile_no: "5552000" });
+				cur_frm.add_child("user_emails", { email_id: "qa-copy@example.invalid" });
+				cur_frm.add_child("social_logins", { provider: "frappe", userid: "qa-copy" });
+				cur_frm.copy_doc();
+				return doc.name;
+			});
+			await page.waitForFunction((name) => cur_frm.is_new() && cur_frm.doc.name !== name
+				&& cur_frm.__aki_staff_panel?.doc === cur_frm.doc, original);
+			assert(await page.evaluate(() => {
+				const doc = cur_frm.doc;
+				return !doc.first_name && !doc.phone && !doc.mobile_no && !doc.user_emails?.length
+					&& !doc.social_logins?.length && !doc.__aki_staff;
+			}), "duplicating a user clears phone and account identity rows");
+			result.checks.push({ label: "duplicated users start without the source account's identity" });
+		}
+
+		async function checkPendingEmployeeLink(staff) {
+			// Exercise before_save without posting an account or requiring an unassigned employee.
+			const name = "QA-PENDING-EMPLOYEE";
+			const url = "**/api/method/frappe.client.validate_link_and_fetch*";
+			let release;
+			const gate = new Promise((resolve) => { release = resolve; });
+			const intercept = async (route) => {
+				const req = route.request();
+				const args = new URLSearchParams(req.postData() || new URL(req.url()).search);
+				if (args.get("docname") !== name) return route.fallback();
+				await gate;
+				await route.fulfill({ json: { message: { name } } });
+			};
+			await page.route(url, intercept);
+			try {
+				const employee = staff.locator('input[data-fieldname="aki_staff_employee"]');
+				const pending = page.waitForRequest(url);
+				await employee.fill(name);
+				await employee.press("Tab");
+				await pending;
+				await page.evaluate(() => {
+					cur_frm.__qa_save = cur_frm.script_manager.trigger("before_save");
+				});
+				release();
+				const payload = await page.evaluate(async () => {
+					await cur_frm.__qa_save;
+					await frappe.after_ajax();
+					return cur_frm.doc.__aki_staff?.employee;
+				});
+				assert.deepEqual(payload, { action: "link", name });
+				result.checks.push({ label: "saving during link validation retains the employee" });
+			} finally {
+				release();
+				await page.unroute(url, intercept);
+				await page.evaluate(() => {
+					delete cur_frm.__qa_save;
+					delete cur_frm.doc.__aki_staff;
+				});
+			}
+		}
+
 		if (newFirst) {
 			await page.evaluate(() => frappe.new_doc("User"));
-			await page.waitForFunction(() => cur_frm?.doctype === "User" && cur_frm.is_new() && cur_frm.roles_editor);
+			await page.waitForFunction(() => cur_frm?.doctype === "User" && cur_frm.is_new()
+				&& cur_frm.roles_editor && cur_frm.doc.__onload?.all_modules?.length);
 			await page.waitForLoadState("networkidle");
+			const staff = page.locator(".page-container:visible .aki-user-staff");
+			const setup = staff.locator('input[data-fieldname="aki_staff_setup"]');
+			const capabilities = await page.evaluate(() => cur_frm.doc.__onload?.aki_staff);
+			if (await page.evaluate(() => frappe.session.user === "Administrator")) {
+				assert(capabilities?.create && capabilities?.link, "Administrator can create or link staff");
+			}
+			if (capabilities?.create) {
+				assert(await setup.isChecked(), "system users start with employee setup enabled");
+				assert(await staff.locator('input[data-fieldname="aki_staff_restrict"]').isChecked(),
+					"company and employee permissions are selected by default");
+				if (capabilities.link) {
+					const mode = staff.locator('[data-fieldname="aki_staff_mode"] select');
+					await mode.selectOption("link");
+					assert(await staff.locator('[data-fieldname="aki_staff_employee"]').first().isVisible());
+					assert(await staff.locator('[data-fieldname="aki_staff_company"]').first().isHidden());
+					await checkPendingEmployeeLink(staff);
+					await mode.selectOption("new");
+				}
+				result.checks.push({ label: "new system user staff options" });
+			}
 			await checkModules("unsaved user shows full module selection");
 			assert(await page.locator('.page-container:visible [data-fieldname="modules_html"]').count(), "new draft has module editor");
 			await page.evaluate(() => cur_frm.refresh());
@@ -95,6 +206,15 @@ try {
 
 			if (process.env.ERP_TEST_ROLE_PROFILE) {
 				await setRoleProfile(process.env.ERP_TEST_ROLE_PROFILE);
+				if (capabilities?.create && capabilities.create_sales) {
+					const sales = staff.locator('input[data-fieldname="aki_staff_setup_sales"]');
+					const isSales = ["AKI Sales", "AKI Sales Lead"].includes(process.env.ERP_TEST_ROLE_PROFILE);
+					assert.equal(await sales.evaluate((el) => el.closest(".row").style.display !== "none"), isSales);
+					if (isSales) {
+						assert(await sales.isChecked(), "sales profiles propose a sales person");
+						await checkStaffDraft(staff);
+					}
+				}
 				const recommended = await page.evaluate((profile) => cur_frm.doc.__onload.aki_profile_modules?.[profile], process.env.ERP_TEST_ROLE_PROFILE);
 				if (recommended) {
 					await checkModules("AKI job selects and locks only relevant modules");
@@ -123,6 +243,12 @@ try {
 			}
 
 			if (process.env.ERP_QA_CREATE_USER === "1") {
+				// This scenario checks a login with manual module grants and no staff record.
+				if (await setup.count()) {
+					await page.evaluate(() => cur_frm.layout.tabs.find((tab) => tab.df.fieldname === "user_details_tab").set_active());
+					await setup.uncheck();
+					await checkModules("opting out of employee setup retains the module selection");
+				}
 				if (process.env.ERP_QA_MODULE_PROFILE) {
 					await page.evaluate((profile) => cur_frm.set_value("module_profile", profile), process.env.ERP_QA_MODULE_PROFILE);
 					await checkModules("new user module profile locks all module actions");
@@ -159,6 +285,11 @@ try {
 				assert(await page.evaluate(() => cur_frm.doc.block_modules.some((row) => row.module === "Stock")), "first save retains module restrictions");
 				await page.evaluate(() => cur_frm.reload_doc());
 				await checkModules("reload preserves first-save module restrictions");
+				if (capabilities?.create) {
+					assert.equal(await setup.isChecked(), false, "a saved login requires explicit employee setup");
+					assert.equal(await page.evaluate(() => Boolean(cur_frm.is_dirty())), false,
+						"hidden employee defaults do not modify a saved login");
+				}
 				if (process.env.ERP_QA_MODULE_PROFILE) {
 					await page.evaluate((profile) => cur_frm.set_value("module_profile", profile), process.env.ERP_QA_MODULE_PROFILE);
 					await page.waitForFunction(() => cur_frm.module_editor.disable);
@@ -216,6 +347,9 @@ try {
 				for (let i = 0; i < 100 && !pending; i++) await page.waitForTimeout(50);
 				assert(pending, "module metadata request was intercepted");
 			}
+		}
+		if (newFirst && await page.evaluate(() => frappe.session.user === "Administrator")) {
+			await checkDuplicateIdentity();
 		}
 		await context.close();
 	}

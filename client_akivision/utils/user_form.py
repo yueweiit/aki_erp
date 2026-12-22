@@ -5,7 +5,7 @@ from frappe import STANDARD_USERS, _
 from frappe.utils import cint
 from frappe.utils.caching import request_cache
 
-from client_akivision.utils import job_home
+from client_akivision.utils import job_home, user_staff
 from client_akivision.utils.master_data_sidebar import SIDEBAR_NAME as MASTER_DATA
 
 MODE_FIELD = "custom_aki_module_selection"
@@ -98,6 +98,13 @@ def managed_modules(doc):
 
 
 class JobModuleUserMixin:
+	def on_update(self):
+		if user_staff.is_employee_writeback(self):
+			return
+		# Process the one-shot Desk request before native password notifications.
+		user_staff.apply_setup(self)
+		super().on_update()
+
 	def get_blocked_modules(self):
 		blocked = super().get_blocked_modules()
 		allowed = managed_modules(self)
@@ -146,6 +153,8 @@ def prepare_job_roles(doc, method=None):
 
 
 def load_module_defaults(doc, method=None):
+	if not doc.is_new() and (options := user_staff.form_options(doc)):
+		doc.set_onload("aki_staff", options)
 	if not doc.meta.has_field(MODE_FIELD) or not all(
 		doc.has_permlevel_access_to(field) for field in ("role_profiles", "block_modules", "module_profile", MODE_FIELD)
 	):
@@ -241,6 +250,7 @@ def get_module_options(with_profile_defaults=0):
 	if cint(with_profile_defaults):
 		return {
 			"all_modules": context.all_modules,
+			"aki_staff": user_staff.form_options(frappe.new_doc("User")),
 			"aki_profile_modules": context.get("aki_profile_modules", {}),
 			"aki_common_modules": context.get("aki_common_modules", []),
 			"aki_home_profiles": context.get("aki_home_profiles", []),

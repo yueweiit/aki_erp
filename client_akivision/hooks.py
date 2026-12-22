@@ -124,7 +124,7 @@ page_js = {"supplier-purchase-consolidation": "public/js/supplier_purchase_conso
 
 # include js in doctype views
 doctype_js = {
-	"User": "public/js/user_form.js",
+	"User": ["public/js/user_form.js", "public/js/user_staff.js"],
 	"Payment Entry": "public/js/payment_entry_layout.js",
 	"Company": "public/js/company.js",
 	"Data Export": "public/js/data_export.js",
