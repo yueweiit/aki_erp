@@ -92,9 +92,16 @@ test("legacy Bin links keep exact item selections and never intercept warehouse 
 			router: {route() {calls++;}, get_sub_path: () => path, set_route_options_from_url() {},
 				make_url: parts => "/desk/" + parts.join("/")},
 		};
-		load("inventory_navigation", {frappe, URLSearchParams, history: {
+		const window = {};
+		load("inventory_navigation", {window, frappe, URLSearchParams, history: {
 			replaceState(_state, _title, url) { target = new URL(url, "https://example.invalid"); },
 		}});
+		if (window.custom_filters_resolve_desk_tab_route) {
+			const resolved = window.custom_filters_resolve_desk_tab_route(path.split("/"));
+			assert.equal(resolved.join("/"), redirect ? "query-report/Realtime Inventory" : path);
+			assert.equal(calls, 0);
+			assert.equal(target, undefined);
+		}
 		frappe.router.route();
 		assert.equal(calls, 1);
 		assert.equal(Boolean(target), redirect);
@@ -105,6 +112,43 @@ test("legacy Bin links keep exact item selections and never intercept warehouse 
 			assert.equal(target.searchParams.get("company"), "A");
 		}
 	}
+});
+
+test("restored tabs use the role guard without redirecting, consuming filters or granting access", () => {
+	const window = {};
+	const frappe = {
+		boot: {
+			aki_inventory: {report: true, details: false},
+			aki_permission_policy: {hidden_doctypes: ["Bin", "User"], denied_pages: ["project-workbench"],
+				restricted_routes: {"work-order": "Work Order"}},
+			workspaces: {pages: [{name: "Selling"}]},
+			allowed_reports: {"Realtime Inventory": {}},
+			user: {can_read: ["User", "Item"], can_create: []},
+		},
+		router: {route: assert.fail, routes: {item: {doctype: "Item"}}},
+		route_options: {company: "Keep"},
+	};
+	load("inventory_navigation", {frappe, window});
+	const resolve = window.custom_filters_resolve_desk_tab_route;
+	for (const path of [
+		["Form", "Item", "new-item-1"], ["Form", "Item", "new-item-abcdefghij"], ["item", "new"],
+		["List", "User"], ["Tree", "Work Order"], ["work-order"],
+		["project-workbench"], ["query-report", "Stock Ledger"], ["Workspaces", "Manufacturing"],
+	]) assert.equal(resolve(path), null);
+	for (const path of [["List", "Bin", "List"], ["Workspaces", "Stock"]]) {
+		assert.equal(resolve(path).join("/"), "query-report/Realtime Inventory");
+	}
+	for (const path of [["Form", "Item", "FG-1"], ["Workspaces", "Selling"], ["unknown-page"],
+		["Form", "Item", "new-retail-01"], ["item", "new-retail-01"], ["Form", "Item", "new-item-saved"]]) {
+		assert.deepEqual(resolve(path), path);
+	}
+	const existing = ["Form", "Item", "new-item-abcdefghij"];
+	frappe.get_doc = (_doctype, name) => ({name, __islocal: 0});
+	assert.deepEqual(resolve(existing), existing);
+	frappe.get_doc = (_doctype, name) => ({name, __islocal: 1});
+	assert.equal(resolve(["Form", "Item", "new-retail-01"]), null);
+	assert.deepEqual(frappe.route_options, {company: "Keep"});
+	assert.deepEqual(frappe.boot.user.can_create, []);
 });
 
 test("read-only orders open the list directly and search omits unrelated recent targets", () => {
@@ -123,7 +167,10 @@ test("read-only orders open the list directly and search omits unrelated recent 
 		search: {utils: {get_recent_pages: () => options}},
 		router: {route() {}, get_sub_path: () => "selling", make_url: parts => "/desk/" + parts.join("/")},
 	};
-	load("inventory_navigation", {frappe, history: {replaceState(_state, _title, url) { destination = url; }}});
+	const window = {};
+	load("inventory_navigation", {window, frappe, history: {replaceState(_state, _title, url) { destination = url; }}});
+	assert.equal(window.custom_filters_resolve_desk_tab_route(["Workspaces", "Selling"]).join("/"), "List/Sales Order/List");
+	assert.equal(destination, undefined);
 	frappe.router.route();
 	assert.equal(destination, "/desk/sales-order");
 	assert.deepEqual(frappe.search.utils.get_recent_pages(), options.slice(0, 2));

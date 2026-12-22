@@ -72,10 +72,24 @@
 	api.open_home = () => openJob(home.target);
 	if (home.target || home.jobs.length) window.custom_filters_open_desk_home = api.open_home;
 
+	const list = frappe.views?.ListView?.prototype;
+	// A list can finish initialization after its tab has closed. The native
+	// breadcrumb setter would then use the new form's route and a missing doc.
+	const setBreadcrumbs = list?.set_breadcrumbs;
+	if (setBreadcrumbs) {
+		list.set_breadcrumbs = function (...args) {
+			const page = this.parent?.label;
+			if (page?.startsWith("List/") && page !== frappe.get_route_str()) {
+				$(this.parent).one("show", () => setBreadcrumbs.apply(this, args));
+				return;
+			}
+			return setBreadcrumbs.apply(this, args);
+		};
+	}
+
 	// Returning to the same list before its saved filters load leaves Frappe's
 	// temporary button in place. Detach only that placeholder so add_inner_button
 	// returns a new one and a late response cannot replace the newer menu.
-	const list = frappe.views?.ListView?.prototype;
 	const setupFilters = list?.setup_list_filter_by;
 	if (setupFilters) {
 		list.setup_list_filter_by = function (...args) {
@@ -85,15 +99,21 @@
 		};
 	}
 
-	function matches(route) {
-		if (!landing) return false;
-		if (landing.kind === "Report") return route[0] === "query-report" && route[1] === landing.entity;
-		return landing.kind === "Page" ? route[0] === landing.entity
-			: route[0] === "List" && route[1] === landing.entity && route[2] === "List";
+	function matches(route, job) {
+		if (!job) return false;
+		if (job.kind === "Report") return route[0] === "query-report" && route[1] === job.entity;
+		return job.kind === "Page" ? route[0] === job.entity
+			: route[0] === "List" && route[1] === job.entity && route[2] === "List";
 	}
 
+	window.custom_filters_is_desk_home = route => {
+		if (!matches(route, home.target)) return false;
+		// A subpage of the same workspace or report can still be closed.
+		return route.length === (home.target.kind === "Page" ? 1 : home.target.kind === "Report" ? 2 : 3);
+	};
+
 	frappe.router.on("change", () => {
-		if (!matches(frappe.get_route())) {
+		if (!matches(frappe.get_route(), landing)) {
 			landing = null;
 			return;
 		}
@@ -105,7 +125,7 @@
 	});
 
 	api.take_view = (doctype, view) => {
-		if (!matches(frappe.get_route()) || landing.entity !== doctype || landing.view !== view) return false;
+		if (!matches(frappe.get_route(), landing) || landing.entity !== doctype || landing.view !== view) return false;
 		landing.view = "";
 		return true;
 	};

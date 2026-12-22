@@ -54,15 +54,24 @@
 		return Array.isArray(allowed) && !allowed.includes(doctype);
 	}
 
+	function creatingDoc(doctype, name) {
+		if (!doctype || !name) return false;
+		const doc = frappe.get_doc?.(doctype, name);
+		if (doc) return !!doc.__islocal;
+		// create_new.js uses the DocType slug and ten letters. Older IDs used a counter.
+		const prefix = "new-" + doctype.toLowerCase().replace(/ /g, "-") + "-";
+		return name === "new" || (name.startsWith(prefix) && /^(?:[a-z]{10}|\d+)$/.test(name.slice(prefix.length)));
+	}
+
 	function blockedRoute(path) {
-		const [first, second, third] = path.replace(/^\/?(?:app|desk)\//, "").split("/");
+		const [first, second, ...rest] = path.replace(/^\/?(?:app|desk)\//, "").split("/");
 		if (denied.has(first) || (first === "page" && denied.has(second))) return true;
 		if (first === "query-report" && second && frappe.boot.allowed_reports) {
 			return !Object.hasOwn(frappe.boot.allowed_reports, second);
 		}
-		if (["Form", "List", "Tree"].includes(first)) return blockedDoc(second, first === "Form" && /^new-/.test(third));
+		if (["Form", "List", "Tree"].includes(first)) return blockedDoc(second, first === "Form" && creatingDoc(second, rest.join("/")));
 		const doctype = frappe.router.routes?.[first]?.doctype || policy?.restricted_routes?.[first];
-		return blockedDoc(doctype, second === "new" || /^new-/.test(second));
+		return blockedDoc(doctype, creatingDoc(doctype, [second, ...rest].join("/")));
 	}
 	// Desk's "new" search reads can_create directly. Do not change the real
 	// purchase permissions or the ability to open a linked document.
@@ -72,7 +81,7 @@
 		if (denied.has(kind) || denied.has(option.match) || hidden.has(option.match)) return false;
 		if (typeof option.route === "string" && blockedRoute(option.route)) return false;
 		if (["Form", "List", "Tree"].includes(kind) &&
-			blockedDoc(target, kind === "Form" && /^new-/.test(option.route[2]))) return false;
+			blockedDoc(target, kind === "Form" && creatingDoc(target, option.route.slice(2).join("/")))) return false;
 		if (option.type === "New" && blockedDoc(option.match, true)) return false;
 		if (option.match === "Item Price" || target === "Item Price") return false;
 		if (!access.details && target === "Bin") return false;
@@ -97,6 +106,22 @@
 	);
 	const redirectStock = !access.details && access.report;
 	if (!ordersOnly && !redirectStock && !policy) return;
+	const toOrders = path => ordersOnly && /^(?:workspaces?\/)?selling\/?$/i.test(path);
+	const toInventory = path => redirectStock && /^(?:bin(?:\/view\/.*)?|list\/bin(?:\/.*)?|stock|workspaces?\/stock)\/?$/i.test(path);
+
+	// Restoring a tab must not consume URL filters, change the landing job or
+	// navigate. Resolve permitted redirects before checking the old destination.
+	window.custom_filters_resolve_desk_tab_route = function (parts) {
+		const path = parts.join("/");
+		if (toOrders(path)) parts = ["List", "Sales Order", "List"];
+		else if (toInventory(path)) parts = ["query-report", "Realtime Inventory"];
+		if (policy && blockedRoute(parts.join("/"))) return null;
+		const pages = frappe.boot.workspaces?.pages;
+		if (parts[0] === "Workspaces" && parts[1] && Array.isArray(pages) &&
+			!pages.some(page => page.name === parts.at(-1))) return null;
+		return parts;
+	};
+
 	const router = frappe.router;
 	const route = router.route;
 	let notified = false;
@@ -114,10 +139,10 @@
 
 	router.route = function (...args) {
 		const path = this.get_sub_path();
-		if (ordersOnly && /^(?:workspace\/)?selling\/?$/i.test(path)) {
+		if (toOrders(path)) {
 			frappe.route_options = null;
 			history.replaceState(history.state, "", this.make_url(["sales-order"]));
-		} else if (redirectStock && /^(?:bin(?:\/view\/.*)?|list\/bin(?:\/.*)?|stock|workspace\/stock)\/?$/i.test(path)) {
+		} else if (toInventory(path)) {
 			this.set_route_options_from_url();
 			const params = new URLSearchParams();
 			for (const field of ["company", "warehouse", "item_group", "item_code", "from_date", "to_date"]) {

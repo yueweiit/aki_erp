@@ -19,6 +19,7 @@ function visit({path = "/desk", target = production, jobs = [], storage = {}, em
 		provide() {},
 		route_flags: {},
 		views: {ListView: class {
+			set_breadcrumbs() { this.breadcrumbRoute = frappe.get_route_str(); }
 			setup_list_filter_by() { return this.page.add_inner_button("Filters", [], "Saved Filters"); }
 		}},
 		ui: {Dialog: class {
@@ -34,6 +35,7 @@ function visit({path = "/desk", target = production, jobs = [], storage = {}, em
 			slug: name => name.toLowerCase().replaceAll(" ", "-"),
 		},
 		get_route: () => route,
+		get_route_str: () => route.join("/"),
 		set_route(parts) {
 			const path = this.router.make_url(parts);
 			// Desk's push_state compares only pathname and query.
@@ -48,6 +50,7 @@ function visit({path = "/desk", target = production, jobs = [], storage = {}, em
 		return {
 			0: {addEventListener() {}},
 			length: 1,
+			one(event, cb) { tag[event] = cb; },
 			on(event, cb) {
 				if (props?.class === "aki-job-choice") choices.push(cb);
 				callbacks[event] = cb;
@@ -70,6 +73,7 @@ function visit({path = "/desk", target = production, jobs = [], storage = {}, em
 	return {
 		routes, rendered, sidebars, take: client_akivision.job_home.take_view, home: frappe.boot.aki_job_home,
 		api: client_akivision.job_home, openTabHome: window.custom_filters_open_desk_home,
+		isTabHome: window.custom_filters_is_desk_home,
 		flags: frappe.route_flags, requests, messages, choices, location,
 		respondWith(handler) {
 			frappe.xcall = async (method, {profile}) => {
@@ -113,11 +117,31 @@ test("job switches use the server's current login default when an admin pins or 
 	await flow.switchToLast({...stock, home: {jobs, target: work, pinned: true}});
 	assert.equal(flow.home.target.profile, work.profile);
 	assert.equal(flow.home.pinned, true);
+	assert.equal(flow.isTabHome(["List", "Work Order", "List"]), true);
+	assert.equal(flow.isTabHome(["List", "Bin", "List"]), false);
 	flow.openTabHome();
 	await flow.switchToLast({...stock, home: {jobs, target: stock, pinned: false}});
 	assert.equal(flow.home.target.profile, stock.profile);
 	assert.equal(flow.home.pinned, false);
+	assert.equal(flow.isTabHome(["List", "Bin", "List"]), true);
 	assert.deepEqual(flow.routes, ["/desk/bin", "/desk/work-order", "/desk/bin"]);
+});
+
+test("checking the sole home tab leaves routes, pending views and the job chooser untouched", () => {
+	const flow = visit();
+	assert.equal(flow.isTabHome(["List", "Work Order", "List"]), true);
+	assert.equal(flow.isTabHome(["List", "Work Order", "Report"]), false);
+	assert.equal(flow.isTabHome(["Form", "Work Order", "WO-1"]), false);
+	flow.change("List", "Work Order", "List");
+	assert.equal(flow.take("Work Order", "actionable"), true);
+	assert.deepEqual(flow.routes, ["/desk/work-order"]);
+	const report = visit({target: {kind: "Report", entity: "Realtime Inventory"}});
+	assert.equal(report.isTabHome(["query-report", "Realtime Inventory"]), true);
+	assert.equal(report.isTabHome(["query-report", "Stock Ledger"]), false);
+	const page = visit({target: {kind: "Page", entity: "operations-kpi-dashboard"}});
+	assert.equal(page.isTabHome(["operations-kpi-dashboard"]), true);
+	assert.equal(page.isTabHome(["operations-kpi-dashboard", "details"]), false);
+	assert.equal(visit({target: null, jobs: [production]}).isTabHome(["desktop"]), false);
 });
 
 test("the initial Desk URL is replaced once without filter parameters", () => {
@@ -178,6 +202,23 @@ test("returning home on an anchored URL redraws the same route and reapplies its
 	assert.equal(flow.take("Work Order", "actionable"), true);
 	assert.equal(flow.location.hash, "");
 	assert.deepEqual(flow.rendered, ["/desk/work-order", "/desk/work-order"]);
+});
+
+test("a late list setup waits for its own page before setting breadcrumbs", () => {
+	const flow = visit({path: "/desk/sales-order"});
+	const list = new flow.ListView();
+	list.parent = {label: "List/Sales Order/List"};
+	flow.change("Form", "Sales Order", "restricted");
+	list.set_breadcrumbs();
+	assert.equal(list.breadcrumbRoute, undefined);
+	flow.change("List", "Sales Order", "List");
+	list.parent.show();
+	assert.equal(list.breadcrumbRoute, list.parent.label);
+	const active = new flow.ListView();
+	active.parent = {label: "List/Item/List"};
+	flow.change("List", "Item", "List");
+	active.set_breadcrumbs();
+	assert.equal(active.breadcrumbRoute, active.parent.label);
 });
 
 test("quick list returns detach only the previous saved-filter placeholder", () => {
