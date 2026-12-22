@@ -1,7 +1,7 @@
 frappe.ui.form.on("Supplier Quotation", {
 	refresh(frm) {
 		set_default_warehouses(frm);
-		if (frm.doc.docstatus !== 1) {
+		if (frm.doc.docstatus !== 1 || frappe.boot?.aki_amount_protection?.enabled) {
 			return;
 		}
 		frm.add_custom_button(__("Sync Tier Prices"), () => {
@@ -19,6 +19,9 @@ frappe.ui.form.on("Supplier Quotation", {
 		set_default_warehouses(frm);
 	},
 	before_submit(frm) {
+		const access = frappe.boot?.aki_amount_protection;
+		if (access?.enabled && !access.purchase_entry?.[frm.doctype]?.includes(frm.doc.company)
+			&& !access.grants?.[frm.doc.company]?.includes("purchase")) return;
 		frappe.validated = false;
 		const itemRows = frm.doc.items.map((row) => ({
 			item_code: row.item_code,
@@ -32,6 +35,7 @@ frappe.ui.form.on("Supplier Quotation", {
 				supplier: frm.doc.supplier,
 				currency: frm.doc.currency,
 				quotation_name: frm.doc.name,
+				company: frm.doc.company,
 				items: itemRows,
 			},
 		});
@@ -40,6 +44,7 @@ frappe.ui.form.on("Supplier Quotation", {
 			args: {
 				supplier: frm.doc.supplier,
 				quotation_name: frm.doc.name,
+				company: frm.doc.company,
 				items: itemRows,
 			},
 		});

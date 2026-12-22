@@ -8,40 +8,42 @@ document all share the same tiered prices.
 
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate
+from frappe.utils import flt, getdate, today
 
 # Marker written to auto-generated rules' rule_description: "<marker> <doc name>".
 # New rules use TIER_RULE_MARKER; older imports used the legacy marker, which is
 # still recognized so deployed rules keep being maintained.
+RULE_MARKER = "由物料供应商报价规则生成"
 TIER_RULE_MARKER = "由供应商报价生成"
 TIER_RULE_MARKER_PREFIXES = ("由供应商报价导入", "由供应商报价生成")
 
 
-def sync_pricing_rules(doc):
-	"""Create/update supplier tier Pricing Rules from the import's valid rows.
+def company_specific_prices(company):
+	"""Item Price has no company field. Do not share a company's quote across a group."""
+	return bool(use_company_rules(company) and frappe.get_all("Company", pluck="name", limit=1, start=1))
 
-	Idempotent: rules are matched by (supplier, item, min_qty) and updated in
-	place; stale auto-generated tiers are disabled, never deleted. User-created
-	rules (without the import marker) are left untouched.
-	"""
-	tiers_by_item = _build_tiers(doc.get("items") or [])
-	for item_code, tiers in tiers_by_item.items():
-		_disable_stale_rules(doc, item_code, tiers)
-		for tier in tiers:
-			_upsert_tier_rule(doc, item_code, tier)
-	if tiers_by_item:
-		frappe.clear_cache(doctype="Pricing Rule")
+
+def use_company_rules(company):
+	"""Use one native price priority order for AKI, including single-company sites."""
+	return bool(company and any(frappe.get_hooks("company_scoped_supplier_prices")))
+
+
+def _unit(row):
+	return row.get("uom") or frappe.get_cached_value("Item", row.get("item_code"), "stock_uom")
+
+
+def sync_pricing_rules(doc):
+	"""Publish tiered rows from a supplier quote import, separately for each UOM."""
+	_sync_quote_tiers(doc, _build_tiers(doc.get("items") or []))
+
+
+def _sync_quote_tiers(doc, tiers_by_item):
+	for (item_code, uom), tiers in tiers_by_item.items():
+		publish_supplier_rules(doc, item_code, uom, tiers, TIER_RULE_MARKER)
 
 
 def _build_tiers(rows):
-	"""Group valid rows into per-item quantity tiers.
-
-	Only items quoted at 2+ distinct quantities become tiers. Rows at the same
-	quantity are overridden by the later row (mirrors quotation line order).
-	max_qty of each tier is the next tier's min_qty - 1; the top tier is
-	unlimited (max_qty = 0), which keeps ERPNext's `min <= qty <= max` picking
-	unambiguous across tiers.
-	"""
+	"""Different units never form a price break together. Last row wins at the same quantity."""
 	by_item = {}
 	for row in rows:
 		item_code = (row.get("item_code") or "").strip()
@@ -49,144 +51,151 @@ def _build_tiers(rows):
 		rate = flt(row.get("rate"))
 		if not row.get("valid", 1) or not item_code or not qty or not rate:
 			continue
-		by_item.setdefault(item_code, {})[qty] = rate
+		by_item.setdefault((item_code, _unit(row)), {})[qty] = rate
 
 	tiers_by_item = {}
-	for item_code, qty_rates in by_item.items():
+	for key, qty_rates in by_item.items():
 		if len(qty_rates) < 2:
 			continue
 		sorted_qtys = sorted(qty_rates)
-		epsilon = _qty_epsilon(item_code)
+		epsilon = 1 if frappe.get_cached_value("UOM", key[1], "must_be_whole_number") else 0.000001
 		tiers = []
 		for index, qty in enumerate(sorted_qtys):
 			next_qty = sorted_qtys[index + 1] if index + 1 < len(sorted_qtys) else None
-			tiers.append(
-				{
-					"min_qty": qty,
-					"max_qty": (next_qty - epsilon) if next_qty is not None else 0,
-					"rate": qty_rates[qty],
-				}
-			)
-		tiers_by_item[item_code] = tiers
+			tiers.append({
+				"min_qty": qty,
+				"max_qty": (next_qty - epsilon) if next_qty is not None else 0,
+				"rate": qty_rates[qty],
+			})
+		tiers_by_item[key] = tiers
 	return tiers_by_item
 
 
-def _qty_epsilon(item_code):
-	"""Gap between one tier's max and the next tier's min, by the item's stock UOM.
-
-	Whole-number UOMs use a gap of 1; decimal UOMs (kg, m, …) use a small
-	fraction so fractional quantities never fall into a pricing vacuum.
-	"""
+def publish_supplier_rules(doc, item_code, uom, tiers, marker):
+	"""Replace only this automatic source's rules for one company, supplier, currency and unit."""
+	# Legacy quotation tiers had a blank unit and used stock quantities.
 	stock_uom = frappe.get_cached_value("Item", item_code, "stock_uom")
-	if stock_uom and frappe.get_cached_value("UOM", stock_uom, "must_be_whole_number"):
-		return 1
-	return 0.000001
+	existing = frappe.db.sql("""
+		SELECT p.name, p.min_qty, p.disable, p.priority, p.rule_description, i.uom, i.name AS child
+		FROM `tabPricing Rule` p JOIN `tabPricing Rule Item Code` i ON i.parent=p.name
+		WHERE p.buying=1 AND p.supplier=%s AND i.item_code=%s
+		  AND IFNULL(p.company, '')=%s AND p.currency=%s
+		  AND COALESCE(NULLIF(i.uom, ''), %s)=%s
+		  AND NOT EXISTS (SELECT 1 FROM `tabPricing Rule Item Code` other
+		                  WHERE other.parent=p.name AND other.name!=i.name)
+		ORDER BY p.disable, p.creation DESC
+	""", (doc.supplier, item_code, doc.company or "", doc.currency, stock_uom, uom), as_dict=True)
+	owned = []
+	priority = {"priority": "1", "has_priority": 1} if tiers and use_company_rules(doc.company) else {}
+	for row in existing:
+		description = row.rule_description or ""
+		if description.startswith(TIER_RULE_MARKER_PREFIXES):
+			source = TIER_RULE_MARKER
+		elif description.startswith(RULE_MARKER + " "):
+			source = RULE_MARKER
+		else:
+			continue
+		if source == marker:
+			owned.append(row)
+		elif priority and not row.disable and row.priority == "1":
+			# Keep the other automatic source available on cancellation or expiry.
+			frappe.db.set_value("Pricing Rule", row.name, {"priority": "", "has_priority": 0}, update_modified=False)
+
+	used = set()
+	for tier in tiers:
+		if not tier.get("rate"):
+			continue
+		match = next((r for r in owned if flt(r.min_qty) == flt(tier.get("min_qty"))), None)
+		if match:
+			used.add(match.name)
+			if not match.uom:
+				frappe.db.set_value("Pricing Rule Item Code", match.child, "uom", uom, update_modified=False)
+		_upsert_tier_rule(doc, item_code, uom, tier, priority, marker, match)
+	for old in owned:
+		if old.name not in used and not old.disable:
+			frappe.db.set_value("Pricing Rule", old.name, "disable", 1, update_modified=False)
+	if tiers or owned:
+		frappe.clear_cache(doctype="Pricing Rule")
 
 
-def _upsert_tier_rule(doc, item_code, tier):
-	valid_from = doc.get("quote_date") or doc.get("transaction_date")
+def _upsert_tier_rule(doc, item_code, uom, tier, priority, marker, match):
+	valid_from = doc.get("valid_from") or doc.get("quote_date") or doc.get("transaction_date")
+	valid_upto = doc.get("valid_upto") or doc.get("valid_till")
 	values = {
-		"max_qty": tier["max_qty"],
-		"rate": tier["rate"],
+		"max_qty": tier.get("max_qty") or 0,
+		"rate": tier.get("rate"),
 		"rate_or_discount": "Rate",
 		"currency": doc.currency,
-		"company": doc.company,
+		"company": doc.company or None,
 		"valid_from": getdate(valid_from) if valid_from else None,
-		"valid_upto": getdate(doc.valid_till) if doc.get("valid_till") else None,
-		# The marker always follows the last writer so cancel cleanup can find it.
-		"rule_description": f"{TIER_RULE_MARKER} {doc.name}",
+		"valid_upto": getdate(valid_upto) if valid_upto else None,
+		"rule_description": f"{marker} {doc.name}",
 		"disable": 0,
+		**priority,
 	}
-	existing = _find_tier_rule(doc.supplier, item_code, tier["min_qty"])
-	if existing:
-		frappe.db.set_value("Pricing Rule", existing, values, update_modified=False)
-		return existing
+	if match:
+		frappe.db.set_value("Pricing Rule", match.name, values, update_modified=False)
+		return
 
-	rule = frappe.get_doc(
-		{
-			"doctype": "Pricing Rule",
-			"title": f"{doc.supplier} {item_code} {flt(tier['min_qty']):g}+",
-			"apply_on": "Item Code",
-			"items": [{"item_code": item_code}],
-			"price_or_product_discount": "Price",
-			"buying": 1,
-			"selling": 0,
-			"applicable_for": "Supplier",
-			"supplier": doc.supplier,
-			"min_qty": tier["min_qty"],
-			"rule_description": f"{TIER_RULE_MARKER} {doc.name}",
-			**values,
-		}
-	)
+	rule = frappe.get_doc({
+		"doctype": "Pricing Rule",
+		"title": f"{doc.supplier} {item_code} {flt(tier.get('min_qty')):g}+",
+		"apply_on": "Item Code",
+		"items": [{"item_code": item_code, "uom": uom}],
+		"price_or_product_discount": "Price",
+		"buying": 1,
+		"selling": 0,
+		"applicable_for": "Supplier",
+		"supplier": doc.supplier,
+		"min_qty": tier.get("min_qty") or 0,
+		**values,
+	})
 	rule.insert(ignore_permissions=True)
-	return rule.name
-
-
-def _is_auto_marker(description):
-	return (description or "").startswith(TIER_RULE_MARKER_PREFIXES)
-
-
-def _find_tier_rule(supplier, item_code, min_qty):
-	rules = frappe.get_all(
-		"Pricing Rule",
-		filters={"buying": 1, "supplier": supplier, "min_qty": min_qty},
-		fields=["name", "rule_description", "disable"],
-	)
-	for rule in rules:
-		if not _is_auto_marker(rule.rule_description):
-			continue  # User-created rule; never overwrite it.
-		if rule.disable:
-			continue
-		if frappe.db.exists("Pricing Rule Item Code", {"parent": rule.name, "item_code": item_code}):
-			return rule.name  # Active auto rule: update in place.
-	for rule in rules:
-		if not _is_auto_marker(rule.rule_description) or not rule.disable:
-			continue
-		if frappe.db.exists("Pricing Rule Item Code", {"parent": rule.name, "item_code": item_code}):
-			return rule.name  # Disabled auto rule: revived by the upsert (disable resets to 0).
-	return None
-
-
-def _disable_stale_rules(doc, item_code, tiers):
-	"""Disable auto-generated rules for this supplier+item that are not in the new tier set."""
-	keep_min_qtys = {flt(tier["min_qty"]) for tier in tiers}
-	rules = frappe.get_all(
-		"Pricing Rule",
-		filters={"buying": 1, "disable": 0, "supplier": doc.supplier},
-		fields=["name", "min_qty", "rule_description"],
-	)
-	for rule in rules:
-		if flt(rule.min_qty) in keep_min_qtys:
-			continue
-		if not _is_auto_marker(rule.rule_description):
-			continue
-		if not frappe.db.exists("Pricing Rule Item Code", {"parent": rule.name, "item_code": item_code}):
-			continue
-		frappe.db.set_value("Pricing Rule", rule.name, "disable", 1, update_modified=False)
 
 
 # Supplier Quotation integration
 # ------------------------------
 
 
-def sync_quotation_tiers(doc):
+def sync_quotation_tiers(doc, *, units=None):
 	"""Sync a submitted Supplier Quotation's prices and stamp its sync status.
 
-	Tier rows become buying Pricing Rules; flat (single-quantity) rows become
-	supplier-specific Item Prices. The two price kinds are mutually exclusive
-	per item: a tiered item loses its auto Item Prices, a flat item loses its
-	auto tier rules — the latest quotation is the single price source. Returns
-	the number of synced price points (0 = nothing synced).
+	Each item and unit has its own breaks. AKI publishes flat prices as a
+	zero-threshold rule too, so both sources use the native priority system.
+	Only single-company sites may mirror prices to a matching Item Price.
 	"""
-	tiers_by_item = _build_tiers(doc.get("items") or [])
-	flat_rows = _flat_price_rows(doc)
-	flat_count = _sync_flat_item_prices(doc, flat_rows)
+	# Submission deliberately survives a sync failure. Roll back all price
+	# changes together, including priority changes on the previous source.
+	point = "quote_" + frappe.generate_hash(length=12)
+	frappe.db.savepoint(point)
+	try:
+		return _publish_quotation_prices(doc, units)
+	except Exception:
+		frappe.db.rollback(save_point=point)
+		raise
+	finally:
+		frappe.db.release_savepoint(point)
+
+
+def _publish_quotation_prices(doc, units):
+	rows = doc.get("items") or []
+	if units is not None:
+		rows = [row for row in rows if (row.item_code, _unit(row)) in units]
+	tiers_by_item = _build_tiers(rows)
+	flat_rows = _flat_price_rows(rows)
+	scoped = company_specific_prices(doc.company)
+	flat_count = 0 if scoped else _sync_flat_item_prices(doc, flat_rows)
 	if tiers_by_item:
-		sync_pricing_rules(doc)
-		_delete_item_prices_for_items(doc, tiers_by_item.keys())
+		_sync_quote_tiers(doc, tiers_by_item)
+		if not scoped:
+			_delete_item_prices_for_items(doc, tiers_by_item.keys())
+	use_rules = use_company_rules(doc.company)
 	for row in flat_rows:
-		_disable_stale_rules(doc, row.get("item_code"), tiers=[])
-	if tiers_by_item or flat_count:
+		tiers = [{"min_qty": 0, "rate": row.get("rate")}] if use_rules else []
+		publish_supplier_rules(doc, row.item_code, _unit(row), tiers, TIER_RULE_MARKER)
+	if use_rules:
+		flat_count = len(flat_rows)
+	if units is None and (tiers_by_item or flat_count):
 		doc.db_set("custom_tier_sync_status", "Synced", update_modified=False)
 	return len(tiers_by_item) + flat_count
 
@@ -199,27 +208,27 @@ def _sync_flat_item_prices(doc, flat_rows):
 	`reference` field carries the document name as the ownership marker (used
 	by cancel cleanup and by the tier-conversion cleanup below).
 	"""
-	price_list = _get_buying_price_list(doc)
+	price_list = buying_price_list(doc.currency, doc.get("buying_price_list"))
 	if not price_list:
 		return 0
 	valid_from = doc.get("quote_date") or doc.get("transaction_date")
 	synced = 0
 	for row in flat_rows:
-		_upsert_item_price(doc, row, price_list, valid_from)
-		synced += 1
+		if _upsert_item_price(doc, row, price_list, valid_from):
+			synced += 1
 	if synced:
 		frappe.clear_cache(doctype="Item Price")
 	return synced
 
 
-def _flat_price_rows(doc):
+def _flat_price_rows(items):
 	"""Rows whose item is quoted at a single quantity point (tier items are skipped)."""
 	rows_by_item = {}
-	for row in doc.get("items") or []:
+	for row in items:
 		item_code = (row.get("item_code") or "").strip()
 		if not row.get("valid", 1) or not item_code or not flt(row.get("rate")):
 			continue
-		rows_by_item.setdefault(item_code, []).append(row)
+		rows_by_item.setdefault((item_code, _unit(row)), []).append(row)
 
 	flat = []
 	for rows in rows_by_item.values():
@@ -229,14 +238,13 @@ def _flat_price_rows(doc):
 	return flat
 
 
-def _get_buying_price_list(doc):
-	price_list = doc.get("buying_price_list")
+def buying_price_list(currency, price_list=None):
+	"""Item Price inherits its list currency. Never relabel a supplier's nominal rate."""
+	price_list = price_list or frappe.db.get_single_value("Buying Settings", "buying_price_list")
+	filters = {"buying": 1, "enabled": 1, "currency": currency}
 	if price_list:
-		return price_list
-	price_list = frappe.db.get_single_value("Buying Settings", "buying_price_list")
-	if price_list:
-		return price_list
-	return frappe.db.get_value("Price List", {"buying": 1, "enabled": 1}, "name")
+		filters["name"] = price_list
+	return frappe.db.get_value("Price List", filters, "name")
 
 
 def _upsert_item_price(doc, row, price_list, valid_from):
@@ -258,33 +266,33 @@ def _upsert_item_price(doc, row, price_list, valid_from):
 		filters={
 			"item_code": item_code,
 			"price_list": price_list,
+			"currency": doc.currency,
+			"buying": 1,
+			"batch_no": ["is", "not set"],
 			"supplier": doc.supplier,
 			"uom": uom,
 		},
-		fields=["name", "reference"],
+		fields=["name", "reference", "custom_item_supplier_pricing_rule"],
 		order_by="creation desc, name desc",
 		limit=1,
 	)
 	if existing:
 		reference = (existing[0].reference or "").strip()
-		# ERPNext may populate ``reference`` with the supplier name when an
-		# Item Price is created from a quotation.  Treat that value as an
-		# application-owned price as well; otherwise a later, cheaper submitted
-		# quotation would be incorrectly ignored as a user-maintained price.
-		owned_reference = (
-			not reference
-			or reference == (doc.supplier or "").strip()
-			or frappe.db.exists("Supplier Quotation", reference)
-		)
+		if use_company_rules(doc.company):
+			owned_reference = existing[0].custom_item_supplier_pricing_rule or (
+				reference and frappe.db.exists("Supplier Quotation", reference)
+			)
+		else:
+			owned_reference = not reference or reference == doc.supplier or frappe.db.exists("Supplier Quotation", reference)
 		if not owned_reference:
 			# Explicitly user-maintained price (reference is not one of our
 			# quotation names): never overwrite, never create a duplicate.
 			return None
-		# Blank reference means unowned (adopted by the latest quote by design);
-		# a quotation name means it is already ours.
+		if any(frappe.get_hooks("company_scoped_supplier_prices")):
+			values["custom_item_supplier_pricing_rule"] = None
 		frappe.db.set_value("Item Price", existing[0].name, values, update_modified=False)
 		return existing[0].name
-	return frappe.get_doc(
+	price = frappe.get_doc(
 		{
 			"doctype": "Item Price",
 			"item_code": item_code,
@@ -294,52 +302,44 @@ def _upsert_item_price(doc, row, price_list, valid_from):
 			"supplier": doc.supplier,
 			**values,
 		}
-	).insert(ignore_permissions=True).name
+	).insert(ignore_permissions=True)
+	# ItemPrice.before_save replaces reference with the supplier on insertion.
+	# An explicit marker lets us preserve manually entered prices and cancel safely.
+	frappe.db.set_value("Item Price", price.name, "reference", doc.name, update_modified=False)
+	return price.name
 
 
-def _delete_item_prices_for_items(doc, item_codes):
-	"""Delete auto-generated supplier Item Prices for the given items.
-
-	Ownership is decided by the `reference` field: our sync only ever writes a
-	Supplier Quotation name there, so a price whose reference is an existing
-	quotation is ours; user-maintained prices (blank or anything else) stay.
-	"""
-	for item_code in item_codes:
+def _delete_item_prices_for_items(doc, item_units):
+	"""Remove only our quotation mirrors, never an unrelated list, currency, unit or manual price."""
+	price_list = buying_price_list(doc.currency, doc.get("buying_price_list"))
+	if not price_list:
+		return
+	for item_code, uom in item_units:
 		prices = frappe.get_all(
 			"Item Price",
 			filters={
-				# ERPNext 原生由供应商报价生成的普通 Item Price 可能不带
-				# supplier；同时兼容已经带当前供应商的记录。
-				"supplier": ("in", ["", doc.supplier]),
-				"buying": 1,
-				"item_code": item_code,
+				"supplier": doc.supplier, "buying": 1, "item_code": item_code, "uom": uom,
+				"currency": doc.currency, "price_list": price_list, "batch_no": ["is", "not set"],
 			},
 			fields=["name", "reference"],
 		)
 		for price in prices:
-			reference = (price.reference or "").strip()
-			# ERPNext 原生提交供应商报价时可能创建一条无 reference
-			# 或以供应商名称为 reference 的 Item Price。阶梯报价的唯一
-			# 价格来源是 Pricing Rule，因此这些原生平价记录必须清理；
-			# 其他明确由用户维护的 reference 保留。
-			if (
-				not reference
-				or reference == (doc.supplier or "").strip()
-				or frappe.db.exists("Supplier Quotation", reference)
-			):
+			if price.reference and frappe.db.exists("Supplier Quotation", price.reference):
 				frappe.delete_doc("Item Price", price.name, ignore_permissions=True)
 	frappe.clear_cache(doctype="Item Price")
 
 
 def _delete_item_prices_for_doc(doc):
 	"""Delete supplier Item Prices marked with this document's name."""
-	for name in frappe.get_all(
+	prices = frappe.get_all(
 		"Item Price",
-		filters={"supplier": doc.supplier, "buying": 1, "reference": doc.name},
-		pluck="name",
-	):
-		frappe.delete_doc("Item Price", name, ignore_permissions=True)
+		filters={"supplier": doc.supplier, "buying": 1, "currency": doc.currency, "reference": doc.name},
+		fields=["name", "item_code", "uom"],
+	)
+	for price in prices:
+		frappe.delete_doc("Item Price", price.name, ignore_permissions=True)
 	frappe.clear_cache(doctype="Item Price")
+	return {(price.item_code, price.uom) for price in prices}
 
 
 def sync_quotation_tiers_on_submit(doc, method=None):
@@ -362,64 +362,99 @@ def sync_quotation_tiers_on_submit(doc, method=None):
 
 def disable_quotation_tiers_on_cancel(doc, method=None):
 	"""doc_events hook: remove this quotation's prices and roll back to the previous one."""
-	disable_pricing_rules_for_doc(doc)
-	_delete_item_prices_for_doc(doc)
+	affected = disable_pricing_rules_for_doc(doc)
+	affected.update(_delete_item_prices_for_doc(doc))
 	doc.db_set("custom_tier_sync_status", "", update_modified=False)
-	_rollback_to_previous_quotation(doc)
+	if affected:
+		_rollback_to_previous_quotation(doc, affected)
 
 
-def _rollback_to_previous_quotation(doc):
-	"""Re-sync prices from the supplier's latest other submitted quotation, if any.
+def _restore_item_entries(doc, affected, quotations):
+	"""The most recent valid price before the cancellation may come from the Item form."""
+	from custom_filters.item_supplier_pricing import _sync_standard_price_engine
 
-	Rollback failures never block the cancellation; they are logged and
-	surfaced as a non-blocking alert instead.
-	"""
+	entries = frappe.get_all(
+		"Item Supplier Pricing Rule",
+		filters={
+			"company": doc.company, "currency": doc.currency, "supplier": doc.supplier,
+			"item_code": ["in", list({item for item, unit in affected})],
+			"disabled": 0, "valid_from": ["<=", today()],
+			"rule_type": ["in", ["Fixed Rate", "Quantity Range", "Tier Table"]],
+		},
+		fields=["name", "item_code", "uom", "creation", "valid_upto"],
+	)
+	for entry in entries:
+		key = (entry.item_code, entry.uom)
+		if key not in affected or (entry.valid_upto and getdate(entry.valid_upto) < getdate()):
+			continue
+		quote = quotations.get(key)
+		if quote and quote.published >= entry.creation:
+			continue
+		# Reuse the saved version without changing the Item or creating a new version.
+		_sync_standard_price_engine(frappe.get_doc("Item Supplier Pricing Rule", entry.name))
+		quotations.pop(key, None)
+
+
+def _rollback_to_previous_quotation(doc, affected):
+	"""Restore only units for which cancellation actually removed the leading source."""
+	point = "restore_" + frappe.generate_hash(length=12)
+	frappe.db.savepoint(point)
 	try:
-		filters = {
-			"supplier": doc.supplier,
-			"docstatus": 1,
-			"name": ("!=", doc.name),
-		}
-		# Never restore a price from another accounting context. Supplier
-		# quotations can share a supplier while belonging to different
-		# companies, currencies, or buying price lists.
-		for fieldname in ("company", "currency", "buying_price_list"):
-			value = doc.get(fieldname)
-			if value:
-				filters[fieldname] = value
-		previous = frappe.get_all(
-			"Supplier Quotation",
-			filters=filters,
-			pluck="name",
-			order_by="transaction_date desc, creation desc",
-			limit=1,
-		)
-		if not previous:
-			return
-		sync_quotation_tiers(frappe.get_doc("Supplier Quotation", previous[0]))
-		frappe.msgprint(_("Prices rolled back to quotation {0}.").format(previous[0]), alert=True)
+		rows = frappe.db.sql("""
+			SELECT DISTINCT quotation, item_code, uom, published FROM (
+				SELECT q.name AS quotation, i.item_code, i.uom, q.modified AS published,
+					DENSE_RANK() OVER (PARTITION BY i.item_code, i.uom
+						ORDER BY q.modified DESC, q.creation DESC, q.name DESC) AS position_no
+				FROM `tabSupplier Quotation` q
+				JOIN `tabSupplier Quotation Item` i ON i.parent=q.name
+				WHERE q.docstatus=1 AND q.name!=%(name)s AND q.supplier=%(supplier)s
+				  AND q.company=%(company)s AND q.currency=%(currency)s
+				  AND IFNULL(q.buying_price_list, '')=%(price_list)s AND i.item_code IN %(items)s
+				  AND q.transaction_date<=%(date)s AND (q.valid_till IS NULL OR q.valid_till>=%(date)s)
+				  AND IFNULL(q.custom_tier_sync_status, '')!='Sync Failed' AND i.rate>0
+			) candidates WHERE position_no=1
+		""", dict(name=doc.name, supplier=doc.supplier, company=doc.company, currency=doc.currency,
+			price_list=doc.get("buying_price_list") or "", items=tuple({code for code, unit in affected}), date=today()),
+			as_dict=True)
+		quotations = {(r.item_code, r.uom): r for r in rows if (r.item_code, r.uom) in affected}
+		if use_company_rules(doc.company):
+			_restore_item_entries(doc, affected, quotations)
+		by_quote = {}
+		for key, row in quotations.items():
+			by_quote.setdefault(row.quotation, set()).add(key)
+		for name, keys in by_quote.items():
+			sync_quotation_tiers(frappe.get_doc("Supplier Quotation", name), units=keys)
 	except Exception:
+		frappe.db.rollback(save_point=point)
 		frappe.log_error(frappe.get_traceback(), "Supplier quotation price rollback failed")
 		frappe.msgprint(
 			_("Rollback to the previous quotation failed; only the cancelled quotation's prices were removed."),
 			indicator="orange",
 			alert=True,
 		)
+	else:
+		for name in by_quote:
+			frappe.msgprint(_("Prices rolled back to quotation {0}.").format(name), alert=True)
+	finally:
+		frappe.db.release_savepoint(point)
 
 
 def disable_pricing_rules_for_doc(doc):
-	"""Disable active auto-generated tier rules whose marker ends with this document's name."""
+	"""Disable this source only. A superseded rule must not cause another price to be published."""
 	rules = frappe.get_all(
 		"Pricing Rule",
-		filters={"buying": 1, "disable": 0, "supplier": doc.supplier},
-		fields=["name", "rule_description"],
+		filters={"buying": 1, "disable": 0, "supplier": doc.supplier, "company": doc.company,
+			"currency": doc.currency, "rule_description": ["in", [f"{m} {doc.name}" for m in TIER_RULE_MARKER_PREFIXES]]},
+		fields=["name", "priority"],
 	)
+	leading = [r.name for r in rules if r.priority or not use_company_rules(doc.company)]
 	for rule in rules:
-		description = rule.rule_description or ""
-		if not _is_auto_marker(description) or not description.endswith(doc.name):
-			continue
 		frappe.db.set_value("Pricing Rule", rule.name, "disable", 1, update_modified=False)
 	frappe.clear_cache(doctype="Pricing Rule")
+	if not leading:
+		return set()
+	items = frappe.get_all("Pricing Rule Item Code", filters={"parent": ["in", leading]}, fields=["item_code", "uom"])
+	return {(row.item_code, _unit(row)) for row in items}
 
 
 @frappe.whitelist()

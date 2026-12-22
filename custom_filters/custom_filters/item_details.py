@@ -27,7 +27,15 @@ def get_item_purchase_pricing(item_code):
     validate_item_read_permission(item_code)
     if not frappe.has_permission("Pricing Rule", "read"):
         return {"no_permission": True, "rows": []}
-    return {"no_permission": False, "rows": get_tier_pricing_rows(item_code, "buying")}
+    rows = get_tier_pricing_rows(item_code, "buying")
+    if rows:
+        # The join includes child fields. Apply native and app row permissions
+        # to the parent rules before returning any supplier prices.
+        allowed = set(frappe.get_list("Pricing Rule", filters={
+            "name": ["in", [r.pricing_rule for r in rows]], "buying": 1,
+        }, pluck="name", limit_page_length=0))
+        rows = [r for r in rows if r.pricing_rule in allowed]
+    return {"no_permission": False, "rows": rows}
 
 
 def validate_item_read_permission(item_code):

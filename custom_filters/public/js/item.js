@@ -69,17 +69,22 @@ function setup_item_supplier_pricing_button(frm) {
 
 async function open_item_supplier_pricing_dialog(frm, supplierRow) {
 	if (!supplierRow?.supplier) return;
+	if (supplierRow.entry_company && (frm.is_new() || frm.is_dirty())) {
+		frappe.msgprint(__("Save the item before entering supplier prices."));
+		return;
+	}
 	if (frm.is_new() || frm.is_dirty()) {
 		await frm.save();
 		supplierRow = (frm.doc.supplier_items || []).find(
 			(row) => row.supplier === supplierRow.supplier && row.idx === supplierRow.idx
 		) || (frm.doc.supplier_items || []).find((row) => row.supplier === supplierRow.supplier);
 	}
-	if (!supplierRow?.name) return;
+	if (!supplierRow?.name && !supplierRow?.entry_company) return;
 
 	const response = await frappe.call({
 		method: "custom_filters.item_supplier_pricing.get_pricing_dialog_context",
-		args: { item_code: frm.doc.name, supplier: supplierRow.supplier, item_supplier_row: supplierRow.name },
+		args: { item_code: frm.doc.name, supplier: supplierRow.supplier, item_supplier_row: supplierRow.name,
+			...(supplierRow.entry_company ? { company: supplierRow.entry_company } : {}) },
 	});
 	const context = response.message || {};
 	const active = context.active_rule || {};
@@ -92,23 +97,23 @@ async function open_item_supplier_pricing_dialog(frm, supplierRow) {
 			{ fieldname: "item_code", fieldtype: "Link", options: "Item", label: __("物料编码"), read_only: 1, default: context.item_code },
 			{ fieldname: "item_name", fieldtype: "Data", label: __("物料名称"), read_only: 1, default: context.item_name },
 			{ fieldname: "description", fieldtype: "Small Text", label: __("规格型号"), read_only: 1, default: context.description },
-			{ fieldname: "stock_uom", fieldtype: "Link", options: "UOM", label: __("库存单位"), read_only: 1, default: context.stock_uom },
+			{ fieldname: "stock_uom", fieldtype: context.uoms ? "Data" : "Link", options: context.uoms ? null : "UOM", label: __("库存单位"), read_only: 1, default: context.stock_uom },
 			{ fieldtype: "Column Break" },
 			{ fieldname: "supplier", fieldtype: "Link", options: "Supplier", label: __("供应商编码"), read_only: 1, default: context.supplier },
 			{ fieldname: "supplier_name", fieldtype: "Data", label: __("供应商名称"), read_only: 1, default: context.supplier_name },
-			{ fieldname: "supplier_part_no", fieldtype: "Data", label: __("供应商物料号"), default: active.supplier_part_no || supplierRow.supplier_part_no },
+			{ fieldname: "supplier_part_no", fieldtype: "Data", label: __("供应商物料号"), read_only: !!context.company, default: context.supplier_part_no || active.supplier_part_no || supplierRow.supplier_part_no },
 			{ fieldtype: "Section Break", label: __("报价规则") },
 			{
 				fieldname: "rule_type", fieldtype: "Select", label: __("规则类型"),
 				options: "\nFixed Rate\nQuantity Range\nStep Discount\nProgressive Discount\nTier Table",
-				reqd: 1, default: active.rule_type,
+				reqd: 1, default: active.rule_type || (context.company ? "Fixed Rate" : ""),
 				onchange() { toggle_pricing_parameter_fields(dialog); },
 			},
-			{ fieldname: "uom", fieldtype: "Link", options: "UOM", label: __("计价单位"), reqd: 1, default: active.uom || context.stock_uom },
-			{ fieldname: "currency", fieldtype: "Link", options: "Currency", label: __("币种"), reqd: 1, default: active.currency || frappe.defaults.get_default("currency") },
+			{ fieldname: "uom", fieldtype: context.uoms ? "Select" : "Link", options: context.uoms || "UOM", label: __("计价单位"), reqd: 1, default: active.uom || context.stock_uom },
+			{ fieldname: "currency", fieldtype: "Link", options: "Currency", label: __("币种"), reqd: 1, default: active.currency || context.currency || frappe.defaults.get_default("currency") },
 			{ fieldname: "minimum_order_qty", fieldtype: "Float", label: __("最小起订量"), default: active.minimum_order_qty || 0 },
 			{ fieldtype: "Column Break" },
-			{ fieldname: "company", fieldtype: "Link", options: "Company", label: __("公司"), default: active.company || frappe.defaults.get_default("company") },
+			{ fieldname: "company", fieldtype: "Link", options: "Company", label: __("公司"), read_only: !!context.company, default: context.company || active.company || frappe.defaults.get_default("company") },
 			{ fieldname: "valid_from", fieldtype: "Date", label: __("生效日期"), default: active.valid_from || frappe.datetime.get_today() },
 			{ fieldname: "valid_upto", fieldtype: "Date", label: __("失效日期"), default: active.valid_upto },
 			{ fieldtype: "Section Break", label: __("规则参数") },
@@ -140,9 +145,10 @@ async function open_item_supplier_pricing_dialog(frm, supplierRow) {
 		async primary_action(values) {
 			await preview_item_supplier_pricing(dialog, true);
 			const payload = pricing_dialog_payload(values, dialog);
+			if (context.company) payload.company = context.company;
 			await frappe.call({
 				method: "custom_filters.item_supplier_pricing.save_item_supplier_pricing_rule",
-				args: { item_code: frm.doc.name, item_supplier_row: supplierRow.name, supplier: supplierRow.supplier, values: payload },
+				args: { item_code: frm.doc.name, item_supplier_row: context.item_supplier_row || supplierRow.name || "", supplier: supplierRow.supplier, values: payload },
 				freeze: true,
 			});
 			dialog.hide();
@@ -596,6 +602,7 @@ function load_tier_pricing(frm) {
 }
 
 async function load_purchase_pricing(frm) {
+    if (frappe.boot?.aki_amount_protection?.enabled) return;
     if (!frm || !frm.doc || frm.doc.__islocal) {
         if (frm?.doc) {
             frm._cf_purchase_pricing_data = { rows: [], rules: {} };
@@ -670,10 +677,12 @@ function render_purchase_pricing_html(frm) {
         ${suppliers.length ? `<div class="cf-purchase-table-scroll"><table class="cf-purchase-table cf-supplier-table">
             <thead><tr>${["供应商", "供应商物料号", "报价规则摘要", "有效期", "操作"].map(label => `<th>${__(label)}</th>`).join("")}</tr></thead>
             <tbody>${suppliers.map((row, index) => {
-                const rule = rules[row.custom_active_pricing_rule];
+                const scoped = frappe.boot?.aki_amount_protection?.purchase_entry?.["Item Supplier Pricing Rule"];
+                const rule = rules[row.custom_active_pricing_rule] || (scoped?.length === 1 &&
+                    Object.values(rules).find(r => !r.disabled && r.supplier === row.supplier && r.company === scoped[0]));
                 return `<tr data-supplier-index="${index}"><td title="${escape(row.supplier)}"><strong>${escape(data.supplier_names?.[row.supplier] || row.supplier)}</strong></td>
                     <td>${escape(row.supplier_part_no || "—")}</td>
-                    <td>${escape(rule?.summary || (data.no_permission ? __("无报价读取权限") : row.custom_pricing_rule_summary || __("未设置报价")))}</td>
+                    <td>${escape(rule?.summary || (data.no_permission ? __("无报价读取权限") : (!scoped && row.custom_pricing_rule_summary) || __("未设置报价")))}</td>
                     <td>${escape(validity(rule))}</td><td class="cf-row-actions">
                     ${canQuote ? `<button type="button" class="btn btn-default btn-xs cf-edit-quote">${__(row.custom_active_pricing_rule ? "编辑报价" : "添加报价")}</button>` : ""}
                     ${canWrite ? `<button type="button" class="btn btn-default btn-xs cf-edit-supplier">${__("编辑")}</button> <button type="button" class="btn btn-default btn-xs cf-remove-supplier">${__("移除")}</button>` : ""}

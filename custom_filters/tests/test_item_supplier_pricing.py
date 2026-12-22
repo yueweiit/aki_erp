@@ -11,7 +11,13 @@ class TestItemSupplierPricing(IntegrationTestCase):
 		uom = frappe.db.get_value("UOM", {}, "name")
 		item_group = frappe.db.get_value("Item Group", {"is_group": 0}, "name")
 		supplier_group = frappe.db.get_value("Supplier Group", {"is_group": 0}, "name")
-		currency = frappe.db.get_single_value("Global Defaults", "default_currency") or "CNY"
+		# A mirror requires the currency of the destination list. Sites can have a
+		# different system currency; a mismatched quote must never be relabelled.
+		price_list = frappe.db.get_single_value("Buying Settings", "buying_price_list") or frappe.db.get_value(
+			"Price List", {"buying": 1, "enabled": 1}, "name"
+		)
+		currency = frappe.db.get_value("Price List", price_list, "currency")
+		self.assertTrue(currency)
 
 		supplier = frappe.get_doc({
 			"doctype": "Supplier",
@@ -57,4 +63,7 @@ class TestItemSupplierPricing(IntegrationTestCase):
 		calculated = evaluate_supplier_rule(active, 5)
 		self.assertEqual(calculated["calculation_qty"], 10)
 		self.assertEqual(calculated["rate"], 12.5)
-		self.assertTrue(frappe.db.exists("Item Price", {"item_code": item.name, "supplier": supplier.name, "custom_item_supplier_pricing_rule": active.name}))
+		mirror = frappe.db.get_value("Item Price", {
+			"item_code": item.name, "supplier": supplier.name, "custom_item_supplier_pricing_rule": active.name,
+		}, ["price_list", "currency", "price_list_rate"])
+		self.assertEqual(mirror, (price_list, currency, 12.5))

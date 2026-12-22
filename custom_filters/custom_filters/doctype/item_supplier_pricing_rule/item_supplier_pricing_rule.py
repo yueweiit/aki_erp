@@ -42,6 +42,7 @@ def _disable_other_versions(doc):
 		"supplier": doc.supplier,
 		"company": doc.company or "",
 		"currency": doc.currency,
+		"uom": doc.uom,
 		"disabled": 0,
 		"name": ("!=", doc.name),
 	}

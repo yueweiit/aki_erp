@@ -6,7 +6,7 @@ from frappe.utils import flt
 
 
 @frappe.whitelist()
-def get_higher_price_items(supplier, currency, items, quotation_name=None):
+def get_higher_price_items(supplier, currency, items, quotation_name=None, company=None):
 	"""Return historical rows whose matching current quotation row is more expensive.
 
 	Rows match only when supplier, item, currency, UOM, and quantity are equal.
@@ -42,6 +42,7 @@ def get_higher_price_items(supplier, currency, items, quotation_name=None):
 		INNER JOIN `tabSupplier Quotation Item` sqi ON sqi.parent = sq.name
 		WHERE sq.docstatus = 1
 			AND sq.supplier = %(supplier)s
+			AND (%(company)s IS NULL OR sq.company = %(company)s)
 			AND sq.currency = %(currency)s
 			AND sqi.item_code IN %(item_codes)s
 			AND sq.name != %(quotation_name)s
@@ -49,6 +50,7 @@ def get_higher_price_items(supplier, currency, items, quotation_name=None):
 		""",
 		{
 			"supplier": supplier,
+			"company": company,
 			"currency": currency,
 			"item_codes": tuple({row["item_code"] for row in current_rows}),
 			"quotation_name": quotation_name or "",
@@ -56,6 +58,9 @@ def get_higher_price_items(supplier, currency, items, quotation_name=None):
 		as_dict=True,
 	)
 
+	# Both the full-curve and the exact-quantity comparison must use only
+	# readable historical quotations, including when a newer one is private.
+	historical_rows = _readable_history(historical_rows)
 	current_by_key = {(row["item_code"], row["uom"], row["qty"]): row for row in current_rows}
 	# Also compare the complete quantity curve against the latest quotation.
 	# This catches a new 200-unit break at 20 when the previous quote offered
@@ -87,8 +92,6 @@ def get_higher_price_items(supplier, currency, items, quotation_name=None):
 		key = (row.item_code, row.uom, flt(row.qty))
 		if key not in current_by_key or key in latest_by_key:
 			continue
-		if not frappe.has_permission("Supplier Quotation", "read", doc=row.quotation):
-			continue
 		latest_by_key[key] = row
 
 	result = [
@@ -111,7 +114,7 @@ def get_higher_price_items(supplier, currency, items, quotation_name=None):
 
 
 @frappe.whitelist()
-def get_tier_shrinkage(supplier, items, quotation_name=None):
+def get_tier_shrinkage(supplier, items, quotation_name=None, company=None):
 	"""Return items whose current quotation has fewer quantity price points than
 	the latest submitted quotation for the same supplier+item.
 
@@ -137,28 +140,29 @@ def get_tier_shrinkage(supplier, items, quotation_name=None):
 		return []
 
 	latest_by_item = {}
-	for row in frappe.db.sql(
+	history = frappe.db.sql(
 		"""
 		SELECT sq.name AS quotation, sqi.item_code, sqi.qty
 		FROM `tabSupplier Quotation` sq
 		JOIN `tabSupplier Quotation Item` sqi ON sqi.parent = sq.name
 		WHERE sq.docstatus = 1
 			AND sq.supplier = %(supplier)s
+			AND (%(company)s IS NULL OR sq.company = %(company)s)
 			AND sq.name != %(quotation_name)s
 			AND sqi.item_code IN %(item_codes)s
 		ORDER BY sq.transaction_date DESC, sq.creation DESC, sq.modified DESC, sqi.idx ASC
 		""",
 		{
 			"supplier": supplier,
+			"company": company,
 			"quotation_name": quotation_name or "",
 			"item_codes": tuple(current_qtys),
 		},
 		as_dict=True,
-	):
+	)
+	for row in _readable_history(history):
 		entry = latest_by_item.get(row.item_code)
 		if entry is None:
-			if not frappe.has_permission("Supplier Quotation", "read", doc=row.quotation):
-				continue
 			entry = latest_by_item[row.item_code] = {"quotation": row.quotation, "qtys": set()}
 		if row.quotation != entry["quotation"]:
 			continue  # Only the latest quotation containing the item counts.
@@ -174,6 +178,15 @@ def get_tier_shrinkage(supplier, items, quotation_name=None):
 		for item_code, qtys in current_qtys.items()
 		if item_code in latest_by_item and len(qtys) < len(latest_by_item[item_code]["qtys"])
 	]
+
+
+def _readable_history(rows):
+	if not rows:
+		return []
+	names = {row.quotation for row in rows}
+	visible = set(frappe.get_list("Supplier Quotation", filters={"name": ["in", list(names)]},
+		pluck="name", limit_page_length=0))
+	return [row for row in rows if row.quotation in visible]
 
 
 def _normalize_rows(items):

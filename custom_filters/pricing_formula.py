@@ -131,11 +131,15 @@ def preview_pricing_formula(rule_type, parameters, test_qty):
 		frappe.throw(str(exc))
 
 
-def get_active_rule(item_code, supplier, company=None, pricing_date=None):
+def get_active_rule(item_code, supplier, company=None, pricing_date=None, *, uom=None, currency=None):
 	pricing_date = getdate(pricing_date or today())
 	filters = {"item_code": item_code, "supplier": supplier, "disabled": 0, "valid_from": ("<=", pricing_date)}
 	if company:
 		filters["company"] = ("in", ["", company])
+	if uom:
+		filters["uom"] = uom
+	if currency:
+		filters["currency"] = currency
 	rows = frappe.get_all("Item Supplier Pricing Rule", filters=filters, fields=["name", "valid_upto"], order_by="valid_from desc, creation desc")
 	for row in rows:
 		if not row.valid_upto or getdate(row.valid_upto) >= pricing_date:

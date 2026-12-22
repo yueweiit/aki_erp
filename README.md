@@ -14,6 +14,14 @@ custom filters
 
 新增操作和标题使用英文翻译键，中文、西班牙语维护于 `translations/zh.csv`、`translations/es.csv`。库存入口及历史快照字段的安装/迁移配置由 AKI 的 `client_akivision` 维护。
 
+### 供应商报价与采购单价
+
+`custom_filters/item_supplier_pricing.py` 保存物料供应商报价版本并同步定价规则。`custom_filters/quote_pricing.py` 在供应商报价单提交时发布价格。同步失败会撤回本次发布的价格变动，报价单保留同步失败状态。阶梯规则按公司、供应商、币种、物料、计价单位及自动生成来源匹配。报价对比按可读的历史单据和传入的公司筛选，见 `custom_filters/supplier_quotation_price_check.py`。
+
+启用 `company_scoped_supplier_prices` 的 AKI 站点在单公司和多公司下统一用采购 Pricing Rule 发布固定价和阶梯价。固定价的起订量为零。两种来源的自动规则同时适用时，最近发布的一方优先。单公司站点仅当采购价目表启用且币种一致时才另外同步固定价到供应商专属 Item Price。其他币种的报价保留原币种，不按价目表币种直接套用数值。
+
+取消供应商报价单时仅撤销其关联价格。回退限于受影响的物料和计价单位，在同公司、供应商、币种和价目表中查找仍有效且未同步失败的报价。AKI 还会比较报价单的最后修改时间与物料供应商价格版本的创建时间，恢复两者中较新的有效价。采购订单手工议价仅在本单生效。岗位和临时金额保护规则见 `client_akivision/README.md` 的「采购单价录入」。
+
 ### 侧栏刷新恢复
 
 `public/js/desk_tabs.js` 支持应用在 Desk 启动前注册 `window.custom_filters_open_desk_home()`。注册后，关闭最后一个标签时由应用打开首页，标签栏按实际路由建标签。首页回调需触发路由更新，当前页已经是首页时也需触发。未注册的站点沿用原来的桌面标签。

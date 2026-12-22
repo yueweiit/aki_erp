@@ -3,8 +3,13 @@ from frappe import _
 from frappe.utils import getdate, today
 
 from custom_filters.pricing_formula import evaluate_rule
-
-RULE_MARKER = "由物料供应商报价规则生成"
+from custom_filters.quote_pricing import (
+	RULE_MARKER,
+	buying_price_list,
+	company_specific_prices,
+	publish_supplier_rules,
+	use_company_rules,
+)
 
 
 @frappe.whitelist()
@@ -92,7 +97,7 @@ def create_item_supplier_pricing_rule(item, item_supplier_row, supplier, values)
 		}
 	)
 	for tier in (values.get("tiers") or []) if values.get("rule_type") in ("Quantity Range", "Tier Table") else []:
-		doc.append("tiers", tier)
+		doc.append("tiers", {field: tier.get(field) for field in ("min_qty", "max_qty", "rate", "discount_percent")})
 	doc.insert()
 	_sync_standard_price_engine(doc)
 	frappe.db.set_value(
@@ -110,52 +115,57 @@ def create_item_supplier_pricing_rule(item, item_supplier_row, supplier, values)
 
 def _sync_standard_price_engine(rule):
 	"""Mirror simple rule results into standard ERPNext price records."""
-	if rule.rule_type == "Fixed Rate":
-		price_list = frappe.db.get_single_value("Buying Settings", "buying_price_list")
-		if not price_list:
-			price_list = frappe.db.get_value("Price List", {"buying": 1, "enabled": 1}, "name")
-		if not price_list:
-			return
-		values = {
-			"price_list_rate": evaluate_rule(rule.as_formula_payload(), 1)["rate"],
-			"currency": rule.currency,
-			"valid_from": rule.valid_from,
-			"valid_upto": rule.valid_upto,
-			"custom_item_supplier_pricing_rule": rule.name,
-		}
-		existing = frappe.get_all(
-			"Item Price",
-			filters={"item_code": rule.item_code, "price_list": price_list, "supplier": rule.supplier, "uom": rule.uom, "buying": 1},
-			fields=["name", "reference", "custom_item_supplier_pricing_rule"], order_by="modified desc", limit=1,
-		)
-		if existing and _owned_item_price(existing[0]):
-			frappe.db.set_value("Item Price", existing[0].name, values, update_modified=False)
-		elif not existing:
-			frappe.get_doc({"doctype": "Item Price", "item_code": rule.item_code, "price_list": price_list, "supplier": rule.supplier, "uom": rule.uom, "buying": 1, **values}).insert(ignore_permissions=True)
+	scoped = company_specific_prices(rule.company)
+	tiers = rule.tiers if rule.rule_type in ("Quantity Range", "Tier Table") else []
+	if use_company_rules(rule.company) and rule.rule_type == "Fixed Rate":
+		tiers = [dict(min_qty=0, rate=evaluate_rule(rule.as_formula_payload(), 1)["rate"])]
+	publish_supplier_rules(rule, rule.item_code, rule.uom, tiers, RULE_MARKER)
+	if scoped:
 		return
-
-	if rule.rule_type not in ("Quantity Range", "Tier Table"):
+	price_list = buying_price_list(rule.currency)
+	if not price_list:
 		return
-	for tier in rule.tiers:
-		if not tier.rate:
-			continue
-		filters = {"buying": 1, "supplier": rule.supplier, "min_qty": tier.min_qty}
-		existing = frappe.get_all("Pricing Rule", filters=filters, fields=["name", "rule_description"], limit=1)
-		values = {"max_qty": tier.max_qty or 0, "rate": tier.rate, "rate_or_discount": "Rate", "currency": rule.currency, "company": rule.company or None, "valid_from": rule.valid_from, "valid_upto": rule.valid_upto, "rule_description": f"{RULE_MARKER} {rule.name}", "disable": 0}
-		if existing and _owned_reference(existing[0].rule_description):
-			frappe.db.set_value("Pricing Rule", existing[0].name, values, update_modified=False)
-		else:
-			pricing_rule = frappe.get_doc({"doctype": "Pricing Rule", "title": f"{rule.supplier} {rule.item_code} {tier.min_qty:g}+", "apply_on": "Item Code", "items": [{"item_code": rule.item_code}], "price_or_product_discount": "Price", "buying": 1, "selling": 0, "applicable_for": "Supplier", "supplier": rule.supplier, "min_qty": tier.min_qty, **values})
-			pricing_rule.insert(ignore_permissions=True)
-	frappe.clear_cache(doctype="Pricing Rule")
+	filters = {
+		"item_code": rule.item_code, "price_list": price_list, "supplier": rule.supplier,
+		"uom": rule.uom, "buying": 1, "currency": rule.currency, "batch_no": ["is", "not set"],
+	}
+	if rule.rule_type != "Fixed Rate":
+		# Only retire the mirror of the superseded version in this list and unit.
+		if use_company_rules(rule.company):
+			for name in frappe.get_all("Item Price", filters={
+				**filters, "custom_item_supplier_pricing_rule": ["is", "set"],
+			}, pluck="name"):
+				frappe.delete_doc("Item Price", name, ignore_permissions=True)
+		return
+	values = {
+		"price_list_rate": evaluate_rule(rule.as_formula_payload(), 1)["rate"],
+		"currency": rule.currency,
+		"valid_from": rule.valid_from,
+		"valid_upto": rule.valid_upto,
+		"custom_item_supplier_pricing_rule": rule.name,
+	}
+	existing = frappe.get_all(
+		"Item Price", filters=filters,
+		fields=["name", "reference", "custom_item_supplier_pricing_rule"], order_by="modified desc", limit=1,
+	)
+	if existing and _owned_item_price(existing[0], rule.company):
+		if use_company_rules(rule.company):
+			# A cancelled older quotation must not remove this newly published price.
+			values["reference"] = None
+		frappe.db.set_value("Item Price", existing[0].name, values, update_modified=False)
+	elif not existing:
+		frappe.get_doc({
+			"doctype": "Item Price", "item_code": rule.item_code, "price_list": price_list,
+			"supplier": rule.supplier, "uom": rule.uom, "buying": 1, **values,
+		}).insert(ignore_permissions=True)
 
 
-def _owned_reference(value):
-	return not value or value.startswith(RULE_MARKER) or frappe.db.exists("Item Supplier Pricing Rule", value)
-
-
-def _owned_item_price(row):
-	return bool(row.custom_item_supplier_pricing_rule) or _owned_reference(row.reference)
+def _owned_item_price(row, company):
+	if row.custom_item_supplier_pricing_rule:
+		return True
+	if use_company_rules(company):
+		return bool(row.reference and frappe.db.exists("Supplier Quotation", row.reference))
+	return not row.reference or row.reference.startswith(RULE_MARKER) or frappe.db.exists("Item Supplier Pricing Rule", row.reference)
 
 
 def _validate_item_supplier(item, row_name, supplier):
