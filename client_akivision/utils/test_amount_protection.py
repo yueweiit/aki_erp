@@ -9,12 +9,14 @@ from frappe.utils import CallbackManager, add_days, get_datetime, today
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request, Response
 
+from client_akivision.client_akivision.api import operations_kpi_protected as dashboard
 from client_akivision.client_akivision.api import unified_sales_orders
 from client_akivision.utils import amount_fields as fields
 from client_akivision.utils import amount_guard as guard
 from client_akivision.utils import amount_output as output
 from client_akivision.utils import amount_protection as policy
 from client_akivision.utils import amount_review as review
+from client_akivision.utils import inventory_navigation, job_home, kpi_page_permissions
 
 
 class TestAmountProtection(TestCase):
@@ -34,7 +36,13 @@ class TestAmountProtection(TestCase):
 
 	def restore(self):
 		frappe.db.rollback()
-		for k in ("aki_protected_save", "aki_amount_dt", "aki_amount_route", "aki_amount_notice"):
+		for k in (
+			"aki_protected_save",
+			"aki_amount_dt",
+			"aki_amount_route",
+			"aki_amount_notice",
+			"aki_kpi_company",
+		):
 			frappe.flags.pop(k, None)
 		frappe.set_user(self.actor)
 		policy.invalidate()
@@ -56,6 +64,8 @@ class TestAmountProtection(TestCase):
 		doc = frappe.copy_doc(frappe.get_doc(dt, source))
 		doc.po_no = "AKI-TEST-MONEY-ROLLBACK"
 		doc.transaction_date = today()
+		# Let ERPNext generate and validate terms for the new date, not the fixture's original due dates.
+		doc.set("payment_schedule", [])
 		doc.schedule_date = doc.delivery_date = add_days(today(), 10)
 		for row in doc.items:
 			row.sales_order = row.material_request = row.material_request_item = None
@@ -574,6 +584,121 @@ class TestAmountProtection(TestCase):
 		frappe.local.request = Request(EnvironBuilder(path="/api/method/" + cmd).get_environ())
 		frappe.local.form_dict = frappe._dict(args)
 		guard.authorize()
+
+	def test_dashboard_landing_follows_saved_grants_on_cached_boot(self):
+		from copy import deepcopy
+
+		from frappe.boot import get_bootinfo
+
+		page = kpi_page_permissions.DASHBOARD_PAGE
+		boot = get_bootinfo()
+
+		def landing():
+			current = deepcopy(boot)
+			inventory_navigation.configure(current)
+			job_home.extend_bootinfo(current)
+			target = current.aki_job_home.get("target") or {}
+			return page in current.page_info, target.get("entity") == page
+
+		self.assertEqual(landing(), (True, True))
+		self.activate()
+		self.assertEqual(landing(), (False, False))
+		self.authorize(guard.LOAD, doctype=policy.SETTINGS)
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize("frappe.desk.desk_page.getpage", name=page)
+		self.settings.append("grants", dict(company=self.company, user="Administrator", sales=1))
+		self.settings.save()
+		self.assertEqual(landing(), (True, True))
+		self.assertEqual(policy.context()["dashboard_companies"], [self.company])
+		self.settings.grants[0].expires_on = add_days(today(), -1)
+		self.settings.save()
+		self.assertEqual(landing(), (False, False))
+		with self.assertRaises(frappe.PermissionError):
+			dashboard.get_dashboard_data({"company": self.company})
+		self.close()
+		self.assertEqual(landing(), (True, True))
+		with self.assertRaises(frappe.PermissionError):
+			dashboard.get_dashboard_data({"company": self.company})
+
+	def test_protected_dashboard_only_serves_authorized_company_and_rpc(self):
+		self.activate(sales=1, review_sales=1, allow_output=1)
+		self.authorize("frappe.desk.desk_page.getpage", name=kpi_page_permissions.DASHBOARD_PAGE)
+		for method in (
+			"operations_kpi.get_kpi_dashboard_data",
+			"operations_kpi_cost.get_cost_dashboard_data",
+			"operations_kpi_export.export_kpi_dashboard",
+			"operations_kpi_cost_export.export_cost_dashboard",
+		):
+			with self.subTest(method=method), self.assertRaises(frappe.PermissionError):
+				self.authorize("client_akivision.client_akivision.api." + method)
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize("frappe.desk.desk_page.getpage", name="business-form-overview")
+		with self.assertRaises(frappe.PermissionError):
+			dashboard.kpi.get_kpi_dashboard_data({"company": self.company})
+		for company in ("other", "", None, [self.company]):
+			with self.subTest(company=company), self.assertRaises(frappe.PermissionError):
+				dashboard.get_dashboard_data({"company": company})
+		self.authorize(guard.PROTECTED_KPI)
+		data = dashboard.get_dashboard_data(frappe.as_json({"company": self.company, "finance": True}))
+		self.assertEqual(set(data), {"filters", "sales", "delivery", "show_cost"})
+		self.assertFalse(data["show_cost"])
+		response = Response(
+			frappe.as_json({"message": data, "docs": [{"amount": 123}]}), mimetype="application/json"
+		)
+		guard.after_request(response)
+		self.assertEqual(response.status_code, 200)
+		self.assertEqual(set(response.get_json()), {"message"})
+		self.assertIn("total_sales_amount", response.get_json()["message"]["sales"])
+		with self.assertRaises(frappe.PermissionError):
+			guard.filter_payload({"message": {"filters": {"company": "other"}}}, guard.PROTECTED_KPI)
+
+	def test_dashboard_grants_cannot_replace_role_source_or_company_access(self):
+		self.activate(sales=1)
+		params = {"company": self.company}
+		for check in (
+			patch.object(kpi_page_permissions, "has_dashboard_roles", return_value=False),
+			patch.object(frappe, "has_permission", side_effect=lambda dt, *a, **kw: dt != "Sales Order"),
+			patch.object(frappe, "get_list", return_value=[]),
+		):
+			with check:
+				self.assertFalse(kpi_page_permissions.can_open_dashboard())
+				with self.assertRaises(frappe.PermissionError):
+					dashboard.get_dashboard_data(params)
+		with patch.object(
+			frappe.get_cached_doc("Page", kpi_page_permissions.DASHBOARD_PAGE),
+			"is_permitted",
+			return_value=False,
+		):
+			with self.assertRaises(frappe.PermissionError):
+				dashboard.get_dashboard_data(params)
+
+	def test_dashboard_mixed_panels_never_combine_grants_from_different_companies(self):
+		self.activate(purchase=1)
+		params = {"company": self.company, "from_date": today(), "to_date": today()}
+		data = dashboard.get_dashboard_data(params)
+		self.assertIn("purchase_in_transit_amount", data["operations"])
+		self.assertNotIn("realtime_inventory_amount", data["operations"])
+		self.assertFalse({"receivable", "high_tech", "sales"} & data.keys())
+		grant = self.settings.grants[0]
+		grant.purchase, grant.cost, grant.finance = 0, 1, 1
+		self.settings.save()
+		with patch.object(policy, "grants", return_value={**policy.grants(), "other": frozenset({"profit"})}):
+			data = dashboard.get_dashboard_data(params)
+			self.assertIn("realtime_inventory_amount", data["operations"])
+			self.assertIn("receivable", data)
+			self.assertNotIn("purchase_in_transit_amount", data["operations"])
+			self.assertFalse({"delayed_suppliers", "salesperson", "sales", "year_over_year"} & data.keys())
+			self.assertFalse(data["show_cost"])
+			with self.assertRaises(frappe.PermissionError):
+				dashboard.get_dashboard_data(params, section="cost")
+		grant.profit, grant.sales = 1, 1
+		self.settings.save()
+		data = dashboard.get_dashboard_data(params)
+		self.assertTrue(data["show_cost"])
+		self.assertIn("salesperson", data)
+		self.assertEqual(dashboard.get_dashboard_data(params, section="cost")["schema_version"], "cost-v1")
+		with self.assertRaises(frappe.PermissionError):
+			dashboard.get_dashboard_data(params, section="export")
 
 	def test_admin_management_and_queue_metadata_are_scoped(self):
 		self.activate()

@@ -85,6 +85,8 @@ class TestReceivableAging(TestCase):
 		]
 		with (
 			patch.object(operations_kpi, "sales_person_exists_clause", return_value=""),
+			patch.object(operations_kpi, "readable_rows", return_value=""),
+			patch.object(frappe, "get_precision", return_value=2),
 			patch.object(operations_kpi, "split_receivable_installments", return_value=invoices),
 			patch.object(operations_kpi, "get_aging_rules", return_value=self.rules),
 			patch.object(operations_kpi, "get_target", return_value=None),

@@ -5,11 +5,10 @@ from collections import defaultdict
 import frappe
 from frappe.utils import flt
 
-
 PAID_OUTSTANDING_TOLERANCE = 0.00001
 
 
-def get_sales_order_invoice_payment_details(sales_order_names):
+def get_sales_order_invoice_payment_details(sales_order_names, *, dashboard_company=None):
 	"""Return submitted invoice and allocated-payment facts grouped by Sales Order.
 
 	Invoices are linked either directly through ``Sales Invoice Item.sales_order``
@@ -24,8 +23,15 @@ def get_sales_order_invoice_payment_details(sales_order_names):
 	if not names:
 		return {}
 
+	invoice_filter = delivery_filter = ""
+	if dashboard_company is not None:
+		from client_akivision.utils.kpi_page_permissions import readable_rows
+
+		invoice_filter = " AND si.company = %(company)s" + readable_rows("Sales Invoice", "si.name")
+		delivery_filter = readable_rows("Delivery Note", "dni.parent")
+
 	invoice_rows = frappe.db.sql(
-		"""
+		f"""
 		SELECT
 			CASE
 				WHEN sii.sales_order IN %(sales_orders)s THEN sii.sales_order
@@ -38,17 +44,18 @@ def get_sales_order_invoice_payment_details(sales_order_names):
 			si.outstanding_amount
 		FROM `tabSales Invoice Item` sii
 		INNER JOIN `tabSales Invoice` si ON si.name = sii.parent
-		LEFT JOIN `tabDelivery Note Item` dni ON dni.name = sii.dn_detail
-		WHERE si.docstatus = 1
+		LEFT JOIN `tabDelivery Note Item` dni ON dni.name = sii.dn_detail{delivery_filter}
+		WHERE si.docstatus = 1{invoice_filter}
 			AND (sii.sales_order IN %(sales_orders)s OR dni.against_sales_order IN %(sales_orders)s)
 		""",
-		{"sales_orders": names},
+		{"sales_orders": names, "company": dashboard_company},
 		as_dict=True,
 	)
 
 	invoice_names = sorted({row.sales_invoice for row in invoice_rows if row.sales_invoice})
 	payment_by_invoice = {}
-	if invoice_names:
+	# The dashboard only needs the visible invoice payment status, never payment amounts.
+	if invoice_names and dashboard_company is None:
 		payment_rows = frappe.db.sql(
 			"""
 			SELECT

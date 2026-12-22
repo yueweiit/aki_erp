@@ -95,8 +95,9 @@
 		},
 		after_save(frm) {
 			delete frm.doc.__confirm_amount_exit;
-			return frappe.call({method:"client_akivision.utils.amount_protection.current_access", type:"GET"})
-				.then(r => { frappe.boot.aki_amount_protection = r.message; });
+			// Desk builds the route guard, sidebar and landing page from boot.
+			// This tab deliberately skips the realtime reload while saving.
+			window.location.reload();
 		},
 	});
 })();

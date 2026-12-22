@@ -4,11 +4,23 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
-from frappe.utils import add_days, add_months, cint, create_batch, date_diff, flt, get_first_day, getdate, nowdate
+from frappe.utils import (
+	add_days,
+	add_months,
+	cint,
+	create_batch,
+	date_diff,
+	flt,
+	get_first_day,
+	getdate,
+	nowdate,
+)
+from frappe.utils.caching import request_cache
 
 from client_akivision.utils.kpi_page_permissions import (
 	can_view_dashboard,
 	check_project_timeout_access,
+	readable_rows,
 )
 from client_akivision.utils.receivable_aging import (
 	AGING_CATEGORY_LABELS,
@@ -77,11 +89,17 @@ def sales_person_exists_clause(parent_alias, filters, team_alias="kpi_sales_team
 	"""Limit a sales document to one Sales Person when the dashboard filter is set."""
 	from client_akivision.utils.order_record_permissions import get_order_scope_condition, is_scoped_user
 
+	doctype = {"so": "Sales Order", "si": "Sales Invoice"}[parent_alias]
+	condition = readable_rows(doctype, f"{parent_alias}.name")
 	if is_scoped_user("Sales Order") and parent_alias == "so":
-		return f" AND ({get_order_scope_condition('Sales Order', alias=parent_alias)})"
+		return condition + f" AND ({get_order_scope_condition('Sales Order', alias=parent_alias)})"
 	if not filters.get("sales_person"):
-		return ""
-	return f" AND EXISTS (SELECT 1 FROM `tabSales Team` {team_alias} WHERE {team_alias}.parent = {parent_alias}.name AND {team_alias}.sales_person = %(sales_person)s)"
+		return condition
+	return condition + f""" AND EXISTS (
+		SELECT 1 FROM `tabSales Team` {team_alias}
+		WHERE {team_alias}.parent = {parent_alias}.name AND {team_alias}.parenttype = '{doctype}'
+			AND {team_alias}.parentfield = 'sales_team' AND {team_alias}.sales_person = %(sales_person)s
+	)"""
 
 
 def _order_comparison_periods(filters):
@@ -115,9 +133,10 @@ def _comparison_rate(current, baseline):
 	return flt(current - baseline) / flt(baseline)
 
 
-def get_sales_order_comparison(filters):
+def get_sales_order_comparison(filters, *, current=None):
 	periods = _order_comparison_periods(filters)
-	current = _sales_order_count(filters, periods["current"])
+	if current is None:
+		current = _sales_order_count(filters, periods["current"])
 	previous = _sales_order_count(filters, periods["previous"])
 	year_ago = _sales_order_count(filters, periods["year_ago"])
 	return {
@@ -144,10 +163,13 @@ def get_kpi_dashboard_data(filters=None):
 	invoice_balances = get_receivable_invoice_balances(filters)
 	aging_rows = get_receivable_aging_rows(filters, invoice_balances)
 	purchase_delay_rows = get_purchase_delay_rows(filters)
+	sales = get_sales_kpis(filters)
+	delivery = get_delivery_kpis(filters)
 	salesperson_limit = None if str(filters.get("salesperson_limit") or "top10").lower() in {"all", "全部"} else 10
 	return {
 		"filters": {
 			"company": filters.company,
+			"currency": frappe.get_cached_value("Company", filters.company, "default_currency"),
 			"from_date": str(filters.from_date),
 			"to_date": str(filters.to_date),
 			"salesperson_limit": "all" if salesperson_limit is None else salesperson_limit,
@@ -155,18 +177,18 @@ def get_kpi_dashboard_data(filters=None):
 		},
 		"drilldown_permissions": get_drilldown_permissions(),
 		"operations_drilldowns": get_operations_drilldowns(filters),
-		"sales": get_sales_kpis(filters),
-		"delivery": get_delivery_kpis(filters),
+		"sales": sales,
+		"delivery": delivery,
 		"receivable": get_receivable_kpis(filters, aging_rows),
 		"salesperson": get_salesperson_kpis(filters, limit=salesperson_limit, invoice_balances=invoice_balances),
 		"salesperson_limit": "all" if salesperson_limit is None else salesperson_limit,
-		"year_over_year": get_year_over_year_kpis(filters, invoice_balances),
-		"reconciliation": get_reconciliation_kpis(filters),
+		"year_over_year": get_year_over_year_kpis(filters, invoice_balances, sales=sales),
+		"reconciliation": get_reconciliation_kpis(filters, delivery=delivery),
 		"aging": {"distribution": get_aging_distribution(aging_rows), "top_customers": get_overdue_customers(aging_rows)},
 		"operations": get_operations_kpis(filters, purchase_delay_rows),
 		"production_trend": get_production_trend(filters),
 		"delayed_suppliers": [row for row in purchase_delay_rows if row.delayed_order_count][:10],
-		"high_tech": get_high_tech_kpis(filters),
+		"high_tech": get_high_tech_kpis(filters, sales=sales),
 		"high_tech_trend": get_high_tech_trend(filters),
 		"high_tech_projects": get_high_tech_project_rows(filters)[:10],
 	}
@@ -243,11 +265,12 @@ def _get_workspace_metric(section, key, route, filters=None):
 	# A single Number Card must not compute all other dashboard sections.
 	if section == "receivable":
 		data = get_receivable_kpis(filters, get_receivable_aging_rows(filters))
+	elif section == "operations":
+		data = get_operations_kpis(filters, keys={key})
 	else:
 		data = {
 			"sales": get_sales_kpis,
 			"delivery": get_delivery_kpis,
-			"operations": get_operations_kpis,
 			"high_tech": get_high_tech_kpis,
 		}[section](filters)
 	return _workspace_card(data[key], route, filters)
@@ -300,9 +323,8 @@ def workspace_high_tech_revenue(filters=None):
 	return _get_workspace_metric("high_tech", "high_tech_revenue", ["query-report", "High Tech Revenue Analysis"], filters)
 
 
-def get_sales_kpis(filters):
-	person_clause = sales_person_exists_clause("so", filters)
-	row = frappe.db.sql(
+def _sales_totals(filters, person_clause):
+	return frappe.db.sql(
 		f"""
 		SELECT COUNT(*) AS total_orders, COALESCE(SUM(base_grand_total), 0) AS total_sales_amount,
 			COALESCE(SUM(CASE WHEN custom_is_high_tech_revenue = 1 THEN base_grand_total ELSE 0 END), 0) AS high_tech_revenue
@@ -313,11 +335,17 @@ def get_sales_kpis(filters):
 		filters,
 		as_dict=True,
 	)[0]
+
+
+def get_sales_kpis(filters):
+	person_clause = sales_person_exists_clause("so", filters)
+	row = _sales_totals(filters, person_clause)
 	total = flt(row.total_sales_amount)
 	status_rows = frappe.db.sql(
 		f"""
 		SELECT status, COUNT(*) AS order_count, COALESCE(SUM(base_grand_total), 0) AS order_amount,
-			COALESCE(SUM(CASE WHEN per_delivered >= 100 AND per_billed >= 100 THEN 1 ELSE 0 END), 0) AS fully_completed
+			COALESCE(SUM(CASE WHEN per_delivered >= 100 AND per_billed >= 100 THEN 1 ELSE 0 END), 0) AS fully_completed,
+			COALESCE(SUM(CASE WHEN per_delivered >= 100 AND per_billed >= 100 THEN base_grand_total ELSE 0 END), 0) AS completed_amount
 		FROM `tabSales Order` so
 		WHERE so.docstatus = 1 AND so.company = %(company)s
 			AND so.transaction_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}
@@ -325,21 +353,15 @@ def get_sales_kpis(filters):
 		""", filters, as_dict=True,
 	)
 	status_summary = {row.status or "未指定": {"count": cint(row.order_count), "amount": flt(row.order_amount)} for row in status_rows}
-	fully_completed = frappe.db.sql(
-		f"""SELECT COUNT(*) AS count, COALESCE(SUM(base_grand_total), 0) AS amount
-		FROM `tabSales Order` so WHERE so.docstatus = 1 AND so.company = %(company)s
-		AND so.transaction_date BETWEEN %(from_date)s AND %(to_date)s
-		AND so.per_delivered >= 100 AND so.per_billed >= 100{person_clause}""", filters, as_dict=True,
-	)[0]
 	return {
 		"total_orders": metric(row.total_orders, "Int", get_target("total_orders", filters)),
 		"total_sales_amount": metric(total, "Currency", get_target("total_sales_amount", filters)),
 		"high_tech_revenue": metric(row.high_tech_revenue, "Currency", get_target("high_tech_revenue", filters)),
 		"high_tech_ratio": metric(percent(row.high_tech_revenue, total), "Percent", get_target("high_tech_ratio", filters)),
-		"fully_completed_orders": metric(fully_completed.count, "Int"),
-		"fully_completed_amount": metric(flt(fully_completed.amount), "Currency"),
+		"fully_completed_orders": metric(sum(cint(r.fully_completed) for r in status_rows), "Int"),
+		"fully_completed_amount": metric(flt(sum(r.completed_amount or 0 for r in status_rows)), "Currency"),
 		"order_status": metric(" / ".join(f"{status}: {value['count']}" for status, value in status_summary.items()) or "无数据", "Data"),
-		"order_comparison": get_sales_order_comparison(filters),
+		"order_comparison": get_sales_order_comparison(filters, current=cint(row.total_orders)),
 	}
 
 
@@ -359,7 +381,7 @@ def get_delivery_kpis(filters):
 		filters,
 		as_dict=True,
 	)
-	invoices = get_sales_order_invoice_payment_details([row.name for row in rows])
+	invoices = get_sales_order_invoice_payment_details([row.name for row in rows], dashboard_company=filters.company)
 	fully_delivered = sum(flt(row.fully_delivered) == 1 for row in rows)
 	final_completed = sum(
 		flt(row.fully_delivered) == 1
@@ -423,14 +445,24 @@ def get_receivable_aging_rows(filters, invoice_balances=None):
 	return rows
 
 
+def _base_receipts(company):
+	# Payment Entry.Receive allocations are in the party account currency.
+	# Match PaymentEntry.calculate_base_allocated_amount_for_reference per reference.
+	currency = frappe.get_cached_value("Company", company, "default_currency")
+	precision = frappe.get_precision("Payment Entry", "base_paid_amount", currency=currency)
+	return f"SUM(ROUND(per.allocated_amount * pe.source_exchange_rate, {int(precision)}))"
+
+
 def get_receivable_kpis(filters, aging_rows):
 	person_clause = sales_person_exists_clause("si", filters, "kpi_collection_sales_team")
+	person_clause += readable_rows("Payment Entry", "pe.name")
+	receipts = _base_receipts(filters.company)
 	collections = frappe.db.sql(
 		f"""
-		SELECT COALESCE(SUM(per.allocated_amount), 0) AS received_amount
+		SELECT COALESCE({receipts}, 0) AS received_amount
 		FROM `tabPayment Entry` pe
 		INNER JOIN `tabPayment Entry Reference` per ON per.parent = pe.name
-		INNER JOIN `tabSales Invoice` si ON si.name = per.reference_name
+		INNER JOIN `tabSales Invoice` si ON si.name = per.reference_name AND si.company = pe.company AND si.docstatus = 1
 		WHERE pe.docstatus = 1 AND pe.payment_type = 'Receive'
 			AND per.reference_doctype = 'Sales Invoice' AND pe.company = %(company)s
 			AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}
@@ -454,9 +486,9 @@ def get_receivable_kpis(filters, aging_rows):
 	month_filters.from_date = get_first_day(filters.to_date)
 	target = get_target("collection_amount_monthly", month_filters)
 	month_received = frappe.db.sql(
-		f"""SELECT COALESCE(SUM(per.allocated_amount), 0)
+		f"""SELECT COALESCE({receipts}, 0)
 			FROM `tabPayment Entry` pe INNER JOIN `tabPayment Entry Reference` per ON per.parent = pe.name
-			INNER JOIN `tabSales Invoice` si ON si.name = per.reference_name
+			INNER JOIN `tabSales Invoice` si ON si.name = per.reference_name AND si.company = pe.company AND si.docstatus = 1
 			WHERE pe.docstatus = 1 AND pe.payment_type = 'Receive' AND per.reference_doctype = 'Sales Invoice'
 				AND pe.company = %(company)s AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}""",
 		month_filters,
@@ -467,7 +499,7 @@ def get_receivable_kpis(filters, aging_rows):
 		return dict(metric(amount, "Currency", target), currency=currency)
 
 	return {
-		"received_amount": metric(collections.received_amount, "Currency", get_target("received_amount", filters)),
+		"received_amount": balance_metric(collections.received_amount, get_target("received_amount", filters)),
 		"receivable_amount": balance_metric(open_balance, get_target("receivable_amount", filters)),
 		"settled_documents": metric(len({row.sales_invoice for row in aging_rows if row.status == "已结清"}), "Int", get_target("settled_documents", filters)),
 		"unsettled_documents": metric(len({row.sales_invoice for row in open_rows}), "Int", get_target("unsettled_documents", filters)),
@@ -541,11 +573,13 @@ def get_salesperson_kpis(filters, limit=10, invoice_balances=None):
 	delivery_rows = frappe.db.sql(
 		f"""
 		SELECT st.sales_person, COUNT(DISTINCT dn.name) AS delivery_count,
-			COALESCE(SUM(dni.amount * COALESCE(st.allocated_percentage, 0) / 100), 0) AS delivery_amount
+			COALESCE(SUM(dni.base_amount * COALESCE(st.allocated_percentage, 0) / 100), 0) AS delivery_amount
 		FROM `tabDelivery Note` dn
 		INNER JOIN `tabDelivery Note Item` dni ON dni.parent = dn.name
-		LEFT JOIN `tabSales Team` st ON st.parent = dni.against_sales_order
+		INNER JOIN `tabSales Order` so ON so.name = dni.against_sales_order AND so.company = dn.company
+		INNER JOIN `tabSales Team` st ON st.parent = so.name AND st.parenttype = 'Sales Order' AND st.parentfield = 'sales_team'
 		WHERE dn.docstatus = 1 AND dn.company = %(company)s
+			{readable_rows("Delivery Note", "dn.name")}{readable_rows("Sales Order", "so.name")}
 			AND dn.posting_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}
 		GROUP BY st.sales_person ORDER BY delivery_amount DESC
 		""",
@@ -561,9 +595,11 @@ def get_salesperson_kpis(filters, limit=10, invoice_balances=None):
 	}
 	order_rows = frappe.db.sql(
 		f"""SELECT st.sales_person,
-			COALESCE(SUM(so.grand_total * COALESCE(st.allocated_percentage, 0) / 100), 0) AS order_amount
+			COALESCE(SUM(so.base_grand_total * COALESCE(st.allocated_percentage, 0) / 100), 0) AS order_amount
 		FROM `tabSales Order` so INNER JOIN `tabSales Team` st ON st.parent = so.name
+			AND st.parenttype = 'Sales Order' AND st.parentfield = 'sales_team'
 		WHERE so.docstatus = 1 AND so.company = %(company)s AND so.transaction_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}
+			{readable_rows("Sales Order", "so.name")}
 		GROUP BY st.sales_person""",
 		filters,
 		as_dict=True,
@@ -572,14 +608,17 @@ def get_salesperson_kpis(filters, limit=10, invoice_balances=None):
 		f"""SELECT st.sales_person,
 			COALESCE(SUM(COALESCE(receipts.received_amount, 0) * COALESCE(st.allocated_percentage, 0) / 100), 0) AS personal_received
 		FROM `tabSales Invoice` si INNER JOIN `tabSales Team` st ON st.parent = si.name
+			AND st.parenttype = 'Sales Invoice' AND st.parentfield = 'sales_team'
 		LEFT JOIN (
-			SELECT per.reference_name AS sales_invoice, SUM(per.allocated_amount) AS received_amount
+			SELECT per.reference_name AS sales_invoice, {_base_receipts(filters.company)} AS received_amount
 			FROM `tabPayment Entry` pe INNER JOIN `tabPayment Entry Reference` per ON per.parent = pe.name
 			WHERE pe.docstatus = 1 AND pe.payment_type = 'Receive' AND per.reference_doctype = 'Sales Invoice'
 				AND pe.company = %(company)s AND pe.posting_date BETWEEN %(from_date)s AND %(to_date)s
+				{readable_rows("Payment Entry", "pe.name")}
 			GROUP BY per.reference_name
 		) receipts ON receipts.sales_invoice = si.name
 		WHERE si.docstatus = 1 AND si.company = %(company)s AND si.posting_date BETWEEN %(from_date)s AND %(to_date)s{person_clause}
+			{readable_rows("Sales Invoice", "si.name")}
 		GROUP BY st.sales_person""",
 		filters,
 		as_dict=True,
@@ -609,14 +648,15 @@ def get_salesperson_kpis(filters, limit=10, invoice_balances=None):
 	return rows if limit is None else rows[: max(1, min(int(limit), 500))]
 
 
-def get_year_over_year_kpis(filters, invoice_balances=None):
+def get_year_over_year_kpis(filters, invoice_balances=None, *, sales=None):
 	previous = frappe._dict(filters.copy())
 	# Compare the same calendar period instead of subtracting 365 days, which
 	# shifts leap-year and month boundaries.
 	previous.from_date = add_months(filters.from_date, -12)
 	previous.to_date = add_months(filters.to_date, -12)
-	current_sales = get_sales_kpis(filters)["total_sales_amount"]["value"]
-	previous_sales = get_sales_kpis(previous)["total_sales_amount"]["value"]
+	clause = sales_person_exists_clause("so", filters)
+	current_sales = sales["total_sales_amount"]["value"] if sales is not None else flt(_sales_totals(filters, clause).total_sales_amount)
+	previous_sales = flt(_sales_totals(previous, clause).total_sales_amount)
 	if invoice_balances is None:
 		invoice_balances = get_receivable_invoice_balances(filters)
 	current_ar = sum(flt(row.outstanding_amount) for row in invoice_balances)
@@ -628,8 +668,9 @@ def get_year_over_year_kpis(filters, invoice_balances=None):
 	}
 
 
-def get_reconciliation_kpis(filters):
-	delivery = get_delivery_kpis(filters)
+def get_reconciliation_kpis(filters, *, delivery=None):
+	if delivery is None:
+		delivery = get_delivery_kpis(filters)
 	person_clause = sales_person_exists_clause("so", filters)
 	mismatches = frappe.db.sql(
 		f"""SELECT COUNT(*) FROM (
@@ -681,68 +722,73 @@ def get_overdue_customers(rows):
 	return sorted(customers.values(), key=lambda row: (row["overdue_amount"], row["overdue_days"]), reverse=True)[:10]
 
 
-def get_operations_kpis(filters, po_rows=None):
-	from client_akivision.utils.order_record_permissions import get_order_scope_condition, is_scoped_user
+def get_operations_kpis(filters, po_rows=None, *, keys=None):
+	"""Only run the queries needed for the caller's authorized metrics."""
+	metrics = {}
 
-	work_orders = frappe.db.sql(
-		"""SELECT COALESCE(SUM(qty), 0) AS planned, COALESCE(SUM(produced_qty), 0) AS produced
-		FROM `tabWork Order` WHERE docstatus = 1 AND company = %(company)s
-			AND planned_start_date BETWEEN %(from_date)s AND %(to_date)s""",
-		filters,
-		as_dict=True,
-	)[0]
-	po_rows = po_rows if po_rows is not None else get_purchase_delay_rows(filters)
-	# Only orders whose final receipt or due date has reached the report cutoff
-	# belong to the delivery-timeliness denominator. Future commitments are not
-	# late and must not dilute the on-time rate.
-	total_po = sum(row["evaluated_order_count"] for row in po_rows)
-	on_time = sum(row["on_time_order_count"] for row in po_rows)
-	po_owner_condition = ""
-	if is_scoped_user("Purchase Order"):
-		po_owner_condition = f" AND ({get_order_scope_condition('Purchase Order', alias='po')})"
-	in_transit = frappe.db.sql(
-		f"""SELECT COALESCE(SUM(GREATEST(poi.qty - COALESCE(poi.received_qty, 0), 0) * poi.rate), 0)
-		FROM `tabPurchase Order` po INNER JOIN `tabPurchase Order Item` poi ON poi.parent = po.name
-		WHERE po.docstatus = 1 AND po.company = %(company)s AND po.transaction_date BETWEEN %(from_date)s AND %(to_date)s
-			AND IFNULL(poi.qty, 0) > IFNULL(poi.received_qty, 0)
-			AND COALESCE(po.status, '') NOT IN ('Closed', 'Cancelled'){po_owner_condition}""",
-		filters,
-	)[0][0]
-	excluded_warehouses = get_inventory_excluded_warehouses(filters.company)
-	warehouse_clause = ""
-	if excluded_warehouses:
-		filters.inventory_excluded_warehouses = tuple(excluded_warehouses)
-		warehouse_clause = " AND w.name NOT IN %(inventory_excluded_warehouses)s"
-	inventory_value = frappe.db.sql(
-		f"""SELECT COALESCE(SUM(b.actual_qty * b.valuation_rate), 0)
-		FROM `tabBin` b INNER JOIN `tabWarehouse` w ON w.name = b.warehouse
-		WHERE w.company = %(company)s AND w.is_group = 0 AND w.disabled = 0{warehouse_clause}""",
-		filters,
-	)[0][0]
-	warnings = frappe.db.sql(
-		"""SELECT COUNT(DISTINCT CONCAT(i.name, '|', ir.warehouse)) FROM `tabItem` i INNER JOIN `tabItem Reorder` ir ON ir.parent = i.name
-		LEFT JOIN `tabBin` b ON b.item_code = i.name AND b.warehouse = ir.warehouse
-		INNER JOIN `tabWarehouse` w ON w.name = ir.warehouse
-		WHERE i.disabled = 0 AND i.is_stock_item = 1 AND w.company = %(company)s AND w.is_group = 0 AND w.disabled = 0
-			AND ((i.safety_stock > 0 AND COALESCE(b.projected_qty, 0) <= i.safety_stock)
-			 OR (ir.warehouse_reorder_level > 0 AND COALESCE(b.projected_qty, 0) <= ir.warehouse_reorder_level))""",
-		filters,
-	)[0][0]
-	consumption = frappe.db.sql(
-		"""SELECT COALESCE(SUM(required_qty), 0) AS required_qty, COALESCE(SUM(GREATEST(consumed_qty - required_qty, 0)), 0) AS excess_qty
-		FROM `tabWork Order Item` woi INNER JOIN `tabWork Order` wo ON wo.name = woi.parent
-		WHERE wo.docstatus = 1 AND wo.company = %(company)s AND wo.planned_start_date BETWEEN %(from_date)s AND %(to_date)s""",
-		filters,
-		as_dict=True,
-	)[0]
-	return {
-		"production_completion_rate": metric(percent(work_orders.produced, work_orders.planned), "Percent", get_target("production_completion_rate", filters)),
-		"purchase_on_time_rate": metric(percent(on_time, total_po), "Percent", get_target("purchase_on_time_rate", filters)),
-		"realtime_inventory_amount": metric(inventory_value, "Currency", get_target("realtime_inventory_amount", filters)),
-		"safety_stock_warning_count": metric(warnings, "Int", get_target("safety_stock_warning_count", filters)),
-		"purchase_in_transit_amount": metric(in_transit, "Currency", get_target("purchase_in_transit_amount", filters)),
-		"material_over_consumption_rate": metric(percent(consumption.excess_qty, consumption.required_qty), "Percent", get_target("material_over_consumption_rate", filters)),
-	}
+	def add(key, value, datatype):
+		metrics[key] = metric(value, datatype, get_target(key, filters))
+
+	if keys is None or "production_completion_rate" in keys:
+		work_orders = frappe.db.sql(
+			f"""SELECT COALESCE(SUM(qty), 0) AS planned, COALESCE(SUM(produced_qty), 0) AS produced
+			FROM `tabWork Order` wo WHERE docstatus = 1 AND company = %(company)s
+				AND planned_start_date BETWEEN %(from_date)s AND %(to_date)s{readable_rows("Work Order", "wo.name")}""",
+			filters, as_dict=True,
+		)[0]
+		add("production_completion_rate", percent(work_orders.produced, work_orders.planned), "Percent")
+	if keys is None or "purchase_on_time_rate" in keys:
+		po_rows = po_rows if po_rows is not None else get_purchase_delay_rows(filters)
+		# Future commitments must not dilute the on-time rate.
+		total_po = sum(row["evaluated_order_count"] for row in po_rows)
+		on_time = sum(row["on_time_order_count"] for row in po_rows)
+		add("purchase_on_time_rate", percent(on_time, total_po), "Percent")
+	if keys is None or "realtime_inventory_amount" in keys:
+		excluded = get_inventory_excluded_warehouses(filters.company)
+		exclude = " AND w.name NOT IN %(excluded)s" if excluded else ""
+		inventory_value = frappe.db.sql(
+			f"""SELECT COALESCE(SUM(b.actual_qty * b.valuation_rate), 0)
+			FROM `tabBin` b INNER JOIN `tabWarehouse` w ON w.name = b.warehouse
+			WHERE w.company = %(company)s AND w.is_group = 0 AND w.disabled = 0{exclude}
+				{readable_rows("Bin", "b.name")}{readable_rows("Warehouse", "w.name")}""",
+			{**filters, "excluded": tuple(excluded)},
+		)[0][0]
+		add("realtime_inventory_amount", inventory_value, "Currency")
+	if keys is None or "safety_stock_warning_count" in keys:
+		warnings = frappe.db.sql(
+			f"""SELECT COUNT(DISTINCT CONCAT(i.name, '|', ir.warehouse))
+			FROM `tabItem` i INNER JOIN `tabItem Reorder` ir ON ir.parent = i.name
+			LEFT JOIN `tabBin` b ON b.item_code = i.name AND b.warehouse = ir.warehouse
+			INNER JOIN `tabWarehouse` w ON w.name = ir.warehouse
+			WHERE i.disabled = 0 AND i.is_stock_item = 1 AND w.company = %(company)s AND w.is_group = 0 AND w.disabled = 0
+				{readable_rows("Item", "i.name")}{readable_rows("Warehouse", "w.name")}
+				AND (b.name IS NULL OR (1=1{readable_rows("Bin", "b.name")}))
+				AND ((i.safety_stock > 0 AND COALESCE(b.projected_qty, 0) <= i.safety_stock)
+				 OR (ir.warehouse_reorder_level > 0 AND COALESCE(b.projected_qty, 0) <= ir.warehouse_reorder_level))""",
+			filters,
+		)[0][0]
+		add("safety_stock_warning_count", warnings, "Int")
+	if keys is None or "purchase_in_transit_amount" in keys:
+		in_transit = frappe.db.sql(
+			f"""SELECT COALESCE(SUM(GREATEST(poi.qty - COALESCE(poi.received_qty, 0), 0) * poi.base_rate), 0)
+			FROM `tabPurchase Order` po INNER JOIN `tabPurchase Order Item` poi ON poi.parent = po.name
+			WHERE po.docstatus = 1 AND po.company = %(company)s AND po.transaction_date BETWEEN %(from_date)s AND %(to_date)s
+				AND IFNULL(poi.qty, 0) > IFNULL(poi.received_qty, 0)
+				AND COALESCE(po.status, '') NOT IN ('Closed', 'Cancelled'){readable_rows("Purchase Order", "po.name")}""",
+			filters,
+		)[0][0]
+		add("purchase_in_transit_amount", in_transit, "Currency")
+	if keys is None or "material_over_consumption_rate" in keys:
+		consumption = frappe.db.sql(
+			f"""SELECT COALESCE(SUM(required_qty), 0) AS required_qty,
+				COALESCE(SUM(GREATEST(consumed_qty - required_qty, 0)), 0) AS excess_qty
+			FROM `tabWork Order Item` woi INNER JOIN `tabWork Order` wo ON wo.name = woi.parent
+			WHERE wo.docstatus = 1 AND wo.company = %(company)s
+				AND wo.planned_start_date BETWEEN %(from_date)s AND %(to_date)s{readable_rows("Work Order", "wo.name")}""",
+			filters, as_dict=True,
+		)[0]
+		add("material_over_consumption_rate", percent(consumption.excess_qty, consumption.required_qty), "Percent")
+	return metrics
 
 
 def get_inventory_excluded_warehouses(company=None):
@@ -759,9 +805,10 @@ def get_inventory_excluded_warehouses(company=None):
 
 def get_production_trend(filters):
 	rows = frappe.db.sql(
-		"""SELECT DATE_FORMAT(planned_start_date, '%%Y-%%m') AS period, COALESCE(SUM(qty), 0) AS planned_qty,
-			COALESCE(SUM(produced_qty), 0) AS actual_qty FROM `tabWork Order`
+		f"""SELECT DATE_FORMAT(planned_start_date, '%%Y-%%m') AS period, COALESCE(SUM(qty), 0) AS planned_qty,
+			COALESCE(SUM(produced_qty), 0) AS actual_qty FROM `tabWork Order` wo
 		WHERE docstatus = 1 AND company = %(company)s AND planned_start_date BETWEEN %(from_date)s AND %(to_date)s
+			{readable_rows("Work Order", "wo.name")}
 		GROUP BY DATE_FORMAT(planned_start_date, '%%Y-%%m') ORDER BY period""",
 		filters,
 		as_dict=True,
@@ -771,13 +818,18 @@ def get_production_trend(filters):
 	return rows
 
 
-def get_purchase_delay_item_rows(filters):
+def get_purchase_delay_item_rows(filters, *, dashboard=False):
 	"""Raw PO item rows with receipt aggregates, shared by delay reports and the rating engine."""
 	from client_akivision.utils.order_record_permissions import get_order_scope_condition, is_scoped_user
 
 	owner_condition = ""
+	receipt_condition = ""
+	if dashboard:
+		# Supplier ratings use the same base query outside the interactive dashboard.
+		owner_condition = readable_rows("Purchase Order", "po.name") + readable_rows("Supplier", "po.supplier")
+		receipt_condition = " AND pr.company = po.company" + readable_rows("Purchase Receipt", "pr.name")
 	if is_scoped_user("Purchase Order"):
-		owner_condition = f" AND ({get_order_scope_condition('Purchase Order', alias='po')})"
+		owner_condition += f" AND ({get_order_scope_condition('Purchase Order', alias='po')})"
 	return frappe.db.sql(
 		f"""
 		SELECT po.supplier, po.supplier_name, po.name AS purchase_order,
@@ -789,7 +841,7 @@ def get_purchase_delay_item_rows(filters):
 		INNER JOIN `tabPurchase Order Item` poi ON poi.parent = po.name
 		LEFT JOIN `tabPurchase Receipt Item` pri ON pri.purchase_order_item = poi.name
 		LEFT JOIN `tabPurchase Receipt` pr ON pr.name = pri.parent
-			AND pr.docstatus = 1 AND pr.posting_date <= %(to_date)s
+			AND pr.docstatus = 1 AND pr.posting_date <= %(to_date)s{receipt_condition}
 		WHERE po.docstatus = 1 AND po.company = %(company)s AND po.transaction_date BETWEEN %(from_date)s AND %(to_date)s{owner_condition}
 		GROUP BY po.supplier, po.supplier_name, po.name, po.transaction_date, poi.name, poi.qty, poi.schedule_date
 		""",
@@ -799,7 +851,7 @@ def get_purchase_delay_item_rows(filters):
 
 
 def get_purchase_delay_rows(filters):
-	rows = get_purchase_delay_item_rows(filters)
+	rows = get_purchase_delay_item_rows(filters, dashboard=True)
 	orders = get_purchase_order_delay_status(rows, filters.to_date)
 	suppliers = defaultdict(
 		lambda: {
@@ -904,8 +956,7 @@ def get_purchase_order_delay_status(item_rows, cutoff_date):
 			else:
 				fully_delivered = False
 			if not expected_date:
-				# 无承诺交期的行无法判定准时：已收齐则不影响整单评估，
-				# 未收齐则整单不能算作按时。
+				# 无承诺交期的行在收齐前会阻止整单判为按时交付。
 				if not fully_received:
 					all_on_time = False
 				continue
@@ -928,8 +979,8 @@ def get_purchase_order_delay_status(item_rows, cutoff_date):
 				all_on_time = False
 
 		max_delay = max(delivered_delay, open_overdue)
-		# 到期订单总数 = 按期交付 + 逾期补交 + 截止日仍未交但已逾期；
-		# 未到承诺交期的未交订单为待评估，无承诺交期的订单无法评估，两者均不计入及时率。
+		# 及时率只统计按期交付、逾期补交和截止日已逾期未交的订单。
+		# 待评估和无法评估的订单均不计入分母。
 		if any_overdue or delivered_delay > 0:
 			status = "delayed"
 		elif has_due_item and all_on_time:
@@ -942,7 +993,7 @@ def get_purchase_order_delay_status(item_rows, cutoff_date):
 		if fully_delivered and last_receipt_date and first.get("order_date"):
 			lead_time_days = max(0, date_diff(last_receipt_date, first.order_date))
 		elif open_overdue_lead_days is not None:
-			# 逾期未交订单按“下单日到截止日”的已耗时计入实际交期，避免美化交付表现。
+			# 逾期未交订单的实际交期按下单日至截止日的天数计算。
 			lead_time_days = open_overdue_lead_days
 		result.append(
 			frappe._dict(
@@ -952,7 +1003,7 @@ def get_purchase_order_delay_status(item_rows, cutoff_date):
 					"supplier_name": first.supplier_name,
 					"status": status,
 					"delay_days": max_delay,
-					# 已交付迟到是事实值，不再变化；在途逾期随时间持续累积。
+					# 已交付的延迟天数固定。在途逾期按截止日计算。
 					"delivered_delay_days": delivered_delay,
 					"open_overdue_days": open_overdue,
 					"lead_time_days": lead_time_days,
@@ -962,13 +1013,21 @@ def get_purchase_order_delay_status(item_rows, cutoff_date):
 	return result
 
 
-def get_high_tech_kpis(filters):
-	sales = get_sales_kpis(filters)
-	projects = frappe.db.count("Project", {"company": filters.company, "status": ["not in", ["Completed", "Cancelled"]]})
+def get_high_tech_kpis(filters, *, sales=None):
+	if sales is None:
+		sales = get_sales_kpis(filters)
+	projects = frappe.db.sql(
+		f"""SELECT COUNT(*) FROM `tabProject` p
+		WHERE p.company = %(company)s AND p.status NOT IN ('Completed', 'Cancelled')
+			{readable_rows("Project", "p.name")}""",
+		filters,
+	)[0][0]
 	rd_cost = frappe.db.sql(
-		"""SELECT COALESCE(SUM(grand_total), 0) FROM `tabPurchase Invoice`
-		WHERE docstatus = 1 AND company = %(company)s AND project IS NOT NULL AND project != ''
-			AND posting_date BETWEEN %(from_date)s AND %(to_date)s""",
+		f"""SELECT COALESCE(SUM(pi.base_grand_total), 0) FROM `tabPurchase Invoice` pi
+		INNER JOIN `tabProject` p ON p.name = pi.project AND p.company = pi.company
+		WHERE pi.docstatus = 1 AND pi.company = %(company)s
+			AND pi.posting_date BETWEEN %(from_date)s AND %(to_date)s
+			{readable_rows("Purchase Invoice", "pi.name")}{readable_rows("Project", "p.name")}""",
 		filters,
 	)[0][0]
 	return {
@@ -996,8 +1055,8 @@ def high_tech_compliance_metric(value, datatype, kpi_code, filters):
 def get_high_tech_trend(filters):
 	person_clause = sales_person_exists_clause("so", filters)
 	rows = frappe.db.sql(
-		f"""SELECT YEAR(transaction_date) AS year, COALESCE(SUM(grand_total), 0) AS total_revenue,
-			COALESCE(SUM(CASE WHEN custom_is_high_tech_revenue = 1 THEN grand_total ELSE 0 END), 0) AS high_tech_revenue
+		f"""SELECT YEAR(transaction_date) AS year, COALESCE(SUM(base_grand_total), 0) AS total_revenue,
+			COALESCE(SUM(CASE WHEN custom_is_high_tech_revenue = 1 THEN base_grand_total ELSE 0 END), 0) AS high_tech_revenue
 		FROM `tabSales Order` so WHERE docstatus = 1 AND company = %(company)s
 			AND transaction_date BETWEEN DATE_SUB(DATE_FORMAT(%(to_date)s, '%%Y-01-01'), INTERVAL 2 YEAR) AND %(to_date)s{person_clause}
 		GROUP BY YEAR(transaction_date) ORDER BY year""",
@@ -1016,11 +1075,11 @@ def get_high_tech_project_rows(filters):
 	person_clause = sales_person_exists_clause("so", filters)
 	rows = frappe.db.sql(
 		f"""SELECT so.project, COALESCE(p.project_name, so.project) AS project_name,
-			COALESCE(SUM(so.grand_total), 0) AS high_tech_revenue
-		FROM `tabSales Order` so LEFT JOIN `tabProject` p ON p.name = so.project
+			COALESCE(SUM(so.base_grand_total), 0) AS high_tech_revenue
+		FROM `tabSales Order` so INNER JOIN `tabProject` p ON p.name = so.project AND p.company = so.company
 		WHERE so.docstatus = 1 AND so.company = %(company)s AND so.custom_is_high_tech_revenue = 1
 			AND so.project IS NOT NULL AND so.project != '' AND so.transaction_date BETWEEN %(from_date)s AND %(to_date)s
-			{person_clause}
+			{person_clause}{readable_rows("Project", "p.name")}
 		GROUP BY so.project, p.project_name ORDER BY high_tech_revenue DESC""",
 		filters,
 		as_dict=True,
@@ -1085,25 +1144,34 @@ def resolve_aging_rule(days, rules):
 	return "unclassified", _(AGING_CATEGORY_LABELS["unclassified"]), _("低风险")
 
 
-def get_target(kpi_code, filters):
-	if not frappe.db.exists("DocType", "KPI Target"):
-		return None
-	date = getdate(filters.to_date)
-	periods = (
-		("Monthly", date.strftime("%Y-%m")),
-		("Quarterly", f"{date.year}-Q{((date.month - 1) // 3) + 1}"),
-		("Yearly", str(date.year)),
+@request_cache
+def _period_targets(user, company, month, quarter, year):
+	"""One permission-filtered lookup per user, company and period within a request."""
+	if not frappe.db.exists("DocType", "KPI Target") or not frappe.has_permission("KPI Target", "read", user=user):
+		return {}
+	periods = {("Monthly", month): 0, ("Quarterly", quarter): 1, ("Yearly", year): 2}
+	rows = frappe.get_list(
+		"KPI Target",
+		filters={"company": company, "period_value": ["in", [month, quarter, year]]},
+		fields=["kpi_code", "period_type", "period_value", "target_value", "warning_threshold",
+			"danger_threshold", "evaluation_direction"],
+		order_by="creation asc, name asc",
+		limit_page_length=0,
 	)
-	for period_type, period_value in periods:
-		target = frappe.db.get_value(
-			"KPI Target",
-			{"company": filters.company, "kpi_code": kpi_code, "period_type": period_type, "period_value": period_value},
-			["target_value", "warning_threshold", "danger_threshold", "evaluation_direction"],
-			as_dict=True,
-		)
-		if target:
-			return target
-	return None
+	targets = {}
+	for row in rows:
+		priority = periods.get((row.period_type, row.period_value))
+		if priority is not None and (row.kpi_code not in targets or priority < targets[row.kpi_code][0]):
+			targets[row.kpi_code] = (priority, row)
+	return {key: row for key, (_, row) in targets.items()}
+
+
+def get_target(kpi_code, filters):
+	date = getdate(filters.to_date)
+	return _period_targets(
+		frappe.session.user, filters.company, date.strftime("%Y-%m"),
+		f"{date.year}-Q{((date.month - 1) // 3) + 1}", str(date.year),
+	).get(kpi_code)
 
 
 def metric(value, datatype, target=None):

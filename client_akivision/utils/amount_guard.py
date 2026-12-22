@@ -12,6 +12,7 @@ from frappe import _
 
 from client_akivision.utils import amount_fields as money
 from client_akivision.utils import amount_protection as policy
+from client_akivision.utils import kpi_page_permissions as kpi
 
 SAVE = "frappe.desk.form.save.savedocs"
 LOAD = "frappe.desk.form.load.getdoc"
@@ -19,6 +20,7 @@ OUTPUT = "client_akivision.utils.amount_output."
 INSPECT = "client_akivision.utils.amount_protection.inspect_access"
 PROJECT = "client_akivision.utils.project_purchasing.get_overview"
 ORDERS = "client_akivision.client_akivision.api.unified_sales_orders.get_orders"
+PROTECTED_KPI = "client_akivision.client_akivision.api.operations_kpi_protected.get_dashboard_data"
 STOCK_REPORT = "frappe.desk.query_report.run"
 STOCK_SCRIPT = "frappe.desk.query_report.get_script"
 ADMIN_FORMS = {"AKI Permission Settings", "User", "User Permission", "Role", "Role Profile", "Module Profile"}
@@ -320,8 +322,12 @@ def authorize():
 			return
 		deny()
 	if cmd == "frappe.desk.desk_page.getpage" and form.get("name") != "sales-order-entry":
-		deny()
-	if cmd == INSPECT or cmd in ADMIN_METHODS:
+		if form.get("name") != kpi.DASHBOARD_PAGE or not kpi.can_open_dashboard():
+			deny()
+	if cmd == PROTECTED_KPI:
+		if not kpi.can_open_dashboard():
+			deny()
+	elif cmd == INSPECT or cmd in ADMIN_METHODS:
 		policy.require_admin()
 	elif cmd in {"frappe.client.delete", "frappe.desk.reportview.delete_items"}:
 		policy.require_admin()
@@ -594,6 +600,15 @@ def _stock_quantities(report):
 
 def filter_payload(payload, cmd):
 	dt = frappe.flags.get("aki_amount_dt")
+	if cmd == PROTECTED_KPI:
+		# Only the scoped read endpoint can mark its own company-specific result.
+		company = frappe.flags.get("aki_kpi_company")
+		key = "message" if "message" in payload else "data"
+		data = payload.get(key)
+		filters = data.get("filters") if isinstance(data, dict) else None
+		if not company or not isinstance(filters, dict) or filters.get("company") != company:
+			deny()
+		return {key: data}
 	if cmd == STOCK_REPORT:
 		return {k: _stock_quantities(payload[k]) for k in ("message", "data") if k in payload}
 	if cmd in DESK or cmd in {INSPECT, PROJECT, ORDERS, STOCK_SCRIPT, OUTPUT + "email"}:

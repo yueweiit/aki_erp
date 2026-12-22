@@ -81,6 +81,18 @@ Target Progress,目标完成度
 Click to view details,点击查看明细
 No data matching the current filters.,暂无符合当前筛选条件的数据。
 Unable to load KPI data.,无法加载运营指标数据。
+Business Sections,业务分类
+Temporary amount protection is on. Only authorized metrics for the selected company are shown.,已启用临时金额保护，仅显示所选公司已授权的指标。
+Salesperson Rows,业务员显示行数
+Top 10,前 10 名
+Business Overview,经营总览
+Sales and Delivery,销售与交付
+Collections and Receivables,回款与应收
+Cost,成本
+Production and Purchasing,生产与采购
+High-tech Compliance Overview,高新合规
+From Date cannot be later than To Date.,开始日期不能晚于截止日期。
+Unable to load costs. Check your cost permissions and retry.,成本看板加载失败，请检查财务成本权限后重试。
 Realtime Inventory,实时库存
 Show Zero-stock Finished Goods,显示零库存成品
 Pending Production Qty,待生产数量

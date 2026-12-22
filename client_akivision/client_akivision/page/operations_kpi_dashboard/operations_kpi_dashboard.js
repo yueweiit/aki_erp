@@ -3,27 +3,50 @@ frappe.pages["operations-kpi-dashboard"].on_page_load = function (wrapper) {
 };
 
 class OperationsKPIDashboard {
+	static protected_method = "client_akivision.client_akivision.api.operations_kpi_protected.get_dashboard_data";
+
 	constructor(wrapper) {
 		$(wrapper).addClass("operations-kpi-page");
 		this.page = frappe.ui.make_app_page({ parent: wrapper, title: __("Operations KPI Dashboard"), single_column: true });
-		this.company = this.page.add_field({ fieldtype: "Link", fieldname: "company", label: __("Company"), options: "Company", default: frappe.defaults.get_user_default("Company"), reqd: 1, change: () => this.refresh_from_first_timeout_page() });
+		const policy = frappe.boot?.aki_amount_protection;
+		this.restricted = Boolean(policy?.enabled);
+		const companies = policy?.dashboard_companies || [];
+		const preferred = frappe.defaults.get_user_default("Company");
+		this.company = this.page.add_field({
+			fieldtype: this.restricted ? "Select" : "Link", fieldname: "company", label: __("Company"),
+			options: this.restricted ? companies.map(value => ({value, label: frappe.utils.escape_html(value)})) : "Company",
+			default: this.restricted && !companies.includes(preferred) ? companies[0] : preferred,
+			reqd: 1, change: () => {
+				if (this.restricted) this.active_tab = "overview";
+				this.refresh_from_first_timeout_page();
+			},
+		});
 		this.from_date = this.page.add_field({ fieldtype: "Date", fieldname: "from_date", label: __("From Date"), default: frappe.datetime.year_start(), reqd: 1, change: () => this.refresh_from_first_timeout_page() });
 		this.to_date = this.page.add_field({ fieldtype: "Date", fieldname: "to_date", label: __("To Date"), default: frappe.datetime.get_today(), reqd: 1, change: () => this.refresh_from_first_timeout_page() });
 		this.salesperson_limit = this.page.add_field({ fieldtype: "Select", fieldname: "salesperson_limit", label: __("Salesperson Rows"), options: "Top 10\nAll", default: "Top 10", change: () => this.refresh() });
 		this.active_tab = "overview";
 		this.dashboard = { get_value: () => this.active_tab };
-		this.$tabs = $("<nav class='kpi-business-tabs' role='tablist' aria-label='业务分类'></nav>").appendTo(this.page.main);
-		for (const [key, label] of [["overview", "经营总览"], ["sales", "销售与交付"], ["receivable", "回款与应收"], ["cost", "成本"], ["operations", "生产与采购"], ["high_tech", "高新合规"]]) {
+		if (this.restricted) {
+			$("<div class='small text-muted px-3 py-2'></div>")
+				.text(__("Temporary amount protection is on. Only authorized metrics for the selected company are shown."))
+				.appendTo(this.page.main);
+		}
+		this.$tabs = $("<nav class='kpi-business-tabs' role='tablist'></nav>").attr("aria-label", __("Business Sections")).appendTo(this.page.main);
+		for (const [key, label] of [
+			["overview", __("Business Overview")], ["sales", __("Sales and Delivery")],
+			["receivable", __("Collections and Receivables")], ["cost", __("Cost")],
+			["operations", __("Production and Purchasing")], ["high_tech", __("High-tech Compliance Overview")],
+		]) {
 			$("<button type='button' role='tab'></button>").text(label).attr({ id: `kpi-tab-${key}`, "aria-controls": "kpi-business-panel" }).data("tab", key).appendTo(this.$tabs).on("click", () => {
 				this.active_tab = key;
 				++this.cost_request_sequence;
 				if (key === "cost") { this.cost_page = 1; return this.refresh_cost(); }
-				if (this.data && this.data_filter_key === JSON.stringify(this.filters())) this.render(this.data);
+				if (!this.restricted && this.data && this.data_filter_key === JSON.stringify(this.filters())) this.render(this.data);
 				else this.refresh();
 			});
 		}
 		this.page.set_primary_action(__("Refresh"), () => this.refresh(), "refresh");
-		this.page.set_secondary_action(__("Export Excel"), () => this.export_excel(), "download");
+		if (!this.restricted) this.page.set_secondary_action(__("Export Excel"), () => this.export_excel(), "download");
 		this.$body = $("<div id='kpi-business-panel' role='tabpanel' class='operations-kpi-dashboard'></div>").appendTo(this.page.main);
 		this.request_sequence = 0;
 		this.cost_request_sequence = 0;
@@ -31,7 +54,30 @@ class OperationsKPIDashboard {
 		this.project_timeout_page = 1;
 		this.project_timeout_page_length = 20;
 		this.add_style();
+		// Desk reuses this page when returning from settings or another document.
+		$(wrapper).on("show", () => {
+			if (policy !== frappe.boot?.aki_amount_protection) {
+				++this.request_sequence;
+				++this.cost_request_sequence;
+				this.data = null;
+				this.$body.empty();
+				window.location.reload();
+			} else if (this.restricted && this.shown) {
+				this.active_tab = "overview";
+				this.refresh();
+			}
+			this.shown = true;
+		});
 		this.refresh();
+	}
+
+	limit_sections(data = {}) {
+		if (!this.restricted) return;
+		const available = key => key === "overview" || (key === "cost" ? data.show_cost : Boolean(data[key]));
+		this.$tabs.find("button").each((_, button) => {
+			button.hidden = !available($(button).data("tab"));
+		});
+		$(this.salesperson_limit.wrapper).toggle(Boolean(data.salesperson));
 	}
 
 	refresh_from_first_timeout_page() {
@@ -51,11 +97,13 @@ class OperationsKPIDashboard {
 	}
 
 	is_dashboard_selected(section_key) {
+		if (this.restricted && ["salesperson", "year_over_year", "reconciliation"].includes(section_key) && !this.data?.[section_key]) return false;
 		const groups = { overview: [], sales: ["sales", "fulfillment", "salesperson", "year_over_year"], receivable: ["receivable", "receivable_control", "reconciliation"], operations: ["operations"], high_tech: ["high_tech"] };
 		return (groups[this.active_tab] || []).includes(section_key);
 	}
 
 	export_excel() {
+		if (this.restricted) return;
 		if (!this.company.get_value() || !this.from_date.get_value() || !this.to_date.get_value()) {
 			frappe.msgprint(__("Please select Company, From Date and To Date."));
 			return;
@@ -70,21 +118,37 @@ class OperationsKPIDashboard {
 
 	refresh() {
 		if (this.active_tab === "cost") { this.cost_page = 1; return this.refresh_cost(); }
-		if (!this.company.get_value() || !this.from_date.get_value() || !this.to_date.get_value()) return;
+		const request_sequence = ++this.request_sequence;
+		++this.cost_request_sequence;
+		if (this.restricted) {
+			this.data = null;
+			this.$body.empty();
+			if (this.loaded_company !== this.company.get_value()) this.limit_sections();
+		}
+		if (!this.company.get_value() || !this.from_date.get_value() || !this.to_date.get_value()) {
+			if (this.restricted) this.render_error(__("Please select Company, From Date and To Date."));
+			return;
+		}
 		if (this.from_date.get_value() > this.to_date.get_value()) {
 			this.render_error(__("From Date cannot be later than To Date."));
 			return;
 		}
-		const request_sequence = ++this.request_sequence;
 		const filter_key = JSON.stringify(this.filters());
 		this.render_loading();
 		frappe.call({
-			method: "client_akivision.client_akivision.api.operations_kpi.get_kpi_dashboard_data",
+			method: this.restricted ? OperationsKPIDashboard.protected_method
+				: "client_akivision.client_akivision.api.operations_kpi.get_kpi_dashboard_data",
 			args: { filters: this.filters() },
 			freeze: false,
 			callback: (r) => {
-				if (request_sequence === this.request_sequence && this.active_tab !== "cost") {
+				if (request_sequence === this.request_sequence && this.active_tab !== "cost" && filter_key === JSON.stringify(this.filters())) {
 					this.data_filter_key = filter_key;
+					if (this.restricted) {
+						if (r.message?.filters?.company !== this.company.get_value()) return this.render_error();
+						this.loaded_company = r.message.filters.company;
+						this.limit_sections(r.message);
+						if (!r.message[this.active_tab]) this.active_tab = "overview";
+					}
 					this.render(r.message || {});
 				}
 			},
@@ -99,19 +163,24 @@ class OperationsKPIDashboard {
 		const sequence = ++this.cost_request_sequence;
 		this.update_cost_tabs();
 		if (!this.company.get_value() || !this.from_date.get_value() || !this.to_date.get_value()) {
-			this.render_error("请选择公司、开始日期和截止日期。"); return;
+			this.render_error(__("Please select Company, From Date and To Date.")); return;
 		}
 		if (this.from_date.get_value() > this.to_date.get_value()) {
-			this.render_error("开始日期不能晚于截止日期。"); return;
+			this.render_error(__("From Date cannot be later than To Date.")); return;
 		}
 		this.render_loading();
 		const filters = {...this.filters(), page: this.cost_page || 1, page_length: 20};
-		const current = () => this.active_tab === "cost" && sequence === this.cost_request_sequence;
+		const current = () => this.active_tab === "cost" && sequence === this.cost_request_sequence && filters.company === this.company.get_value();
 		frappe.call({
-			method: "client_akivision.client_akivision.api.operations_kpi_cost.get_cost_dashboard_data",
-			args: {filters}, freeze: false,
-			callback: r => { if (current()) this.render_cost(r.message || {}); },
-			error: error => { if (current()) this.render_error(error?.message || "成本看板加载失败，请检查财务成本权限后重试。"); },
+			method: this.restricted ? OperationsKPIDashboard.protected_method
+				: "client_akivision.client_akivision.api.operations_kpi_cost.get_cost_dashboard_data",
+			args: this.restricted ? {filters, section: "cost"} : {filters}, freeze: false,
+			callback: r => {
+				if (!current()) return;
+				if (this.restricted && r.message?.filters?.company !== filters.company) return this.render_error();
+				this.render_cost(r.message || {});
+			},
+			error: error => { if (current()) this.render_error(error?.message || __("Unable to load costs. Check your cost permissions and retry.")); },
 		});
 	}
 
@@ -189,7 +258,7 @@ class OperationsKPIDashboard {
 		this.$tabs.off("keydown").on("keydown", "button", (event) => {
 			if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
 			event.preventDefault();
-			const buttons = this.$tabs.find("button").toArray();
+			const buttons = this.$tabs.find("button:not([hidden])").toArray();
 			let index = buttons.indexOf(event.currentTarget);
 			index = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : (index + (event.key === "ArrowRight" ? 1 : -1) + buttons.length) % buttons.length;
 			buttons[index].click(); buttons[index].focus();
@@ -201,6 +270,10 @@ class OperationsKPIDashboard {
 				this.card("订单总数", data.sales?.total_orders, "Sales Order List", {}, { comparison: data.sales?.order_comparison }),
 				this.card("回款金额", data.receivable?.received_amount, "Receipt Record"),
 				this.card("应收金额", data.receivable?.receivable_amount, "Receivable Aging Analysis"),
+				...(this.restricted ? [
+					this.card(__("Purchase In-transit Amount"), data.operations?.purchase_in_transit_amount),
+					this.card(__("Realtime Inventory Amount"), data.operations?.realtime_inventory_amount),
+				] : []),
 			]);
 			const charts = this.get_overview_charts(data);
 			const $charts = $("<div class='kpi-overview-grid'></div>").appendTo(this.$body);
@@ -313,6 +386,13 @@ class OperationsKPIDashboard {
 	}
 
 	render_error(message = __("Unable to load KPI data.")) {
+		if (this.restricted) {
+			this.active_tab = "overview";
+			this.loaded_company = null;
+			this.data = null;
+			this.limit_sections();
+			this.update_cost_tabs();
+		}
 		this.$body.empty();
 		const $error = $(this.empty_state_markup(message, true)).appendTo(this.$body);
 		$('<button class="btn btn-primary btn-sm kpi-retry"><i class="fa fa-refresh"></i> ' + frappe.utils.escape_html(__("Retry")) + '</button>')
@@ -321,6 +401,8 @@ class OperationsKPIDashboard {
 	}
 
 	section(title, cards, overview_chart = null) {
+		cards = cards.filter(Boolean);
+		if (!cards.length) return;
 		const $section = $("<section class='kpi-section'><h4></h4><div class='kpi-card-grid'></div></section>").appendTo(this.$body);
 		$section.find("h4").text(title);
 		if (cards.some((card) => card.hasClass("kpi-featured-card"))) $section.find(".kpi-card-grid").addClass("kpi-card-grid-featured");
@@ -331,6 +413,7 @@ class OperationsKPIDashboard {
 	}
 
 	card(label, value, report, route_options = {}, { featured = false, comparison = null } = {}) {
+		if (this.restricted && value == null) return null;
 		value = value || { value: 0, datatype: "Float", status: "未设置" };
 		const $card = $("<div class='kpi-card'><div class='kpi-card-header'><div class='kpi-card-label'></div><div class='kpi-card-status'></div></div><div class='kpi-card-value'></div><div class='kpi-card-meta'></div></div>");
 		if (featured) $card.addClass("kpi-featured-card");
@@ -339,7 +422,7 @@ class OperationsKPIDashboard {
 		const meta = [];
 		$card.find(".kpi-card-status").html(this.metric_status(value, ""));
 		if (value.target != null) {
-			meta.push(`<div class='kpi-target-block'><span class='kpi-target'>${__("Target")}: ${this.format({ value: value.target, datatype: value.datatype })}</span>${this.target_progress(value)}</div>`);
+			meta.push(`<div class='kpi-target-block'><span class='kpi-target'>${__("Target")}: ${this.format({ ...value, value: value.target })}</span>${this.target_progress(value)}</div>`);
 		}
 		if (comparison) meta.push(this.comparison_meta(comparison));
 		$card.find(".kpi-card-meta").html(meta.join(""));
@@ -367,6 +450,7 @@ class OperationsKPIDashboard {
 	}
 
 	can_open_report(report) {
+		if (this.restricted) return false;
 		const permission_keys = {
 			"Sales Order List": "sales_order_list",
 			"Delivery List": "delivery_list",
@@ -480,7 +564,7 @@ class OperationsKPIDashboard {
 					this.table($left, __("Monthly Production Trend Details"), productionTrend, ["period", "planned_qty", "actual_qty", "completion_rate"]);
 				}
 				: null,
-			($right) => this.table($right, __("Top 10 Delayed Suppliers"), data.delayed_suppliers || [], ["supplier_name", "delayed_order_count", "average_delay_days", "risk_level"], {
+			this.restricted && !data.delayed_suppliers ? null : ($right) => this.table($right, __("Top 10 Delayed Suppliers"), data.delayed_suppliers || [], ["supplier_name", "delayed_order_count", "average_delay_days", "risk_level"], {
 				permission: "purchase_delay_analysis", report: "Purchase Delay Analysis", filter: "supplier",
 			}),
 		);
@@ -506,19 +590,21 @@ class OperationsKPIDashboard {
 	}
 
 	pair_section(render_left, render_right) {
+		if (!render_left && !render_right) return;
 		const $section = $("<section class='kpi-section kpi-template-pair'></section>").appendTo(this.$body);
 		const $grid = $("<div class='kpi-pair-grid'></div>").appendTo($section);
 		if (render_left) {
 			const $left = $("<div class='kpi-chart'></div>").appendTo($grid);
 			render_left($left);
-		} else {
-			$grid.addClass("kpi-pair-single");
 		}
+		if (!render_left || !render_right) $grid.addClass("kpi-pair-single");
+		if (!render_right) return;
 		const $right = $("<div class='kpi-table'></div>").appendTo($grid);
 		render_right($right);
 	}
 
 	metric_table(section_title, table_title, rows, headers, drilldowns = {}) {
+		if (this.restricted) rows = rows.filter(row => row.metric != null);
 		const $section = $("<section class='kpi-section kpi-wide-section'></section>").appendTo(this.$body);
 		$("<h4></h4>").text(section_title).appendTo($section);
 		const $card = $("<div class='kpi-table-card kpi-metric-table'><h5></h5><div class='table-responsive'><table><thead></thead><tbody></tbody></table></div></div>").appendTo($section);
@@ -576,7 +662,7 @@ class OperationsKPIDashboard {
 	table($container, title, rows, fields, drilldown = null, column_labels = {}) {
 		const labels = { label: __("Aging Period"), period: __("Period"), year: __("Year"), customer_name: __("Customer"), supplier_name: __("Supplier"), project: __("项目编号"), project_name: __("项目名称"), step_name: __("节点名称"), expected_end_date: __("计划完成日期"), actual_completed_on: __("实际完成时间"), remarks: __("备注"), sales_person: __("Sales Person"), amount: __("Amount"), planned_qty: __("计划生产数量"), actual_qty: __("实际生产数量"), overdue_amount: __("Overdue Amount"), overdue_days: __("Overdue Days"), risk_level: __("Risk Level"), delayed_order_count: __("Delayed Orders"), average_delay_days: __("Average Delay Days"), high_tech_revenue: __("High-tech Revenue Amount"), total_revenue: __("Total Revenue"), high_tech_ratio: __("High-tech Revenue Ratio"), ratio: __("Ratio"), completion_rate: __("Completion Rate"), delivery_count: __("Delivery Count"), delivery_amount: __("Delivery Amount"), personal_received: __("Personal Collection"), personal_receivable: __("Personal Receivable"), delivery_rate: __("Delivery Rate"), collection_rate: __("Collection Rate") };
 		const $table = $("<div class='kpi-table-card'><h5></h5><div class='table-responsive'><table><thead></thead><tbody></tbody></table></div></div>").appendTo($container);
-		const can_drilldown = drilldown && this.data?.drilldown_permissions?.[drilldown.permission];
+		const can_drilldown = !this.restricted && drilldown && this.data?.drilldown_permissions?.[drilldown.permission];
 		$table.find("h5").text(title);
 		$table.find("thead").html(`<tr>${fields.map((field) => `<th class='${this.table_column_class(field)}'>${frappe.utils.escape_html(column_labels[field] || labels[field] || field)}</th>`).join("")}</tr>`);
 		if (!rows.length) {
@@ -621,13 +707,13 @@ class OperationsKPIDashboard {
 
 	format(metric = {}) {
 		if (metric.value == null) return "—";
-		if (metric.datatype === "Currency") return format_currency(metric.value, metric.currency);
+		if (metric.datatype === "Currency") return format_currency(metric.value, metric.currency || this.data?.filters?.currency);
 		if (metric.datatype === "Percent") return format_number(metric.value * 100, null, 1) + "%";
 		return format_number(metric.value, null, metric.datatype === "Int" ? 0 : 2);
 	}
 
 	table_value(value, field, currency) {
-		if (["amount", "overdue_amount", "high_tech_revenue", "total_revenue", "delivery_amount", "personal_received", "personal_receivable"].includes(field)) return format_currency(value || 0, currency);
+		if (["amount", "overdue_amount", "high_tech_revenue", "total_revenue", "delivery_amount", "order_amount", "personal_received", "personal_receivable"].includes(field)) return format_currency(value || 0, currency || this.data?.filters?.currency);
 		if (field === "ratio" && value == null) return "—";
 		if (["completion_rate", "high_tech_ratio", "delivery_rate", "collection_rate", "ratio"].includes(field)) return format_number((value || 0) * 100, null, 1) + "%";
 		if (["planned_qty", "actual_qty", "average_delay_days", "overdue_days", "delayed_order_count", "delivery_count"].includes(field)) return format_number(value || 0, null, 2);

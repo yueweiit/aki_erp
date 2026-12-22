@@ -9,6 +9,7 @@ from frappe import _
 from frappe.desk.reportview import get_match_cond
 from frappe.utils import create_batch, flt, getdate
 
+from client_akivision.utils.kpi_page_permissions import readable_rows
 
 AGING_CATEGORY_LABELS = {
 	"not_due": "Not Yet Due",
@@ -59,6 +60,7 @@ def get_receivable_invoice_balances(filters):
 				AND ple.company = invoice.company AND ple.account = invoice.debit_to AND ple.party = invoice.customer
 			WHERE ple.delinked = 0 AND ple.account_type = 'Receivable' AND ple.party_type = 'Customer'
 				AND ple.posting_date <= %(to_date)s
+				{readable_rows("Payment Ledger Entry", "ple.name")}
 			GROUP BY invoice.sales_invoice
 		)
 		SELECT invoice.*, balance.base_balance, balance.account_balance, balance.opening_account_balance,
@@ -71,6 +73,7 @@ def get_receivable_invoice_balances(filters):
 					AND credit.party_type = 'Customer' AND credit.party = invoice.customer
 					AND credit.account_type = 'Receivable' AND credit.delinked = 0
 					AND credit.posting_date <= %(to_date)s
+					{readable_rows("Payment Ledger Entry", "credit.name")}
 			) ELSE 0 END AS applied_credit
 		FROM visible_invoices invoice
 		LEFT JOIN ledger_balances balance ON balance.sales_invoice = invoice.sales_invoice
@@ -140,7 +143,7 @@ def get_installment_payments(invoices, cutoff):
 	payments = defaultdict(list)
 	for batch in create_batch(invoices, 500):
 		references = frappe.db.sql(
-			"""
+			f"""
 			SELECT ref.reference_name AS sales_invoice, ref.payment_term, ref.due_date, ref.allocated_amount
 			FROM `tabPayment Entry Reference` ref
 			INNER JOIN `tabPayment Entry` payment ON payment.name = ref.parent
@@ -149,6 +152,7 @@ def get_installment_payments(invoices, cutoff):
 				AND ref.parenttype = 'Payment Entry' AND ref.parentfield = 'references'
 				AND ref.payment_term != '' AND ref.allocated_amount > 0
 				AND payment.docstatus = 1 AND payment.payment_type = 'Receive'
+				{readable_rows("Payment Entry", "payment.name")}
 				AND payment.company = invoice.company AND payment.party_type = 'Customer'
 				AND payment.party = invoice.customer
 				AND COALESCE(ref.reconcile_effect_on, payment.posting_date) <= %(cutoff)s
@@ -159,6 +163,7 @@ def get_installment_payments(invoices, cutoff):
 						AND ple.company = invoice.company AND ple.account = invoice.debit_to
 						AND ple.party_type = 'Customer' AND ple.party = invoice.customer
 						AND ple.account_type = 'Receivable' AND ple.delinked = 0
+						{readable_rows("Payment Ledger Entry", "ple.name")}
 						AND ple.amount_in_account_currency < 0 AND ple.posting_date <= %(cutoff)s
 						AND (COALESCE(ple.voucher_detail_no, '') = '' OR ple.voucher_detail_no = ref.name)
 				)
