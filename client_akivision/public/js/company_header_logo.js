@@ -48,6 +48,11 @@
 			return symbol;
 		}
 		action("edit", __("Edit Profile"), () => frappe.ui.toolbar.route_to_user());
+		const jobHome = window.client_akivision?.job_home;
+		const switchJob = action("refresh", __("Switch job"), () => {
+			const dialog = jobHome?.show_switcher?.();
+			if (dialog) restore_user_focus(dialog, button);
+		}).parent();
 		const theme = action("moon", __("Toggle Theme"), () => {
 			const switcher = new frappe.ui.ThemeSwitcher();
 			restore_user_focus(switcher.dialog, button);
@@ -69,6 +74,7 @@
 		});
 
 		group.addClass("dropup").append(menu).on("show.bs.dropdown", () => {
+			switchJob.toggle(Boolean(jobHome?.can_switch?.()));
 			theme.html(frappe.utils.icon(frappe.ui.get_current_theme() === "dark" ? "sun" : "moon"));
 		});
 		// Replace only this anchor's direct profile link. Bootstrap handles positioning and dismissal.
@@ -88,8 +94,9 @@
 			if (header.querySelector(".aki-company-logo")) return;
 			const brand = document.createElement("a");
 			brand.className = "aki-company-logo";
-			brand.href = "/desk/desktop";
-			brand.title = frappe.boot?.aki_job_home?.jobs.length > 1 ? __("All modules and job switcher") : __("All modules");
+			const home = frappe.boot?.aki_job_home;
+			brand.href = "/desk";
+			brand.title = home?.target || home?.jobs.length ? __("My home") : __("All modules");
 			brand.setAttribute("aria-label", brand.title);
 			const image = document.createElement("img");
 			image.src = "/assets/client_akivision/images/aki_vision_logo.png";
@@ -97,14 +104,15 @@
 			image.width = 130;
 			image.height = 52;
 			brand.append(image);
-			// Keep the old dropdown disabled. Open the explicit desktop route so
-			// reloading it or opening it in a new tab stays on the module grid.
+			// Keep modifier clicks native so new tabs resolve their own home.
 			["click", "mousedown", "pointerdown"].forEach((event) => {
 				header.addEventListener(event, (e) => {
 					e.stopImmediatePropagation();
 					if (e.type !== "click" || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
 					e.preventDefault();
-					frappe.set_route("desktop");
+					const jobHome = window.client_akivision?.job_home;
+					if (jobHome?.open_home) jobHome.open_home();
+					else frappe.set_route("desktop");
 				}, true);
 			});
 			header.prepend(brand);

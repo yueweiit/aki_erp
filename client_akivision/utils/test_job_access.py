@@ -102,6 +102,35 @@ class TestJobAccess(unittest.TestCase):
 				for action in ("can_create", "can_write", "can_import"):
 					self.assertEqual("Item" in boot.user[action], master, action)
 
+	def test_job_choices_use_current_permissions_and_only_remember_ordinary_jobs(self):
+		manager = self.user("AKI Finance", "AKI Sales")
+		for user, dashboard in ((self.combined, False), (manager, True)):
+			with self.subTest(dashboard=dashboard), patch.object(frappe.local, "request", None, create=True):
+				frappe.set_user(user)
+				home = frappe.sessions.get()["aki_job_home"]
+				if dashboard:
+					self.assertEqual(home["target"]["entity"], "operations-kpi-dashboard")
+					self.assertEqual([job["profile"] for job in home["jobs"]], ["AKI Sales"])
+				else:
+					self.assertIsNone(home["target"])
+					self.assertEqual(
+						{job["profile"] for job in home["jobs"]}, {"AKI Sales", "AKI Master Data"}
+					)
+				with self.assertRaises(frappe.PermissionError):
+					job_home.choose_job("AKI Purchasing")
+				selected = job_home.choose_job("AKI Sales")
+				self.assertEqual(selected["entity"], "Sales Order")
+				self.assertEqual(selected["view"], "pending")
+				reloaded = frappe.sessions.get()["aki_job_home"]
+				self.assertEqual(reloaded["target"], selected["home"]["target"])
+				self.assertEqual(
+					reloaded["target"]["entity"], "operations-kpi-dashboard" if dashboard else "Sales Order"
+				)
+				self.assertEqual(
+					frappe.defaults.get_user_default(job_home.LAST_JOB_KEY),
+					None if dashboard else "AKI Sales",
+				)
+
 	def test_kpi_page_cards_costs_and_company(self):
 		page = frappe.get_doc("Page", "operations-kpi-dashboard")
 		for user in (self.engineer, self.manual, self.business, self.cost, self.combined):

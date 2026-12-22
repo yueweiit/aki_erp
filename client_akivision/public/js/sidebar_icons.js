@@ -134,6 +134,11 @@
 
 		const original_make = TypeLink.prototype.make;
 		TypeLink.prototype.make = function () {
+			// Frappe opens every section when restoring a collapsed sidebar, including
+			// fixed Buying groups. Keep the native toggle safe without adding an arrow.
+			if (this.item?.type === "Section Break" && !this.item.collapsible && !this.item.show_arrow) {
+				this.$drop_icon ??= $();
+			}
 			if (this.item?.type === "Link") this.item.icon = icon_for(this.item);
 			if (this.item?.type === "Link" && !frappe.app.sidebar.editor.edit_mode
 				&& !this.item.filters && !this.item.route_options && !this.item.tab && !this.item.navigate_to_tab) {

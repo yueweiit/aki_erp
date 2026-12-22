@@ -78,8 +78,23 @@
 	margin-bottom: 12px;
 }
 
-.aki-job-choices {
+/* A first-time choice shares the native desktop header but has no editable icon grid. */
+.desktop-wrapper .desktop-container > .icons-container.aki-choose-job {
+	max-width: 840px;
+}
+
+/* Keep restored business tabs available after the initial job selection. */
+body[data-route="desktop"]:has(.aki-choose-job) .custom-filters-desk-tabs-bar,
+body[data-route="desktop"] .custom-filters-desk-tabs-bar:not(:has(.custom-filters-desk-tab)),
+.desktop-wrapper .desktop-container > .icons-container.aki-choose-job > :not(.aki-home-jobs) {
+	display: none !important;
+}
+
+.aki-home-jobs .aki-job-choices {
 	margin-top: 16px;
+}
+
+.aki-job-choices {
 	display: grid;
 	gap: 12px;
 	grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr));
@@ -102,6 +117,11 @@
 	gap: 8px;
 	color: var(--text-color);
 	font-size: 17px;
+}
+
+.aki-job-choice:focus-visible {
+	outline: 2px solid var(--blue-500);
+	outline-offset: 2px;
 }
 
 .aki-home-default {

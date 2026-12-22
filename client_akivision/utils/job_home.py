@@ -68,11 +68,9 @@ def _available(destination, bootinfo, blocked):
 def _resolve(user, bootinfo):
 	if bootinfo.get("aki_inventory", {}).get("landing"):
 		from client_akivision.utils.inventory_navigation import REPORT
+
 		return {"target": Destination("Stock", REPORT, "Report")._asdict(), "jobs": []}
 	blocked = custom_module_navigation.blocked_modules(user)
-	if kpi_page_permissions.can_open_dashboard() and _available(DASHBOARD, bootinfo, blocked):
-		return {"target": DASHBOARD._asdict(), "jobs": []}
-
 	profiles = {row.role_profile for row in user.role_profiles}
 	assigned = user.get(DEFAULT_JOB_FIELD)
 	last = frappe.defaults.get_user_default(LAST_JOB_KEY) if len(profiles) > 1 else None
@@ -92,6 +90,9 @@ def _resolve(user, bootinfo):
 		).get("actionable"):
 			job["view"] = ""
 		jobs.append(job)
+	# The dashboard overrides the landing page, not the user's assigned business jobs.
+	if kpi_page_permissions.can_open_dashboard() and _available(DASHBOARD, bootinfo, blocked):
+		return {"target": DASHBOARD._asdict(), "jobs": jobs, "pinned": False}
 	pinned = bool(jobs and jobs[0]["profile"] == assigned)
 	target = jobs[0] if len(jobs) == 1 or pinned or (jobs and jobs[0]["profile"] == last) else None
 	return {"target": target, "jobs": jobs, "pinned": pinned}
@@ -117,7 +118,7 @@ def choose_job(profile: str):
 		frappe.throw(
 			_("This job is no longer available. Refresh the page and try again."), frappe.PermissionError
 		)
-	if not home["pinned"]:
+	if not home["pinned"] and home["target"] != DASHBOARD._asdict():
 		frappe.defaults.set_user_default(LAST_JOB_KEY, profile)
 		home = {**home, "target": job}
 	# Preserve the selected route for existing clients. The login destination

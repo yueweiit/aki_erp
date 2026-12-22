@@ -513,6 +513,8 @@ class OperationsKPIDashboard {
 		$("<div class='kpi-donut-legend'></div>").html(legend).appendTo(parent);
 		new frappe.Chart($chart[0], {
 			type: "donut",
+			// A quick return to this page can resize the SVG mid-animation.
+			disableEntryAnimation: true,
 			height: 180,
 			data: { labels: chart.labels, datasets: [{ values: chart.values }] },
 			colors: chart.colors,
@@ -656,7 +658,11 @@ class OperationsKPIDashboard {
 			return;
 		}
 		const canvas = $("<div class='kpi-trend-canvas'></div>").appendTo(parent)[0];
-		new frappe.Chart(canvas, { type, height: 200, data: { labels: rows.map((row) => row[label_field]), datasets }, colors: ["#2490ef", "#52ba8a"] });
+		new frappe.Chart(canvas, {
+			type, height: 200, disableEntryAnimation: true,
+			data: { labels: rows.map((row) => row[label_field]), datasets },
+			colors: ["#2490ef", "#52ba8a"],
+		});
 	}
 
 	table($container, title, rows, fields, drilldown = null, column_labels = {}) {

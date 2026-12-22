@@ -112,6 +112,44 @@ class TestJobHome(unittest.TestCase):
 		self.boot.user["can_read"].clear()
 		self.assertIsNone(self.resolve(*profiles)["target"])
 
+	def test_dashboard_keeps_only_accessible_assigned_jobs_and_switches_temporarily(self):
+		self.roles.return_value = [access_policy.ADMIN, access_policy.COST]
+		self.preference.return_value = "AKI Quality"
+		self.user[job_home.DEFAULT_JOB_FIELD] = "AKI Sales"
+		self.blocked.return_value = {"Quality"}
+		profiles = ("AKI Finance", "AKI Quality", "AKI Sales", "AKI Sales Lead")
+		home = self.resolve(*profiles)
+		self.assertEqual(home["target"], job_home.DASHBOARD._asdict())
+		self.assertEqual([job["profile"] for job in home["jobs"]], ["AKI Sales"])
+		with (
+			patch("frappe.sessions.get", return_value=self.boot),
+			patch.object(frappe.defaults, "set_user_default") as save,
+		):
+			self.user[job_home.DEFAULT_JOB_FIELD] = None
+			self.resolve(*profiles)
+			result = job_home.choose_job("AKI Sales")
+			self.assertEqual(result["entity"], "Sales Order")
+			self.assertEqual(result["home"]["target"], job_home.DASHBOARD._asdict())
+			for unavailable in ("AKI Quality", "AKI Purchasing"):
+				with self.assertRaises(frappe.PermissionError):
+					job_home.choose_job(unavailable)
+			self.boot.user["can_read"].clear()
+			self.assertEqual(self.resolve(*profiles)["jobs"], [])
+			with self.assertRaises(frappe.PermissionError):
+				job_home.choose_job("AKI Sales")
+			save.assert_not_called()
+
+	def test_no_default_field_and_dashboard_permission_revoked(self):
+		self.user.pop(job_home.DEFAULT_JOB_FIELD, None)
+		self.roles.return_value = [access_policy.ADMIN, access_policy.COST]
+		profiles = ("AKI Finance", "AKI Production", "AKI Warehouse")
+		self.assertEqual(self.resolve(*profiles)["target"], job_home.DASHBOARD._asdict())
+		self.page.is_permitted.return_value = False
+		self.assertIsNone(self.resolve(*profiles)["target"])
+		self.preference.return_value = "AKI Production"
+		self.assertEqual(self.resolve(*profiles)["target"]["entity"], "Work Order")
+		self.assertFalse(self.resolve("AKI Finance")["jobs"])
+
 	def test_preference_cannot_change_other_users_or_override_an_admin_default(self):
 		with (
 			patch("frappe.sessions.get", return_value=self.boot),

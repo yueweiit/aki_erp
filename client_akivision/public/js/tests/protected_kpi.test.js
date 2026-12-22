@@ -33,6 +33,23 @@ function dashboard() {
 	return {view, calls, visible: () => tabs.filter(tab => !tab.hidden).map(tab => tab.data())};
 }
 
+test("dashboard charts keep their SVG mounted during quick navigation home", () => {
+	const charts = [];
+	const node = {0: {}, append() {}, appendTo() {return this;}, html() {return this;}};
+	const frappe = {
+		pages: {"operations-kpi-dashboard": {}}, utils: {escape_html: text => text},
+		Chart: class {constructor(parent, options) {charts.push(options);}},
+	};
+	const Dashboard = vm.runInNewContext(source + "\nOperationsKPIDashboard", {
+		frappe, __: text => text, $: () => node, format_number: value => value,
+	});
+	const view = Object.create(Dashboard.prototype);
+	view.donut_chart(node, {title: "Count", labels: ["A"], values: [1], colors: ["#fff"]});
+	view.chart(node, "Trend", [{label: "A"}], "label", [{values: [1]}], "line");
+	assert.deepEqual(charts.map(chart => chart.type), ["donut", "line"]);
+	assert.ok(charts.every(chart => chart.disableEntryAnimation));
+});
+
 test("protected KPI shows only granted sections and never links reports or exports", () => {
 	const {view, visible} = dashboard();
 	view.limit_sections({sales: {}, delivery: {}});

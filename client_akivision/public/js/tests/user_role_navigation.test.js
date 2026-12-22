@@ -48,10 +48,23 @@ function setup() {
 	runInNewContext(source, {
 		window: { frappe, setTimeout() {} },
 		frappe, queueMicrotask, document: {},
+		$: () => ({ length: 0, attr() { return this; }, find() { return this; } }),
 		MutationObserver: class { observe() {} },
 	});
-	return { Sidebar, boot };
+	return { Sidebar, TypeLink, boot };
 }
+
+test("a collapsed sidebar can open a fixed section without making it collapsible", () => {
+	const { TypeLink } = setup();
+	const fixed = new TypeLink();
+	fixed.item = Object.freeze({ type: "Section Break", collapsible: 0 });
+	fixed.make();
+	assert.equal(fixed.$drop_icon.attr("data-state", "opened").find("use").attr("href", "#icon-chevron-down").length, 0);
+	const normal = new TypeLink();
+	normal.item = { type: "Section Break", collapsible: 1 };
+	normal.make();
+	assert.equal(normal.$drop_icon, undefined);
+});
 
 test("Master Data adds one group and merges an existing group without editing it", () => {
 	const { Sidebar, boot } = setup();

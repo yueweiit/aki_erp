@@ -18,9 +18,14 @@ export async function verifySidebarUserMenu(page) {
 	assert.equal(await menu.count(), 1);
 	assert.equal(await trigger.getAttribute("aria-expanded"), "true");
 	assert.equal(page.url(), route);
-	const labels = await page.evaluate(() =>
-		["Edit Profile", "Toggle Theme", "Reset Desktop Layout", "Logout"].map(key => __(key))
-	);
+	const {labels, switchable} = await page.evaluate(() => {
+		const {target, jobs} = frappe.boot.aki_job_home;
+		const switchable = jobs.some(job => job.profile !== target?.profile);
+		const keys = ["Edit Profile", "Toggle Theme", "Reset Desktop Layout", "Logout"];
+		if (switchable) keys.splice(1, 0, "Switch job");
+		return {labels: keys.map(key => __(key)), switchable};
+	});
+	const offset = Number(switchable);
 	assert.deepEqual(await actions.evaluateAll(items => items.map(item => item.innerText.trim())), labels);
 	for (const action of await actions.all()) {
 		await action.click({ trial: true });
@@ -46,6 +51,15 @@ export async function verifySidebarUserMenu(page) {
 	await page.keyboard.press("ArrowDown");
 	await page.keyboard.press("ArrowDown");
 	assert(await actions.nth(1).evaluate(el => el === document.activeElement));
+	if (switchable) {
+		await page.keyboard.press("Enter");
+		await page.waitForFunction(() => document.activeElement.matches(".modal.show .aki-job-choice"));
+		await page.keyboard.press("Escape");
+		await checkClosed();
+		await trigger.press("Enter");
+		for (let i = 0; i < 3; i++) await page.keyboard.press("ArrowDown");
+		assert(await actions.nth(2).evaluate(el => el === document.activeElement));
+	}
 	await page.keyboard.press("Enter");
 	await modal.locator(".theme-grid").waitFor();
 	await modal.locator(".btn-modal-close").click();
@@ -76,7 +90,7 @@ export async function verifySidebarUserMenu(page) {
 				[".btn-primary", "click", 1],
 			]) {
 				await trigger.click();
-				await actions.nth(index).click();
+				await actions.nth(index + offset).click();
 				await page.waitForFunction(() => window.cur_dialog?.display);
 				assert.equal(await modal.locator(".frappe-confirm-message").innerText(), expected);
 				const button = modal.locator(selector);
@@ -91,7 +105,7 @@ export async function verifySidebarUserMenu(page) {
 		// A business dialog may still be animating in when logout is opened.
 		// Its global Enter shortcut and focus must remain independent.
 		await trigger.click();
-		await actions.nth(3).evaluate(item => {
+		await actions.nth(3 + offset).evaluate(item => {
 			frappe.confirm(__("Confirm"));
 			item.click();
 		});
