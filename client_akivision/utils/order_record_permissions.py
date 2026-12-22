@@ -4,6 +4,8 @@ import re
 
 import frappe
 
+from client_akivision.utils import job_profiles as jobs
+
 
 SCOPE_ROLES = {
 	"Sales Order": ("Sales User", "Sales Manager"),
@@ -22,6 +24,10 @@ def _user(user=None):
 def is_scoped_user(doctype, user=None):
 	"""Return whether the user is an individual business user for this order type."""
 	from client_akivision.utils import access_policy as policy
+	profiles = jobs.assigned(user)
+	if profiles and not policy.enabled():
+		# Purchase specialist is attribution. Sales staff still own the orders they enter.
+		return doctype == "Sales Order" and bool(profiles & jobs.SELLERS) and not policy.can_view_inventory_value(user)
 	if policy.enabled():
 		return doctype in SCOPE_ROLES and not policy.is_admin(user)
 	user = _user(user)
@@ -40,9 +46,17 @@ def _validated_alias(alias):
 
 def get_order_scope_condition(doctype, user=None, alias=None):
 	"""Return a SQL predicate for an individual business user's order rows."""
-	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
-		return policy.condition(doctype, user, alias or ("so" if doctype == "Sales Order" else "po")) or "1=1"
+	from client_akivision.utils import access_policy as policy, job_scope
+	if policy.enabled() or jobs.assigned(user):
+		alias = alias or ("so" if doctype == "Sales Order" else "po")
+		scope = policy.condition(doctype, user, alias) or "1=1"
+		if doctype == "Sales Order" and job_scope.mixed_sales(user):
+			return f"({scope}) AND ({job_scope.sales_price_condition(doctype, alias, _user(user))})"
+		return scope
+	return individual_order_condition(doctype, user, alias)
+
+
+def individual_order_condition(doctype, user=None, alias=None):
 	if doctype not in OWNER_FIELDS:
 		frappe.throw(f"Unsupported order type: {doctype}")
 	user = _user(user)
@@ -66,7 +80,7 @@ def get_order_scope_condition(doctype, user=None, alias=None):
 				scoped_sp.name = {alias}.custom_sales_person
 				OR EXISTS (
 					SELECT 1 FROM `tabSales Team` scoped_team
-					WHERE scoped_team.parent = {alias}.name
+					WHERE scoped_team.parent = {alias}.name AND scoped_team.parenttype = 'Sales Order'
 					  AND scoped_team.sales_person = scoped_sp.name
 				)
 			  )
@@ -86,7 +100,7 @@ def get_order_scope_condition(doctype, user=None, alias=None):
 def permission_query_conditions(user=None, doctype=None, *, ptype="read"):
 	"""Frappe list-query hook. Non-individual roles keep standard DocType scope."""
 	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
+	if policy.enabled() or jobs.assigned(user):
 		return policy.condition(doctype, user, ptype=ptype)
 	user = _user(user)
 	if not is_scoped_user(doctype, user):
@@ -111,17 +125,17 @@ def _document_matches(doctype, doc, user):
 	)
 
 
-def sales_order_has_permission(doc, user=None, permission_type=None):
-	return _has_order_permission("Sales Order", doc, user, permission_type)
+def sales_order_has_permission(doc, user=None, permission_type=None, ptype=None):
+	return _has_order_permission("Sales Order", doc, user, ptype or permission_type)
 
 
-def purchase_order_has_permission(doc, user=None, permission_type=None):
-	return _has_order_permission("Purchase Order", doc, user, permission_type)
+def purchase_order_has_permission(doc, user=None, permission_type=None, ptype=None):
+	return _has_order_permission("Purchase Order", doc, user, ptype or permission_type)
 
 
 def _has_order_permission(doctype, doc, user=None, permission_type=None):
 	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
+	if policy.enabled() or jobs.assigned(user):
 		if isinstance(doc, str):
 			doc = frappe.get_doc(doctype, doc)
 		return policy.has_permission(doc, permission_type, user)

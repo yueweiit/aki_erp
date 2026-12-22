@@ -1,0 +1,391 @@
+"""Run on the disposable access site. No changes to responsibility settings or business records persist."""
+
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import frappe
+
+from client_akivision.utils import access_policy as policy
+from client_akivision.utils import job_profiles as jobs
+from client_akivision.utils import job_scope, project_workbench, test_job_access
+from client_akivision.utils.access_policy_inventory import visible_warehouse_names
+from client_akivision.utils.test_access_policy import record
+
+
+class TestJobScope(unittest.TestCase):
+	@classmethod
+	def setUpClass(cls):
+		if frappe.local.site != "aki-access-qa.localhost":
+			raise RuntimeError("Requires the disposable AKI access site")
+		frappe.set_user("Administrator")
+		cls.addClassCleanup(test_job_access.TestJobAccess.cleanup_site)
+		cls.enterClassContext(patch.object(policy, "enabled", return_value=False))
+		cls.prefix = p = "JOBS-" + uuid4().hex[:8] + "-"
+		cls.company = p + "CO"
+		record("Company", cls.company, company_name=cls.company, abbr=p[:8], default_currency="CNY",
+			default_wip_warehouse=p+"WIP")
+		cls.users = {name: test_job_access.TestJobAccess.user(name) for name in jobs.STANDARD}
+		for i, user in enumerate(cls.users.values()):
+			record("User Permission", p+str(i), user=user, allow="Company", for_value=cls.company,
+				apply_to_all_doctypes=1)
+			frappe.clear_cache(user=user)
+		for i, wh in enumerate(("WIP", "FG", "OTHER")):
+			record("Warehouse", p+wh, warehouse_name=p+wh, company=cls.company,
+				lft=6000+2*i, rgt=6001+2*i, is_group=0, disabled=0)
+			if wh != "OTHER":
+				record("User Permission", p+wh, allow="Warehouse", user=cls.users[jobs.PRODUCTION],
+					for_value=p+wh, apply_to_all_doctypes=1)
+			for item in ("FIN", "RAW"):
+				record("Bin", p+wh+item, warehouse=p+wh, item_code=p+item, actual_qty=2, stock_value=30)
+		for item in ("FIN", "RAW"):
+			record("Item", p+item, item_code=p+item, item_group=job_scope.FINISHED_GOODS_ITEM_GROUP if item=="FIN" else "Other",
+				is_stock_item=1, is_sales_item=1, disabled=0)
+		for name in jobs.SELLERS:
+			record("Employee", p+name, user_id=cls.users[name], status="Active", company=cls.company)
+			record("Sales Person", p+name, employee=p+name, enabled=1, is_group=0)
+		for i, assigned in enumerate((jobs.SALES, jobs.LEAD, "other")):
+			order = p+"SO"+str(i)
+			record("Sales Order", order, company=cls.company, custom_sales_person=p+assigned)
+			record("Delivery Note", p+"DN"+str(i), company=cls.company)
+			record("Delivery Note Item", p+"ROW"+str(i), parent=p+"DN"+str(i), parenttype="Delivery Note",
+				parentfield="items", against_sales_order=order)
+		record("Delivery Note Item", p+"MIXED", parent=p+"DN2", parenttype="Delivery Note",
+			parentfield="items", against_sales_order=p+"SO0")
+		record("Sales Team", p+"TEAM", parent=p+"SO1", parenttype="Sales Order",
+			parentfield="sales_team", sales_person=p+jobs.SALES)
+		for i, specialist in enumerate((None, p+jobs.SALES)):
+			record("Purchase Order", p+"PO"+str(i), company=cls.company, custom_procurement_specialist=specialist)
+		record("Purchase Order", p+"HIDDEN", company="Other Company")
+		record("Project", p+"PJ", project_name=p+"PJ", company=cls.company, custom_project_leader=cls.users[jobs.BUY],
+			custom_progress_mode=project_workbench.MODE, custom_project_stage="进行中", status="Open")
+		record("Project Progress Item", p+"NODE", parenttype="Project", parent=p+"PJ",
+			parentfield="custom_project_progress_items", responsible_user=cls.users[jobs.SALES], status="待开始",
+			subject="QA", weight=100, completion_rule="Manual", expected_end_date=frappe.utils.today())
+		record("Project User", p+"MEMBER", parent=p+"PJ", parenttype="Project", parentfield="users",
+			user=cls.users[jobs.ENGINEERING])
+		for i, project in enumerate((p+"PJ", None)):
+			record("Work Order", p+"WO"+str(i), project=project, company=cls.company, fg_warehouse=p+"FG",
+				source_warehouse=p+"WIP", bom_no=p+"BOM"+str(i))
+			record("BOM", p+"BOM"+str(i), company=cls.company)
+		record("Work Order Item", p+"SUB", parent=p+"WO1", parenttype="Work Order", parentfield="required_items",
+			source_warehouse=p+"OTHER")
+
+	def setUp(self):
+		frappe.db.savepoint("job_rules")
+		self.addCleanup(frappe.db.rollback, save_point="job_rules")
+		self.addCleanup(frappe.set_user, "Administrator")
+
+	def check_scope(self, profile, dt, *names):
+		frappe.set_user(self.users[profile])
+		seen = frappe.get_list(dt, filters={"name": ["like", self.prefix+"%"]}, pluck="name", limit_page_length=0)
+		self.assertEqual(set(seen), {self.prefix+n for n in names}, (profile, dt))
+		for name in frappe.get_all(dt, filters={"name": ["like", self.prefix+"%"]}, pluck="name"):
+			self.assertEqual(bool(frappe.has_permission(dt, "read", doc=name)), name in seen, name)
+
+	def test_orders_and_mixed_delivery(self):
+		self.check_scope(jobs.SALES, "Sales Order", "SO0", "SO1")
+		self.check_scope(jobs.SALES, "Delivery Note", "DN0", "DN1")
+		self.check_scope(jobs.LEAD, "Sales Order", "SO0", "SO1", "SO2")
+		self.assertFalse(frappe.has_permission("Sales Order", "write", doc=self.prefix+"SO0"))
+		self.assertTrue(frappe.has_permission("Sales Order", "write", doc=self.prefix+"SO1"))
+		self.check_scope(jobs.LEAD, "Delivery Note", "DN1")
+		self.check_scope(jobs.BUY, "Purchase Order", "PO0", "PO1")
+
+	def _grant_warehouse(self, user):
+		record("User Permission", self.prefix+"GRANT"+uuid4().hex[:6], allow="Warehouse",
+			user=user, for_value=self.prefix+"FG", apply_to_all_doctypes=1)
+		frappe.clear_cache(user=user)
+
+	def _stock_document(self, dt):
+		p = self.prefix
+		source, link, detail, party = job_scope.WAREHOUSE_SOURCES[dt]
+		order = p + source
+		if party == "supplier":
+			record("Supplier", p+party, supplier_name=p+party)
+		record(source, order, company=self.company, docstatus=1, project=p+"PJ", **{party: p+party})
+		record(source+" Item", order+"-1", parenttype=source, parent=order, parentfield="items",
+			warehouse=p+"FG", item_code=p+"FIN", docstatus=1)
+		record(dt, p+dt, company=self.company, project=p+"PJ", **{party: p+party})
+		record(dt+" Item", p+dt+"-1", parenttype=dt, parent=p+dt, parentfield="items",
+			warehouse=p+"FG", item_code=p+"FIN", project=p+"PJ", **{link: order, detail: order+"-1"})
+		return frappe.get_doc(dt, p+dt)
+
+	def test_stock_operator_can_carry_forward_only_source_projects(self):
+		p = self.prefix
+		user = self.users[jobs.WAREHOUSE]
+		self._grant_warehouse(user)
+		record("Project", p+"OTHER", project_name=p+"OTHER", company=self.company)
+		docs = [self._stock_document(dt) for dt in job_scope.WAREHOUSE_SOURCES]
+		frappe.set_user(user)
+		self.assertFalse(frappe.has_permission("Project", "read", doc=p+"PJ"))
+		for doc in docs:
+			source, link, detail, party = job_scope.WAREHOUSE_SOURCES[doc.doctype]
+			self.assertTrue(frappe.has_permission(doc.doctype, "write", doc=doc))
+			for event in ("validate", "before_submit", "before_cancel"):
+				policy.validate(doc, event)
+			row = doc.items[0]
+			for target, key, value in [
+				(doc, "project", p+"OTHER"), (row, "project", p+"OTHER"), (row, detail, "missing"),
+				(row, link, "missing"), (row, "item_code", p+"RAW"), (row, "warehouse", p+"OTHER"),
+				(doc, party, "other"), (doc, "company", "Other Company"),
+			]:
+				with self.subTest(doctype=doc.doctype, field=key):
+					old = target.get(key)
+					target.set(key, value)
+					with self.assertRaises(frappe.PermissionError):
+						policy.validate(doc)
+					target.set(key, old)
+			frappe.db.set_value(source, p+source, "project", "")
+			with self.assertRaises(frappe.PermissionError):
+				policy.validate(doc)
+			frappe.db.set_value(source+" Item", p+source+"-1", "project", p+"PJ")
+			policy.validate(doc)
+
+	def test_production_can_track_unassigned_shortage_only_with_complete_authorized_sources(self):
+		p = self.prefix
+		for i in range(6):
+			mr = p+"REQ"+str(i)
+			record("Material Request", mr, company=self.company, material_request_type="Purchase",
+				custom_production_shortage_request=int(i != 4), docstatus=1)
+			record("Material Request Item", mr+"-1", parenttype="Material Request", parent=mr, parentfield="items",
+				item_code=p+"RAW", warehouse=p+"OTHER" if i == 5 else None, docstatus=1)
+			if i == 1:
+				continue
+			for j in range(2 if i == 2 else 1):
+				work = p+"WO1" if i == 3 else p+"WO0"
+				record("Material Request Source Detail", mr+"-s"+str(j), parenttype="Material Request",
+					parent=mr, parentfield="custom_shortage_source_allocations", source_doctype="Work Order",
+					work_order=work, source_name=work, warehouse=p+"OTHER" if j else p+"FG", item_code=p+"RAW", qty=2)
+		self.check_scope(jobs.PRODUCTION, "Material Request", "REQ0")
+		self.assertFalse(policy.matches("Material Request", p+"REQ0", ptype="write"))
+		self.check_scope(jobs.BUY, "Material Request", *("REQ"+str(i) for i in range(6)))
+
+	def test_warehouse_plus_sales_can_dispatch_another_sellers_delivery_in_authorized_warehouse(self):
+		from werkzeug.wrappers import Response
+
+		from client_akivision.client_akivision.api.unified_delivery_notes import get_deliveries
+		from client_akivision.utils import access_policy_output as output
+		from client_akivision.utils.customer_reconciliation_pdf import reconciliation_documents
+
+		doc = self._stock_document("Delivery Note")
+		user = test_job_access.TestJobAccess.user(jobs.WAREHOUSE, jobs.SALES)
+		self._grant_warehouse(user)
+		record("User Permission", self.prefix+"COWH", user=user, allow="Company",
+			for_value=self.company, apply_to_all_doctypes=1)
+		record("Employee", self.prefix+"MIXEMP", user_id=user, status="Active", company=self.company)
+		record("Sales Person", self.prefix+"MIXSP", employee=self.prefix+"MIXEMP", enabled=1, is_group=0)
+		frappe.db.set_value("Delivery Note", doc.name, "grand_total", 100)
+		frappe.db.set_value("Delivery Note Item", doc.items[0].name, "rate", 50)
+		doc.reload()
+		frappe.clear_cache(user=user)
+		frappe.set_user(user)
+		order = doc.items[0].against_sales_order
+		self.assertFalse(policy.matches("Sales Order", order, user, "write"))
+		self.assertTrue(frappe.has_permission("Delivery Note", "write", doc=doc))
+		policy.validate(doc)
+		query = {"name": doc.name}
+		dispatched = get_deliveries(company=self.company)["rows"]
+		self.assertEqual([row["number"] for row in dispatched], [doc.name])
+		self.assertNotIn("rate", dispatched[0]["items"][0])
+		self.assertNotIn("grand_total", dispatched[0])
+		self.assertFalse(frappe.get_list("Delivery Note", filters=query, fields=["name", "grand_total"]))
+		self.assertFalse(frappe.get_list("Sales Order", filters={"name": order}, fields=["name", "grand_total"]))
+		self.assertNotIn(7, doc.get_permlevel_access("write"))
+		with self.assertRaises(frappe.PermissionError):
+			reconciliation_documents("Delivery Note", [doc.name])
+		response = Response(frappe.as_json({"docs": [doc.as_dict()]}), mimetype="application/json")
+		output.after_request(response)
+		data = response.get_json()["docs"][0]
+		self.assertNotIn("grand_total", data)
+		self.assertNotIn("rate", data["items"][0])
+		self.assertEqual(data["items"][0]["warehouse"], self.prefix+"FG")
+		print_doc = frappe.get_doc(doc.doctype, doc.name)
+		output.before_print(print_doc)
+		self.assertIsNone(print_doc.items[0].rate)
+		print_doc.reload()
+		print_doc.apply_fieldlevel_read_permissions()
+		self.assertIsNone(print_doc.get("grand_total"))
+		self.assertIsNone(print_doc.items[0].get("rate"))
+		doc.items[0].warehouse = self.prefix+"OTHER"
+		with self.assertRaises(frappe.PermissionError):
+			policy.validate(doc)
+		doc.items[0].warehouse = self.prefix+"FG"
+		frappe.db.set_value("Sales Order", self.prefix+"SO0", "custom_sales_person", self.prefix+"MIXSP")
+		doc.items[0].against_sales_order = self.prefix+"SO0"
+		with self.assertRaises(frappe.PermissionError):
+			policy.validate(doc)
+		doc.items[0].against_sales_order = order
+		frappe.db.set_value("Sales Order", order, "custom_sales_person", self.prefix+"MIXSP")
+		policy.validate(doc)
+		self.assertIn(7, doc.get_permlevel_access("read"))
+		self.assertEqual(frappe.get_list("Delivery Note", filters=query, pluck="grand_total"), [100])
+		doc.apply_fieldlevel_read_permissions()
+		self.assertEqual(doc.items[0].rate, 50)
+
+	def test_supplier_quote_restricted_across_output_paths(self):
+		from werkzeug.wrappers import Response
+
+		from client_akivision.utils import access_policy_output as output
+		from client_akivision.utils import inventory_navigation
+
+		p = self.prefix
+		record("Supplier", p+"SUP", supplier_name=p+"SUP")
+		record("Supplier Quotation", p+"QUOTE", supplier=p+"SUP", company=self.company, grand_total=50)
+		record("Supplier Quotation Item", p+"QI", parenttype="Supplier Quotation", parent=p+"QUOTE",
+			parentfield="items", rate=25, qty=2, amount=50)
+		self.check_scope(jobs.BUY, "Supplier Quotation", "QUOTE")
+		self.check_scope(jobs.WAREHOUSE, "Supplier Quotation")
+		boot = frappe._dict(user=frappe._dict(can_read=["Supplier Quotation"]))
+		inventory_navigation._apply_job_rules(boot)
+		self.assertNotIn("Supplier Quotation", boot.user.can_read)
+		doc = frappe.get_doc("Supplier Quotation", p+"QUOTE")
+		response = Response(frappe.as_json({"docs": [doc.as_dict()]}), mimetype="application/json")
+		output.after_request(response)
+		data = response.get_json()["docs"][0]
+		self.assertNotIn("grand_total", data)
+		self.assertNotIn("rate", data["items"][0])
+		output.before_print(doc)
+		self.assertIsNone(doc.grand_total)
+		self.assertIsNone(doc.items[0].rate)
+		fields = output.export_fields({"Supplier Quotation Item": ["qty", "rate", "amount"]}, "Supplier Quotation")
+		self.assertEqual(fields["Supplier Quotation Item"], ["qty"])
+		frappe.set_user(self.users[jobs.BUY])
+		doc.reload()
+		output.before_print(doc)
+		self.assertEqual(doc.items[0].rate, 25)
+		self.assertEqual(doc.grand_total, 50)
+
+	def test_old_shares_do_not_override_current_job_or_change_stored_grants(self):
+		from client_akivision.utils import job_shares
+
+		p = self.prefix
+		user = self.users[jobs.SALES]
+		job_shares.install()
+		for i, target in enumerate((user, None)):
+			record("DocShare", p+"SHARE"+str(i), share_doctype="Sales Order", share_name=p+"SO2",
+				user=target, everyone=int(not target), read=1, write=1)
+		record("DocShare", p+"OTHER", share_doctype="Note", share_name=p+"NOTE", user=user, read=1)
+		self.check_scope(jobs.SALES, "Sales Order", "SO0", "SO1")
+		self.assertFalse(frappe.has_permission("Sales Order", "write", doc=p+"SO2"))
+		self.assertFalse(frappe.share.get_shared("Sales Order", user, rights=["write"], limit=1))
+		self.assertIn(p+"SO2", frappe.share.get_shared("Sales Order", "Administrator"))
+		self.assertIn(p+"NOTE", frappe.share.get_shared("Note", user))
+		self.assertEqual(frappe.db.count("DocShare", {"share_name": p+"SO2"}), 2)
+
+	def test_job_change_takes_effect_on_preexisting_shares_immediately(self):
+		p = self.prefix
+		user = test_job_access.TestJobAccess.user(roles=("Projects User",))
+		record("DocShare", p+"MOVE", share_doctype="Sales Order", share_name=p+"SO2", user=user, read=1)
+		self.assertFalse(jobs.assigned(user))
+		self.assertTrue(frappe.has_permission("Sales Order", "read", user=user, doc=p+"SO2"))
+		account = frappe.get_doc("User", user)
+		account.append("role_profiles", {"role_profile": jobs.PROJECTS})
+		account.save()
+		self.assertEqual(jobs.assigned(user), {jobs.PROJECTS})
+		self.assertFalse(frappe.has_permission("Sales Order", "read", user=user, doc=p+"SO2"))
+		self.assertTrue(frappe.db.exists("DocShare", p+"MOVE"))
+
+	def test_projects_and_production(self):
+		for name in (jobs.BUY, jobs.SALES, jobs.ENGINEERING):
+			self.check_scope(name, "Project", "PJ")
+			self.assertEqual(bool(frappe.has_permission("Project", "write", doc=self.prefix+"PJ")), name==jobs.ENGINEERING)
+		self.check_scope(jobs.PROJECTS, "Project")
+		self.assertFalse(frappe.has_permission("Work Order"))
+		for name in (jobs.ENGINEERING, jobs.PRODUCTION):
+			self.check_scope(name, "Work Order", "WO0")
+			self.check_scope(name, "BOM", "BOM0")
+			self.assertFalse(frappe.has_permission("BOM", "write", doc=self.prefix+"BOM0"))
+			self.assertEqual(bool(frappe.has_permission("Work Order", "write", doc=self.prefix+"WO0")), name==jobs.PRODUCTION)
+		frappe.set_user(self.users[jobs.DATA])
+		self.assertTrue(frappe.has_permission("BOM", "write", doc=self.prefix+"BOM0"))
+
+	def test_project_viewers_cannot_query_tasks_and_shared_suppliers_require_a_company(self):
+		for profile in (jobs.SALES, jobs.LEAD, jobs.BUY):
+			self.assertEqual(policy.condition("Task", self.users[profile]), job_scope.DENY)
+		with patch.object(job_scope, "companies", return_value=set()):
+			self.assertEqual(policy.condition("Supplier", self.users[jobs.BUY]), job_scope.DENY)
+
+	def test_supplier_rules_obey_company_and_price_maintenance_scope(self):
+		p = self.prefix
+		record("Supplier", p+"SUP", supplier_name=p+"SUP")
+		for index, company in enumerate([self.company, "", "Other Company"]):
+			record("Pricing Rule", p+"PRICE"+str(index), company=company, supplier=p+"SUP")
+		self.check_scope(jobs.BUY, "Pricing Rule", "PRICE0", "PRICE1")
+		rule = frappe.get_doc("Pricing Rule", p+"PRICE0")
+		rule.company = "Other Company"
+		with self.assertRaises(frappe.PermissionError):
+			policy.validate(rule)
+		frappe.set_user(self.users[jobs.SALES])
+		with self.assertRaises(frappe.PermissionError):
+			policy.validate(frappe.new_doc("Item Price"))
+
+	def test_inventory_by_job(self):
+		for name in jobs.SELLERS:
+			self.check_scope(name, "Bin", "WIPFIN", "FGFIN", "OTHERFIN")
+		self.check_scope(jobs.PRODUCTION, "Bin", "WIPFIN", "WIPRAW")
+		self.assertEqual(visible_warehouse_names(self.company), {self.prefix+"WIP"})
+		self.assertFalse(visible_warehouse_names(self.company, self.prefix+"FG"))
+		frappe.db.set_value("Company", self.company, "default_wip_warehouse", "")
+		self.assertFalse(visible_warehouse_names(self.company))
+		for name in (jobs.PROJECTS, jobs.QUALITY):
+			frappe.set_user(self.users[name])
+			self.assertFalse(frappe.has_permission("Bin", "read"))
+
+	def test_quality_priority_keeps_company_collaboration(self):
+		from client_akivision.utils.fulfilment_tasks import _candidates
+
+		p = self.prefix
+		for i in range(3):
+			record("Quality Inspection", p+"QI"+str(i), company=self.company, docstatus=0,
+				reference_type="Purchase Receipt", custom_aki_source_row=p+"SOURCE")
+		for i, role in [(0, jobs.QUALITY), (2, jobs.GM)]:
+			record("ToDo", p+"TODO"+str(i), reference_type="Quality Inspection",
+				reference_name=p+"QI"+str(i), allocated_to=self.users[role], status="Open")
+		self.check_scope(jobs.QUALITY, "Quality Inspection", "QI0", "QI1", "QI2")
+		rows = _candidates(self.company, ["quality"], "actionable", "", 1, target="Quality Inspection")
+		self.assertEqual([r.name for r in rows], [p+"QI0", p+"QI1", p+"QI2"])
+
+	def test_warehouse_amount_filter_does_not_depend_on_legacy_switch(self):
+		from client_akivision.utils.access_policy_output import before_print, export_fields
+
+		frappe.set_user(self.users[jobs.WAREHOUSE])
+		entry = frappe.get_doc({"doctype": "Stock Entry", "items": [{"item_code": self.prefix+"FIN",
+			"qty": 2, "basic_rate": 7654, "set_basic_rate_manually": 1, "cost_center": "QA"}]})
+		policy.protect_cost_inputs(entry)
+		self.assertFalse(entry.items[0].set_basic_rate_manually)
+		self.assertNotEqual(entry.items[0].basic_rate, 7654)
+		entry.items[0].basic_rate = 9321
+		before_print(entry)
+		self.assertEqual(entry.items[0].cost_center, "QA")
+		self.assertIsNone(entry.items[0].basic_rate)
+		fields = export_fields({"Stock Entry Detail": ["basic_rate", "qty"]}, "Stock Entry")
+		self.assertEqual(fields["Stock Entry Detail"], ["qty"])
+
+	def test_inherited_roles_are_retired_without_removing_manual_grants(self):
+		from client_akivision.utils import job_setup, user_form
+
+		user = self.users[jobs.ENGINEERING]
+		job_setup._add_role("User", user, "Manufacturing User", 90)
+		job_setup._add_role("User", self.users[jobs.QUALITY], "AKI Stock Reader", 90,
+			**{user_form.JOB_ROLE_FIELD: 1})
+		result = job_setup._users()
+		self.assertGreaterEqual(result["manual_conflicts"], 1)
+		self.assertIn("Manufacturing User", frappe.get_roles(user))
+		self.assertNotIn("AKI Stock Reader", frappe.get_roles(self.users[jobs.QUALITY]))
+		self.assertFalse(job_setup._users()["retired"])
+
+	def test_delegation(self):
+		node = self.prefix+"NODE"
+		frappe.set_user(self.users[jobs.BUY])
+		with self.assertRaises(frappe.PermissionError):
+			project_workbench.checked_node(node)
+		frappe.set_user(self.users[jobs.GM])
+		with self.assertRaises(frappe.ValidationError):
+			project_workbench.act_on_node(node, "start", " ")
+		project_workbench.act_on_node(node, "start", "delegate QA")
+		comment = frappe.db.get_value("Comment", {"reference_doctype": "Project",
+			"reference_name": self.prefix+"PJ", "content": ["like", "%delegate QA%"]}, "content")
+		self.assertIn(self.users[jobs.SALES], comment)
+		self.assertIn(self.users[jobs.GM], comment)
+		self.assertIn("previous_status", comment)

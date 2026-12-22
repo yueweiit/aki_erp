@@ -6,15 +6,19 @@
 	const denied = new Set(policy?.denied_pages || []);
 	const hidden = new Set(policy?.hidden_doctypes || []);
 	const user = frappe.boot.user;
-	const masters = new Set(["Item", "Product List"]);
+	const readOnly = new Set(policy?.read_only_doctypes || []);
 	if (policy?.can_maintain_items === false) {
+		readOnly.add("Item");
+		readOnly.add("Product List");
+	}
+	if (readOnly.size) {
 		// Native form permissions merge shares and the System Manager import shortcut
 		// after boot. Keep those overrides from reintroducing maintenance actions.
 		const getPerm = frappe.perm.get_perm;
 		frappe.perm.get_perm = function (doctype, ...args) {
 			const result = getPerm.call(this, doctype, ...args);
-			if (!masters.has(doctype) || !result?.[0]) return result;
-			return result.map(row => row && ({...row, create: 0, write: 0, delete: 0, import: 0}));
+			if (!readOnly.has(doctype) || !result?.[0]) return result;
+			return result.map(row => row && ({...row, create: 0, write: 0, delete: 0, import: 0, submit: 0, cancel: 0, amend: 0}));
 		};
 	}
 	if (frappe.boot.aki_amount_protection?.enabled) {
@@ -37,10 +41,10 @@
 		// output buttons use the form's own document permissions instead.
 		frappe.model.can_import = () => false;
 		frappe.model.can_export = () => false;
-	} else if (policy?.can_maintain_items === false) {
+	} else if (readOnly.size) {
 		const canImport = frappe.model.can_import;
 		frappe.model.can_import = function (doctype, ...args) {
-			return !masters.has(doctype) && canImport.call(this, doctype, ...args);
+			return !readOnly.has(doctype) && canImport.call(this, doctype, ...args);
 		};
 	}
 	function blockedDoc(doctype, creating) {

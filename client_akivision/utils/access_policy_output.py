@@ -4,6 +4,7 @@ import frappe
 from frappe import _
 
 from client_akivision.utils import access_policy as policy
+from client_akivision.utils import job_scope
 from client_akivision.utils.access_policy_setup import operation_doctypes, protected_fields as base_protected_fields
 from client_akivision.utils.item_categories import product_table_filters
 
@@ -16,10 +17,13 @@ def export_permission_filters(doctype):
 	return [[doctype, "owner", "in", [frappe.session.user]]]
 
 
-def protected_fields(doctype, parenttype=None):
+def protected_fields(doctype, parenttype=None, *, warehouse_only=False):
 	fields = base_protected_fields(doctype)
 	if not policy.can_view_costs():
 		meta = frappe.get_meta(doctype)
+		if warehouse_only or ((parenttype or doctype) == "Supplier Quotation" and not policy.can_view_purchase_prices()):
+			fields = fields | {df.fieldname for df in meta.fields if df.fieldtype == "Currency"}
+			fields = fields | {"in_words", "base_in_words", "taxes_and_charges_calculation", "item_wise_tax_detail"}
 		allowed = set(meta.get_permlevel_access("read", parenttype=parenttype)) if not meta.istable or parenttype else set()
 		fields = fields | {df.fieldname for df in meta.fields if df.permlevel == 7 and 7 not in allowed}
 	return fields
@@ -30,12 +34,13 @@ def before_print(doc, method=None, print_settings=None):
 		doc.set("stock_value", None)
 		doc.set("valuation_rate", None)
 		return
-	if not policy.enabled() or policy.can_view_costs():
+	if not policy.protect_amounts():
 		return
 	doctypes = operation_doctypes()
+	warehouse_only = job_scope.warehouse_only_sale(doc.doctype, doc.get("name"))
 	for row in [doc, *doc.get_all_children()]:
 		if row.doctype in doctypes:
-			for field in protected_fields(row.doctype, row.get("parenttype")):
+			for field in protected_fields(row.doctype, row.get("parenttype"), warehouse_only=warehouse_only):
 				row.set(field, None)
 
 
@@ -49,7 +54,7 @@ def common_cost_fields(doctypes):
 
 
 def after_request(response, request=None):
-	if not policy.enabled() or policy.can_view_costs() or not response.is_json:
+	if not policy.protect_amounts() or not response.is_json:
 		return
 	fields = operation_doctypes()
 	common = common_cost_fields(fields)
@@ -68,15 +73,22 @@ def after_request(response, request=None):
 		from urllib.parse import unquote
 		default_dt = unquote(request.path.split("/resource/", 1)[1].split("/", 1)[0])
 
-	def visit(value, parent_dt=None, transaction_parent=None):
+	def visit(value, parent_dt=None, transaction_parent=None, warehouse_only=False):
 		if isinstance(value, list):
-			return [visit(row, parent_dt, transaction_parent) for row in value]
+			return [visit(row, parent_dt, transaction_parent, warehouse_only) for row in value]
 		if not isinstance(value, dict):
 			return value
 		dt = value.get("doctype") or parent_dt
+		if not isinstance(dt, str):
+			dt = None
 		if dt in fields and not frappe.get_meta(dt).istable:
 			transaction_parent = dt
-		blocked = common | (protected_fields(dt, value.get("parenttype") or transaction_parent or form.get("parent")) if dt in fields else set())
+		if value.get("doctype") in ("Sales Order", "Delivery Note"):
+			warehouse_only = job_scope.warehouse_only_sale(dt, value.get("name"))
+		blocked = common
+		if dt in fields:
+			blocked = blocked | protected_fields(dt, value.get("parenttype") or transaction_parent or form.get("parent"),
+				warehouse_only=warehouse_only)
 		result = {}
 		for key, child in value.items():
 			if key in blocked:
@@ -88,7 +100,7 @@ def after_request(response, request=None):
 					child_dt = df.options
 			if key == "versions":
 				child = []  # Historical JSON snapshots can contain hidden amounts.
-			result[key] = visit(child, child_dt, transaction_parent)
+			result[key] = visit(child, child_dt, transaction_parent, warehouse_only)
 		return result
 
 	response.set_data(frappe.as_json(visit(response.get_json(), default_dt)))

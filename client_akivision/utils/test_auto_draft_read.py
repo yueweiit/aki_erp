@@ -495,10 +495,11 @@ class TestOrderReminders(unittest.TestCase):
 			doc.set(service.MANUAL_ENTRY, int(mode != "desk"))
 			path = "/api/method/" + service.SAVEDOCS if mode != "api" else "/api/resource/Sales Order"
 			request = Request.from_values(path=path, method="POST")
-			frappe.form_dict.update(cmd=service.SAVEDOCS, action="Save")
 			with (
+				patch.dict(frappe.form_dict, cmd=service.SAVEDOCS, action="Save"),
 				patch.object(frappe.local, "request", request, create=True),
-				patch.object(frappe.local, "response", frappe._dict(docs=[]), create=True),
+				# Local proxies store attributes outside __dict__. Preserve an existing RPC response.
+				patch.object(frappe.local, "response", frappe._dict(docs=[]), create=not hasattr(frappe.local, "response")),
 				patch.dict(frappe.flags, in_import=mode == "import"),
 				patch("frappe.enqueue"),
 			):

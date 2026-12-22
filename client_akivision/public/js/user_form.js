@@ -84,7 +84,30 @@
 		}
 	}
 
+	function show_job_summary(frm) {
+		const wrapper = frm.fields_dict.role_profiles?.$wrapper;
+		if (!wrapper?.find) return;
+		wrapper.find(".aki-job-summary").remove();
+		const summaries = frm.doc.__onload?.aki_job_summary || {};
+		const profiles = (frm.doc.role_profiles || []).map(row => row.role_profile)
+			.filter(name => Object.hasOwn(summaries, name));
+		if (!profiles.length || !can_assign(frm)) return;
+		const box = $('<div class="aki-job-summary table-responsive mt-3"></div>').appendTo(wrapper);
+		const table = $('<table class="table table-bordered table-sm"></table>').appendTo(box);
+		const head = $("<tr>").appendTo($("<thead>").appendTo(table));
+		for (const title of [__("Role Profile"), __("Can operate"), __("Can view"), __("Data scope"), __("Price visibility")]) {
+			$("<th>").text(title).appendTo(head);
+		}
+		const body = $("<tbody>").appendTo(table);
+		for (const name of profiles) {
+			const {operate, view, scope, prices} = summaries[name];
+			const row = $("<tr>").appendTo(body);
+			for (const text of [__(name), operate, view, scope, prices]) $("<td>").text(text).appendTo(row);
+		}
+	}
+
 	function sync_editor_actions(frm) {
+		show_job_summary(frm);
 		sync_default_job(frm);
 		if (can_assign(frm) && frm.fields_dict.role_profiles) {
 			frm.set_df_property("role_profiles", "description",

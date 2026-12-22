@@ -35,7 +35,7 @@ def _check(item_code, supplier=None):
 @frappe.whitelist()
 def save_price(item_code, item_supplier_row, supplier, values):
 	from custom_filters import item_supplier_pricing as original
-	if not policy.enabled():
+	if not policy.enabled() and not policy.protect_amounts():
 		return original.save_item_supplier_pricing_rule(item_code, item_supplier_row, supplier, values)
 	item = _check(item_code, supplier)
 	original._validate_item_supplier(item, item_supplier_row, supplier)
@@ -54,7 +54,7 @@ def save_price(item_code, item_supplier_row, supplier, values):
 @frappe.whitelist()
 def overview(item_code):
 	from custom_filters import item_supplier_pricing as original
-	if not policy.enabled():
+	if not policy.enabled() and not policy.protect_amounts():
 		return original.get_item_supplier_pricing_overview(item_code)
 	item = _check(item_code)
 	allowed = frappe.get_list("Item Supplier Pricing Rule", filters={"item_code": item_code},
@@ -73,7 +73,7 @@ def overview(item_code):
 @frappe.whitelist()
 def dialog_context(item_code, supplier=None, item_supplier_row=None):
 	from custom_filters import item_supplier_pricing as original
-	if not policy.enabled():
+	if not policy.enabled() and not policy.protect_amounts():
 		return original.get_pricing_dialog_context(item_code, supplier, item_supplier_row)
 	item = _check(item_code, supplier)
 	active_rule = None
@@ -92,7 +92,7 @@ def dialog_context(item_code, supplier=None, item_supplier_row=None):
 
 @frappe.whitelist()
 def supplier_rows(item_code):
-	if not policy.enabled():
+	if not policy.enabled() and not policy.protect_amounts():
 		return []
 	item = _check(item_code)
 	allowed = set(frappe.get_list("Supplier", pluck="name", limit_page_length=0))

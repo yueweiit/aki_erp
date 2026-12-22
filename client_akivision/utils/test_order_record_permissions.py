@@ -55,7 +55,8 @@ class TestOrderRecordPermissions(FrappeTestCase):
 	@patch("client_akivision.utils.order_record_permissions.frappe.db.exists", return_value=True)
 	@patch("client_akivision.utils.order_record_permissions.frappe.db.escape", return_value="'sales@example.test'")
 	@patch("client_akivision.utils.order_record_permissions.frappe.db.sql", return_value=[])
-	def test_direct_order_read_is_denied_when_not_assigned(self, _sql, _escape, _exists, _has_column, _roles):
+	@patch("client_akivision.utils.job_profiles.assigned", return_value=frozenset())
+	def test_direct_order_read_is_denied_when_not_assigned(self, _profiles, _sql, _escape, _exists, _has_column, _roles):
 		self.assertFalse(
 			sales_order_has_permission(
 				frappe._dict(doctype="Sales Order", name="SO-OTHER"),
@@ -63,6 +64,8 @@ class TestOrderRecordPermissions(FrappeTestCase):
 				"read",
 			)
 		)
+		_sql.assert_called_once()
+		self.assertEqual(_sql.call_args.args[1], ("SO-OTHER",))
 
 	@patch("client_akivision.utils.order_record_permissions.is_scoped_user", return_value=True)
 	def test_new_purchase_order_form_uses_standard_read_permission(self, _scoped):

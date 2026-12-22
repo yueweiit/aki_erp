@@ -6,7 +6,8 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import frappe
 
 from client_akivision.utils import access_policy as policy
-from client_akivision.utils import amount_protection
+from client_akivision.utils import amount_protection, job_scope
+from client_akivision.utils import job_profiles as jobs
 from client_akivision.utils import kpi_page_permissions as kpi
 from client_akivision.utils.operations_management import DASHBOARD_SIDEBAR_NAME
 from client_akivision.utils.workspace_sidebar import is_plain_link
@@ -40,7 +41,8 @@ def page_available(name):
 	if name == "sales-products":
 		from client_akivision.utils.item_product_identity import can_view_products
 		return can_view_products() and frappe.has_permission("Item", "read")
-	return frappe.has_permission("Project", "read")
+	profiles = jobs.assigned()
+	return (not profiles or bool(profiles & (jobs.MANAGERS | jobs.ENGINEERS | jobs.SELLERS | {jobs.BUY}))) and frappe.has_permission("Project", "read")
 
 
 def _apply_job_rules(bootinfo):
@@ -52,8 +54,29 @@ def _apply_job_rules(bootinfo):
 	maintains = policy.can_maintain_items()
 	protected = amount_protection.enabled()
 	hidden = set()
-	if policy.enabled() and not policy.can_view_costs():
+	profiles = jobs.assigned()
+	readonly = job_scope.read_only(profiles)
+	if policy.protect_amounts():
 		hidden.update(policy.COST_DOCUMENTS)
+	if profiles and not policy.can_view_inventory_value():
+		if not profiles & jobs.ENGINEERS:
+			hidden.add("Task")
+		if not profiles & (job_scope.OPERATORS | {jobs.ENGINEERING, jobs.BUY} | jobs.SELLERS):
+			hidden.add("Bin")
+		if jobs.BUY not in profiles:
+			hidden.update(job_scope.SUPPLIER_PRICES)
+			hidden.add("Supplier Quotation")
+		if not profiles & (jobs.SELLERS | jobs.ENGINEERS | {jobs.BUY}):
+			hidden.update(job_scope.PROJECT_DOCS)
+		if not profiles & (job_scope.OPERATORS | {jobs.ENGINEERING}):
+			hidden.update({"Work Order", "Job Card", "Production Plan"})
+		if not profiles & (job_scope.OPERATORS | {jobs.QUALITY}):
+			hidden.add("Stock Entry")
+		if jobs.DATA not in profiles:
+			hidden.update({"Operation", "Workstation", "Routing"})
+		hidden.add("Project Progress Template")
+	if profiles and "System Manager" not in policy.roles():
+		hidden.update({"Role", "Role Profile", "User Permission", "System Settings", "AKI Permission Settings"})
 	if not can_use_cost_quotes():
 		hidden.add("Product Cost Quotation")
 	if protected:
@@ -67,10 +90,10 @@ def _apply_job_rules(bootinfo):
 		user["can_import"] = []
 		user["can_export"] = []
 	for key in ("can_read", "can_create", "in_create", "can_write", "can_delete", "can_import",
-			"can_export", "can_print", "can_get_report"):
+			"can_export", "can_print", "can_get_report", "can_submit", "can_cancel", "can_amend"):
 		blocked = hidden
-		if not maintains and key in {"can_create", "in_create", "can_write", "can_delete", "can_import"}:
-			blocked = hidden | policy.ITEM_MASTERS
+		if key in {"can_create", "in_create", "can_write", "can_delete", "can_import", "can_submit", "can_cancel", "can_amend"}:
+			blocked = hidden | readonly | (set() if maintains else policy.ITEM_MASTERS)
 		if key in user:
 			user[key] = [dt for dt in user[key] if dt not in blocked]
 	access = bootinfo.setdefault("aki_permission_policy", {})
@@ -80,6 +103,7 @@ def _apply_job_rules(bootinfo):
 	known.update(job.entity for job in JOB_HOMES.values() if job.kind == "DocType")
 	access.update({
 		"can_maintain_items": maintains,
+		"read_only_doctypes": sorted(readonly),
 		"project_finance": is_project_finance_user(),
 		"cost_quotes": not protected and "Product Cost Quotation" not in hidden,
 		"hidden_doctypes": sorted(hidden),
@@ -223,6 +247,8 @@ def get_desktop_page(page):
 	def visible(link, field="link_to"):
 		target = link.get(field)
 		kind = link.get("link_type") or link.get("type")
+		if not _job_link((workspace or "").lower(), target, jobs.assigned()):
+			return False
 		if target in hidden or (target in JOB_PAGES and target not in pages):
 			return False
 		if protected:
@@ -294,6 +320,24 @@ def _tidy(items):
 	return result
 
 
+def _job_link(key, target, profiles):
+	if not profiles:
+		return True
+	if target in {"User", "Role"} and "System Manager" not in policy.roles():
+		return False
+	if profiles & jobs.MANAGERS:
+		return True
+	if key == "projects":
+		return target in {"Project", "project-workbench"} or (target == "Task" and bool(profiles & jobs.ENGINEERS))
+	if key == "manufacturing":
+		if jobs.PRODUCTION in profiles:
+			return target in {"Work Order", "Job Card", "BOM", "Stock Entry", "Material Request"}
+		return jobs.ENGINEERING in profiles and target in {"Work Order", "Job Card", "BOM"}
+	if key == "quality" and jobs.QUALITY in profiles:
+		return target == "Quality Inspection"
+	return True
+
+
 def configure(bootinfo):
 	if frappe.session.user == "Guest" or not bootinfo.get("sysdefaults", {}).get("setup_complete"):
 		return
@@ -301,12 +345,13 @@ def configure(bootinfo):
 	hidden = _apply_job_rules(bootinfo)
 	roles = policy.roles()
 	full = policy.can_view_inventory_value()
+	profiles = jobs.assigned()
 	warehouse = full or bool(roles & {"Stock User", "Stock Manager"})
 	limited = bool(roles & READER_ROLES) and not (roles - READER_ROLES - COMMON)
 	sidebars = bootinfo.get("workspace_sidebar_item", {})
 	stock = sidebars.get("stock", {})
 	report = next((row for row in stock.get("items", []) if is_plain_link(row, "Report", REPORT)), None)
-	available = bool(report and report.get("report") and has_report(bootinfo))
+	available = bool(report and report.get("report") and "Bin" not in hidden and has_report(bootinfo))
 	only_stock = limited and policy.STOCK_READER in roles and not (
 		roles & {policy.SALES_READER, kpi.PROJECT_TIMEOUT_VIEWER_ROLE, kpi.BUSINESS_FORM_OVERVIEW_VIEWER_ROLE}
 	)
@@ -346,7 +391,7 @@ def configure(bootinfo):
 	if not details:
 		hidden.add("Bin")
 	can_report = set(user.get("can_get_report", ()))
-	block_reports = protected or (policy.enabled() and not policy.can_view_costs())
+	block_reports = protected or policy.protect_amounts()
 
 	def visible_report(name, doc):
 		if name == REPORT:
@@ -379,6 +424,9 @@ def configure(bootinfo):
 			return True
 		if protected and kind == "Dashboard":
 			return False
+		if profiles:
+			if not _job_link(key, target, profiles):
+				return False
 		if limited and (target not in allowed_targets or not is_plain_link(row, kind, target)):
 			return False
 		if kind == "DocType":

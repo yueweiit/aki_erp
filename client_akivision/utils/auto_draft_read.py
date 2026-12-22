@@ -148,6 +148,9 @@ def _apply_document_read(query, doctype, user):
 		if not conditions:
 			return query
 		visible = Criterion.all(conditions)
+	from client_akivision.utils.job_shares import managed
+	if managed(doctype, user):
+		return query.where(visible if visible is not None else parent.docstatus < 0)
 	# Match Frappe's explicit read share, including shares with everyone, without loading all shared names.
 	share = frappe.qb.DocType("DocShare")
 	shared = frappe.qb.from_(share).select(share.name).where(
@@ -191,9 +194,11 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 			return None
 		filters["name"] = ["in", names]
 
-	query = frappe.qb.get_query(
-		doctype, fields=fields, filters=filters, distinct=True, ignore_permissions=False
-	)
+	from client_akivision.utils.job_scope import dispatch_lookup
+	with dispatch_lookup():
+		query = frappe.qb.get_query(
+			doctype, fields=fields, filters=filters, distinct=True, ignore_permissions=False
+		)
 	query = _apply_document_read(query, doctype, user)
 	if source == DRAFT_REVISION:
 		from client_akivision.utils.purchase_receiving_automation import filter_active_unread_drafts

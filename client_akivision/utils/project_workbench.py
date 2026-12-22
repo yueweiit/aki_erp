@@ -19,6 +19,20 @@ def is_admin():
 	return frappe.session.user == "Administrator" or "System Manager" in frappe.get_roles()
 
 
+def can_delegate():
+	from client_akivision.utils import access_policy, job_profiles
+	return is_admin() or bool(job_profiles.assigned() & job_profiles.MANAGERS and access_policy.can_view_inventory_value())
+
+
+def _action_audit(row, action, reason):
+	delegated = row.responsible_user != frappe.session.user
+	if delegated and (not isinstance(reason, str) or not reason.strip()):
+		frappe.throw(_("Enter a reason for acting on behalf of the node owner."))
+	return {"node": row.name, "action": action, "reason": reason, "user": frappe.session.user,
+		"responsible_user": row.responsible_user, "delegated": delegated, "acted_on": now_datetime(),
+		"previous_status": row.status}
+
+
 def require_user():
 	if frappe.session.user == "Guest":
 		frappe.throw("请先登录", frappe.PermissionError)
@@ -71,7 +85,7 @@ def validate_project(doc):
 def checked_node(node, *, for_update=False):
 	require_user()
 	row = frappe.get_doc("Project Progress Item", node)
-	admin = is_admin()
+	admin = can_delegate()
 	if not admin and row.responsible_user != frappe.session.user:
 		frappe.throw("只能查看和处理自己的节点", frappe.PermissionError)
 	project = frappe.get_doc("Project", row.parent, for_update=for_update)
@@ -82,7 +96,7 @@ def checked_node(node, *, for_update=False):
 			frappe.throw(_("The project progress changed. Refresh the workbench and try again."), frappe.TimestampMismatchError)
 		if not admin and row.responsible_user != frappe.session.user:
 			frappe.throw("节点负责人已变更", frappe.PermissionError)
-	if not admin:
+	if not is_admin():
 		project.check_permission("read")
 	if project.custom_progress_mode != MODE:
 		frappe.throw("该节点使用旧交接模式，请在项目页面处理")
@@ -122,7 +136,7 @@ def _workbench_summaries(page, projects):
 def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	require_user()
 	filters = {"parenttype": "Project"}
-	if not is_admin():
+	if not can_delegate():
 		filters["responsible_user"] = frappe.session.user
 	elif responsible_user:
 		filters["responsible_user"] = responsible_user
@@ -136,9 +150,11 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	projects = {}
 	for row in rows:
 		if row.parent not in projects:
-			projects[row.parent] = frappe.get_doc("Project", row.parent)
+			project = frappe.get_doc("Project", row.parent)
+			permitted = is_admin() or frappe.has_permission("Project", "read", doc=project)
+			projects[row.parent] = project if permitted and project.custom_progress_mode == MODE else None
 		project = projects[row.parent]
-		if project.custom_progress_mode != MODE or (not is_admin() and not frappe.has_permission("Project", "read", doc=project)):
+		if not project:
 			continue
 		row.project_name = project.project_name
 		row.check_completion_conditions = checks_enabled(project)
@@ -155,7 +171,7 @@ def get_nodes(start=0, page_length=30, responsible_user=None, status=None):
 	start, length = max(cint(start), 0), min(max(cint(page_length), 1), 100)
 	page = visible[start:start+length]
 	_workbench_summaries(page, projects)
-	return {"rows": page, "total": len(visible), "counts": counts, "is_admin": is_admin()}
+	return {"rows": page, "total": len(visible), "counts": counts, "is_admin": can_delegate()}
 
 
 @frappe.whitelist()
@@ -192,7 +208,7 @@ def _act_on_node(node, action, reason, actual_completed_on, actual_started_on, a
 	row, project = checked_node(node, for_update=True)
 	if project.custom_project_stage != "进行中" or project.status in ("Completed", "Cancelled"):
 		frappe.throw("项目未启动、已暂停或已结束，不能执行节点")
-	audit = {"node": node, "action": action, "reason": reason, "user": frappe.session.user}
+	audit = _action_audit(row, action, reason)
 	if action == "return":
 		if not is_admin() or not (reason or "").strip():
 			frappe.throw("只有管理员可填写原因退回节点", frappe.PermissionError)
@@ -247,15 +263,20 @@ def _act_on_node(node, action, reason, actual_completed_on, actual_started_on, a
 			frappe.throw("不支持的操作")
 		frappe.db.set_value("Project Progress Item", node, values)
 	row.update(values)
-	project.add_comment("Info", frappe.as_json(audit))
 	_refresh_locked_project(project)
+	audit["status"] = row.status
+	project.add_comment("Info", frappe.as_json(audit))
 	return {"ok": True}
 
 
 @frappe.whitelist()
-def refresh_node(node):
+def refresh_node(node, reason=None):
 	row, project = checked_node(node, for_update=True)
+	audit = _action_audit(row, "refresh", reason)
 	_refresh_locked_project(project)
+	if audit["delegated"]:
+		audit["status"] = row.status
+		project.add_comment("Info", frappe.as_json(audit))
 	# A sync can complete the node and remove it from the current page.
 	summary = (
 		progress_views([row])[row.name].progress_summary if checks_enabled(project)

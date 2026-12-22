@@ -38,6 +38,9 @@ def sheet(doctype, name, *, action="print", priced=False):
 			doctype, is_owner=doc.owner == frappe.session.user, raise_exception=True
 		)
 	if priced:
+		from client_akivision.utils.job_scope import warehouse_only_sale
+		if warehouse_only_sale(doctype, name):
+			policy.reject(_("You do not have permission to view reconciliation amounts."), frappe.PermissionError)
 		policy.require(doc.company, SHEETS[doctype], output=True)
 	elif action != "print":
 		policy.reject(_("Only printing is available for quantity sheets."), frappe.PermissionError)

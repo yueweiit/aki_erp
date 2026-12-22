@@ -49,6 +49,8 @@
 			const has_field = listview.fields.some((field) => Array.isArray(field) ? field[0] === fieldname : field === fieldname);
 			if (!has_field) listview.fields.push(fieldname);
 		});
+		if (frappe.boot?.aki_amount_protection?.enabled ||
+			frappe.boot?.aki_permission_policy?.read_only_doctypes?.includes("Project")) return;
 		if (!listview._client_akivision_project_stage_refreshed) {
 			const names = (listview.data || []).map((row) => row.name).filter(Boolean).slice(0, 100);
 			if (!names.length) return;

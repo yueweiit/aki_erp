@@ -21,6 +21,7 @@ def reconciliation_documents(doctype, names, *, spreadsheet=False):
 		_readable_child_fields,
 	)
 	from client_akivision.utils.access_policy_output import export_permission_filters
+	from client_akivision.utils.job_scope import warehouse_only_sale
 
 	if doctype not in ALLOWED:
 		frappe.throw(_("Invalid export scope."))
@@ -31,6 +32,8 @@ def reconciliation_documents(doctype, names, *, spreadsheet=False):
 	docs = []
 	for name in names:
 		doc = read_doc(doctype, name)
+		if warehouse_only_sale(doctype, name):
+			frappe.throw(_("You do not have permission to view reconciliation amounts."), frappe.PermissionError)
 		if owner_only and doc.owner != frappe.session.user:
 			frappe.throw(_("Invalid export scope."), frappe.PermissionError)
 		if not spreadsheet:

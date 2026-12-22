@@ -36,6 +36,7 @@ class TestSalesRegisterScope(TestCase):
 	def test_submit_scope_distinguishes_link_restrictions_ownership_and_submit_shares(self):
 		table = frappe.qb.DocType("Sales Order")
 		with (
+			patch("client_akivision.utils.job_shares.managed", return_value=False) as managed,
 			patch.object(frappe.permissions, "get_role_permissions", return_value={"submit": 1}) as roles,
 			patch.object(fulfilment_tasks, "document_link_conditions", return_value=[table.customer == "AC1"]) as links,
 			patch.object(fulfilment_tasks, "permission_query_conditions", return_value="1=0") as scope,
@@ -51,6 +52,12 @@ class TestSalesRegisterScope(TestCase):
 			only_share = fulfilment_tasks._order_submit_condition(table, "user").get_sql()
 			self.assertIn("submit", only_share)
 			self.assertNotIn("docstatus", only_share)
+			managed.return_value = True
+			self.assertNotIn("share_name", fulfilment_tasks._order_submit_condition(table, "user").get_sql())
+			roles.return_value = {"submit": 1}
+			managed_sql = fulfilment_tasks._order_submit_condition(table, "user").get_sql()
+			self.assertIn("1=0", managed_sql)
+			self.assertNotIn("share_name", managed_sql)
 
 	def test_completed_orders_leave_the_sales_waiting_queue(self):
 		(stage, doctype, filters), = fulfilment_tasks._sources("sales", "waiting")

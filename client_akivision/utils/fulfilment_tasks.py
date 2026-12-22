@@ -8,7 +8,7 @@ from frappe.database.query import RawCriterion
 from frappe.query_builder.functions import Coalesce
 from frappe.utils import cstr, flt
 from pypika.functions import Abs, Sum
-from pypika.terms import ExistsCriterion, ValueWrapper
+from pypika.terms import Case, ExistsCriterion, ValueWrapper
 
 from client_akivision.utils import production_drafts, quality_release, supply_setup
 from client_akivision.utils import purchase_receiving_automation as receiving
@@ -261,12 +261,16 @@ def _awaiting_draft(stage, doctype, table):
 
 def _order_submit_condition(table, user):
 	"""Apply the submit scope before counting. A read share alone does not grant submission."""
+	from client_akivision.utils.job_shares import managed
+
 	doctype = "Sales Order"
 	share = frappe.qb.DocType("DocShare")
 	shared = ExistsCriterion(frappe.qb.from_(share).select(share.name).where(
 		(share.share_doctype == doctype) & (share.share_name == table.name)
 		& (share.submit == 1) & ((share.user == user) | (share.everyone == 1))
 	))
+	if managed(doctype, user):
+		shared = table.docstatus < 0
 	rights = frappe.permissions.get_role_permissions(doctype, user=user, is_owner=True)
 	if rights.get("submit"):
 		allowed = table.docstatus == 0
@@ -288,8 +292,10 @@ def _candidate_query(stage, doctype, filters, company, query, *, names_only=Fals
 	if not frappe.has_permission(doctype, "read") or not all(meta.has_field(key) or key == "docstatus" for key in filters):
 		return None
 	table = frappe.qb.DocType(doctype)
-	rows = frappe.qb.get_query(doctype, fields=["name"] if names_only else ["name", "modified"], ignore_permissions=False,
-		filters={"company": company, **filters}, distinct=True)
+	from client_akivision.utils.job_scope import dispatch_lookup
+	with dispatch_lookup():
+		rows = frappe.qb.get_query(doctype, fields=["name"] if names_only else ["name", "modified"], ignore_permissions=False,
+			filters={"company": company, **filters}, distinct=True)
 	rows = _apply_document_read(rows, doctype, frappe.session.user)
 	if stage == "review_order" and frappe.session.user != "Administrator":
 		rows = rows.where(_order_submit_condition(table, frappe.session.user))
@@ -344,7 +350,16 @@ def _candidate_query(stage, doctype, filters, company, query, *, names_only=Fals
 		rows = rows.where(_awaiting_draft(stage, doctype, table))
 	if names_only:
 		return rows
-	return rows.select(ValueWrapper(doctype).as_("doctype"), ValueWrapper(stage).as_("stage"))
+	priority = ValueWrapper(1)
+	if doctype in {"Work Order", "Quality Inspection"}:
+		todo = frappe.qb.DocType("ToDo")
+		assigned = frappe.qb.from_(todo).select(todo.name).where(
+			(todo.reference_type == doctype) & (todo.reference_name == table.name) & (todo.status == "Open")
+		)
+		mine = assigned.where(todo.allocated_to == frappe.session.user)
+		priority = Case().when(ExistsCriterion(mine), 0).when(ExistsCriterion(assigned), 2).else_(1)
+	return rows.select(ValueWrapper(doctype).as_("doctype"), ValueWrapper(stage).as_("stage"),
+		priority.as_("assignment_priority"))
 
 
 def sales_step_filter(doctype, view, company):
@@ -406,7 +421,7 @@ def _candidates(company, roles, view, query, page, target=None, purpose=None):
 	for rows in queries[1:]:
 		result = result.union_all(rows)
 	return (frappe.qb.from_(result).select("name", "doctype", "stage")
-		.orderby("modified", order=frappe.qb.desc).orderby("doctype", "name")
+		.orderby("assignment_priority").orderby("modified", order=frappe.qb.desc).orderby("doctype", "name")
 		.offset((page - 1) * PAGE_SIZE).limit(PAGE_SIZE + 1).run(as_dict=True))
 
 

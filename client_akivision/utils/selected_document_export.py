@@ -64,6 +64,11 @@ def download_reconciliation_export(document_type: str, document_names):
 	if not config:
 		frappe.throw(_("不支持的对账导出单据类型。"))
 	names = _parse_names(document_names)
+	if document_type == "Purchase Order":
+		from client_akivision.utils import access_policy
+
+		if access_policy.protect_amounts() and not access_policy.can_view_purchase_prices():
+			frappe.throw(_("You do not have permission to view reconciliation amounts."), frappe.PermissionError)
 	rows = []
 	skipped = []
 	valid_count = 0

@@ -5,7 +5,7 @@ from typing import NamedTuple
 import frappe
 from frappe import _
 
-from client_akivision.utils import amount_protection, custom_module_navigation, kpi_page_permissions
+from client_akivision.utils import amount_protection, custom_module_navigation, job_profiles, kpi_page_permissions
 from client_akivision.utils.master_data_sidebar import SIDEBAR_NAME as MASTER_DATA
 from client_akivision.utils.operations_management import DASHBOARD_SIDEBAR_NAME
 from client_akivision.utils.workspace_sidebar import is_plain_link
@@ -30,6 +30,7 @@ JOB_HOMES = {
 	"AKI Production": Destination("Manufacturing", "Work Order", view="actionable"),
 	"AKI Quality": Destination("Quality", "Quality Inspection", view="actionable"),
 	"AKI Warehouse": Destination("Stock", "Bin"),
+	"AKI Engineering Projects": Destination("Projects", "project-workbench", "Page"),
 	"AKI Engineering": Destination("Projects", "project-workbench", "Page"),
 	"AKI Master Data": Destination(MASTER_DATA, "Item"),
 }
@@ -88,9 +89,9 @@ def _resolve(user, bootinfo):
 	protected = amount_protection.enabled()
 	project_list = Destination("Projects", "Project")
 	for destination, profile in destinations.items():
-		if protected and profile == "AKI Engineering":
+		if protected and profile in job_profiles.ENGINEERS:
 			destination = project_list
-		elif protected and profile == "AKI Warehouse":
+		elif protected and profile == job_profiles.WAREHOUSE:
 			destination = Destination("Stock", REPORT, "Report")
 		if not _available(destination, bootinfo, blocked):
 			continue
@@ -103,7 +104,7 @@ def _resolve(user, bootinfo):
 	# The dashboard overrides the landing page, not the user's assigned business jobs.
 	if kpi_page_permissions.can_open_dashboard() and _available(DASHBOARD, bootinfo, blocked):
 		return {"target": DASHBOARD._asdict(), "jobs": jobs, "pinned": False}
-	if protected and not jobs and profiles & {"AKI Finance", "AKI General Management"} and _available(project_list, bootinfo, blocked):
+	if protected and not jobs and profiles & job_profiles.MANAGERS and _available(project_list, bootinfo, blocked):
 		return {"target": project_list._asdict(), "jobs": [], "pinned": False}
 	pinned = bool(jobs and jobs[0]["profile"] == assigned)
 	target = jobs[0] if len(jobs) == 1 or pinned or (jobs and jobs[0]["profile"] == last) else None

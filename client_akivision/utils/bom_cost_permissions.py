@@ -298,7 +298,7 @@ def export_data(doctype=None, parent_doctype=None, all_doctypes=True, with_data=
 	if dt == "BOM" and parent_doctype not in (None, "", "BOM"):
 		frappe.throw(_("{0} is not a valid parent DocType for {1}").format(parent_doctype, dt), frappe.PermissionError)
 	# Both the legacy public method and the policy wrapper reach this boundary.
-	if (dt == "Bin" and not policy.can_view_inventory_value()) or (policy.enabled() and not policy.can_view_costs()):
+	if (dt == "Bin" and not policy.can_view_inventory_value()) or policy.protect_amounts():
 		from client_akivision.utils.access_policy_output import export_fields
 
 		if frappe.get_meta(dt).istable:
@@ -321,7 +321,7 @@ def download_template(doctype, export_fields=None, export_records=None, export_f
 	from client_akivision.utils import access_policy as policy
 	from client_akivision.utils.data_import_template import AKIDataImportExporter
 
-	if ((doctype == "Bin" and not policy.can_view_inventory_value()) or (policy.enabled() and not policy.can_view_costs())) and export_records not in (None, "", "blank_template"):
+	if ((doctype == "Bin" and not policy.can_view_inventory_value()) or policy.protect_amounts()) and export_records not in (None, "", "blank_template"):
 		frappe.throw(_("Use the permission-aware document export for existing records."), frappe.PermissionError)
 	if doctype == "BOM" and not can_view_costs():
 		export_fields = _export_fields(export_fields, child_fieldnames=True)

@@ -62,6 +62,7 @@ class TestJobHome(unittest.TestCase):
 			"AKI Quality": ("Quality", "Quality Inspection", "actionable"),
 			"AKI Warehouse": ("Stock", "Bin", ""),
 			"AKI Purchasing": ("Buying", "Material Request", "actionable"),
+			"AKI Engineering Projects": ("Projects", "project-workbench", ""),
 			"AKI Engineering": ("Projects", "project-workbench", ""),
 			"AKI Master Data": ("基础资料", "Item", ""),
 		}

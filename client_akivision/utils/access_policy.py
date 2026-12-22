@@ -9,6 +9,8 @@ import re
 import frappe
 from frappe import _
 
+from client_akivision.utils import job_profiles as jobs, job_scope
+
 SETTINGS = "AKI Permission Settings"
 ADMIN = "AKI Business Administrator"
 COST = "AKI Cost Viewer"
@@ -48,6 +50,11 @@ def settings():
 
 def enabled():
 	return bool(settings().get("enabled"))
+
+
+def protect_amounts(user=None):
+	"""Standard jobs always protect costs. Legacy sites may additionally scope manual roles."""
+	return (enabled() or bool(jobs.assigned(user))) and not can_view_costs(user)
 
 
 def roles(user=None):
@@ -122,7 +129,8 @@ def warehouse_condition(alias, user, field="name"):
 	return f"""EXISTS (SELECT 1 FROM `tabUser Permission` up JOIN `tabWarehouse` allowed ON allowed.name=up.for_value
 		JOIN `tabWarehouse` target ON target.name={alias}.{field}
 		WHERE up.user={frappe.db.escape(user)} AND up.allow='Warehouse'
-		AND target.lft>=allowed.lft AND target.rgt<=allowed.rgt)"""
+		AND target.lft>=allowed.lft AND target.rgt<=allowed.rgt
+		AND (COALESCE(up.hide_descendants,0)=0 OR target.name=allowed.name))"""
 
 
 def is_warehouse_operator(user=None):
@@ -262,11 +270,22 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 	user = user or frappe.session.user
 	if doctype == "Bin" and _stale_inventory_grant(user):
 		return "1=0"
-	if not enabled() or user == "Administrator":
+	if user == "Administrator":
 		return ""
+	if doctype == "Supplier Quotation":
+		profiles = jobs.assigned(user)
+		if profiles and jobs.BUY not in profiles and not can_view_inventory_value(user):
+			return job_scope.DENY
 	if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias or "record"):
 		frappe.throw(_("Invalid SQL table alias"))
 	a = alias or f"`tab{doctype}`"
+	if not enabled():
+		if doctype not in job_scope.SCOPED | COST_DOCUMENTS | {"Version", "Prepared Report"}:
+			return ""
+		profiles = jobs.assigned(user)
+		if profiles and doctype in COST_DOCUMENTS | {"Version", "Prepared Report"} and not can_view_costs(user):
+			return job_scope.DENY
+		return job_scope.condition(doctype, a, user, profiles, ptype)
 	u = frappe.db.escape(user)
 	if doctype in {"Version", "Prepared Report"}:
 		return "" if can_view_costs(user) and is_admin(user) else "1=0"
@@ -400,7 +419,12 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 
 
 def query_conditions(user=None, doctype=None):
-	return condition(doctype, user)
+	scope = condition(doctype, user)
+	if (doctype in {"Sales Order", "Delivery Note"} and not frappe.flags.aki_dispatch_lookup
+		and job_scope.mixed_sales(user)):
+		price_scope = job_scope.sales_price_condition(doctype, f"`tab{doctype}`", user or frappe.session.user)
+		return f"({scope}) AND ({price_scope})" if scope else price_scope
+	return scope
 
 
 def matches(doctype, name, user=None, ptype="read"):
@@ -414,22 +438,29 @@ def has_permission(doc, ptype=None, user=None, debug=False):
 		return False
 	if doc.doctype == "Bin" and _stale_inventory_grant(user):
 		return False
-	if not enabled():
-		return True
 	user = user or frappe.session.user
+	if user == "Administrator":
+		return True
+	if not enabled() and doc.doctype not in job_scope.SCOPED | COST_DOCUMENTS | {"File", "Version", "Prepared Report"}:
+		return True
+	profiles = jobs.assigned(user)
+	if not enabled() and not profiles:
+		return True
+	if ptype not in READ and doc.doctype in job_scope.read_only(profiles):
+		return False
 	if doc.doctype in COST_DOCUMENTS and not can_view_costs(user):
 		return False
 	if ptype == "create" or doc.is_new():
-		return not (doc.doctype in MASTERS and settings().get("centralized_master_data")
+		return not (enabled() and doc.doctype in MASTERS and settings().get("centralized_master_data")
 			and not is_admin(user) and MAINTAINER not in roles(user))
 	if doc.doctype == "Version":
 		return can_view_costs(user) and matches(doc.ref_doctype, doc.docname, user)
 	if doc.doctype == "File" and doc.get("attached_to_doctype"):
 		if doc.attached_to_doctype == "Prepared Report" and not can_view_costs(user):
 			return False
-		if doc.get("attached_to_name") and doc.attached_to_doctype in SCOPED | COST_DOCUMENTS:
+		if doc.get("attached_to_name") and doc.attached_to_doctype in SCOPED | job_scope.SCOPED | COST_DOCUMENTS:
 			return matches(doc.attached_to_doctype, doc.attached_to_name, user)
-	if doc.doctype in SCOPED or doc.doctype in COST_DOCUMENTS:
+	if doc.doctype in SCOPED | job_scope.SCOPED | COST_DOCUMENTS | {"Prepared Report"}:
 		return matches(doc.doctype, doc.name, user, ptype)
 	return True
 
@@ -438,6 +469,11 @@ def validate(doc, method=None):
 	# Also covers legacy imports and synchronizers that save with ignore_permissions.
 	if doc.doctype in ITEM_MASTERS or (doc.doctype == "Data Import" and doc.get("reference_doctype") in ITEM_MASTERS):
 		require_item_maintenance()
+	if doc.doctype == "DocShare" and doc.get("share_doctype") in job_scope.SCOPED | COST_DOCUMENTS:
+		if doc.get("everyone") or (doc.get("user") and jobs.assigned(doc.user)):
+			frappe.throw(_("Assign responsibility or a business role instead of sharing this document."), frappe.PermissionError)
+	if doc.doctype in job_scope.SCOPED and frappe.session.user != "Administrator":
+		job_scope.validate(doc, frappe.session.user, jobs.assigned())
 	if not enabled():
 		return
 	if doc.doctype == "DocShare" and doc.get("share_doctype") in SCOPED | COST_DOCUMENTS:
@@ -511,13 +547,13 @@ def protect_cost_inputs(doc, method=None):
 	own pricing-basis-aware protection; other operational children need the same
 	boundary for both new parents and rows added to an existing document.
 	"""
-	if not enabled() or frappe.session.user == "Administrator" or doc.flags.ignore_permissions:
+	if not protect_amounts() or doc.flags.ignore_permissions:
 		return
 	from client_akivision.utils.access_policy_setup import LEVEL, operation_doctypes, protected_fields
 
 	if doc.doctype == "BOM" or doc.doctype not in operation_doctypes():
 		return
-	if LEVEL in doc.get_permlevel_access("write"):
+	if enabled() and LEVEL in doc.get_permlevel_access("write"):
 		return
 	previous = doc.get_doc_before_save()
 	old_rows = {(row.doctype, row.parentfield, row.name): row
@@ -563,9 +599,9 @@ def before_request():
 				report = frappe.db.get_value("Report", report, "reference_report", cache=True)
 				if report == "Realtime Inventory":
 					frappe.throw(_("Open the standard Realtime Inventory report."), frappe.PermissionError)
-	if not enabled():
+	if not enabled() and not protect_amounts():
 		return
-	if not is_admin():
+	if enabled() and not is_admin():
 		# Only this RPC takes a new Item identifier. A caller-supplied cmd must
 		# never reclassify a link on a different route, or inside nested args.
 		creating_product = cmd == CREATE_PRODUCT and path in {
@@ -648,7 +684,7 @@ def validate_warehouse_purchase_receipt(doc, user):
 
 
 def preserve_receipt_prices(doc, method=None):
-	if not enabled() or is_admin() or not is_warehouse_operator() or can_view_purchase_prices():
+	if not protect_amounts() or is_admin() or not is_warehouse_operator() or can_view_purchase_prices():
 		return
 	validate_warehouse_purchase_receipt(doc, frappe.session.user)
 	if doc.flags.pop("aki_receipt_prices_applied", False):

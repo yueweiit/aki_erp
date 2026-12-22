@@ -432,6 +432,7 @@ doc_events = {
 			"client_akivision.utils.user_form.load_module_defaults",
 		],
 		"before_validate": "client_akivision.utils.user_form.prepare_job_roles",
+		"on_update": "client_akivision.utils.job_profiles.invalidate",
 		"populate_role_profile_roles": "client_akivision.utils.user_form.load_job_role_preview",
 		"validate": [
 			"client_akivision.utils.user_form.apply_module_defaults",
@@ -699,6 +700,8 @@ scheduler_events = {
 # }
 extend_doctype_class = {
 	"User": ["client_akivision.utils.user_form.JobModuleUserMixin"],
+	"Sales Order": ["client_akivision.utils.job_scope.SalesPriceMixin"],
+	"Delivery Note": ["client_akivision.utils.job_scope.SalesPriceMixin"],
 	"Recorder": ["client_akivision.overrides.virtual_pagination.PagedRecorderMixin"],
 	"RQ Job": ["client_akivision.overrides.virtual_pagination.PagedRQJobMixin"],
 	"Bulk Transaction Log": ["client_akivision.overrides.bulk_transaction_log.PagedBulkTransactionLogMixin"],

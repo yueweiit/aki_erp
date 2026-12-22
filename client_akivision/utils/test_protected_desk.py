@@ -18,6 +18,7 @@ class TestProtectedDesk(unittest.TestCase):
 		self.enterContext(patch.object(frappe.local, "flags", frappe._dict()))
 		self.enterContext(patch.object(frappe.local, "message_log", []))
 		self.protection = self.enterContext(patch.object(guard.policy, "enabled", return_value=True))
+		self.enterContext(patch.object(nav.jobs, "assigned", return_value=set()))
 
 	def test_login_notes_stay_unread_and_out_of_the_protected_response(self):
 		notes = [
@@ -72,7 +73,7 @@ class TestProtectedDesk(unittest.TestCase):
 		self.enterContext(patch.object(nav, "_apply_job_rules", return_value=set()))
 		self.enterContext(patch.object(nav.policy, "roles", return_value={"Manufacturing User"}))
 		self.enterContext(patch.object(nav.policy, "can_view_inventory_value", return_value=False))
-		self.enterContext(patch.object(nav.policy, "enabled", return_value=False))
+		self.enterContext(patch.object(nav.policy, "protect_amounts", return_value=False))
 		items = [
 			{"type": "Link", "link_type": "DocType", "link_to": "Work Order"},
 			{"type": "Link", "link_type": "Dashboard", "link_to": "Manufacturing"},

@@ -644,7 +644,11 @@ class TestAccessPolicy(unittest.TestCase):
 		frappe.set_user("Administrator")
 		frappe.db.set_single_value(policy.SETTINGS, "enabled", 0)
 		frappe.clear_document_cache(policy.SETTINGS, policy.SETTINGS)
-		frappe.set_user(self.users["warehouse"])
+		# The native-only account keeps manual rates. The AKI warehouse profile has its
+		# own protection even when the legacy responsibility switch is off.
+		from client_akivision.utils.test_job_access import TestJobAccess
+		native = TestJobAccess.user(roles=("Stock User",))
+		frappe.set_user(native)
 		doc = self.stock_receipt(4321, manual=1).insert()
 		self.assertEqual(doc.items[0].basic_rate, 4321)
 
@@ -865,6 +869,10 @@ class TestAccessPolicy(unittest.TestCase):
 		from client_akivision.utils.document_export import download_document_export
 		from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
+		# Sales leads now have the same finished-goods restriction as sales staff.
+		settings = frappe.get_doc(policy.SETTINGS)
+		settings.append("finished_item_groups", {"item_group": FINISHED_GOODS_ITEM_GROUP})
+		self.enterContext(patch.object(policy, "settings", return_value=settings))
 		item = PREFIX + "PRODUCT-NO-EXPORT"
 		record("Item", item, item_code=item, item_group=FINISHED_GOODS_ITEM_GROUP, is_sales_item=1, disabled=0)
 		frappe.set_user(self.users["lead"])

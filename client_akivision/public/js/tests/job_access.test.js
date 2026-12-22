@@ -7,7 +7,7 @@ function load(context, name) {
 	vm.runInContext(readFileSync(require.resolve("../" + name + ".js"), "utf8"), context);
 }
 
-function desk({master = false, home = ["project-workbench"], protectedMode = false, reportMeta} = {}) {
+function desk({master = false, home = ["project-workbench"], protectedMode = false, readOnly = [], reportMeta} = {}) {
 	const seen = [], alerts = [];
 	let current;
 	const permission = [{read: 1, write: 1, create: 1, delete: 1, import: 1}];
@@ -16,7 +16,7 @@ function desk({master = false, home = ["project-workbench"], protectedMode = fal
 			desk_settings: {notifications: true},
 			aki_inventory: {details: false, report: true, report_meta: reportMeta},
 			aki_amount_protection: {enabled: protectedMode},
-			aki_permission_policy: {can_maintain_items: master, denied_pages: ["operations-kpi-dashboard"],
+			aki_permission_policy: {can_maintain_items: master, read_only_doctypes: readOnly, denied_pages: ["operations-kpi-dashboard"],
 				restricted_routes: {user: "User"}, hidden_doctypes: ["Product Cost Quotation"]},
 			user: {can_read: ["Item", "Project"], can_create: master ? ["Item"] : []},
 			allowed_reports: {"Realtime Inventory": {}},
@@ -68,6 +68,16 @@ test("only protected inventory uses the permitted realtime report header at logi
 	assert.deepEqual({...frappe.loaded.docinfo}, {doctype: "Report", name: reportMeta.name});
 	assert.equal(desk({reportMeta}).frappe.loaded, undefined);
 	assert.equal(desk({protectedMode: true, reportMeta: {name: "Stock Ledger"}}).frappe.loaded, undefined);
+});
+
+test("read-only projects cannot be submitted or edited and do not alter other permissions", () => {
+	const {frappe} = desk({readOnly: ["Project"]});
+	const [project] = frappe.perm.get_perm("Project");
+	assert.equal(project.read, 1);
+	for (const right of ["create", "write", "delete", "import", "submit", "cancel", "amend"]) {
+		assert.equal(project[right], 0);
+	}
+	assert.equal(frappe.perm.get_perm("Sales Order")[0].write, 1);
 });
 
 test("old bookmarks resolve before loading a denied page and show one non-blocking notice", () => {

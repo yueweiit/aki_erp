@@ -149,6 +149,13 @@ def set_and_validate_procurement_specialist(doc, method=None):
 		if doc.is_new() and not policy.is_admin():
 			doc.custom_procurement_specialist = get_current_employee()
 		return
+	from client_akivision.utils import job_profiles as jobs
+	if jobs.BUY in jobs.assigned() and not policy.can_view_inventory_value():
+		if doc.is_new():
+			doc.custom_procurement_specialist = get_current_employee()
+		elif doc.get("custom_procurement_specialist") != frappe.db.get_value(doc.doctype, doc.name, "custom_procurement_specialist"):
+			frappe.throw(_("Ordinary buyers cannot reassign a purchase order."), frappe.PermissionError)
+		return
 	if doc.doctype != "Purchase Order" or not is_scoped_user("Purchase Order"):
 		return
 

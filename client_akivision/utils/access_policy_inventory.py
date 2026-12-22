@@ -5,7 +5,7 @@ from frappe import _
 from frappe.utils import cint, flt, getdate, nowdate
 from frappe.utils.nestedset import get_descendants_of
 
-from client_akivision.utils import access_policy as policy
+from client_akivision.utils import access_policy as policy, job_profiles, job_scope
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
@@ -19,9 +19,11 @@ def visible_warehouse_names(company, requested=None, *, include_disabled=True):
 		branch = next((row for row in rows if row.name == requested), None)
 		if not branch:
 			frappe.throw(_("Select a warehouse you can read in this company."), frappe.PermissionError)
-		if not branch.is_group:
-			return {branch.name}
-		rows = [row for row in rows if branch.lft < row.lft < branch.rgt]
+		rows = [row for row in rows if branch.lft <= row.lft <= branch.rgt]
+	if job_scope.workshop_only(job_profiles.assigned()):
+		wip = frappe.db.get_value("Company", company, "default_wip_warehouse")
+		# Intersect with the authorized leaves, including an explicitly selected branch.
+		rows = [row for row in rows if row.name == wip]
 	return {row.name for row in rows if not row.is_group}
 
 
@@ -69,7 +71,7 @@ def execute(filters):
 @frappe.whitelist()
 def latest_stock_qty(item_code, warehouse=None):
 	from erpnext.stock.utils import get_latest_stock_qty as original
-	if not policy.enabled():
+	if not policy.enabled() and not job_profiles.assigned():
 		return original(item_code, warehouse)
 	frappe.get_doc("Item", item_code).check_permission("read")
 	filters = {"item_code": item_code}

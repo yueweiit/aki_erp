@@ -5,31 +5,14 @@ from frappe import STANDARD_USERS, _
 from frappe.utils import cint
 from frappe.utils.caching import request_cache
 
-from client_akivision.utils import job_home, user_staff
-from client_akivision.utils.master_data_sidebar import SIDEBAR_NAME as MASTER_DATA
+from client_akivision.utils import job_home, job_profiles, user_staff
 
 MODE_FIELD = "custom_aki_module_selection"
 JOB_ROLE_FIELD = "custom_aki_from_job_profile"
 BY_PROFILE = "By Role Profile"
 MANUAL = "Choose Modules Manually"
 COMMON_MODULES = {"Desk", "Communication", "Printing", "Draft Notifications", "Client Akivision", "Workflow"}
-SALES = {"Selling", "CRM", "Stock", "Projects", "Contacts"}
-MANAGEMENT = SALES | {
-	"Accounts", "Assets", "Buying", "China Finance", "Manufacturing", "Quality Management",
-	"Setup", "Subcontracting", "KPI Dashboard", MASTER_DATA,
-}
-PROFILE_MODULES = {
-	"AKI Sales": SALES,
-	"AKI Sales Lead": SALES,
-	"AKI Purchasing": {"Buying", "Stock", "Projects", "Contacts", MASTER_DATA},
-	"AKI Warehouse": {"Stock", "Buying", MASTER_DATA},
-	"AKI Production": {"Manufacturing", "Stock", "Projects"},
-	"AKI Engineering": {"Projects", "Manufacturing", "Stock", MASTER_DATA},
-	"AKI Quality": {"Quality Management", "Stock"},
-	"AKI Master Data": {MASTER_DATA, "Stock", "Contacts"},
-	"AKI Finance": MANAGEMENT,
-	"AKI General Management": MANAGEMENT,
-}
+PROFILE_MODULES = {name: set(job.modules) for name, job in job_profiles.definitions().items()}
 
 
 def ensure_schema():
@@ -162,6 +145,7 @@ def load_module_defaults(doc, method=None):
 	doc.set_onload("aki_profile_modules", {
 		name: sorted(COMMON_MODULES | modules) for name, modules in PROFILE_MODULES.items()
 	})
+	doc.set_onload("aki_job_summary", job_profiles.summaries())
 	doc.set_onload("aki_common_modules", sorted(COMMON_MODULES))
 	doc.set_onload("aki_home_profiles", list(job_home.JOB_HOMES))
 	doc.set_onload("aki_original_role_profiles", sorted(_profiles(doc)))
@@ -193,6 +177,7 @@ def load_job_role_preview(doc, method=None):
 
 def apply_module_defaults(doc, method=None):
 	"""Materialize the same menu in native Block Module rows for Desk and API saves."""
+	job_profiles.invalidate(doc)
 	job_home.validate_default(doc, _profiles(doc))
 	if doc.name in STANDARD_USERS or not doc.meta.has_field(MODE_FIELD):
 		return
@@ -253,6 +238,7 @@ def get_module_options(with_profile_defaults=0):
 			"aki_staff": user_staff.form_options(frappe.new_doc("User")),
 			"aki_profile_modules": context.get("aki_profile_modules", {}),
 			"aki_common_modules": context.get("aki_common_modules", []),
+			"aki_job_summary": context.get("aki_job_summary", {}),
 			"aki_home_profiles": context.get("aki_home_profiles", []),
 		}
 	return context.all_modules

@@ -6,6 +6,7 @@ from contextvars import ContextVar
 import frappe
 from frappe import _
 from frappe.utils import flt
+from client_akivision.utils import job_profiles as jobs
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.custom.doctype.property_setter.property_setter import make_property_setter
 
@@ -24,7 +25,7 @@ PROJECT_FINANCE_FIELDS = {
 
 def is_project_finance_user(user=None):
 	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
+	if policy.enabled() or jobs.assigned(user):
 		return policy.can_view_costs(user)
 	user = user or frappe.session.user
 	return user == "Administrator" or bool(set(frappe.get_roles(user)) & (FINANCE_ROLES | ADMIN_ROLES))
@@ -37,7 +38,7 @@ def require_project_finance():
 
 def can_read_project(doc, user=None):
 	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
+	if policy.enabled() or jobs.assigned(user):
 		return policy.matches("Project", doc if isinstance(doc, str) else doc.name, user)
 	user = user or frappe.session.user
 	if user == "Administrator" or set(frappe.get_roles(user)) & (ADMIN_ROLES | {"Projects Manager"}):
@@ -54,7 +55,7 @@ def can_read_project(doc, user=None):
 
 def project_has_permission(doc, ptype=None, user=None):
 	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
+	if policy.enabled() or jobs.assigned(user):
 		return policy.has_permission(doc, ptype, user)
 	if not doc:
 		return True
@@ -66,7 +67,7 @@ def project_has_permission(doc, ptype=None, user=None):
 
 def project_permission_query(user=None):
 	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
+	if policy.enabled() or jobs.assigned(user):
 		return policy.condition("Project", user)
 	user = user or frappe.session.user
 	if user == "Administrator" or set(frappe.get_roles(user)) & (ADMIN_ROLES | {"Projects Manager"}):

@@ -156,6 +156,9 @@ def download_document_export(document_type, document_names=None, filters=None, p
 		if doc.docstatus == 2:
 			notes.append([name, _("Cancelled")])
 			continue
+		# Selected names do not go through the price-scoped list query.
+		if document_type in {"Sales Order", "Delivery Note"}:
+			doc.apply_fieldlevel_read_permissions()
 		valid += 1
 		for child in doc.get(config["child"]) or []:
 			rows.append([name, *[doc.get(f) for f in main], *[child.get(f) for f in details]])

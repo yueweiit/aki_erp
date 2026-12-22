@@ -418,8 +418,11 @@ def add_archive_progress(page, archived_orders, task):
 def get_deliveries(keyword: str = "", source: str = "formal", company: str = "",
 	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0, po_no: str = "",
 	dispatch_status: str = "", task_view: str = ""):
-	return _query_deliveries(keyword, source, company, from_date, to_date, start, pending_only, po_no,
-		dispatch_status, task_view)
+	from client_akivision.utils.job_scope import dispatch_lookup
+
+	with dispatch_lookup():
+		return _query_deliveries(keyword, source, company, from_date, to_date, start, pending_only, po_no,
+			dispatch_status, task_view)
 
 
 def _query_deliveries(keyword="", source="formal", company="", from_date="", to_date="", start=0,

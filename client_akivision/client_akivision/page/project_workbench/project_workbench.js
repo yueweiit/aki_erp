@@ -90,6 +90,14 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 
 	async function updateNode(dialog, row, method, args = {}) {
 		if (dialog.saving) return;
+		if (row.responsible_user !== frappe.session.user) {
+			args.reason ??= dialog.get_value("reason");
+			if (!args.reason?.trim()) {
+				dialog.set_alert(__("Enter a reason for acting on behalf of the node owner."), "danger");
+				dialog.fields_dict.reason.set_focus();
+				return;
+			}
+		}
 		if (args.action === "complete" && !args.reason?.trim()) {
 			dialog.set_alert(__("Enter a completion note."), "danger");
 			dialog.fields_dict.reason.set_focus();
@@ -198,7 +206,9 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 	function openProcess(row) {
 		const pending = row.bucket === "待处理";
 		const fields = [{ fieldtype: "HTML", fieldname: "summary" }];
-		if (!pending) fields.push({
+		const delegated = row.responsible_user !== frappe.session.user;
+		if (delegated) fields.push({ ...completionNote(), label: __("Reason for acting on behalf") });
+		else if (!pending) fields.push({
 			...completionNote(),
 			description: __("The completion time is recorded automatically when you confirm."),
 		});
@@ -227,7 +237,7 @@ frappe.pages["project-workbench"].on_page_load = function (wrapper) {
 			}
 		});
 		dialog.add_custom_action(__("Record Historical Completion"), () => {
-			const note = pending ? "" : dialog.get_value("reason");
+			const note = pending && !delegated ? "" : dialog.get_value("reason");
 			dialog.hide();
 			recordHistoricalCompletion(row, note);
 		});

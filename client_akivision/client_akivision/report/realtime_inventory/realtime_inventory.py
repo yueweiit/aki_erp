@@ -7,7 +7,7 @@ from frappe.utils import flt, getdate, nowdate
 from custom_filters.custom_filters.warehouse import inventory_locations
 from erpnext.stock.report.stock_balance.stock_balance import execute as execute_stock_balance
 
-from client_akivision.utils import access_policy as policy
+from client_akivision.utils import access_policy as policy, job_profiles, job_scope
 from client_akivision.utils.access_policy_inventory import (
     get_finished_goods_bins,
     pending_production_column,
@@ -35,7 +35,10 @@ def _item_scope(filters, item_groups):
         item_filters["item_group"] = ["in", item_groups]
     # The site's configured finished groups are enforced by the responsibility policy.
     # Without that policy the dedicated sales role still means finished goods only.
-    if not policy.enabled() and not policy.is_admin() and policy.FINISHED_STOCK in policy.roles():
+    profiles = job_profiles.assigned()
+    if job_scope.finished_only(profiles) or (
+        not profiles and not policy.enabled() and not policy.is_admin() and policy.FINISHED_STOCK in policy.roles()
+    ):
         if item_groups is not None and FINISHED_GOODS_ITEM_GROUP not in item_groups:
             return {}
         item_filters["item_group"] = FINISHED_GOODS_ITEM_GROUP
@@ -60,7 +63,8 @@ def inventory_rows(filters, *, include_values):
     warehouse = filters.get("warehouse")
     show_zero = show_current_zero_finished_goods(filters)
     columns = get_columns(show_zero, include_values)
-    if not warehouse:
+    company_totals = not warehouse and not job_scope.workshop_only(job_profiles.assigned())
+    if company_totals:
         columns.extend(purchase_columns(to_date, include_transit=False))
     warehouses = visible_warehouse_names(company, warehouse, include_disabled=include_values)
     if not warehouses:
@@ -94,7 +98,7 @@ def inventory_rows(filters, *, include_values):
     transit = get_purchase_in_transit(company, to_date, warehouses, item_groups,
                                       by_position=True, item_codes=tuple(items))
     pending = {}
-    if not warehouse:
+    if company_totals:
         pending, unassigned = unassigned_purchase(company, to_date, item_groups, item_codes=tuple(items))
         for code in (pending.keys() | unassigned.keys()) & items.keys():
             transit[code, None] = unassigned.get(code, 0)
@@ -120,7 +124,7 @@ def inventory_rows(filters, *, include_values):
         data.difference_qty = flt(data.actual_qty - data.theoretical_qty)
         if show_zero:
             data.planned_qty = planned.get((code, wh), 0.0)
-        if not warehouse and to_date == getdate(nowdate()):
+        if company_totals and to_date == getdate(nowdate()):
             data.pending_purchase_qty = 0.0 if wh else flt(pending.get(code))
         if include_values:
             data.stock_value = flt(row.bal_val)

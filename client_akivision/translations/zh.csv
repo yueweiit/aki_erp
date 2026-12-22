@@ -3034,3 +3034,40 @@ Could not check the employee's sales person. Please try again.,未能核对员�
 The employee's sales person has changed. Reselect the employee or reload the user.,员工的业务人员关联或启用状态已变更，请重新选择员工或刷新用户页面后再保存。
 Check the employee's sales person assignments before linking this user.,该员工的业务人员关联异常，请先核对原档案再关联用户。
 This sales person is disabled. You can link the employee. Review and enable the existing sales person before entering sales orders.,该业务人员已停用。可以先关联员工，销售开单前请打开上方原档案，核对后再启用。
+AKI Engineering Projects,AKI研发（仅项目）岗位
+AKI Project Reader,AKI项目只读
+AKI Production Reader,AKI关联生产单只读
+AKI BOM Maintainer,AKI物料清单维护员
+All business modules and delegated project actions,全部业务模块，可代办项目节点
+All business documents,全部业务单据
+Permitted companies,授权公司
+Transaction prices and costs,业务单价和成本
+Finished stock and assigned projects,成品库存、相关项目
+Own orders and sales team orders,本人负责或参与销售团队的订单
+Sales prices,销售单价
+"All sales orders, finished stock and assigned projects",全部销售订单、成品库存、相关项目
+Edit own orders only,仅可操作本人订单
+Purchasing and suppliers,采购、供应商
+Inventory quantities and assigned projects,库存数量、相关项目
+Shared within the company,同公司岗位共享
+Purchase prices,采购单价
+Projects and tasks,项目、任务
+"Inventory quantities, related production orders and BOMs",库存数量、相关工单和物料清单
+Assigned projects,本人相关项目
+No prices or costs,不显示单价及成本
+"Production, material issue and receipt",生产、领料及入库
+Workshop inventory and related BOMs,虚拟仓库存、工单关联物料清单
+Assigned operating warehouses,授权作业仓
+Warehouse operations,仓库作业
+Related orders and inspections,相关订单及质检单
+Quality inspection,质量检验
+Inspection sources,质检来源单据
+"Items, products, BOMs and master data",物料、产品、物料清单和基础资料
+Master data references,基础资料引用信息
+Enter a reason for acting on behalf of the node owner.,请填写代办节点的原因。
+Reason for acting on behalf,代办原因
+Can view,可查看
+Data scope,数据范围
+Price visibility,价格权限
+Role Profile,角色配置文件
+Can operate,可操作

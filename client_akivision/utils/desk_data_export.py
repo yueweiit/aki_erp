@@ -38,7 +38,7 @@ def _can_update(meta):
 
 
 def blocked_columns(meta):
-	restricted = access_policy.enabled() and not access_policy.can_view_costs()
+	restricted = access_policy.protect_amounts()
 	operations = operation_doctypes() if restricted else set()
 	common = common_cost_fields(operations) if restricted else set()
 	costs = bom_cost_permissions.cost_fields() if not bom_cost_permissions.can_view_costs() else {}
