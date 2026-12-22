@@ -2,7 +2,7 @@
 	if (window.__custom_filters_desk_tabs_loaded) return;
 	window.__custom_filters_desk_tabs_loaded = true;
 
-	const DESK_TABS_VERSION = "2026.12.03.1";
+	const DESK_TABS_VERSION = "2026.12.22.2";
 	const AUTO_PIN_MIGRATION_VERSION = 2;
 	const MAX_TABS = 20;
 	const VISIBLE_TAB_LIMIT = 7;
@@ -37,6 +37,10 @@
 		return route_key(left) === route_key(right);
 	}
 
+	function has_app_home() {
+		return typeof window.custom_filters_open_desk_home === "function";
+	}
+
 	function is_ignored_route(route) {
 		if (!route || !route.length) return true;
 		const first = String(route[0]).toLowerCase();
@@ -45,7 +49,8 @@
 
 	function storage_key() {
 		const site = window.location.host || "site";
-		const user = (frappe.session && frappe.session.user) || "Guest";
+		// DOMContentLoaded can run before Desk copies the boot user into the session.
+		const user = frappe.boot?.user?.name || frappe.session?.user || "Guest";
 		return `custom_filters:desk_tabs:v${STORAGE_VERSION}:${site}:${user}`;
 	}
 
@@ -503,6 +508,15 @@
 		on_route_change() {
 			this.clear_navigation_lock();
 			const route = normalize_route(frappe.get_route());
+			if (route[0]?.toLowerCase() === "desktop" && has_app_home()) {
+				// A chooser may use the desktop shell without having a tab of its own.
+				this.state.active_route_key = null;
+				this.last_route_key = null;
+				this.close_menus();
+				this.render();
+				this.save_state();
+				return;
+			}
 			if (is_ignored_route(route)) return;
 
 			const key = route_key(route);
@@ -642,6 +656,14 @@
 		}
 
 		ensure_desktop_tab() {
+			// An app may resolve home to a list, a report or a page. Let the
+			// resulting route create its own tab, including a same-page refresh.
+			if (has_app_home()) {
+				this.state.active_route_key = null;
+				this.last_route_key = null;
+				window.custom_filters_open_desk_home();
+				return;
+			}
 			const route = ["desktop"];
 			const key = route_key(route);
 			let tab = this.find_tab(key);
@@ -1271,11 +1293,16 @@
 						};
 					});
 
-				this.state.active_route_key = data.active_route_key || null;
+				// The old auto-pin could belong to the desktop itself. Migrate it
+				// before removing that tab so a user's next pinned tab stays pinned.
 				if (data.auto_pin_migration_version !== AUTO_PIN_MIGRATION_VERSION) {
 					const legacy_auto_pinned_tab = this.state.tabs.find((tab) => tab.pinned);
 					if (legacy_auto_pinned_tab) legacy_auto_pinned_tab.pinned = false;
 				}
+				if (has_app_home()) {
+					this.state.tabs = this.state.tabs.filter(tab => tab.route[0]?.toLowerCase() !== "desktop");
+				}
+				this.state.active_route_key = this.find_tab(data.active_route_key)?.route_key || null;
 				this.trim_tabs();
 			} catch (error) {
 				localStorage.removeItem(storage_key());

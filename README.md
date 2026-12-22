@@ -16,6 +16,10 @@ custom filters
 
 ### 侧栏刷新恢复
 
+`public/js/desk_tabs.js` 支持应用在 Desk 启动前注册 `window.custom_filters_open_desk_home()`。注册后，关闭最后一个标签时由应用打开首页，标签栏按实际路由建标签。首页回调需触发路由更新，当前页已经是首页时也需触发。未注册的站点沿用原来的桌面标签。
+
+标签按站点和账号保存。启动时优先从 `frappe.boot.user.name` 读取当前账号，避免会话初始化前误用访客记录。恢复时先处理旧版自动固定标记，再为已注册首页的站点移除历史 `desktop` 标签，保留手动固定的业务标签。回归入口为 `node --test custom_filters/public/js/tests/desk_tabs_home.test.js`。
+
 `public/js/sidebar_navigation.js` 通过 App 资源扩展原生 Sidebar 的选择与记忆方法，按站点、用户及内部路由类型/名称记录最近使用的侧栏；物料的列表、表单和报告视图共用稳定的 DocType 标识，不以翻译后的菜单文字作为键。刷新时仅恢复当前 boot 中仍然可见、且包含该路由入口的侧栏，保留当前模块内的连续导航及用户主动切换模块的行为；库存/采购物料列表 URL 的 `item_view` 参数也参与入口匹配，详情表单继承该物料最近使用的模块。
 
 已适配路由不再读取旧版 `sidebar_item_map`：旧记录没有账号和站点归属，无法可靠迁入当前用户的偏好；旧数据保持原样，新记忆只从当前站点、当前用户的独立键读取。没有有效偏好时，按原生规则先按 App 过滤候选，再回退到当前模块；过滤后的候选为空时不选用其他 App 的入口。损坏或不可用的浏览器存储不会阻止导航。记录最多保留 128 条，不新增业务权限、数据库字段或 Frappe 核心补丁。脚本由 `hooks.py:app_include_js` 在导航栏资源前加载；回归入口为 `node custom_filters/public/js/tests/sidebar_navigation.test.js`。
