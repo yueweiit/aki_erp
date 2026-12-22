@@ -18,6 +18,21 @@
 		};
 	}
 	if (frappe.boot.aki_amount_protection?.enabled) {
+		// Skip the session-defaults editor, not the user's actual business defaults.
+		// The notification entry remains available with the protected count-only view.
+		if (frappe.ui?.toolbar?.fetch_session_defaults) {
+			frappe.ui.toolbar.fetch_session_defaults = () => {
+				frappe.boot.session_defaults = [];
+			};
+		}
+		// Use Frappe's document cache for the permitted report's limited metadata only.
+		const report = access.report_meta;
+		if (access.report && report?.name === "Realtime Inventory" && frappe.boot.allowed_reports?.[report.name]) {
+			frappe.model.sync({
+				docs: [{...report, doctype: "Report"}],
+				docinfo: {doctype: "Report", name: report.name},
+			});
+		}
 		// Native System Manager shortcuts ignore the boot lists. The controlled
 		// output buttons use the form's own document permissions instead.
 		frappe.model.can_import = () => false;

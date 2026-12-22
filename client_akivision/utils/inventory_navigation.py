@@ -91,12 +91,23 @@ def _apply_job_rules(bootinfo):
 
 def _allowed_url(url, user, pages):
 	"""AKI sidebar links to list views and new documents use both Desk prefixes."""
-	parts = urlsplit(url or "")
-	if parts.netloc or not parts.path.startswith(("/app/", "/desk/")):
+	try:
+		parts = urlsplit(url or "")
+	except ValueError:
+		return False
+	if not parts.path.startswith(("/app/", "/desk/")):
 		return True
+	if parts.netloc:
+		request = getattr(frappe.local, "request", None)
+		if not request or parts.netloc.lower() != request.host.lower():
+			return True
 	path = unquote(parts.path).strip("/").split("/")[1:]
+	if path[:1] == ["page"]:
+		path = path[1:]
 	if not path:
 		return True
+	if path[0] == "dashboard-view" and amount_protection.enabled():
+		return False
 	if path[0] in JOB_PAGES:
 		return path[0] in pages
 	target = {"item": "Item", "stock-entry": "Stock Entry"}.get(path[0])
@@ -108,6 +119,35 @@ def _allowed_url(url, user, pages):
 			return False
 	creating = len(path) > 1 and (path[1] == "new" or path[1].startswith("new-"))
 	return target in user.get("can_create" if creating else "can_read", ())
+
+
+def _protect_workspaces(bootinfo):
+	"""Desk reads block positions from boot, independently of get_desktop_page."""
+	bootinfo["dashboards"] = []
+	workspaces = bootinfo.get("workspaces")
+	if not workspaces:
+		return
+	# Only prune this response. The same cached layout is needed after protection ends.
+	pages = []
+	for page in workspaces.get("pages", []):
+		try:
+			blocks = frappe.parse_json(page.get("content") or "[]")
+		except ValueError:
+			blocks = None
+		if not isinstance(blocks, list):
+			# An invalid personal layout must not prevent the entire Desk from booting.
+			frappe.logger("client_akivision").warning("Invalid workspace layout during amount protection")
+			blocks = []
+		content = [
+			block
+			for block in blocks
+			if isinstance(block, dict)
+			and block.get("type") in ("card", "shortcut")
+			and isinstance(block.get("data"), dict)
+			and isinstance(block["data"].get(block["type"] + "_name"), str)
+		]
+		pages.append(frappe._dict(page, content=content))
+	bootinfo["workspaces"] = frappe._dict(workspaces, pages=pages, has_access=False, has_create_access=False)
 
 
 def _workspace_permissions():
@@ -125,17 +165,50 @@ def _workspace_permissions():
 	return boot
 
 
+def _protected_workspace_links(page):
+	"""Use native link permissions without parsing onboarding or loading statistics."""
+	from frappe.desk.desktop import Workspace, get_table_with_counts
+
+	try:
+		workspace = Workspace(page, minimal=True)
+	except frappe.DoesNotExistError:
+		# The cached sidebar can outlive the workspace. Keep the native retry response.
+		frappe.logger("client_akivision").warning("Protected workspace no longer exists")
+		return {}
+	doc = workspace.doc
+	if not doc.public and doc.for_user != frappe.session.user:
+		raise frappe.PermissionError
+	if not workspace.workspace_manager and (
+		not workspace.is_permitted()
+		or (doc.public and doc.is_hidden)
+		or (doc.restrict_to_domain and doc.restrict_to_domain not in frappe.get_active_domains())
+	):
+		raise frappe.PermissionError
+	# Native get_links uses these counts for link dependencies even in a minimal workspace.
+	workspace.table_counts = get_table_with_counts()
+	data = {
+		"cards": {"items": workspace.get_links()},
+		"shortcuts": {"items": workspace.get_shortcuts()},
+	}
+	# Keep the native response shape. An empty charts.items avoids a Dashboard Settings request.
+	for key in ("charts", "number_cards", "custom_blocks", "quick_lists", "onboardings"):
+		data[key] = {"items": []}
+	return data
+
+
 @frappe.whitelist()
 @frappe.read_only()
 def get_desktop_page(page):
 	"""Workspace cards are loaded separately from the permission-filtered sidebar."""
 	from frappe.desk.desktop import get_desktop_page as original
 
-	data = original(page)
+	protected = amount_protection.enabled()
+	parsed_page = frappe.parse_json(page)
+	data = _protected_workspace_links(parsed_page) if protected else original(page)
 	if not data:
 		return data
 
-	workspace = frappe.parse_json(page).get("name")
+	workspace = parsed_page.get("name")
 	boot = _workspace_permissions()
 	pages = boot.get("page_info", {})
 	user = boot.get("user", {})
@@ -152,10 +225,17 @@ def get_desktop_page(page):
 		kind = link.get("link_type") or link.get("type")
 		if target in hidden or (target in JOB_PAGES and target not in pages):
 			return False
+		if protected:
+			if kind == "Dashboard" or (kind == "Page" and target not in pages):
+				return False
+			if kind == "DocType":
+				right = "can_create" if link.get("doc_view") == "New" else "can_read"
+				if target not in user.get(right, ()):
+					return False
 		if workspace == "Stock" and not inventory.get("details"):
 			return target == REPORT and inventory.get("report")
 		if kind == "URL":
-			return _allowed_url(target or link.get("url"), user, pages)
+			return _allowed_url(link.get("url") or target, user, pages)
 		if kind == "Report":
 			return target in boot.get("allowed_reports", {})
 		if inventory.get("reader"):
@@ -171,7 +251,7 @@ def get_desktop_page(page):
 		if key in data:
 			data[key]["items"] = [row for row in data[key]["items"] if visible(row, field)]
 	numbers = data.get("number_cards", {}).get("items", [])
-	if numbers and (amount_protection.enabled() or kpi.DASHBOARD_PAGE not in pages):
+	if numbers and kpi.DASHBOARD_PAGE not in pages:
 		denied = set(frappe.get_all("Number Card", filters={"name": ["in", [n.get("number_card_name") for n in numbers]],
 			"method": ["like", "client_akivision.client_akivision.api.operations_kpi.%"]}, pluck="name"))
 		data["number_cards"]["items"] = [n for n in numbers if n.get("number_card_name") not in denied]
@@ -230,10 +310,21 @@ def configure(bootinfo):
 	only_stock = limited and policy.STOCK_READER in roles and not (
 		roles & {policy.SALES_READER, kpi.PROJECT_TIMEOUT_VIEWER_ROLE, kpi.BUSINESS_FORM_OVERVIEW_VIEWER_ROLE}
 	)
+	# Bin's enhanced list requests stock valuations via a separate endpoint.
+	# Only the filtered realtime report is supported during temporary protection.
+	protected = amount_protection.enabled()
+	details = not protected and warehouse and "Bin" in user.get("can_read", ())
 	bootinfo["aki_inventory"] = {
-		"report": available, "details": warehouse and "Bin" in user.get("can_read", ()),
+		"report": available, "details": details,
 		"values": full, "landing": only_stock and available, "reader": limited,
 	}
+	if protected and available:
+		# QueryReport normally opens the full Report document, including script and roles.
+		# Supply only the standard report metadata. Run and get_script still check access.
+		doc = frappe.get_cached_doc("Report", REPORT)
+		bootinfo["aki_inventory"]["report_meta"] = {
+			key: doc.get(key) for key in ("name", "report_name", "report_type", "ref_doctype", "is_standard", "module")
+		}
 	bootinfo["aki_order_pricing"] = True
 
 	allowed_targets = set()
@@ -242,7 +333,8 @@ def configure(bootinfo):
 	if policy.SALES_READER in roles:
 		allowed_targets.add("Sales Order")
 	pages = bootinfo.get("page_info", {})
-	protected = amount_protection.enabled()
+	if protected:
+		_protect_workspaces(bootinfo)
 	for target in JOB_PAGES:
 		standalone = target in {"project-progress-timeout", "business-form-overview"}
 		if target in pages and (not limited or standalone) and page_available(target):
@@ -251,7 +343,7 @@ def configure(bootinfo):
 			pages.pop(target, None)
 
 	hidden.add("Item Price")
-	if not warehouse:
+	if not details:
 		hidden.add("Bin")
 	can_report = set(user.get("can_get_report", ()))
 	block_reports = protected or (policy.enabled() and not policy.can_view_costs())
@@ -276,12 +368,17 @@ def configure(bootinfo):
 		for name in list(pages):
 			if name not in allowed_targets and name not in {"query-report", "desktop"}:
 				pages.pop(name)
-	bootinfo["aki_permission_policy"]["denied_pages"] = sorted(JOB_PAGES - pages.keys())
+	denied_pages = JOB_PAGES - pages.keys()
+	if protected:
+		denied_pages.add("dashboard-view")
+	bootinfo["aki_permission_policy"]["denied_pages"] = sorted(denied_pages)
 
 	def allowed(row, key):
 		target, kind = row.get("link_to"), row.get("link_type")
 		if row.get("type") in HEADINGS:
 			return True
+		if protected and kind == "Dashboard":
+			return False
 		if limited and (target not in allowed_targets or not is_plain_link(row, kind, target)):
 			return False
 		if kind == "DocType":
@@ -293,7 +390,7 @@ def configure(bootinfo):
 		if kind == "Page":
 			return target in pages
 		if kind == "URL":
-			return _allowed_url(target, user, pages)
+			return _allowed_url(row.get("url") or target, user, pages)
 		return True
 
 	removed = set()
@@ -314,6 +411,8 @@ def configure(bootinfo):
 			sidebar["items"] = items
 	icons = [icon for icon in bootinfo.get("desktop_icons", [])
 		if (not limited or (icon.get("label") or "").lower() in sidebars)
+		and not (protected and icon.get("link_type") == "Dashboard")
+		and (not protected or icon.get("link_type") != "External" or _allowed_url(icon.get("link"), user, pages))
 		and (icon.get("link_type") != "Page" or icon.get("link_to") in pages)
 		and (icon.get("link_type") != "Workspace Sidebar" or (icon.get("link_to") or "").lower() in sidebars)
 		and not any((icon.get(field) or "").lower() in removed for field in ("label", "parent_icon", "link_to"))]

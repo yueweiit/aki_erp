@@ -5,7 +5,7 @@ from typing import NamedTuple
 import frappe
 from frappe import _
 
-from client_akivision.utils import custom_module_navigation, kpi_page_permissions
+from client_akivision.utils import amount_protection, custom_module_navigation, kpi_page_permissions
 from client_akivision.utils.master_data_sidebar import SIDEBAR_NAME as MASTER_DATA
 from client_akivision.utils.operations_management import DASHBOARD_SIDEBAR_NAME
 from client_akivision.utils.workspace_sidebar import is_plain_link
@@ -55,6 +55,8 @@ def _available(destination, bootinfo, blocked):
 		return False
 	if not any(is_plain_link(row, destination.kind, destination.entity) for row in sidebar.get("items", [])):
 		return False
+	if destination.kind == "Report":
+		return bool(bootinfo.get("aki_inventory", {}).get("report") and destination.entity in bootinfo.get("allowed_reports", {}))
 	if destination.kind == "Page":
 		return (
 			destination.entity in bootinfo.get("page_info", {})
@@ -66,9 +68,9 @@ def _available(destination, bootinfo, blocked):
 
 
 def _resolve(user, bootinfo):
-	if bootinfo.get("aki_inventory", {}).get("landing"):
-		from client_akivision.utils.inventory_navigation import REPORT
+	from client_akivision.utils.inventory_navigation import REPORT
 
+	if bootinfo.get("aki_inventory", {}).get("landing"):
 		return {"target": Destination("Stock", REPORT, "Report")._asdict(), "jobs": []}
 	blocked = custom_module_navigation.blocked_modules(user)
 	profiles = {row.role_profile for row in user.role_profiles}
@@ -81,7 +83,15 @@ def _resolve(user, bootinfo):
 			destinations.setdefault(JOB_HOMES[profile], profile)
 
 	jobs = []
+	# The temporary amount guard hides the workbench and may withhold the KPI page.
+	# Prefer an accessible native list to a missing landing page.
+	protected = amount_protection.enabled()
+	project_list = Destination("Projects", "Project")
 	for destination, profile in destinations.items():
+		if protected and profile == "AKI Engineering":
+			destination = project_list
+		elif protected and profile == "AKI Warehouse":
+			destination = Destination("Stock", REPORT, "Report")
 		if not _available(destination, bootinfo, blocked):
 			continue
 		job = dict(profile=profile, **destination._asdict())
@@ -93,6 +103,8 @@ def _resolve(user, bootinfo):
 	# The dashboard overrides the landing page, not the user's assigned business jobs.
 	if kpi_page_permissions.can_open_dashboard() and _available(DASHBOARD, bootinfo, blocked):
 		return {"target": DASHBOARD._asdict(), "jobs": jobs, "pinned": False}
+	if protected and not jobs and profiles & {"AKI Finance", "AKI General Management"} and _available(project_list, bootinfo, blocked):
+		return {"target": project_list._asdict(), "jobs": [], "pinned": False}
 	pinned = bool(jobs and jobs[0]["profile"] == assigned)
 	target = jobs[0] if len(jobs) == 1 or pinned or (jobs and jobs[0]["profile"] == last) else None
 	return {"target": target, "jobs": jobs, "pinned": pinned}

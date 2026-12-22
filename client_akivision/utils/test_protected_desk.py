@@ -1,0 +1,266 @@
+"""Read-only regression checks for Desk while the temporary guard is active."""
+
+import json
+import unittest
+from copy import deepcopy
+from unittest.mock import patch
+
+import frappe
+from werkzeug.wrappers import Request
+
+from client_akivision.utils import amount_guard as guard
+from client_akivision.utils import inventory_navigation as nav
+
+
+class TestProtectedDesk(unittest.TestCase):
+	def setUp(self):
+		self.enterContext(patch.object(frappe.local, "session", frappe._dict(user="desk@example.test")))
+		self.enterContext(patch.object(frappe.local, "flags", frappe._dict()))
+		self.enterContext(patch.object(frappe.local, "message_log", []))
+		self.protection = self.enterContext(patch.object(guard.policy, "enabled", return_value=True))
+
+	def test_login_notes_stay_unread_and_out_of_the_protected_response(self):
+		notes = [
+			{"title": "private", "content": "amount", "notify_on_every_login": every_login}
+			for every_login in (False, True)
+		]
+		original = deepcopy(notes)
+		for enabled in (True, False):
+			boot = frappe._dict(notes=notes)
+			with patch.object(guard.policy, "context", return_value={"enabled": enabled}):
+				guard.policy.boot(boot)
+			self.assertEqual(boot.notes, [] if enabled else original)
+			self.assertEqual(notes, original)
+
+	def test_filter_both_public_and_personal_layouts_without_overwriting_cached_page(self):
+		blocks = [
+			{"type": kind, "data": {kind + "_name": kind}}
+			for kind in (
+				"card",
+				"shortcut",
+				"chart",
+				"number_card",
+				"quick_list",
+				"custom_block",
+				"onboarding",
+			)
+		]
+		pages = [
+			{"name": "Manufacturing", "public": 1, "content": json.dumps(blocks)},
+			{"name": "Personal", "public": 0, "content": blocks},
+			{"name": "Invalid", "content": "{invalid"},
+			{
+				"name": "Partial",
+				"content": [None, {}, {"type": "card", "data": {"card_name": []}}, blocks[1]],
+			},
+		]
+		cached = {"pages": pages, "has_access": True, "has_create_access": True}
+		before = deepcopy(cached)
+		boot = {"workspaces": cached, "dashboards": ["Manufacturing"]}
+		nav._protect_workspaces(boot)
+		self.assertEqual(cached, before)
+		self.assertEqual(boot["dashboards"], [])
+		layout = boot["workspaces"]
+		self.assertFalse(layout["has_access"] or layout["has_create_access"])
+		self.assertEqual([p["content"] for p in layout["pages"]], [blocks[:2], blocks[:2], [], [blocks[1]]])
+
+	def test_sidebar_keeps_authorized_business_links_and_restores_dashboard_when_off(self):
+		request = Request.from_values(base_url="https://desk.example.test", path="/desk")
+		self.enterContext(
+			patch.object(frappe.local, "request", request, create=not hasattr(frappe.local, "request"))
+		)
+		self.enterContext(patch.object(nav, "_apply_job_rules", return_value=set()))
+		self.enterContext(patch.object(nav.policy, "roles", return_value={"Manufacturing User"}))
+		self.enterContext(patch.object(nav.policy, "can_view_inventory_value", return_value=False))
+		self.enterContext(patch.object(nav.policy, "enabled", return_value=False))
+		items = [
+			{"type": "Link", "link_type": "DocType", "link_to": "Work Order"},
+			{"type": "Link", "link_type": "Dashboard", "link_to": "Manufacturing"},
+			{"type": "Link", "link_type": "URL", "link_to": "/desk/dashboard-view/Manufacturing"},
+			{"type": "Link", "link_type": "URL", "url": "/desk/dashboard-view/Manufacturing"},
+			{"type": "Link", "link_type": "URL", "url": "/app/dashboard-view/Stock", "link_to": "Stock"},
+			{
+				"type": "Link",
+				"link_type": "URL",
+				"url": "https://desk.example.test/desk/dashboard-view/Selling",
+			},
+			{"type": "Link", "link_type": "URL", "url": "/desk/work-order"},
+		]
+		icons = [
+			*items[:2],
+			{"link_type": "External", "link": "/desk/page/dashboard-view/Stock"},
+			{"link_type": "External", "link": "https://external.example.test/desk/dashboard-view/Stock"},
+		]
+		for enabled in (True, False):
+			self.protection.return_value = enabled
+			boot = {
+				"sysdefaults": {"setup_complete": True},
+				"user": {"can_read": ["Work Order"]},
+				"aki_permission_policy": {},
+				"workspace_sidebar_item": {"manufacturing": {"items": deepcopy(items)}},
+				"desktop_icons": deepcopy(icons),
+				"page_info": {"dashboard-view": {}, "desktop": {}},
+			}
+			nav.configure(boot)
+			expected = [items[0], items[-1]] if enabled else items
+			self.assertEqual(
+				boot["workspace_sidebar_item"]["manufacturing"]["items"],
+				[dict(row, idx=idx) for idx, row in enumerate(expected, start=1)],
+			)
+			self.assertEqual(boot["desktop_icons"], [icons[0], icons[-1]] if enabled else icons)
+			self.assertEqual("dashboard-view" in boot["aki_permission_policy"]["denied_pages"], enabled)
+			self.assertIn("desktop", boot["page_info"])
+
+	def test_page_response_keeps_permitted_links_only_and_never_requests_chart_settings(self):
+		links = [
+			{"type": "DocType", "link_to": "Work Order"},
+			{"type": "DocType", "link_to": "Work Order", "doc_view": "New"},
+			{"type": "DocType", "link_to": "Sales Invoice"},
+			{"type": "Page", "link_to": "dashboard-view"},
+			{"type": "Dashboard", "link_to": "Manufacturing"},
+			{"type": "URL", "link_to": "Stock", "url": "/desk/dashboard-view/Stock"},
+		]
+		groups = ("charts", "number_cards", "quick_lists", "custom_blocks", "onboardings")
+		data = {key: {"items": [{"label": "hidden"}]} for key in groups}
+		data["cards"] = {"items": [{"links": links}, {"links": links[1:]}]}
+		data["shortcuts"] = {"items": links}
+		boot = {"user": {"can_read": ["Work Order"]}, "page_info": {nav.kpi.DASHBOARD_PAGE: {}}}
+		self.enterContext(patch.object(nav, "_workspace_permissions", return_value=boot))
+		original = self.enterContext(patch("frappe.desk.desktop.get_desktop_page"))
+		builder = self.enterContext(patch("frappe.desk.desktop.Workspace"))
+		self.enterContext(patch("frappe.desk.desktop.get_table_with_counts", return_value={}))
+		workspace = builder.return_value
+		workspace.doc = frappe._dict(public=1)
+		workspace.workspace_manager = False
+		workspace.is_permitted.return_value = True
+		workspace.get_links.return_value = deepcopy(data["cards"]["items"])
+		workspace.get_shortcuts.return_value = deepcopy(links)
+		for enabled in (True, False):
+			self.protection.return_value = enabled
+			original.return_value = deepcopy(data)
+			result = nav.get_desktop_page(json.dumps({"name": "Manufacturing"}))
+			if enabled:
+				original.assert_not_called()
+				builder.assert_called_once_with({"name": "Manufacturing"}, minimal=True)
+				workspace.build_workspace.assert_not_called()
+				for key in groups:
+					self.assertEqual(result[key], {"items": []})
+				self.assertEqual(result["cards"]["items"], [{"links": links[:1]}])
+				self.assertEqual(result["shortcuts"]["items"], links[:1])
+			else:
+				original.assert_called_once()
+				self.assertEqual(result, data)
+
+	def test_protected_page_does_not_parse_the_stored_layout_again(self):
+		from frappe.desk.desk_views import DeskViews
+		from frappe.desk.desktop import Workspace
+
+		doc = frappe._dict(public=1, hide_custom=1, shortcuts=[], get_link_groups=lambda: [])
+		self.enterContext(patch.object(frappe, "get_cached_doc", return_value=doc))
+		self.enterContext(
+			patch.object(frappe, "get_user", return_value=frappe._dict(name=frappe.session.user))
+		)
+		self.enterContext(patch.object(frappe, "get_roles", return_value=[]))
+		self.enterContext(patch.object(Workspace, "get_cached", return_value=[]))
+		self.enterContext(patch.object(Workspace, "is_permitted", return_value=True))
+		self.enterContext(patch.object(DeskViews, "get_allowed_pages", return_value={}))
+		self.enterContext(patch.object(DeskViews, "get_allowed_reports", return_value={}))
+		self.enterContext(patch("frappe.desk.desktop.get_table_with_counts", return_value={}))
+		self.enterContext(patch.object(nav, "_workspace_permissions", return_value={}))
+		for content in ("{invalid", "[null]", '[{"type":"onboarding","data":{}}]'):
+			with self.subTest(content=content):
+				doc.content = content
+				data = nav.get_desktop_page('{"name":"Personal"}')
+				self.assertEqual(data["cards"], {"items": []})
+				self.assertEqual(data["shortcuts"], {"items": []})
+				self.assertEqual(doc.content, content)
+
+	def test_minimal_workspace_checks_roles_and_private_ownership_before_listing_links(self):
+		with patch("frappe.desk.desktop.Workspace") as builder:
+			workspace = builder.return_value
+			workspace.workspace_manager = False
+			workspace.doc = frappe._dict(public=1)
+			workspace.is_permitted.return_value = False
+			with self.assertRaises(frappe.PermissionError):
+				nav.get_desktop_page('{"name":"Restricted"}')
+			workspace.workspace_manager = True
+			workspace.doc = frappe._dict(public=0, for_user="other@example.test")
+			with self.assertRaises(frappe.PermissionError):
+				nav.get_desktop_page('{"name":"Private","public":1}')
+			workspace.get_links.assert_not_called()
+			workspace.get_shortcuts.assert_not_called()
+
+	def test_missing_workspace_keeps_the_retry_response(self):
+		with patch("frappe.desk.desktop.Workspace", side_effect=frappe.DoesNotExistError):
+			self.assertEqual(nav.get_desktop_page('{"name":"Missing"}'), {})
+
+	def authorize(self, endpoint, method="GET", path=None, **kwargs):
+		request = Request.from_values(path=path or f"/api/method/{endpoint}", method=method)
+		with (
+			patch.object(frappe.local, "request", request, create=not hasattr(frappe.local, "request")),
+			patch.object(frappe.local, "form_dict", frappe._dict(kwargs)),
+		):
+			guard.authorize()
+			return frappe.flags.aki_amount_route
+
+	def test_desktop_fallback_does_not_open_other_pages_or_unapproved_kpis(self):
+		cmd = "frappe.desk.desk_page.getpage"
+		self.assertEqual(self.authorize(cmd, name="desktop"), cmd)
+		self.assertEqual(self.authorize("", path="/deeplinkerp-app-icon"), "desk")
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize("", "POST", path="/deeplinkerp-app-icon")
+		with patch.object(guard.kpi, "can_open_dashboard", return_value=False):
+			for page in ("dashboard-view", guard.kpi.DASHBOARD_PAGE):
+				with self.assertRaises(frappe.PermissionError):
+					self.authorize(cmd, name=page)
+		frappe.session.user = "Guest"
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize(cmd, name="desktop")
+
+	def test_native_history_flush_is_write_only_and_bound_to_session(self):
+		cmd = guard.ROUTE_HISTORY
+		row = {"route": "manufacturing", "creation": "2026-12-22 08:00:00"}
+		self.assertEqual(self.authorize(cmd, "POST", routes=json.dumps([row])), cmd)
+		self.assertEqual(guard.filter_payload({"message": [row]}, cmd), {})
+		for invalid in (None, "{", row, [dict(row, user="other@example.test")], [dict(row, route=42)]):
+			with self.assertRaises(frappe.PermissionError):
+				self.authorize(cmd, "POST", routes=invalid)
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize(cmd, routes=[row])
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize(cmd, "POST", path="/", cmd=cmd, routes=[row])
+		frappe.session.user = "Guest"
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize(cmd, "POST", routes=[row])
+
+	def test_notification_response_has_only_a_count_or_expiry_marker(self):
+		cmd = guard.BADGE_STATE
+		self.assertEqual(self.authorize(cmd), cmd)
+		for key in ("message", "data"):
+			payload = {
+				key: {"unread_count": 3, "latest": {"subject": "private"}},
+				"_server_messages": "private",
+			}
+			self.assertEqual(guard.filter_payload(payload, cmd), {key: {"unread_count": 3, "latest": None}})
+			payload[key]["session_expired"] = True
+			self.assertEqual(guard.filter_payload(payload, cmd), {key: {"session_expired": True}})
+		for value in (-1, True, "private", None):
+			with self.assertRaises(frappe.PermissionError):
+				guard.filter_payload({"message": {"unread_count": value}}, cmd)
+
+	def test_detail_and_statistics_endpoints_stay_blocked(self):
+		access = "client_akivision.utils.amount_protection.current_access"
+		self.assertEqual(self.authorize(access), access)
+		for cmd in (
+			"frappe.desk.doctype.note.note.mark_as_seen",
+			"frappe.desk.doctype.note.note.reset_notes",
+			"frappe.desk.doctype.notification_log.notification_log.get_notification_logs",
+			"frappe.desk.doctype.event.event.get_events",
+			"frappe.desk.doctype.route_history.route_history.frequently_visited_links",
+			"frappe.desk.doctype.number_card.number_card.get_result",
+			"frappe.desk.doctype.dashboard_chart.dashboard_chart.get",
+		):
+			with self.subTest(cmd=cmd), self.assertRaises(frappe.PermissionError):
+				self.authorize(cmd)
+		with self.assertRaises(frappe.PermissionError):
+			self.authorize("frappe.client.get", doctype="Dashboard Settings")

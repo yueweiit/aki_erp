@@ -121,9 +121,51 @@
 		});
 	}
 
+	// A suspended tab can miss the site event. Only access changes require a
+	// fresh boot, not normal changes to the number of orders awaiting review.
+	function accessKey(access) {
+		const grants = access.grants || {};
+		return JSON.stringify([
+			access.enabled,
+			Object.keys(grants).sort().map(company => [company, grants[company]]),
+			[...(access.dashboard_companies || [])].sort(),
+		]);
+	}
+
 	$(document).on("app_ready", () => {
-		frappe.realtime?.on("aki_amount_protection_changed", () => {
-			if (window.cur_frm?.doctype !== settings) window.location.reload();
-		});
+		if (!frappe.boot?.aki_amount_protection || frappe.session.user === "Guest") return;
+		const initial = accessKey(policy());
+		let timer, revision = 0;
+
+		function reloadDesk() {
+			clearTimeout(timer);
+			revision++;
+			// The settings form reloads after its own save has completed.
+			if (window.cur_frm?.doctype === settings && frappe.ui.form.is_saving) return;
+			window.location.reload();
+		}
+
+		function checkAccess() {
+			clearTimeout(timer);
+			const request = ++revision;
+			timer = setTimeout(async () => {
+				try {
+					const access = await get("current_access");
+					if (request !== revision) return;
+					if (typeof access?.enabled !== "boolean") throw new Error("Invalid access response");
+					if (accessKey(access) !== initial) reloadDesk();
+				} catch (error) {
+					// Never infer that protection ended from a failed network request.
+					console.warn("Unable to refresh temporary amount access", error?.status || error?.name);
+				}
+			}, 100);
+		}
+
+		frappe.realtime?.on("aki_amount_protection_changed", reloadDesk);
+		frappe.realtime?.on("connect", checkAccess);
+		window.addEventListener("focus", checkAccess);
+		window.addEventListener("online", checkAccess);
+		window.addEventListener("pageshow", event => { if (event.persisted) checkAccess(); });
+		document.addEventListener("visibilitychange", () => { if (!document.hidden) checkAccess(); });
 	});
 })();

@@ -162,9 +162,26 @@ class TestJobAccess(unittest.TestCase):
 			self.assertFalse(boot.aki_permission_policy["cost_quotes"])
 			self.assertNotIn("Product Cost Quotation", boot.user.can_search)
 			self.assertFalse(set(boot.allowed_reports) - {"Realtime Inventory"})
-			self.assertNotEqual((boot.aki_job_home["target"] or {}).get("entity"), "operations-kpi-dashboard")
+			self.assertEqual((boot.aki_job_home["target"] or {}).get("entity"), "Project")
 			with self.assertRaises(frappe.PermissionError):
 				operations_kpi_export.export_kpi_dashboard()
+
+	def test_warehouse_home_only_uses_permitted_stock_report_during_protection(self):
+		frappe.set_user(self.profiles["AKI Warehouse"])
+		boot = get_bootinfo()
+		with patch.object(amount_protection, "enabled", return_value=True):
+			inventory_navigation.configure(boot)
+			job_home.extend_bootinfo(boot)
+			self.assertFalse(boot.aki_inventory["details"])
+			self.assertTrue(boot.aki_inventory["report"])
+			meta = boot.aki_inventory["report_meta"]
+			self.assertEqual(meta["name"], "Realtime Inventory")
+			self.assertEqual(set(meta), {"name", "report_name", "report_type", "ref_doctype", "is_standard", "module"})
+			self.assertNotIn("Bin", [r.get("link_to") for r in boot.workspace_sidebar_item["stock"]["items"]])
+			self.assertEqual(boot.aki_job_home["target"]["entity"], "Realtime Inventory")
+			boot.allowed_reports.pop("Realtime Inventory")
+			job_home.extend_bootinfo(boot)
+			self.assertIsNone(boot.aki_job_home["target"])
 
 	def test_temporary_protection_removes_general_transfer_actions(self):
 		for account in (self.profiles["AKI Master Data"], "Administrator"):

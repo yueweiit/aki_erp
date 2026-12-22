@@ -7,21 +7,23 @@ function load(context, name) {
 	vm.runInContext(readFileSync(require.resolve("../" + name + ".js"), "utf8"), context);
 }
 
-function desk({master = false, home = ["project-workbench"], protectedMode = false} = {}) {
+function desk({master = false, home = ["project-workbench"], protectedMode = false, reportMeta} = {}) {
 	const seen = [], alerts = [];
 	let current;
 	const permission = [{read: 1, write: 1, create: 1, delete: 1, import: 1}];
 	const frappe = {
 		boot: {
-			aki_inventory: {details: false, report: true},
+			desk_settings: {notifications: true},
+			aki_inventory: {details: false, report: true, report_meta: reportMeta},
 			aki_amount_protection: {enabled: protectedMode},
 			aki_permission_policy: {can_maintain_items: master, denied_pages: ["operations-kpi-dashboard"],
 				restricted_routes: {user: "User"}, hidden_doctypes: ["Product Cost Quotation"]},
 			user: {can_read: ["Item", "Project"], can_create: master ? ["Item"] : []},
 			allowed_reports: {"Realtime Inventory": {}},
 		},
+		ui: {toolbar: {fetch_session_defaults() { frappe.boot.session_defaults = ["Company"]; }}},
 		perm: {get_perm: () => permission},
-		model: {can_import: () => true, can_export: () => true},
+		model: {can_import: () => true, can_export: () => true, sync: payload => { frappe.loaded = payload; }},
 		search: {utils: {get_recent_pages: () => [
 			{route: ["operations-kpi-dashboard"]}, {route: ["Form", "Item", "FG-1"]},
 			{route: ["List", "Product Cost Quotation"]}, {route: ["Form", "Item", "new-item-1"]},
@@ -49,6 +51,24 @@ function desk({master = false, home = ["project-workbench"], protectedMode = fal
 	}
 	return {frappe, visit, alerts};
 }
+
+test("temporary protection avoids blocked login requests and leaves normal Desk widgets enabled", () => {
+	for (const protectedMode of [false, true]) {
+		const {frappe} = desk({protectedMode});
+		frappe.ui.toolbar.fetch_session_defaults();
+		assert.equal(frappe.boot.desk_settings.notifications, true, "keep the unread indicator available");
+		assert.deepEqual([...frappe.boot.session_defaults], protectedMode ? [] : ["Company"]);
+	}
+});
+
+test("only protected inventory uses the permitted realtime report header at login", () => {
+	const reportMeta = {name: "Realtime Inventory", ref_doctype: "Item"};
+	const {frappe} = desk({protectedMode: true, reportMeta});
+	assert.deepEqual({...frappe.loaded.docs[0]}, {...reportMeta, doctype: "Report"});
+	assert.deepEqual({...frappe.loaded.docinfo}, {doctype: "Report", name: reportMeta.name});
+	assert.equal(desk({reportMeta}).frappe.loaded, undefined);
+	assert.equal(desk({protectedMode: true, reportMeta: {name: "Stock Ledger"}}).frappe.loaded, undefined);
+});
 
 test("old bookmarks resolve before loading a denied page and show one non-blocking notice", () => {
 	const {frappe, visit, alerts} = desk();

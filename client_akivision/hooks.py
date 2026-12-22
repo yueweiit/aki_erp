@@ -49,7 +49,7 @@ required_apps = ["erpnext", "custom_filters"]
 # app_include_css = "/assets/client_akivision/css/client_akivision.css"
 manual_sales_order_pricing = True
 app_include_js = [
-	"/assets/client_akivision/js/inventory_navigation.js?v=2026122202",
+	"/assets/client_akivision/js/inventory_navigation.js?v=2026122208",
 	"/assets/client_akivision/js/job_home.js?v=2026122204",
 	"/assets/client_akivision/js/customer_quick_entry.js?v=2026122201",
 	"/assets/client_akivision/js/temporary_customer.js?v=2026121102",
@@ -1132,7 +1132,8 @@ for _dt in ("Sales Order", "Delivery Note", "Quality Inspection"):
 	doctype_js[_dt].append("public/js/customer_documents.js")
 
 # Temporary rollout guard. No role, field permission or document share changes.
-app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026122101")
+app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026122201")
+app_include_js.append("/assets/client_akivision/js/protected_desk.js?v=2026122204")
 auth_hooks.append("client_akivision.utils.amount_guard.authorize")
 after_request.insert(0, "client_akivision.utils.amount_guard.after_request")
 extend_bootinfo.append("client_akivision.utils.amount_protection.boot")

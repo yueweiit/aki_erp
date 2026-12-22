@@ -2970,6 +2970,10 @@ Temporary amount protection does not allow this action.,当前临时金额权限
 The company of an order awaiting price review cannot be changed.,待核价订单不能更改公司。
 The sheet requires additional field permissions.,该作业单需要额外的字段读取权限。
 This action is unavailable during temporary amount protection.,临时金额保护期间无法使用此操作。
+Unread notifications: {0},未读通知 {0} 条
+Notification details and calendar events are hidden during temporary amount protection.,临时金额保护期间，通知详情和日程已隐藏。
+No business links are available in this workspace.,当前工作区没有可用的业务入口。
+Workspace could not load.,工作区加载失败。
 User Permissions,用户权限
 Valid Through,有效期至
 Visible Amount Categories,可见金额类别

@@ -151,6 +151,10 @@ def context():
 
 def boot(bootinfo):
 	bootinfo.aki_amount_protection = context()
+	if bootinfo.aki_amount_protection["enabled"]:
+		# Frappe appends unseen login notes before extend_bootinfo. Keep the
+		# user's unread cache intact and send neither titles nor bodies to Desk.
+		bootinfo.notes = []
 
 
 @frappe.whitelist(methods=["GET"])

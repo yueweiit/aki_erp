@@ -16,6 +16,8 @@ from client_akivision.utils import kpi_page_permissions as kpi
 
 SAVE = "frappe.desk.form.save.savedocs"
 LOAD = "frappe.desk.form.load.getdoc"
+ROUTE_HISTORY = "frappe.desk.doctype.route_history.route_history.deferred_insert"
+BADGE_STATE = "draft_notifications.notification_log.get_badge_state"
 OUTPUT = "client_akivision.utils.amount_output."
 INSPECT = "client_akivision.utils.amount_protection.inspect_access"
 PROJECT = "client_akivision.utils.project_purchasing.get_overview"
@@ -96,7 +98,7 @@ DESK = {
 }
 DATA = {
 	"frappe.desk.notifications.get_notifications",
-	"draft_notifications.notification_log.get_badge_state",
+	BADGE_STATE,
 	"frappe.desk.desktop.get_onboarding_data",
 	"client_akivision.utils.project_progress.get_reference_progress_links",
 	"client_akivision.client_akivision.api.item_list.get_item_list_stock_context",
@@ -309,22 +311,52 @@ def authorize():
 	frappe.flags.aki_amount_route = "blocked"
 	cmd = _route(request)
 	if not cmd:
-		if request.path in {
-			"/",
-			"/login",
-			"/logout",
-			"/desk",
-			"/app",
-			"/update-password",
-			"/favicon.ico",
-		} or request.path.startswith(("/desk/", "/app/", "/assets/")):
+		if (
+			request.path
+			in {
+				"/",
+				"/login",
+				"/logout",
+				"/desk",
+				"/app",
+				"/update-password",
+				"/favicon.ico",
+			}
+			or request.path.startswith(("/desk/", "/app/", "/assets/"))
+			or (request.path == "/deeplinkerp-app-icon" and request.method in ("GET", "HEAD"))
+		):
 			frappe.flags.aki_amount_route = "desk"
 			return
 		deny()
-	if cmd == "frappe.desk.desk_page.getpage" and form.get("name") != "sales-order-entry":
-		if form.get("name") != kpi.DASHBOARD_PAGE or not kpi.can_open_dashboard():
+	if cmd == "frappe.desk.desk_page.getpage":
+		# Users without a job landing page fall back to the standard desktop.
+		# Frappe still checks Page.is_permitted() before returning its assets.
+		name = form.get("name")
+		if not frappe.session.user or frappe.session.user == "Guest":
 			deny()
-	if cmd == PROTECTED_KPI:
+		if name not in ("desktop", "sales-order-entry") and not (
+			name == kpi.DASHBOARD_PAGE and kpi.can_open_dashboard()
+		):
+			deny()
+	if cmd == ROUTE_HISTORY:
+		# Desk flushes its own route queue on a timer. The native writer binds
+		# every row to frappe.session.user. Reading the history stays blocked.
+		if request.method != "POST" or not frappe.session.user or frappe.session.user == "Guest":
+			deny()
+		if request.path not in {f"/api/method/{cmd}", f"/api/v1/method/{cmd}", f"/api/v2/method/{cmd}"}:
+			deny()
+		try:
+			routes = frappe.parse_json(form.get("routes"))
+		except ValueError:
+			deny()
+		if not isinstance(routes, list) or any(
+			not isinstance(row, dict)
+			or set(row) != {"route", "creation"}
+			or not all(isinstance(value, str) for value in row.values())
+			for row in routes
+		):
+			deny()
+	elif cmd == PROTECTED_KPI:
 		if not kpi.can_open_dashboard():
 			deny()
 	elif cmd == INSPECT or cmd in ADMIN_METHODS:
@@ -607,6 +639,19 @@ def _stock_quantities(report):
 
 def filter_payload(payload, cmd):
 	dt = frappe.flags.get("aki_amount_dt")
+	if cmd == ROUTE_HISTORY:
+		return {}
+	if cmd == BADGE_STATE:
+		key = "message" if "message" in payload else "data"
+		state = payload.get(key)
+		if not isinstance(state, dict):
+			deny()
+		if state.get("session_expired") is True:
+			return {key: {"session_expired": True}}
+		count = state.get("unread_count")
+		if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+			deny()
+		return {key: {"unread_count": count, "latest": None}}
 	if cmd == PROTECTED_KPI:
 		# Only the scoped read endpoint can mark its own company-specific result.
 		company = frappe.flags.get("aki_kpi_company")
@@ -673,8 +718,6 @@ def filter_payload(payload, cmd):
 		elif cmd == "erpnext.stock.get_item_details.apply_price_list" and isinstance(value, dict):
 			# Omit price-list updates entirely, not partial rows without a stable document ID.
 			result[k] = {"parent": {}, "children": []}
-		elif cmd == "draft_notifications.notification_log.get_badge_state" and isinstance(value, dict):
-			result[k] = {"unread_count": value.get("unread_count", 0), "latest": None}
 		elif cmd in QUERY:
 			result[k] = _rows(value, dt)
 		elif cmd == "frappe.client.get":

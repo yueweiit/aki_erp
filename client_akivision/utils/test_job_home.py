@@ -32,6 +32,10 @@ class TestJobHome(unittest.TestCase):
 		self.enterContext(patch.object(frappe.local, "session", frappe._dict(user="home@example.test")))
 		self.roles = self.enterContext(patch.object(frappe, "get_roles", return_value=["Sales User"]))
 		self.policy = self.enterContext(patch.object(access_policy, "enabled", return_value=True))
+		# Select a scenario explicitly, independent of the development site's live grants.
+		self.protected = self.enterContext(
+			patch.object(job_home.amount_protection, "enabled", return_value=False)
+		)
 		self.read = self.enterContext(patch.object(frappe, "has_permission", return_value=True))
 		self.page = Mock()
 		self.enterContext(
@@ -94,6 +98,30 @@ class TestJobHome(unittest.TestCase):
 		self.page.is_permitted.return_value = True
 		self.boot.page_info.clear()
 		self.assertIsNone(self.resolve()["target"])
+
+	def test_protected_landing_requires_available_business_links_and_dashboard_grant(self):
+		from client_akivision.utils.inventory_navigation import REPORT
+
+		self.protected.return_value = True
+		grants = self.enterContext(
+			patch.object(job_home.kpi_page_permissions, "protected_dashboard_grants", return_value={})
+		)
+		for profile in ("AKI Engineering", "AKI Warehouse", "AKI Finance"):
+			self.assertIsNone(self.resolve(profile)["target"])
+		self.boot.user["can_read"].append("Project")
+		self.boot.workspace_sidebar_item["projects"]["items"].append(
+			{"type": "Link", "link_type": "DocType", "link_to": "Project"}
+		)
+		self.boot.workspace_sidebar_item["stock"]["items"].append(
+			{"type": "Link", "link_type": "Report", "link_to": REPORT}
+		)
+		self.boot.allowed_reports = {REPORT: {}}
+		self.boot.aki_inventory = {"report": True}
+		self.assertEqual(self.resolve("AKI Warehouse")["target"]["entity"], REPORT)
+		self.assertEqual(self.resolve("AKI Engineering")["target"]["entity"], "Project")
+		self.assertEqual(self.resolve("AKI Finance")["target"]["entity"], "Project")
+		grants.return_value = {"Company A": {"finance"}}
+		self.assertEqual(self.resolve("AKI Finance")["target"], job_home.DASHBOARD._asdict())
 
 	def test_pinned_then_last_then_chooser_and_revoked_access(self):
 		profiles = ("AKI Production", "AKI Quality", "AKI Warehouse")
