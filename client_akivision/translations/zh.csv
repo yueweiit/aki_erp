@@ -2360,6 +2360,9 @@ Import result,导入结果
 View import task,查看导入任务
 All modules,全部模块
 Desktop,全部模块
+Reset Desktop Layout,重置桌面布局
+Reset your desktop layout and reload this page? Save any changes first.,确定要重置桌面布局并刷新页面吗？请先保存未完成的修改。
+Are you sure you want to log out?,确定要注销吗？
 Business table,业务表
 No importable tables,没有可导入的业务表
 Where to find imported data,导入后在哪里查看

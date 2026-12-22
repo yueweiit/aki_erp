@@ -98,6 +98,56 @@
 	color: #b8c8da !important;
 }
 
+.body-sidebar-container.expanded .sidebar-user-button[data-toggle="dropdown"]::after {
+	content: "";
+	width: 6px;
+	height: 6px;
+	flex-shrink: 0;
+	margin-inline-start: auto;
+	margin-inline-end: 4px;
+	border-top: 1px solid currentColor;
+	border-left: 1px solid currentColor;
+	transform: rotate(45deg);
+}
+
+.body-sidebar-container.expanded .sidebar-user-button[aria-expanded="true"]::after {
+	transform: rotate(225deg);
+}
+
+.body-sidebar .aki-user-menu {
+	/* Keep the sidebar resize handle and collapse button behind the menu. */
+	z-index: 1030;
+	min-width: min(200px, calc(100vw - 24px));
+	max-width: calc(100vw - 24px);
+	max-height: calc(100vh - 80px);
+	--icon-stroke: var(--text-color);
+}
+
+.body-sidebar .aki-user-menu .dropdown-item {
+	display: flex;
+	align-items: center;
+	gap: var(--margin-sm);
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.body-sidebar .aki-user-menu .dropdown-item > span:first-child {
+	flex-shrink: 0;
+}
+
+@media (max-width: 767.98px) {
+	/* The mobile sidebar clips overflow. Leave room for Popper's edge padding. */
+	.body-sidebar .aki-user-menu {
+		min-width: 0;
+		width: min(200px, calc(100% - 12px));
+	}
+
+	.body-sidebar-container:not(.expanded) .aki-user-menu .dropdown-item {
+		--dropdown-padding: 6px 4px;
+		gap: 4px;
+	}
+}
+
 .body-sidebar-container .body-sidebar :is(.sidebar-item-icon, .drop-icon, .sidebar-item-control) .icon {
 	--icon-stroke: #c6d5e5;
 	color: #c6d5e5;
