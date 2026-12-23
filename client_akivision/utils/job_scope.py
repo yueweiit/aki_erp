@@ -49,6 +49,57 @@ def _company(field, user, doctype):
 	return f"{field} IN ({_values(names)})" if names else DENY
 
 
+def sales_lead_companies(doctype, user):
+	from client_akivision.utils import access_policy as p
+
+	if jobs.LEAD in jobs.assigned(user) and p.SALES_READER in p.roles(user):
+		return frozenset(companies(user, doctype))
+	return frozenset()
+
+
+def delivery_overview_companies():
+	"""Company grants for the read-only delivery overview, before checking document links."""
+	from client_akivision.utils import access_policy as p
+
+	user = frappe.session.user
+	if p.enabled() or p.can_view_inventory_value(user):
+		return frozenset()
+	return sales_lead_companies("Delivery Note", user)
+
+
+def _allowed_link_conditions(meta, alias, allowed, allow_empty):
+	return [
+		f"COALESCE({alias}.`{df.fieldname}`, '') IN ({_values(allowed[df.options] | allow_empty)})"
+		for df in meta.get_link_fields() if not df.ignore_user_permissions and df.options in allowed
+	]
+
+
+def _delivery_overview_condition(alias, user, authorised):
+	# Native list permissions check header links. Also apply native document User
+	# Permissions to child links before the overview counts and paginates its rows.
+	doctype = "Delivery Note"
+	filters = [f"{alias}.company IN ({_values(authorised)})"]
+	allowed = {
+		link: set(names) for link, rules in get_user_permissions(user).items()
+		if (names := get_allowed_docs_for_doctype(rules, doctype))
+	}
+	if not allowed:
+		return filters[0]
+	allow_empty = set() if frappe.get_system_settings("apply_strict_user_permissions") else {""}
+	meta = frappe.get_meta(doctype)
+	if doctype in allowed:
+		filters.append(f"{alias}.name IN ({_values(allowed[doctype])})")
+	filters.extend(_allowed_link_conditions(meta, alias, allowed, allow_empty))
+	for field in meta.get_table_fields():
+		conditions = _allowed_link_conditions(frappe.get_meta(field.options), "scope_row", allowed, allow_empty)
+		if conditions:
+			filters.append(f"""NOT EXISTS (SELECT 1 FROM `tab{field.options}` scope_row
+				WHERE scope_row.parent={alias}.name AND scope_row.parenttype='Delivery Note'
+				AND scope_row.parentfield={frappe.db.escape(field.fieldname)}
+				AND NOT ({" AND ".join(conditions)}))""")
+	return " AND ".join(filters)
+
+
 def workshop_only(profiles):
 	return jobs.PRODUCTION in profiles and not profiles & (jobs.MANAGERS | {jobs.WAREHOUSE, jobs.BUY, jobs.ENGINEERING})
 
@@ -99,14 +150,15 @@ def mixed_sales(user=None):
 
 
 @contextmanager
-def dispatch_lookup():
+def dispatch_lookup(*, delivery_companies=(), enabled=True):
 	"""Only for fixed, non-financial delivery queries. Never accept a client-selected field list here."""
-	previous = frappe.flags.aki_dispatch_lookup
-	frappe.flags.aki_dispatch_lookup = True
+	previous = frappe.flags.aki_dispatch_lookup, frappe.flags.aki_delivery_read_companies
+	frappe.flags.aki_dispatch_lookup = enabled
+	frappe.flags.aki_delivery_read_companies = delivery_companies
 	try:
 		yield
 	finally:
-		frappe.flags.aki_dispatch_lookup = previous
+		frappe.flags.aki_dispatch_lookup, frappe.flags.aki_delivery_read_companies = previous
 
 
 def sales_price_condition(dt, alias, user):
@@ -284,6 +336,10 @@ def _rows(dt, a, user, profiles, read, ptype):
 			return f"({own}) OR ({p.warehouse_rows_condition('Sales Order Item', a, user)})"
 		return own
 	if dt in {"Delivery Note", "Sales Invoice"}:
+		if (dt == "Delivery Note" and ptype in (None, "read") and user == frappe.session.user
+			and frappe.flags.aki_dispatch_lookup
+			and jobs.LEAD in profiles and (authorised := frappe.flags.aki_delivery_read_companies)):
+			return _delivery_overview_condition(a, user, authorised)
 		allowed = []
 		if profiles & jobs.SELLERS:
 			allowed.append(_sales_lines(dt, a, user))

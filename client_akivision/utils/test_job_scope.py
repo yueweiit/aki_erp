@@ -16,7 +16,9 @@ from openpyxl import Workbook
 from werkzeug.test import EnvironBuilder
 from werkzeug.wrappers import Request, Response
 
-from client_akivision.client_akivision.api import sales_import_history as archive, unified_sales_orders as orders
+from client_akivision.client_akivision.api import sales_import_history as archive, sales_register_export
+from client_akivision.client_akivision.api import unified_sales_orders as orders
+from client_akivision.client_akivision.api import unified_delivery_notes as deliveries
 from client_akivision.utils import access_policy as policy
 from client_akivision.utils import amount_guard
 from client_akivision.utils import job_profiles as jobs
@@ -92,6 +94,12 @@ class TestJobScope(unittest.TestCase):
 		frappe.set_user(self.users[profile])
 		seen = frappe.get_list(dt, filters={"name": ["like", self.prefix+"%"]}, pluck="name", limit_page_length=0)
 		self.assertEqual(set(seen), {self.prefix+n for n in names}, (profile, dt))
+
+	def _create_user_with_role(self, role, *profiles):
+		profile = self.prefix + role
+		record("Role Profile", profile, role_profile=profile)
+		record("Has Role", profile, parent=profile, parenttype="Role Profile", parentfield="roles", role=role)
+		return test_job_access.TestJobAccess.user(*profiles, profile)
 		for name in frappe.get_all(dt, filters={"name": ["like", self.prefix+"%"]}, pluck="name"):
 			self.assertEqual(bool(frappe.has_permission(dt, "read", doc=name)), name in seen, name)
 
@@ -103,6 +111,212 @@ class TestJobScope(unittest.TestCase):
 		self.assertTrue(frappe.has_permission("Sales Order", "write", doc=self.prefix+"SO1"))
 		self.check_scope(jobs.LEAD, "Delivery Note", "DN1")
 		self.check_scope(jobs.BUY, "Purchase Order", "PO0", "PO1")
+
+	def test_sales_lead_can_follow_company_deliveries_without_new_action_permissions(self):
+		p = self.prefix
+		frappe.db.set_value("Delivery Note", p+"DN0", {"docstatus": 1, "grand_total": 190391})
+		frappe.db.set_value("Delivery Note Item", p+"ROW0", {"so_detail": p+"LINE", "qty": 3, "rate": 63463})
+		record("Sales Order Item", p+"LINE", parent=p+"SO0", parenttype="Sales Order", parentfield="items",
+			item_code=p+"FIN", qty=6, uom="Nos")
+		record("Delivery Note", p+"DN-DIRECT", company=self.company)
+		other = frappe.db.get_value("Company", {"name": ["!=", self.company]}, "name")
+		record("Delivery Note", p+"DN-OTHER", company=other)
+		frappe.set_user(self.users[jobs.LEAD])
+		page = deliveries.get_deliveries(source="all", keyword=p)
+		displayed = {row["number"]: row for row in page["rows"]}
+		self.assertEqual(set(displayed), {p+"DN0", p+"DN1", p+"DN2", p+"DN-DIRECT"})
+		self.assertEqual(page["total"], len(displayed))
+		self.assertLessEqual(page["export_total"], 1)
+		self.assertTrue(displayed[p+"DN0"]["read_only"])
+		self.assertNotIn("read_only", displayed[p+"DN1"])
+		self.assertNotIn(p+"DN0", [r["number"] for r in deliveries.get_deliveries(pending_only=1, keyword=p)["rows"]])
+		for permission in ("read", "write", "submit", "export", "print"):
+			self.assertFalse(frappe.has_permission("Delivery Note", permission, doc=p+"DN0"))
+		export = deliveries._query_deliveries(source="formal", keyword=p, export_filters=[])
+		self.assertEqual([r["number"] for r in export["rows"]], [p+"DN1"])
+		detail = deliveries.get_delivery_detail(p+"DN0")
+		self.assertEqual(detail["items"][0]["qty"], 3)
+		self.assertNotIn("grand_total", detail)
+		self.assertNotIn("rate", detail["items"][0])
+		with self.assertRaises(frappe.PermissionError):
+			deliveries.get_delivery_detail(p+"DN-OTHER")
+		linked = deliveries.get_order_delivery_progress(sales_order=p+"SO0")["items"][0]["deliveries"]
+		self.assertEqual(linked[0]["reference"], {"source": "formal", "number": p+"DN0", "read_only": True})
+		self.assertEqual(linked[0]["qty"], 3)
+		self._check_protected_delivery_request("get_delivery_detail", {"delivery_note": p+"DN0"}, detail)
+
+		frappe.set_user(self.users[jobs.SALES])
+		displayed = deliveries.get_deliveries(source="all", keyword=p)["rows"]
+		self.assertEqual({row["number"] for row in displayed}, {p+"DN0", p+"DN1"})
+		with self.assertRaises(frappe.PermissionError):
+			deliveries.get_delivery_detail(p+"DN-DIRECT")
+
+	def test_sales_lead_delivery_archive_projects_permitted_company_rows_and_links(self):
+		company = self.company
+		lead = test_job_access.TestJobAccess.user(jobs.LEAD, jobs.SALES)
+		finance_lead = test_job_access.TestJobAccess.user(jobs.LEAD, jobs.FINANCE)
+		archive_manager = self._create_user_with_role("System Manager", jobs.LEAD, jobs.FINANCE)
+		record("Employee", self.prefix+"DELIVERY-LEAD", user_id=lead, status="Active", company=company)
+		for i, user in enumerate((finance_lead, archive_manager)):
+			record("User Permission", self.prefix+"ARCHIVE"+str(i), user=user, allow="Company",
+				for_value=company, apply_to_all_doctypes=1)
+			frappe.clear_cache(user=user)
+		other = frappe.db.get_value("Company", {"name": ["!=", company]}, "name")
+		order_headers = ["公司", "客户名称", "客户订单号", "原订单编号", "订单日期", "产品代码", "数量", "单位"]
+		delivery_headers = ["公司", "公司 [company]", "客户名称", "客户订单号", "原送货单号", "送货日期",
+			"产品代码", "数量", "单位", "含税单价", "采购备注"]
+		item = self.prefix+"FIN"
+		order_rows = [[company, "Archive Buyer", "HIST-PO", "HIST-ORDER", "2026-11-01", item, 8, "Nos"]]
+		delivery_rows = [
+			[company, None, "Archive Buyer", "HIST-PO", "HIST-DN", "2026-11-02", item, 2, "Nos", 67891, "PRIVATE"],
+			[other, None, "Archive Buyer", "HIST-PO", "OTHER-DN", "2026-11-02", item, 1, "Nos", 67892, "PRIVATE"],
+			[company, other, "Archive Buyer", "HIST-PO", "MIXED-DN", "2026-11-02", item, 1, "Nos", 67893, "PRIVATE"],
+		]
+		with tempfile.TemporaryDirectory() as private:
+			tasks, states = {}, {}
+			for dt, headers, rows in (("Sales Order", order_headers, order_rows), ("Delivery Note", delivery_headers, delivery_rows)):
+				book = Workbook()
+				book.active.append(headers)
+				for row in rows:
+					book.active.append(row)
+				snapshot = uuid4().hex
+				path = Path(private)/f"{snapshot}.xlsx"
+				book.save(path)
+				book.close()
+				state = {"snapshot": snapshot, "file_name": dt+".xlsx", "source_hash": hashlib.sha256(path.read_bytes()).hexdigest()}
+				task = record("Data Import", self.prefix+dt, reference_doctype=dt, import_type="Insert New Records",
+					owner="Administrator", template_options=json.dumps({archive.KEY: state}))
+				states[dt] = state
+				tasks[(frappe.local.site, task.name)] = dt
+			with (
+				patch.dict(archive.staging.TASKS, tasks, clear=True),
+				patch.object(archive, "_snapshot_path", side_effect=lambda key: Path(private)/f"{key}.xlsx"),
+			):
+				frappe.set_user(lead)
+				self.assertIsNone(archive.get_list_history_source("Delivery Note"))
+				page = deliveries.get_deliveries(source="archive")
+				self.assertEqual(page["total"], 1)
+				self.assertNotIn("data_import", page["history_source"])
+				row, = page["rows"]
+				self.assertEqual(row["original_number"], "HIST-DN")
+				self.assertEqual(row["items"][0]["qty"], 2)
+				self.assertEqual(row["items"][0]["order"]["number"], "HIST-ORDER")
+				for keyword in ("OTHER-DN", "MIXED-DN", "PRIVATE", "67891"):
+					self.assertEqual(deliveries.get_deliveries(source="archive", keyword=keyword)["total"], 0)
+				delivery_args = {"row": 2, "source_hash": states["Delivery Note"]["source_hash"]}
+				detail = deliveries.get_archived_delivery(**delivery_args)
+				self.assertIsNone(detail["data_import"])
+				self.assertFalse({"含税单价", "采购备注"} & set(detail["columns"]))
+				self.assertIn("数量", detail["columns"])
+				self._check_protected_delivery_request("get_archived_delivery", delivery_args, detail)
+				progress = deliveries.get_order_delivery_progress(row=2, source_hash=states["Sales Order"]["source_hash"])
+				self.assertEqual(progress["items"][0]["matched_qty"], 2)
+				self.assertEqual(progress["items"][0]["deliveries"][0]["reference"]["number"], "HIST-DN")
+				sale, = orders.get_orders(source="archive")["rows"]
+				self.assertEqual(sale["items"][0]["delivery_progress"]["matched_qty"], 2)
+				for row_number in (3, 4):
+					with self.assertRaises((frappe.DoesNotExistError, frappe.PermissionError)):
+						deliveries.get_archived_delivery(row_number, delivery_args["source_hash"])
+				with self.assertRaises(frappe.PermissionError):
+					archive.download_source(self.prefix+"Delivery Note")
+
+				frappe.set_user(finance_lead)
+				self.assertIsNone(archive.get_list_history_source(deliveries.DOCTYPE))
+				finance_row, = deliveries.get_deliveries(source="archive")["rows"]
+				self.assertEqual(finance_row["original_number"], "HIST-DN")
+				self.assertEqual(finance_row["items"][0]["order"]["number"], "HIST-ORDER")
+				finance_detail = deliveries.get_archived_delivery(**delivery_args)
+				self.assertIsNone(finance_detail["data_import"])
+				self.assertNotIn("含税单价", finance_detail["columns"])
+
+				frappe.set_user(archive_manager)
+				full_page = deliveries.get_deliveries(source="archive")
+				self.assertEqual(full_page["total"], 1)
+				self.assertEqual(full_page["history_source"]["data_import"], self.prefix+"Delivery Note")
+				exported = sales_register_export._register(deliveries.DOCTYPE, {"source": "archive"}, None, "view")
+				self.assertEqual([row["original_number"] for row in exported["rows"]], ["HIST-DN"])
+
+				frappe.set_user(lead)
+				fields = set(deliveries.get_permitted_fields("Delivery Note")) - {"company"}
+				with patch.object(deliveries, "get_permitted_fields", return_value=fields):
+					unfiltered, = deliveries.get_deliveries(source="archive")["rows"]
+					self.assertNotIn("company", unfiltered)
+					self.assertEqual(deliveries.get_deliveries(source="archive", company=company)["total"], 0)
+
+				frappe.set_user(self.users[jobs.SALES])
+				self.assertEqual(deliveries.get_deliveries(source="archive")["total"], 0)
+				with self.assertRaises(frappe.PermissionError):
+					deliveries.get_archived_delivery(**delivery_args)
+
+				frappe.set_user("Administrator")
+				self._grant_warehouse(lead)
+				frappe.set_user(lead)
+				self.assertEqual(deliveries.get_deliveries(source="archive")["total"], 0)
+				with self.assertRaises(frappe.PermissionError):
+					deliveries.get_archived_delivery(**delivery_args)
+
+	def test_sales_lead_delivery_overview_respects_child_warehouse_permissions(self):
+		p = self.prefix
+		lead = test_job_access.TestJobAccess.user(jobs.LEAD)
+		employee = p+"WAREHOUSE-LEAD"
+		record("Employee", employee, user_id=lead, status="Active", company=self.company)
+		record("Sales Person", employee, employee=employee, enabled=1, is_group=0)
+		frappe.db.set_value("Sales Order", p+"SO1", "custom_sales_person", employee)
+		for row, warehouse in (("ROW0", "FG"), ("ROW1", "OTHER"), ("ROW2", "FG"), ("MIXED", "OTHER")):
+			frappe.db.set_value(deliveries.ITEM_DOCTYPE, p+row, "warehouse", p+warehouse)
+		record("User Permission", p+"DELIVERY-WAREHOUSE", user=lead, allow="Warehouse", for_value=p+"FG",
+			apply_to_all_doctypes=0, applicable_for=deliveries.DOCTYPE)
+		frappe.clear_cache(user=lead)
+		frappe.set_user(lead)
+		self.assertTrue(frappe.permissions.has_user_permission(frappe.get_doc(deliveries.DOCTYPE, p+"DN0")))
+		self.assertFalse(frappe.permissions.has_user_permission(frappe.get_doc(deliveries.DOCTYPE, p+"DN2")))
+		page = deliveries.get_deliveries(source="all", keyword=p)
+		self.assertEqual(page["total"], 1)
+		self.assertEqual([row["number"] for row in page["rows"]], [p+"DN0"])
+		self.assertEqual(deliveries.get_delivery_detail(p+"DN0")["number"], p+"DN0")
+		with self.assertRaises(frappe.PermissionError):
+			deliveries.get_delivery_detail(p+"DN2")
+
+	def test_formal_delivery_export_stays_available_when_archive_cannot_be_read(self):
+		p = self.prefix
+		exporter = self._create_user_with_role("Delivery User", jobs.LEAD)
+		person = p+"DELIVERY-EXPORT"
+		record("Employee", person, user_id=exporter, status="Active", company=self.company)
+		record("Sales Person", person, employee=person, enabled=1, is_group=0)
+		frappe.db.set_value("Sales Order", p+"SO1", "custom_sales_person", person)
+		frappe.set_user(self.users[jobs.LEAD])
+		with patch.object(deliveries, "_available_archive", return_value=(None, None, True)) as read:
+			self.assertEqual(deliveries.get_deliveries(source="all", keyword=p)["export_total"], 0)
+			frappe.set_user(exporter)
+			display = deliveries.get_deliveries(source="all", keyword=p)
+			self.assertTrue(display["history_unavailable"])
+			self.assertGreater(display["total"], 1)
+			self.assertEqual(display["export_total"], 1)
+			self.assertEqual(display["export_source"], "formal")
+			filters = {"source": display["export_source"], "keyword": p}
+			for purpose in ("view", "update"):
+				with self.subTest(purpose=purpose):
+					result = sales_register_export._register(deliveries.DOCTYPE, filters, None, purpose)
+					self.assertEqual([row["number"] for row in result["rows"]], [p+"DN1"])
+			self.assertEqual(read.call_count, 2)
+			with self.assertRaises(frappe.ValidationError):
+				sales_register_export._register(deliveries.DOCTYPE, {"source": "all", "keyword": p}, None, "view")
+
+	def _check_protected_delivery_request(self, method, args, expected):
+		cmd = f"{deliveries.__name__}.{method}"
+		request = Request(EnvironBuilder(path=f"/api/method/{cmd}").get_environ())
+		with (
+			patch.object(frappe.local, "request", request, create=True),
+			patch.object(frappe.local, "form_dict", frappe._dict(args)),
+			patch.dict(frappe.flags),
+			patch.object(orders.amount_protection, "enabled", return_value=True),
+		):
+			amount_guard.authorize()
+			response = Response(frappe.as_json({"message": frappe.handler.execute_cmd(cmd)}),
+				mimetype="application/json")
+			amount_guard.after_request(response, request)
+			self.assertEqual(response.status_code, 200)
+			self.assertEqual(response.get_json()["message"], json.loads(frappe.as_json(expected)))
 
 	def test_sales_leads_can_read_scoped_archived_orders_without_import_permission(self):
 		frappe.set_user("Administrator")

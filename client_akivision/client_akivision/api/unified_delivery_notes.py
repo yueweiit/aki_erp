@@ -12,7 +12,7 @@ from frappe.utils import cint
 from client_akivision.client_akivision.api import sales_delivery_history as reconciliation
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import unified_sales_orders as orders
-from client_akivision.utils import fulfilment_tasks
+from client_akivision.utils import amount_protection, fulfilment_tasks, job_scope
 from client_akivision.utils import sales_dashboard_history as history
 from client_akivision.utils.delivery_note_number import visible_delivery_number
 
@@ -30,12 +30,53 @@ DELIVERY_ITEM_FIELDS = (
 POSTED_ITEM_FIELDS = {"name", "item_code", "qty", "uom", "against_sales_order", "so_detail"}
 ORDER_LINK_FIELDS = {"company", "customer", "po_no", "transaction_date", "docstatus"}
 ORDER_LINE_FIELDS = {"item_code", "uom", "qty"}
+ARCHIVE_FIELDS = {
+	**{key: key for key in ("company", "customer", "customer_name", "posting_date", "custom_excel_delivery_no",
+		"docstatus", "status", "po_no", "is_return", "return_against")},
+	"customer_code": "customer",
+	"order_number": "items.against_sales_order",
+	"order_line": "items.so_detail",
+	"delivery_line": "items.name",
+	"item_code": "items.item_code",
+	"goods_name": "items.item_name",
+	"internal_model": "items.custom_internal_model",
+	"external_model": "items.custom_external_model",
+	"source_model": "items.custom_external_model",
+	"items.qty": "items.qty",
+	"uom": "items.uom",
+}
 
 
-def _available_archive(doctype):
+def _delivery_archive_columns(book):
+	item_fields = orders._readable_child_fields(ITEM_DOCTYPE, "items", DOCTYPE)
+	permitted = set(get_permitted_fields(DOCTYPE)) | {f"items.{field}" for field in item_fields}
+	if ("item_code" in item_fields and frappe.has_permission("Item", "read")
+		and "custom_internal_model" in get_permitted_fields("Item")):
+		permitted.add("items.custom_internal_model")
+	return {index: key for index, key, _title in archive.permitted_source_columns(
+		DOCTYPE, book["columns"], ARCHIVE_FIELDS, permitted, extra_headers=reconciliation.DELIVERY_HEADERS,
+	)}
+
+
+def _archive_view(doctype, companies):
+	source = archive.get_list_history_source(doctype)
+	if not companies or (source and source["archived"] and any(
+		history._can_use_archive(doctype, company) for company in companies
+	)):
+		return reconciliation.read_archive(doctype, source), source
+
+	snapshot = reconciliation.read_archive(doctype, None, companies=companies)
+	if snapshot:
+		if doctype == DOCTYPE:
+			snapshot.visible_columns = _delivery_archive_columns(snapshot.book)
+		source = {"archived": True, "can_archive": False}
+	return snapshot, source
+
+
+def _available_archive(doctype, companies=()):
 	try:
-		source = archive.get_list_history_source(doctype)
-		return reconciliation.read_archive(doctype, source), source, False
+		snapshot, source = _archive_view(doctype, companies)
+		return snapshot, source, False
 	except frappe.PermissionError:
 		frappe.clear_last_message()
 		return None, None, False
@@ -48,6 +89,14 @@ def _delivery_items(names, fields):
 	if not names or not fields:
 		return []
 	return orders._order_children(ITEM_DOCTYPE, "items", names, fields, DOCTYPE)
+
+
+def _deliveries_without_form_access(names):
+	if not names or not frappe.flags.aki_delivery_read_companies:
+		return set()
+	with job_scope.dispatch_lookup():
+		readable = frappe.get_list(DOCTYPE, filters={"name": ["in", sorted(names)]}, pluck="name", page_length=0)
+	return set(names) - set(readable)
 
 
 def _formal_orders(names, fields):
@@ -133,6 +182,7 @@ def _delivery_filters(fields, company, start_date, end_date, term, child_fields,
 
 
 def _formal_deliveries(rows, child_fields, traced, *, read_po_no=True):
+	read_only = _deliveries_without_form_access({row.name for row in rows})
 	items = _delivery_items([row.name for row in rows], [field for field in DELIVERY_ITEM_FIELDS if field in child_fields])
 	linked = _formal_orders({item.against_sales_order for item in items if item.get("against_sales_order")},
 		["po_no"] if read_po_no else [])
@@ -174,11 +224,25 @@ def _formal_deliveries(rows, child_fields, traced, *, read_po_no=True):
 			"status": status or ("Return" if row.get("is_return") else row.get("status")),
 			"dispatch_status": row.get(DISPATCH_FIELD) if row.get("custom_auto_fulfilment") and not row.get("is_return") else "",
 			"items": grouped[row.name], "history": original.get("history", []),
+			**({"read_only": True} if row.name in read_only else {}),
 		}
 
 
 def _archive_orders_for_matching(snapshot):
-	return list(orders._archived_orders(snapshot.book, snapshot.state, False, read_prices=False)) if snapshot else []
+	if not snapshot:
+		return []
+	fields = set(get_permitted_fields("Sales Order")) if snapshot.companies else frozenset()
+	columns = orders._order_archive_columns(
+		snapshot.book, fields, orders._readable_child_fields(orders.ITEM_DOCTYPE, "items"),
+		read_sales_person=False, read_amounts=False,
+	) if snapshot.companies else None
+	return list(orders._archived_orders(snapshot.book, snapshot.state, False, read_prices=False,
+		supervisor_companies=snapshot.companies or None, visible_columns=columns, parent_fields=fields))
+
+
+def _available_order_archive(*, allow_scoped=False):
+	companies = history.sales_lead_archive_companies() if allow_scoped else ()
+	return _available_archive("Sales Order", companies)
 
 
 def _formal_order_candidates(deliveries, linked_orders):
@@ -291,7 +355,7 @@ def _attach_posted_items(deliveries):
 		_posted_line_matches(record, items[name])
 
 
-def _history_matches(archived_orders, order_task, deliveries):
+def _history_matches(archived_orders, order_task, deliveries, *, order_companies=()):
 	if not deliveries or not frappe.has_permission("Sales Order", "read"):
 		return {}
 	if not ORDER_LINK_FIELDS <= set(get_permitted_fields("Sales Order")):
@@ -299,7 +363,9 @@ def _history_matches(archived_orders, order_task, deliveries):
 	if not ORDER_LINE_FIELDS <= orders._readable_child_fields(orders.ITEM_DOCTYPE, "items"):
 		return {}
 	companies = {record.summary["company"] for record in deliveries if record.summary["company"]}
-	allowed = {company for company in companies if order_task and history._can_use_archive("Sales Order", company)}
+	allowed = companies.intersection(order_companies) if order_companies else {
+		company for company in companies if order_task and history._can_use_archive("Sales Order", company)
+	}
 	archived_orders = [order for order in archived_orders if order.summary["company"] in allowed]
 	linked, uncertain = reconciliation.trace_documents(archived_orders, order_task, "Sales Order") if archived_orders else ({}, set())
 	_resolve_archive_items([line for record in deliveries if record.active for line in record.lines], DOCTYPE)
@@ -340,9 +406,12 @@ def _history_matches(archived_orders, order_task, deliveries):
 def _archived_delivery_results(snapshot):
 	deliveries = list(reconciliation.archived_deliveries(snapshot, frappe.get_all("Company", pluck="name")))
 	finalized = reconciliation.review_overlaps(deliveries, snapshot)
+	read_only = _deliveries_without_form_access({doc.name for doc in finalized.values()})
 	remaining, traced = [], {}
 	for record in deliveries:
 		if doc := finalized.get(record.origins[0]):
+			if doc.name in read_only:
+				doc.read_only = True
 			record.posted = doc
 			record.active = record.active and doc.docstatus == 1
 			traced[doc.name] = record
@@ -351,14 +420,14 @@ def _archived_delivery_results(snapshot):
 	return remaining, traced
 
 
-def _history_progress(archived_orders, order_task):
+def _history_progress(archived_orders, order_task, *, order_companies=(), delivery_companies=()):
 	if not frappe.has_permission(DOCTYPE, "read"):
 		return {}
-	snapshot, _source, _unavailable = _available_archive(DOCTYPE)
+	snapshot, _source, _unavailable = _available_archive(DOCTYPE, delivery_companies)
 	if not snapshot:
 		return {}
 	deliveries, traced = _archived_delivery_results(snapshot)
-	return _history_matches(archived_orders, order_task, [*deliveries, *traced.values()])
+	return _history_matches(archived_orders, order_task, [*deliveries, *traced.values()], order_companies=order_companies)
 
 
 def _archived_progress_item(record, index, row, progress, *, with_deliveries=False):
@@ -402,13 +471,20 @@ def archived_order_delivery_statuses(snapshot, selected):
 	return statuses
 
 
-def add_archive_progress(page, archived_orders, task):
+def add_archive_progress(page, archived_orders, task, *, order_companies=None):
 	selected = {row["history"][0]["row"] for row in page if row["source"] == "archive"}
 	records = [record for record in archived_orders if record.origins[0] in selected and record.rows
-		and history._can_use_archive("Sales Order", record.summary["company"])]
+		and (record.summary["company"] in order_companies if order_companies is not None
+			else history._can_use_archive("Sales Order", record.summary["company"]))]
 	if not records:
 		return
-	progress = _history_progress(archived_orders, task)
+	if order_companies is None:
+		progress = _history_progress(archived_orders, task)
+	else:
+		archive_companies = history.sales_lead_archive_companies(DOCTYPE)
+		with job_scope.dispatch_lookup(delivery_companies=job_scope.delivery_overview_companies()):
+			progress = _history_progress(archived_orders, task, order_companies=order_companies,
+				delivery_companies=archive_companies)
 	for record in records:
 		for item, (index, row) in zip(record.summary["items"], orders._archive_item_rows(record.rows), strict=True):
 			item["delivery_progress"] = _archived_progress_item(record, index, row, progress)
@@ -418,15 +494,17 @@ def add_archive_progress(page, archived_orders, task):
 def get_deliveries(keyword: str = "", source: str = "formal", company: str = "",
 	from_date: str = "", to_date: str = "", start: int = 0, pending_only: int = 0, po_no: str = "",
 	dispatch_status: str = "", task_view: str = ""):
-	from client_akivision.utils.job_scope import dispatch_lookup
-
-	with dispatch_lookup():
+	overview = not (cint(pending_only) or task_view)
+	companies = job_scope.delivery_overview_companies() if overview else ()
+	archive_companies = history.sales_lead_archive_companies(DOCTYPE) if overview and source != "formal" else ()
+	with job_scope.dispatch_lookup(delivery_companies=companies):
 		return _query_deliveries(keyword, source, company, from_date, to_date, start, pending_only, po_no,
-			dispatch_status, task_view)
+			dispatch_status, task_view, archive_companies=archive_companies)
 
 
 def _query_deliveries(keyword="", source="formal", company="", from_date="", to_date="", start=0,
-	pending_only=0, po_no="", dispatch_status="", task_view="", *, export_filters=None, system_only=False):
+	pending_only=0, po_no="", dispatch_status="", task_view="", *, export_filters=None, system_only=False,
+	archive_companies=()):
 	_check_delivery_read()
 	limit = orders._page_size(export_filters)
 	if source not in ("all", "formal", "archive"):
@@ -444,23 +522,27 @@ def _query_deliveries(keyword="", source="formal", company="", from_date="", to_
 	read_dispatch = {DISPATCH_FIELD, "custom_auto_fulfilment", "is_return"} <= fields
 	stage = ""
 	archived_rows, traced, history_source, unavailable = [], {}, None, False
+	expanded = bool(frappe.flags.aki_delivery_read_companies)
+	scoped_archive = False
 	if source != "formal" and not dispatch_status and (not po_no or read_po_no):
-		snapshot, history_source, unavailable = _available_archive(DOCTYPE)
+		snapshot, history_source, unavailable = _available_archive(DOCTYPE, archive_companies)
 		if snapshot:
+			scoped_archive = bool(getattr(snapshot, "companies", None))
 			deliveries, traced = _archived_delivery_results(snapshot)
 			if deliveries or traced:
-				order_snapshot, _source, order_unavailable = _available_archive("Sales Order")
+				order_snapshot, _source, order_unavailable = _available_order_archive(allow_scoped=bool(archive_companies))
 				unavailable |= order_unavailable
 				_history_matches(
 					_archive_orders_for_matching(order_snapshot), order_snapshot.task if order_snapshot else None,
 					[*deliveries, *traced.values()],
+					order_companies=order_snapshot.companies if order_snapshot else (),
 				)
 			# Selected records may match by an archived delivery number. Keep the trace for
 			# those system records, without ever treating an archive row as an editable ID.
 			for record in (() if system_only else deliveries):
 				row = record.summary
 				date = row["date"]
-				if company and row["company"] != company:
+				if company and (row["company"] != company or (scoped_archive and "company" not in fields)):
 					continue
 				if (first and (not date or date < first)) or (last and (not date or date > last)):
 					continue
@@ -480,6 +562,7 @@ def _query_deliveries(keyword="", source="formal", company="", from_date="", to_
 	rows = list(archived_rows)
 	formal_count, skipped = 0, 0
 	filters, search = [], []
+	dispatch_filters = []
 	if source != "archive":
 		original_numbers = [name for name, record in traced.items()
 			if term and _matches_keyword(record, term, read_po_no=read_po_no, item_fields=child_fields)]
@@ -492,10 +575,11 @@ def _query_deliveries(keyword="", source="formal", company="", from_date="", to_
 			filters.append(_pending_dispatch(fields))
 		if dispatch_status:
 			if read_dispatch:
-				filters.extend([[DISPATCH_FIELD, "=", dispatch_status], ["custom_auto_fulfilment", "=", 1],
-					["is_return", "=", 0]])
+				dispatch_filters = [[DISPATCH_FIELD, "=", dispatch_status], ["custom_auto_fulfilment", "=", 1],
+					["is_return", "=", 0]]
 			else:
-				filters.append(["name", "=", ""])
+				dispatch_filters = [["name", "=", ""]]
+			filters.extend(dispatch_filters)
 		if po_no:
 			filters.append(_po_condition(po_no, child_fields, traced) if read_po_no else ["name", "=", ""])
 		formal_count = frappe.get_list(DOCTYPE, fields=[{"COUNT": "name", "as": "total"}],
@@ -512,9 +596,31 @@ def _query_deliveries(keyword="", source="formal", company="", from_date="", to_
 	offset = start - skipped
 	page = rows[offset:offset + limit]
 	fulfilment_tasks.annotate_sales_steps(page, stage, company)
+	owner_export_total, export_total = None, None
+	export_source = None
+	if export_filters is None and (expanded or scoped_archive or unavailable):
+		export_total = 0
+		if source != "archive":
+			export_source = "formal"
+			# Count only the system records the export query can read independently of the archive.
+			with job_scope.dispatch_lookup(enabled=False):
+				export_scope, export_search = _delivery_filters(fields, company, first, last, term, child_fields, [])
+				export_scope.extend(dispatch_filters)
+				if po_no:
+					export_scope.append(_po_condition(po_no, child_fields, {}) if read_po_no else ["name", "=", ""])
+				export_total = frappe.get_list(DOCTYPE, fields=[{"COUNT": "name", "as": "total"}],
+					filters=export_scope, or_filters=export_search, order_by="", page_length=1)[0].total
+				owner_export_total = orders._owner_export_total(DOCTYPE, export_scope, export_search, export_total, export_filters)
+				if owner_export_total is not None:
+					export_total = owner_export_total
+	else:
+		owner_export_total = orders._owner_export_total(DOCTYPE, filters, search, formal_count, export_filters)
+	if (expanded or scoped_archive) and "company" not in fields:
+		for row in page:
+			row.pop("company", None)
 	return {
 		"rows": page, "total": len(archived_rows) + formal_count, "read_po_no": read_po_no,
-		"owner_export_total": orders._owner_export_total(DOCTYPE, filters, search, formal_count, export_filters),
+		"owner_export_total": owner_export_total, "export_total": export_total, "export_source": export_source,
 		"task_company": company if task_view else "", "read_dispatch": read_dispatch,
 		"can_reconcile": orders.AMOUNT_FIELDS <= fields and {"rate", "amount"} <= child_fields,
 		"page_size": limit, "history_source": history_source, "history_unavailable": unavailable,
@@ -540,8 +646,8 @@ def _check_delivery_read():
 		frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
 
 
-def _require_archive(doctype, source_hash):
-	snapshot = reconciliation.read_archive(doctype, archive.get_list_history_source(doctype))
+def _require_archive(doctype, source_hash, *, companies=()):
+	snapshot, _source = _archive_view(doctype, companies)
 	if not snapshot:
 		frappe.throw(_("Historical records are unavailable for this import task."), frappe.PermissionError)
 	if snapshot.state["source_hash"] != source_hash:
@@ -552,11 +658,21 @@ def _require_archive(doctype, source_hash):
 @frappe.whitelist(methods=["GET"])
 def get_archived_delivery(row: int, source_hash: str):
 	_check_delivery_read()
-	snapshot = _require_archive(DOCTYPE, source_hash)
+	snapshot = _require_archive(DOCTYPE, source_hash, companies=history.sales_lead_archive_companies(DOCTYPE))
+	protected = amount_protection.enabled()
 	for record in reconciliation.archived_deliveries(snapshot, frappe.get_all("Company", pluck="name")):
 		if record.origins[0] == row:
 			origins = set(record.origins)
 			entries = [entry for entry in snapshot.book["rows"] if entry["row"] in origins]
+			if snapshot.companies or protected:
+				visible = snapshot.visible_columns if snapshot.companies else _delivery_archive_columns(snapshot.book)
+				columns, rows = orders._project_archive_detail(snapshot.book, snapshot.state, entries, visible, doctype=DOCTYPE)
+				if protected:
+					frappe.flags.aki_protected_delivery_detail = "get_archived_delivery"
+				return {
+					"data_import": None, "file_name": snapshot.file_name, "sheet": snapshot.book["sheet"],
+					"columns": columns, "rows": rows,
+				}
 			fields = set(get_permitted_fields(DOCTYPE))
 			return {
 				"data_import": snapshot.task.name, "file_name": snapshot.file_name, "sheet": snapshot.book["sheet"],
@@ -567,6 +683,25 @@ def get_archived_delivery(row: int, source_hash: str):
 				}),
 			}
 	frappe.throw(_("This historical delivery was not found."), frappe.DoesNotExistError)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_delivery_detail(delivery_note: str):
+	"""Return the non-financial detail from the authorised delivery register."""
+	_check_delivery_read()
+	fields = set(get_permitted_fields(DOCTYPE))
+	item_fields = orders._readable_child_fields(ITEM_DOCTYPE, "items", DOCTYPE)
+	companies = job_scope.delivery_overview_companies()
+	with job_scope.dispatch_lookup(delivery_companies=companies, enabled=bool(companies)):
+		rows = frappe.get_list(DOCTYPE,
+			fields=[field for field in DELIVERY_FIELDS if field == "name" or field in fields],
+			filters=[["name", "=", delivery_note]], page_length=1)
+		if not rows:
+			frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
+		detail, = _formal_deliveries(rows, item_fields, {}, read_po_no="po_no" in fields)
+	if amount_protection.enabled():
+		frappe.flags.aki_protected_delivery_detail = "get_delivery_detail"
+	return detail
 
 
 def _formal_delivery_evidence(sales_order, line_names):
@@ -588,18 +723,21 @@ def _formal_delivery_evidence(sales_order, line_names):
 		DOCTYPE, fields=["name", *(field for field in ("posting_date", "is_return", "status") if field in fields)],
 		filters={"docstatus": 1, "name": ["in", sorted({item.parent for item in items})]}, page_length=0,
 	)}
+	read_only = _deliveries_without_form_access(notes)
 	result = defaultdict(list)
 	for item in items:
 		if note := notes.get(item.parent):
 			result[item.so_detail].append({
-				"reference": {"source": "formal", "number": note.name}, "date": note.get("posting_date"),
+				"reference": {"source": "formal", "number": note.name,
+					**({"read_only": True} if note.name in read_only else {})},
+				"date": note.get("posting_date"),
 				"qty": item.get("qty"), "uom": item.get("uom"),
 				"status": "Return" if note.get("is_return") else note.get("status"),
 			})
 	return result
 
 
-def _formal_order_progress(sales_order):
+def _formal_order_progress(sales_order, delivery_companies):
 	header = _formal_orders({sales_order}, ["per_delivered", "docstatus"]).get(sales_order)
 	if not header:
 		frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
@@ -610,8 +748,9 @@ def _formal_order_progress(sales_order):
 	native = _formal_delivery_evidence(sales_order, {line.name for line in lines})
 	historical = {}
 	if header.get("docstatus") == 1 and frappe.has_permission(DOCTYPE, "read"):
-		snapshot, _source, _unavailable = _available_archive("Sales Order")
-		historical = _history_progress(_archive_orders_for_matching(snapshot), snapshot.task if snapshot else None)
+		snapshot, _source, _unavailable = _available_order_archive(allow_scoped=bool(delivery_companies))
+		historical = _history_progress(_archive_orders_for_matching(snapshot), snapshot.task if snapshot else None,
+			order_companies=snapshot.companies if snapshot else (), delivery_companies=delivery_companies)
 	items = []
 	for line in lines:
 		entry = historical.get(("formal", sales_order, line.name))
@@ -628,19 +767,25 @@ def _formal_order_progress(sales_order):
 @frappe.whitelist(methods=["GET"])
 def get_order_delivery_progress(sales_order: str = "", row: int = 0, source_hash: str = ""):
 	orders._check_read()
-	if sales_order:
-		return _formal_order_progress(sales_order)
-	snapshot = _require_archive("Sales Order", source_hash)
-	records = _archive_orders_for_matching(snapshot)
-	for record in records:
-		if record.origins[0] != row or not history._can_use_archive("Sales Order", record.summary["company"]):
-			continue
-		progress = _history_progress(records, snapshot.task)
-		items = []
-		for index, line in orders._archive_item_rows(record.rows):
-			item = _archived_progress_item(record, index, line, progress, with_deliveries=True)
-			item["item_code"] = history._collapse(line["item_code"])[0]
-			item["item_name"] = history._collapse(line["goods_name"] or line["item_name"])[0]
-			items.append(item)
-		return {"source": "archive", "items": items}
+	companies = job_scope.delivery_overview_companies()
+	delivery_archive_companies = history.sales_lead_archive_companies(DOCTYPE)
+	with job_scope.dispatch_lookup(delivery_companies=companies, enabled=bool(companies)):
+		if sales_order:
+			return _formal_order_progress(sales_order, delivery_archive_companies)
+		order_companies = history.sales_lead_archive_companies()
+		snapshot = _require_archive("Sales Order", source_hash, companies=order_companies)
+		records = _archive_orders_for_matching(snapshot)
+		for record in records:
+			if record.origins[0] != row or (not snapshot.companies
+				and not history._can_use_archive("Sales Order", record.summary["company"])):
+				continue
+			progress = _history_progress(records, snapshot.task, order_companies=snapshot.companies,
+				delivery_companies=delivery_archive_companies)
+			items = []
+			for index, line in orders._archive_item_rows(record.rows):
+				item = _archived_progress_item(record, index, line, progress, with_deliveries=True)
+				item["item_code"] = history._collapse(line["item_code"])[0]
+				item["item_name"] = history._collapse(line["goods_name"] or line["item_name"])[0]
+				items.append(item)
+			return {"source": "archive", "items": items}
 	frappe.throw(_("This historical order was not found."), frappe.DoesNotExistError)

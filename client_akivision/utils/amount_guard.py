@@ -33,6 +33,10 @@ INSPECT = "client_akivision.utils.amount_protection.inspect_access"
 PROJECT = "client_akivision.utils.project_purchasing.get_overview"
 ORDERS = "client_akivision.client_akivision.api.unified_sales_orders.get_orders"
 ARCHIVED_ORDER = "client_akivision.client_akivision.api.unified_sales_orders.get_archived_order"
+DELIVERY_DETAILS = {
+	"client_akivision.client_akivision.api.unified_delivery_notes.get_archived_delivery",
+	"client_akivision.client_akivision.api.unified_delivery_notes.get_delivery_detail",
+}
 PROTECTED_KPI = "client_akivision.client_akivision.api.operations_kpi_protected.get_dashboard_data"
 STOCK_REPORT = "frappe.desk.query_report.run"
 STOCK_SCRIPT = "frappe.desk.query_report.get_script"
@@ -400,7 +404,7 @@ def authorize():
 	elif cmd == PROTECTED_KPI:
 		if not kpi.can_open_dashboard():
 			deny()
-	elif cmd == ARCHIVED_ORDER:
+	elif cmd == ARCHIVED_ORDER or cmd in DELIVERY_DETAILS:
 		if (
 			request.method != "GET"
 			or frappe.session.user in (None, "", "Guest")
@@ -747,6 +751,11 @@ def filter_payload(payload, cmd):
 	if cmd == ARCHIVED_ORDER:
 		key = "message" if "message" in payload else "data"
 		if not frappe.flags.get("aki_protected_order_archive"):
+			deny()
+		return {key: payload[key]}
+	if cmd in DELIVERY_DETAILS:
+		key = "message" if "message" in payload else "data"
+		if frappe.flags.get("aki_protected_delivery_detail") != cmd.rsplit(".", 1)[-1]:
 			deny()
 		return {key: payload[key]}
 	if cmd in DESK or cmd in {INSPECT, PROJECT, ORDERS, STOCK_SCRIPT, OUTPUT + "email"}:

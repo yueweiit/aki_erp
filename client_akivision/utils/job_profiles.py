@@ -53,7 +53,7 @@ def definitions(_=str):
 		SALES: Job(sales_roles, selling, _("Sales"), _("Finished stock and assigned projects"),
 			_("Own orders and sales team orders"), _("Sales prices")),
 		LEAD: Job((*sales_roles, "AKI Sales Order Reader"), selling, _("Sales"),
-			_("All sales orders, finished stock and assigned projects"), _("Edit own orders only"), _("Sales prices")),
+			_("All sales orders and deliveries, finished stock and assigned projects"), _("Edit own orders only"), _("Sales prices")),
 		BUY: Job(("Purchase User", "AKI Purchase Price Entry", "AKI Stock Reader", PROJECT_READER),
 			("Buying", "Stock", "Projects", "Contacts", MASTER), _("Purchasing and suppliers"),
 			_("Inventory quantities and assigned projects"), _("Shared within the company"), _("Purchase prices")),

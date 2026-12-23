@@ -366,17 +366,40 @@ class TestUnifiedDeliveryNotes(TestCase):
 		self.assertIsNone(by_number["PO-ONLY"]["order"])
 
 	def test_invalid_archive_configuration_keeps_formal_deliveries_available(self):
+		row = frappe._dict(name="DN-1")
+		count = frappe._dict(total=1)
 		with (
 			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(frappe.permissions, "can_export", return_value=True),
 			patch.object(deliveries, "get_permitted_fields", return_value={"name"}),
 			patch.object(orders, "_readable_child_fields", return_value=set()),
-			patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=1)], [frappe._dict(name="DN-1")]]),
+			patch.object(frappe, "get_list", side_effect=[[count], [row], [count]]),
 			patch.object(history.archive, "get_list_history_source", side_effect=frappe.ValidationError),
 		):
 			result = deliveries.get_deliveries(source="all")
 		self.assertTrue(result["history_unavailable"])
 		self.assertEqual(result["total"], 1)
 		self.assertEqual(result["rows"][0]["number"], "DN-1")
+		self.assertEqual(result["export_total"], 1)
+		self.assertEqual(result["export_source"], "formal")
+
+	def test_linked_order_archive_failure_keeps_formal_delivery_export(self):
+		delivery, = archived_delivery_rows([source_delivery("DN-HISTORY", 2)])
+		with (
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(frappe.permissions, "can_export", return_value=True),
+			patch.object(deliveries, "get_permitted_fields", return_value={"name"}),
+			patch.object(orders, "_readable_child_fields", return_value=set()),
+			patch.object(frappe, "get_list",
+				side_effect=[[frappe._dict(total=1)], [frappe._dict(name="DN-1")], [frappe._dict(total=1)]]),
+			patch.object(deliveries, "_available_archive", side_effect=[(object(), None, False), (None, None, True)]),
+			patch.object(deliveries, "_archived_delivery_results", return_value=([delivery], {})),
+		):
+			result = deliveries.get_deliveries(source="all")
+		self.assertTrue(result["history_unavailable"])
+		self.assertEqual(result["total"], 2)
+		self.assertEqual(result["export_total"], 1)
+		self.assertEqual(result["export_source"], "formal")
 
 	def test_combined_pages_preserve_original_delivery_reference_after_deduplication(self):
 		traced, pending = archived_delivery_rows([

@@ -12,7 +12,7 @@ from frappe.permissions import get_role_permissions, get_user_permissions
 from client_akivision.client_akivision.api.data_import import _sales_excel_serial_date
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import sales_import_staging as staging
-from client_akivision.utils import access_policy, job_profiles, job_scope, order_record_permissions, temporary_customer
+from client_akivision.utils import access_policy, job_scope, order_record_permissions, temporary_customer
 
 
 DOCUMENT_FIELDS = {
@@ -99,15 +99,22 @@ def _archive_role_allows_company(doctype, company, user, *, include_children=Fal
 	return True
 
 
-def sales_lead_archive_companies():
-	"""Companies whose sales orders a sales lead can read without a row-level restriction."""
-	user = frappe.session.user
-	if (job_profiles.LEAD not in job_profiles.assigned(user)
-		or access_policy.SALES_READER not in access_policy.roles(user)):
+def sales_lead_archive_companies(doctype="Sales Order"):
+	"""Companies whose sales documents a sales lead can read without a row-level restriction."""
+	if doctype == "Delivery Note" and access_policy.enabled():
 		return frozenset()
+	user = frappe.session.user
 	return frozenset(
-		company for company in job_scope.companies(user, "Sales Order")
-		if _archive_role_allows_company("Sales Order", company, user, include_children=True)
+		company for company in job_scope.sales_lead_companies(doctype, user)
+		if _archive_role_allows_company(doctype, company, user, include_children=True)
+	)
+
+
+def group_in_company_scope(members, company, companies):
+	"""Only show a group when every row resolves to the same permitted company."""
+	return company in companies and all(
+		member.resolved_company == company and not (member.unassigned or member.company_conflict)
+		for member in members
 	)
 
 
@@ -186,16 +193,24 @@ def _link_po_only_blocks(blocks):
 
 def _group_rows(doctype, rows, companies, customers, *, original_number_field=None):
 	date_field, number_field = DOCUMENT_FIELDS[doctype]
-	company_by_id = {_identity(name): name for name in companies}
-	sole_company = companies[0] if len(companies) == 1 else ""
+	companies = set(companies)
+	names_by_identity = defaultdict(set)
+	for name in companies:
+		names_by_identity[_identity(name)].add(name)
+	unique_names = {key: next(iter(names)) for key, names in names_by_identity.items() if len(names) == 1}
+	sole_company = next(iter(companies)) if len(companies) == 1 else ""
 	blocks = []
 	for row_number, fields in rows:
 		number, number_conflict = _collapse(fields[number_field], field=number_field)
 		original, original_conflict = _collapse(fields.get(original_number_field, ()))
-		company, company_conflict = _collapse(fields["company"])
+		company_cells = fields["company"]
+		resolved = {value if value in companies else unique_names.get(_identity(value)) for value in company_cells}
+		company_conflict = len(resolved) > 1
+		unassigned = company_conflict or None in resolved
+		company = next(iter(resolved)) if resolved and not unassigned else ""
 		party, label, candidates, customer_conflict = _source_customer(fields, customers)
 		date, date_conflict = _collapse(fields[date_field])
-		if not (original or number or company or party or date) and blocks:
+		if not (original or number or company_cells or party or date) and blocks:
 			blocks[-1].rows.append((row_number, fields))
 			continue
 		reference = ("po", _identity(number, field=number_field)) if number else None
@@ -203,9 +218,7 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 			reference = ("original", _identity(original)) if not original_conflict else None
 		blocks.append(frappe._dict(
 			number=number, original=original, reference=reference, date=date,
-			company=company_by_id.get(_identity(company), "") if company else sole_company,
-			unassigned=bool(company and _identity(company) not in company_by_id),
-			company_conflict=company_conflict,
+			company=company, unassigned=unassigned, company_conflict=company_conflict,
 			customer=party, label=label, rows=[(row_number, fields)],
 			customer_id=party if not customer_conflict and party in customers.get(_identity(party), ()) else "",
 			conflict=original_conflict or number_conflict or company_conflict or date_conflict,
@@ -245,11 +258,14 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 			)
 		# A continuation can inherit a unique company only from reliable source rows.
 		block.resolved_company = block.company
-		if not block.company and not any(
+		if not (block.company or block.unassigned) and not any(
 			not customer or not scope[1] or customer == scope[1]
 			for customer in uncertain_companies.get(reference, ())
 		):
-			block.resolved_company = scope[0]
+			block.resolved_company = scope[0] or sole_company
+			if not scope[0] and sole_company:
+				block.company = sole_company
+				scope = (sole_company, scope[1])
 		# Delivery numbers are unique per company even when customer names vary across rows.
 		key = (scope[0], reference, scope[1] if doctype == "Sales Order" else "")
 		groups[key if reference and not block.unassigned else (block.rows[0][0],)].append(block)

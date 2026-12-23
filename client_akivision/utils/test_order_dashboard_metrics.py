@@ -1,4 +1,5 @@
 import json
+from collections import defaultdict
 from datetime import date, timedelta
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
@@ -161,3 +162,31 @@ class TestOrderDashboardMetrics(TestCase):
 		):
 			self.assertEqual(sales_dashboard_history.get_archive_orders("Sales Order", company, "CNY"), ([], False))
 			read_task.assert_not_called()
+
+	def test_archive_companies_preserve_exact_names_and_require_unique_aliases(self):
+		companies = ["East (Lab)", "East （Lab）", "West (Lab)"]
+		for doctype, (_, number_field) in sales_dashboard_history.DOCUMENT_FIELDS.items():
+			with self.subTest(doctype=doctype):
+				def fields(companies=(), number=None):
+					return defaultdict(list, company=list(companies), **{number_field: [number] if number else []})
+
+				rows = [
+					(2, fields([companies[0]], "A")),
+					(3, fields()),
+					(4, fields([companies[1]], "B")),
+					(5, fields(["West （Lab）"], "C")),
+					(6, fields(["East (LAB)"])),
+					(7, fields([companies[0], companies[1]], "D")),
+				]
+				groups = sales_dashboard_history._group_rows(doctype, rows, companies, defaultdict(set))
+				visible = {
+					company: [index for group in groups
+						if sales_dashboard_history.group_in_company_scope(group, company, {company})
+						for member in group for index, _ in member.rows]
+					for company in companies
+				}
+				self.assertEqual(visible, dict(zip(companies, ([2, 3], [4], [5]), strict=True)))
+				blank, = sales_dashboard_history._group_rows(
+					doctype, [(2, fields(number="A"))], [companies[0]], defaultdict(set),
+				)
+				self.assertTrue(sales_dashboard_history.group_in_company_scope(blank, companies[0], {companies[0]}))

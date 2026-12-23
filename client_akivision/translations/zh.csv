@@ -2846,6 +2846,7 @@ Export reconciliation details,导出对账明细
 Export reconciliation details for {0} documents?,确认导出所选 {0} 张送货单的对账明细？
 "Export the current results across all pages ({0} documents), including any historical records?",确认导出所有页的查询结果（共 {0} 张，含匹配的历史记录）？
 Export the {0} selected system documents?,确认导出已勾选的 {0} 张系统单据？
+Export the {0} system documents within your export scope?,确认导出权限范围内的 {0} 张系统单据？
 Generate a reconciliation PDF for {0} documents ({1} lines)?,确认生成客户对账单 PDF（{0} 张单据，共 {1} 行明细）？
 History,历史,Sales register
 Import,导入
@@ -3046,6 +3047,7 @@ Finished stock and assigned projects,成品库存、相关项目
 Own orders and sales team orders,本人负责或参与销售团队的订单
 Sales prices,销售单价
 "All sales orders, finished stock and assigned projects",全部销售订单、成品库存、相关项目
+"All sales orders and deliveries, finished stock and assigned projects",全部销售订单和送货单、成品库存、相关项目
 Edit own orders only,仅可操作本人订单
 Purchasing and suppliers,采购、供应商
 Inventory quantities and assigned projects,库存数量、相关项目

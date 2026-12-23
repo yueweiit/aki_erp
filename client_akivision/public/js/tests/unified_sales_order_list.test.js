@@ -6,9 +6,14 @@ const vm = require("node:vm");
 const script = fs.readFileSync(require.resolve("../unified_sales_order_list.js"), "utf8");
 
 function mount_list(doctype, {
-	number_format = "#,###", progress, deliveries, read_po_no, views = {}, can_export = false, owner_export_total,
+	number_format = "#,###", progress, deliveries, delivery_detail, read_po_no, views = {}, can_export = false,
+	owner_export_total, export_total, export_source, history_unavailable, can_update = false,
 } = {}) {
-	const client_akivision = {sales_history: {render_order_detail() {}}};
+	const updates = [];
+	const client_akivision = {
+		sales_history: {render_order_detail() {}},
+		open_list_export: args => updates.push(args),
+	};
 	const elements = [];
 	const requests = [];
 	const downloads = [];
@@ -29,6 +34,7 @@ function mount_list(doctype, {
 			return element;
 		};
 		element.closest = () => element.parent;
+		element.children = () => elements.filter(child => child.parent === element);
 		element.toggle = visible => {
 			element.visible = visible;
 			return element;
@@ -70,12 +76,15 @@ function mount_list(doctype, {
 				source: "formal", number: "SO-TEST", indicator: {docstatus: 1, per_delivered: progress?.percent},
 			}];
 			const message = url.includes(".get_order_delivery_progress?") ? progress
-				: {rows, total: rows.length, page_size: 20, read_po_no, owner_export_total};
+				: url.includes(".get_delivery_detail?") ? delivery_detail
+					: {rows, total: rows.length, page_size: 20, read_po_no, owner_export_total, export_total,
+						export_source, history_unavailable};
 			return {ok: true, json: async () => ({message})};
 		},
 		frappe: {
 			provide() {}, boot: {aki_fulfilment_views: {[doctype]: views}}, dom: {get_unique_id: () => "test"},
-			listview_settings: {[doctype]: {}}, model: {can_export: () => can_export},
+			listview_settings: {[doctype]: {}},
+			model: {can_export: () => can_export, can_import: () => can_update, can_write: () => can_update},
 			datetime: {str_to_user: s => s}, has_route_options: () => false,
 			confirm(message, action) { confirmations.push(message); action(); },
 			utils: {
@@ -86,6 +95,7 @@ function mount_list(doctype, {
 				$wrapper = element;
 				fields_dict = {detail: {$wrapper: element}};
 				show() {}
+				hide() {}
 			}},
 		},
 		get_number_format: () => number_format,
@@ -96,7 +106,7 @@ function mount_list(doctype, {
 		},
 	});
 	client_akivision.unified_sales_orders.mount(list, !progress && !deliveries, () => {});
-	return {list, settings, elements, requests, downloads, confirmations};
+	return {list, settings, elements, requests, downloads, confirmations, updates};
 }
 
 test("customer PO search combines filters, survives tab changes and clears with the form", () => {
@@ -286,6 +296,41 @@ test("selection uses parent IDs once, ignores historical rows, and resets on a n
 	assert.ok(!("start" in downloads[1].args.filters));
 });
 
+test("read-only company deliveries open details and stay outside register export selections", async () => {
+	const {elements, requests, downloads, confirmations} = mount_list("Delivery Note", {
+		can_export: true, export_total: 1,
+		deliveries: [
+			{source: "formal", number: "DN-OWN", items: []},
+			{source: "formal", number: "DN-OTHER", read_only: true, items: []},
+		],
+		delivery_detail: {display_number: "DN-OTHER", customer_name: "Optics customer", items: [{goods_name: "Lens", qty: 3}]},
+	});
+	await new Promise(setImmediate);
+	assert.ok(elements.some(node => node.props.href === "/desk/delivery-note/DN-OWN"));
+	assert.ok(!elements.some(node => node.props["aria-label"] === "Select DN-OTHER"));
+	elements.find(node => node.tag === "<button>" && node.props.text === "DN-OTHER").events.click();
+	await new Promise(setImmediate);
+	assert.ok(requests.at(-1).includes(".get_delivery_detail?delivery_note=DN-OTHER"));
+	assert.ok(elements.some(node => node.props.text === "Lens"));
+	elements.find(node => node.props.text === "Export").events.click();
+	assert.match(confirmations[0], /1 system documents within your export scope/);
+	assert.equal(downloads[0].args.expected_total, 1);
+});
+
+test("order delivery progress opens a read-only company delivery", async () => {
+	const {elements, requests} = mount_list("Sales Order", {
+		progress: {source: "formal", percent: 50, items: [{
+			deliveries: [{reference: {source: "formal", number: "DN-OTHER", read_only: true}, qty: 3}],
+		}]},
+		delivery_detail: {display_number: "DN-OTHER", items: []},
+	});
+	await new Promise(setImmediate);
+	elements.find(node => node.tag === "<button>" && node.props.text === "50%").events.click();
+	await new Promise(setImmediate);
+	elements.find(node => node.tag === "<button>" && node.props.text === "DN-OTHER").events.click();
+	assert.ok(requests.at(-1).includes(".get_delivery_detail?delivery_note=DN-OTHER"));
+});
+
 test("advanced list preserves the register filters and clears checked system records", async () => {
 	const {elements, list, requests} = mount_list("Sales Order", {
 		can_export: true, deliveries: [{source: "formal", number: "SO-1"}],
@@ -338,6 +383,31 @@ test("owner exports confirm the permitted count, with explicit selections counte
 	elements.find(e => e.props["aria-label"] === "Select DN-1").prop("checked", true).events.change();
 	elements.find(e => e.props.text === "Export (1)").events.click();
 	assert.equal(downloads[1].args.expected_total, 1);
+});
+
+test("historical delivery failures still allow the formal export and update scope returned by the server", async () => {
+	const options = {
+		deliveries: [{source: "formal", number: "DN-OWN"}, {source: "formal", number: "DN-OTHER", read_only: true}],
+		can_export: true, can_update: true, history_unavailable: true,
+	};
+	const formal = mount_list("Delivery Note", {...options, export_total: 1, export_source: "formal"});
+	const blocked = mount_list("Delivery Note", options);
+	const button = (view, label) => view.elements.find(e => e.tag === "<button>" && e.props.text === label);
+	await new Promise(setImmediate);
+	for (const view of [formal, blocked]) button(view, "All deliveries").events.click();
+	await new Promise(setImmediate);
+	assert.ok(formal.elements.some(e => e.props.text === "Historical deliveries are temporarily unavailable."));
+	assert.equal(button(formal, "Export").props.disabled, false);
+	button(formal, "Export").events.click();
+	assert.match(formal.confirmations[0], /1 system documents within your export scope/);
+	assert.equal(formal.downloads[0].args.expected_total, 1);
+	assert.equal(formal.downloads[0].args.filters.source, "formal");
+	formal.elements.find(e => e.props["aria-label"] === "Select DN-OWN").prop("checked", true).events.change();
+	button(formal, "Update template").events.click();
+	assert.equal(formal.updates[0].register_update.filters.source, "formal");
+	assert.deepEqual(Array.from(formal.updates[0].get_checked_items()), ["DN-OWN"]);
+	assert.equal(button(blocked, "Export").props.disabled, true);
+	assert.equal(button(blocked, "Update template").props.disabled, true);
 });
 
 test("Desk hides the register before the hide event and restores both scroll offsets on return", async () => {

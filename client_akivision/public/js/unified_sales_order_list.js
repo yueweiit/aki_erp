@@ -43,8 +43,46 @@ client_akivision.unified_sales_orders = (function () {
 		);
 	}
 
+	function render_delivery_detail(root, data, dialog) {
+		const date = data.date && frappe.datetime.str_to_user(data.date);
+		const status = data.status && __(data.status);
+		$("<p>", {text: [data.display_number, data.customer_name, date, status].filter(Boolean).join(" · ")})
+			.appendTo(root);
+		const grid = $("<div>", {
+			class: "aki-history-grid", role: "region", tabindex: 0, "aria-label": __("Delivery Note"),
+		}).appendTo(root);
+		const table = $("<table>", {class: "aki-history-table"}).appendTo(grid);
+		const head = $("<tr>").appendTo($("<thead>").appendTo(table));
+		for (const label of [__("Customer PO No"), __("System Order No"), __("Goods Name"),
+			__("Internal Model", null, "Sales order list"), __("External Model"), __("Quantity")]) {
+			$("<th>", {text: label, scope: "col"}).appendTo(head);
+		}
+		const body = $("<tbody>").appendTo(table);
+		for (const item of data.items) {
+			const row = $("<tr>").appendTo(body);
+			const cell = text => $("<td>", {text: text || "—"}).appendTo(row);
+			cell(item.po_no);
+			const order = $("<td>", {text: item.order ? "" : "—"}).appendTo(row);
+			if (item.order) document_link(order, item.order, "Sales Order", item.order.number, dialog);
+			cell(item.goods_name);
+			cell(item.internal_model);
+			cell(item.external_model);
+			cell(quantity(item.qty, item.uom));
+		}
+	}
+
 	function document_link(cell, reference, doctype, label, dialog) {
 		if (reference.source === "formal") {
+			if (doctype === "Delivery Note" && reference.read_only) {
+				$("<button>", {
+					type: "button", class: "aki-order-register-link", text: label || reference.number,
+				}).on("click", () => {
+					dialog?.hide();
+					open_detail(__("Delivery Note"), "get_delivery_detail",
+						{delivery_note: reference.number}, true, render_delivery_detail);
+				}).appendTo(cell);
+				return;
+			}
 			$("<a>", {
 				class: "aki-order-register-link", href: frappe.utils.get_form_link(doctype, reference.number),
 				"data-doctype": doctype, "data-name": reference.number,
@@ -284,17 +322,27 @@ client_akivision.unified_sales_orders = (function () {
 				refresh: () => active ? load(0) : listview.refresh(),
 			}});
 		});
+		function export_filters() {
+			return {...filters, ...(result.export_source ? {source: result.export_source} : {})};
+		}
+		function export_blocked() {
+			return mode === "price_review" || filters_changed || !result?.total
+				|| (result.history_unavailable && !result.export_source)
+				|| (result.export_total ?? result.owner_export_total) === 0;
+		}
 		const download = can_export ? button(register_actions, __("Export"), () => {
-			if (!result?.total || result.history_unavailable) return;
+			if (export_blocked()) return;
 			const names = [...selected];
-			const count = names.length || (result.owner_export_total ?? result.total);
+			const count = names.length || (result.export_total ?? result.owner_export_total ?? result.total);
 			if (!count) return frappe.msgprint(__("No matching documents to export."));
-			const args = {doctype, filters: {...filters}, expected_total: count,
+			const args = {doctype, filters: export_filters(), expected_total: count,
 				...(names.length ? {names} : {})};
 			const prompt = names.length ? __("Export the {0} selected system documents?", [names.length])
 				: result.owner_export_total != null
 					? __("Export only the {0} system documents you own out of {1} matching documents?", [count, result.total])
-					: __("Export the current results across all pages ({0} documents), including any historical records?", [count]);
+					: result.export_total != null
+						? __("Export the {0} system documents within your export scope?", [count])
+						: __("Export the current results across all pages ({0} documents), including any historical records?", [count]);
 			frappe.confirm(prompt, () => open_url_post(api + "sales_register_export.download_register", args));
 		}) : null;
 		const operations = can_print || (delivery && can_export) ? menu(__("Actions")) : null;
@@ -309,9 +357,10 @@ client_akivision.unified_sales_orders = (function () {
 		more.add(__("Advanced List"), switch_view);
 		const update = can_export && can_import && model.can_write(doctype)
 			? more.add(__("Update template"), () => {
+				if (export_blocked()) return;
 				const names = [...selected];
 				client_akivision.open_list_export({
-					doctype, register_update: {filters: {...filters}},
+					doctype, register_update: {filters: export_filters()},
 					get_checked_items: () => names, get_filters_for_args: () => [],
 				});
 			}) : null;
@@ -335,8 +384,7 @@ client_akivision.unified_sales_orders = (function () {
 				.prop("disabled", !checkboxes.size);
 			operations?.root.toggle(Boolean(result?.can_reconcile));
 			operations?.toggle.prop("disabled", !n || filters_changed).text(n ? __("Actions ({0})", [n]) : __("Actions"));
-			const disable_export = mode === "price_review" || filters_changed || !result?.total || Boolean(result.history_unavailable)
-				|| result.owner_export_total === 0;
+			const disable_export = export_blocked();
 			download?.prop("disabled", disable_export)
 				.text(n ? __("Export ({0})", [n]) : __("Export"));
 			update?.prop("disabled", disable_export);
@@ -347,6 +395,7 @@ client_akivision.unified_sales_orders = (function () {
 				$("<span>", {class: "aki-register-history-tag", text: __("History", null, "Sales register")}).appendTo(cell);
 				return;
 			}
+			if (row.read_only) return;
 			const box = $("<input>", {type: "checkbox", "aria-label": __("Select {0}", [row.number])})
 				.on("change", () => {
 					if (box.prop("checked")) selected.add(row.number);

@@ -3,7 +3,6 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
-from unicodedata import normalize
 
 import frappe
 from frappe import _
@@ -92,13 +91,7 @@ class SalesOrderArchive:
 	def read(self):
 		if self.companies is None:
 			return archive._workbook(self.task, self.state)
-
-		def read_attachment(task, state):
-			file = archive._bound_archive_attachment(task, state)
-			return file.file_name, file.get_content(encodings=())
-
-		# The approved company scope authorizes the sales-order view of this sealed archive.
-		return archive._sealed_workbook(self.task, self.state, read_attachment)
+		return archive._company_archive_workbook(self.task, self.state)
 
 
 def _check_read():
@@ -147,15 +140,9 @@ def _archive_groups(book, companies):
 
 
 def _archive_group_visible(members, company, companies, *, scoped):
-	if not scoped:
-		return company in companies or (not company and frappe.session.user == "Administrator")
-	if company not in companies:
-		return False
-	# Reject mixed or unresolved source companies even if grouping matched the order number.
-	company_key = history._identity(company)
-	return all(member.resolved_company == company and all(
-		history._identity(value) == company_key for _, fields in member.rows for value in fields["company"]
-	) for member in members)
+	if not scoped and frappe.session.user == "Administrator":
+		return not company or company in companies
+	return history.group_in_company_scope(members, company, companies)
 
 
 def _restricted_columns(book, doctype, *, read_po_no, read_prices, read_amounts, read_sales_person=True,
@@ -198,23 +185,11 @@ def _order_archive_columns(book, fields, item_fields, *, read_sales_person, read
 	if read_amounts:
 		requirements.update(ARCHIVE_AMOUNTS, unclassified_tax="unclassified_tax")
 	extra = {**ARCHIVE_DISPLAY_HEADERS, **history.ORIGINAL_ORDER_HEADERS}
-	visible = {}
-	for index, key in archive.source_columns(DOCTYPE, book["columns"], extra_headers=extra):
-		required = requirements.get(key)
-		if required not in permitted:
-			continue
-		title = normalize("NFKC", book["columns"][index]).strip()
-		explicit = archive.FIELD_SUFFIX.search(title)
-		if explicit:
-			field = explicit[1].lower()
-			if "." not in field and required.startswith("items."):
-				field = f"items.{field}"
-			if field not in permitted:
-				continue
-		if key in ("original_order_no", "delivery_date") and not history._is_order_date_header(title):
-			continue
-		visible[index] = key
-	return visible
+	return {
+		index: key for index, key, title in archive.permitted_source_columns(
+			DOCTYPE, book["columns"], requirements, permitted, extra_headers=extra)
+		if key not in ("original_order_no", "delivery_date") or history._is_order_date_header(title)
+	}
 
 
 def _display_rows(book, doctype, state, rows, permissions):
@@ -228,9 +203,9 @@ def _display_rows(book, doctype, state, rows, permissions):
 	return display
 
 
-def _project_archive_detail(book, state, rows, columns):
+def _project_archive_detail(book, state, rows, columns, *, doctype=DOCTYPE):
 	visible = {index: position for position, index in enumerate(columns)}
-	display = archive._display_archive_rows(book, DOCTYPE, state, rows)
+	display = archive._display_archive_rows(book, doctype, state, rows)
 	for entry in display:
 		entry["values"] = [entry["values"][index] for index in visible]
 		if "zero_rate_columns" in entry:
@@ -827,12 +802,12 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 	page = rows[offset:offset + limit]
 	fulfilment_tasks.annotate_sales_steps(page, stage, company)
 	_add_formal_details(page, item_fields, read_prices)
-	if selected_archive and selected_archive.task and selected_archive.companies is None and any(
+	if selected_archive and selected_archive.task and any(
 		row["source"] == "archive" for row in page
 	):
 		from client_akivision.client_akivision.api.unified_delivery_notes import add_archive_progress
 
-		add_archive_progress(page, all_historical, selected_archive.task)
+		add_archive_progress(page, all_historical, selected_archive.task, order_companies=selected_archive.companies)
 	return {"rows": page, "total": len(historical) + official_count,
 		"owner_export_total": _owner_export_total(DOCTYPE, filters, search, official_count, export_filters),
 		"page_size": limit, "history_source": history_source, "history_unavailable": unavailable,

@@ -56,17 +56,26 @@ class ArchivedDelivery:
 	posted: dict | None = None
 
 
-def read_archive(doctype, source):
+def read_archive(doctype, source, *, companies=()):
 	"""Use the configured task and the existing archived workbook permission checks."""
-	if not source or not source["archived"]:
-		return None
-	task = archive._task(source["data_import"])
+	if companies:
+		name = archive._configured_task_name(doctype)
+		if not name:
+			return None
+		task = frappe.get_doc("Data Import", name)
+		if not archive._matches_task(task):
+			return None
+	else:
+		if not source or not source["archived"]:
+			return None
+		task = archive._task(source["data_import"])
 	state = archive.state_of(task)
 	if not state:
 		return None
-	file_name, content = archive._workbook(task, state)
+	read = archive._company_archive_workbook if companies else archive._workbook
+	file_name, content = read(task, state)
 	book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=doctype)
-	return frappe._dict(task=task, state=state, file_name=file_name, book=book)
+	return frappe._dict(task=task, state=state, file_name=file_name, book=book, companies=companies)
 
 
 def document_state(rows):
@@ -128,18 +137,33 @@ def archived_deliveries(snapshot, companies):
 	) if key in DELIVERY_HEADERS)
 	parsed = dict(history._source_rows("Delivery Note", book, columns=columns))
 	rows = [(row["row"], parsed.get(row["row"], defaultdict(list))) for row in book["rows"]]
-	allowed_companies = {company for company in companies if history._can_use_archive("Delivery Note", company)}
+	scope = snapshot.get("companies")
+	allowed_companies = scope or {company for company in companies if history._can_use_archive("Delivery Note", company)}
+	projected = snapshot.get("visible_columns")
+	if projected is not None:
+		visible_rows = dict(history._source_rows("Delivery Note", book, columns=projected.items()))
+		visible_customers = history._customers(visible_rows.items())
 	for members in history._group_rows("Delivery Note", rows, companies, history._customers(rows)):
 		company = next((member.company for member in members if member.company), "")
-		if company not in allowed_companies and (company or frappe.session.user != "Administrator"):
+		if scope or frappe.session.user != "Administrator":
+			if not history.group_in_company_scope(members, company, allowed_companies):
+				continue
+		elif company and company not in allowed_companies:
 			continue
 		customer = next((member.customer for member in members if member.customer), "")
 		label = next((member.label for member in members if member.label), customer)
 		group_rows = sorted((row for member in members for row in member.rows), key=lambda row: row[0])
 		origins = tuple(index for index, _ in group_rows)
+		number_values = (member.number for member in members)
+		if projected is not None:
+			group_rows = [(index, visible_rows.get(index, defaultdict(list))) for index in origins]
+			customer_fields = {key: [value for _, fields in group_rows for value in fields[key]]
+				for key in history.CUSTOMER_FIELDS}
+			customer, label, _, _ = history._source_customer(customer_fields, visible_customers)
+			number_values = (value for _, fields in group_rows for value in fields["custom_excel_delivery_no"])
 		dates = {history._date(value) for _, row in group_rows for value in row["posting_date"]}
 		day = next(iter(dates)) if len(dates) == 1 else None
-		number, number_conflict = history._collapse(member.number for member in members)
+		number, number_conflict = history._collapse(number_values)
 		status, status_conflict = history._collapse(value for _, row in group_rows for value in row["status"])
 		return_against, return_conflict = history._collapse(
 			value for _, row in group_rows for value in row["return_against"]
@@ -356,6 +380,8 @@ def _delivery_evidence(record, line):
 	summary = record.summary
 	if record.posted:
 		reference = {"source": "formal", "number": record.posted.name}
+		if record.posted.get("read_only"):
+			reference["read_only"] = True
 	else:
 		reference = {"source": "archive", "number": summary["original_number"], **summary["history"][0]}
 	return {

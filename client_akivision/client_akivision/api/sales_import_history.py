@@ -102,6 +102,21 @@ def source_columns(doctype, headers, *, extra_headers=None):
 	return columns
 
 
+def permitted_source_columns(doctype, headers, requirements, permitted, *, extra_headers=None):
+	for index, key in source_columns(doctype, headers, extra_headers=extra_headers):
+		required = requirements.get(key)
+		if required not in permitted:
+			continue
+		title = normalize("NFKC", headers[index]).strip()
+		if explicit := FIELD_SUFFIX.search(title):
+			field = explicit[1].lower()
+			if "." not in field and required.startswith("items."):
+				field = f"items.{field}"
+			if field not in permitted:
+				continue
+		yield index, key, title
+
+
 def state_of(doc):
 	if not staging.in_scope(doc):
 		return
@@ -233,6 +248,15 @@ def _legacy_attachment(doc, state):
 	file = _bound_archive_attachment(doc, state)
 	file.check_permission("read")
 	return file.file_name, file.get_content(encodings=())
+
+
+def _company_archive_workbook(task, state):
+	"""Read the sealed workbook after the caller establishes a document and company scope."""
+	def read_attachment(task, state):
+		file = _bound_archive_attachment(task, state)
+		return file.file_name, file.get_content(encodings=())
+
+	return _sealed_workbook(task, state, read_attachment)
 
 
 def _protect_legacy_archive(file):
