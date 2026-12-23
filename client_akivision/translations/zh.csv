@@ -1925,6 +1925,18 @@ No matching deliveries,未找到匹配的送货单
 Deliveries {0}–{1} of {2},第 {0}–{1} 张送货单 · 共 {2} 张
 The delivery list could not be loaded.,暂时无法读取送货单列表。
 Internal Model,内部型号,Sales order list
+Internal Model,内部型号,Sales inventory
+Enter the internal model as text.,请用文本输入内部型号。
+Sample Stock,样品库存
+Not configured,未配置
+Clear Source Filters,清除来源筛选
+Invalid filters,筛选条件无效
+Selected items,所选物料
+Selected warehouses,所选仓库
+Selected items and warehouses,所选物料及仓库
+{0} ({1}),{0}（{1}）
+Scope: {0}. A dash means this stock was excluded by the filter.,本次仅统计{0}。“—”表示该类库存未纳入本次查询。
+You will receive a download link by email when the inventory report is ready.,库存报表生成后，下载链接将发送至您的邮箱。
 Goods Name,货物名称
 Order Total Amount,订单总金额
 Archive needs review,待核对
@@ -3053,11 +3065,11 @@ All business modules and delegated project actions,全部业务模块，可代�
 All business documents,全部业务单据
 Permitted companies,授权公司
 Transaction prices and costs,业务单价和成本
-Finished stock and assigned projects,成品库存、相关项目
+"Finished goods and sample stock by model, assigned projects",按内部型号查看成品及样品库存、相关项目
 Own orders and sales team orders,本人负责或参与销售团队的订单
 Sales prices,销售单价
 "All sales orders, finished stock and assigned projects",全部销售订单、成品库存、相关项目
-"All sales orders and deliveries, finished stock and assigned projects",全部销售订单和送货单、成品库存、相关项目
+"All sales orders and deliveries, finished goods and sample stock by model, assigned projects",全部销售订单和送货单、按内部型号查看成品及样品库存、相关项目
 Edit own orders only,仅可操作本人订单
 Purchasing and suppliers,采购、供应商
 Inventory quantities and assigned projects,库存数量、相关项目

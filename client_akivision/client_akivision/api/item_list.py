@@ -2,6 +2,8 @@ import frappe
 from frappe import _
 from frappe.utils import cint, flt
 
+from client_akivision.utils import job_scope
+from client_akivision.utils.access_policy_inventory import sales_warehouses
 from client_akivision.utils.item_categories import product_table_filters
 
 
@@ -18,8 +20,25 @@ def _parse_item_codes(item_codes):
 	return codes
 
 
+def _sales_locations(company):
+	# Older product lookups have no company selector. Never mix balances of two
+	# companies or make editing a product depend on having a default company.
+	company = company or frappe.defaults.get_user_default("Company")
+	if not company:
+		companies = frappe.get_list("Warehouse", filters={"disabled": 0, "is_group": 0},
+			pluck="company", distinct=True, order_by="company", limit_page_length=2)
+		if len(companies) != 1 or not companies[0]:
+			return set()
+		company = companies[0]
+	frappe.has_permission("Company", "select", doc=company, throw=True)
+	finished, samples = sales_warehouses(company)
+	return finished | samples
+
+
 @frappe.whitelist()
-def get_item_list_stock_context(item_codes=None, warehouse=None, include_zero_qty=0, view=None, product_scope=None):
+def get_item_list_stock_context(
+	item_codes=None, warehouse=None, include_zero_qty=0, view=None, product_scope=None, company=None,
+):
 	"""Return read-only warehouse stock and reorder context for Item List rows."""
 	if view == "sales_product":
 		from client_akivision.utils.item_product_identity import can_view_products
@@ -56,11 +75,17 @@ def get_item_list_stock_context(item_codes=None, warehouse=None, include_zero_qt
 	allowed_codes = {row.name for row in item_rows}
 	if not allowed_codes:
 		return {"items": {}}
-	allowed_warehouses = set(frappe.get_list("Warehouse", pluck="name", limit_page_length=0))
+	sales_summary = view == "sales_product" and job_scope.sales_inventory_summary()
+	if sales_summary:
+		# Product details and older order forms still call this endpoint directly.
+		allowed_warehouses = _sales_locations(company)
+	else:
+		allowed_warehouses = set(frappe.get_list("Warehouse", pluck="name", limit_page_length=0))
 	if warehouse and warehouse not in allowed_warehouses:
 		frappe.throw(_("You do not have permission to read this warehouse."), frappe.PermissionError)
 	if not allowed_warehouses:
-		return {"items": {row.name: {"stock_uom": row.stock_uom, "warehouses": [], "reorder_levels": []} for row in item_rows}, "warehouse": warehouse}
+		empty = {row.name: {"stock_uom": row.stock_uom, "warehouses": [], "reorder_levels": []} for row in item_rows}
+		return {"items": empty, "warehouse": warehouse, **({"stock_unavailable": True} if sales_summary else {})}
 
 	bin_filters = {"item_code": ["in", list(allowed_codes)], "warehouse": ["in", list(allowed_warehouses)]}
 	if warehouse:

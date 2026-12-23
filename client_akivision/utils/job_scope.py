@@ -108,6 +108,12 @@ def finished_only(profiles):
 	return bool(profiles & jobs.SELLERS) and not profiles & (jobs.MANAGERS | OPERATORS | {jobs.BUY, jobs.ENGINEERING})
 
 
+def sales_inventory_summary():
+	from client_akivision.utils import access_policy as policy
+
+	return finished_only(jobs.assigned()) and not policy.can_view_inventory_value()
+
+
 def finished_item(item_alias):
 	return f"{item_alias}.item_group={frappe.db.escape(FINISHED_GOODS_ITEM_GROUP)}"
 

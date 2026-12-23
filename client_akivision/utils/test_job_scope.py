@@ -19,6 +19,7 @@ from werkzeug.wrappers import Request, Response
 from client_akivision.client_akivision.api import sales_import_history as archive, sales_register_export
 from client_akivision.client_akivision.api import unified_sales_orders as orders
 from client_akivision.client_akivision.api import unified_delivery_notes as deliveries
+from client_akivision.client_akivision.report.realtime_inventory import realtime_inventory as inventory
 from client_akivision.utils import access_policy as policy
 from client_akivision.utils import amount_guard
 from client_akivision.utils import job_profiles as jobs
@@ -720,6 +721,201 @@ class TestJobScope(unittest.TestCase):
 			params.docname = self.prefix+"SO2"
 			with self.assertRaises(frappe.PermissionError):
 				frappe.handler.upload_file()
+
+	def test_sales_inventory_by_model_unit_and_storage(self):
+		from frappe.desk.query_report import build_xlsx_data, run
+
+		p = self.prefix
+		record("Warehouse", p+"TREE", company=self.company, disabled=0, is_group=1, lft=5999, rgt=6012)
+		frappe.db.set_value("Company", self.company, "default_fg_warehouse", p+"TREE")
+		frappe.db.set_value("Warehouse", p+"OTHER", "custom_aki_is_sample_warehouse", 1)
+		frappe.db.set_value("Warehouse", p+"WIP", "custom_aki_stock_state", "Hold")
+		for index, wh in enumerate(("TRANSIT", "DISABLED", "LOAN")):
+			record("Warehouse", p+wh, company=self.company, disabled=int(wh == "DISABLED"), is_group=0,
+				lft=6006+2*index, rgt=6007+2*index, warehouse_type="Transit" if wh == "TRANSIT" else None,
+				custom_aki_is_sample_warehouse=int(wh == "LOAN"))
+			record("Bin", p+wh+"FIN", item_code=p+"FIN", warehouse=p+wh, actual_qty=40)
+		frappe.db.set_value("Company", self.company, "custom_aki_sample_away_warehouse", p+"LOAN")
+		frappe.db.set_value("Item", p+"FIN", {"custom_internal_model": " Lens_A ", "stock_uom": "Nos"})
+		frappe.db.set_value("Item", p+"RAW", {"custom_internal_model": "Lens_A", "stock_uom": "Nos"})
+		for code, model, unit, qty in (
+			("SECOND", "Lens_A", "Nos", 3), ("PACK", "Lens_A", "Box", 7),
+			("NOMODEL", "", "Nos", 12), ("ZERO", "Lens_B", "Nos", 0),
+			("DISABLED", "Lens_A", "Nos", 19),
+		):
+			record("Item", p+code, item_code=p+code, item_group=job_scope.FINISHED_GOODS_ITEM_GROUP,
+				is_stock_item=1, is_sales_item=1, disabled=int(code == "DISABLED"), custom_internal_model=model, stock_uom=unit)
+			if qty:
+				record("Bin", p+"FG"+code, item_code=p+code, warehouse=p+"FG", actual_qty=qty)
+		fields = ["internal_model", "finished_qty", "sample_qty", "stock_uom"]
+		for profile in jobs.SELLERS:
+			frappe.set_user(self.users[profile])
+			response = run("Realtime Inventory", filters={"company": self.company, "show_zero_finished_goods": 1})
+			self.assertFalse(response["add_total_row"])
+			self.assertEqual([c["fieldname"] for c in response["columns"]], fields)
+			rows = response["result"]
+			self.assertEqual([(r["internal_model"], r["stock_uom"], r["finished_qty"], r["sample_qty"])
+				for r in rows], [("Lens_A", "Box", 7, 0), ("Lens_A", "Nos", 5, 2)])
+			self.assertTrue(all(set(row) == set(fields) for row in rows))
+			self.assertEqual(amount_guard._stock_quantities(response)["result"], rows)
+			export, _, _ = build_xlsx_data(frappe._dict(response), include_hidden_columns=True)
+			self.assertEqual(export[1:], [["Lens_A", 7, 0, "Box"], ["Lens_A", 5, 2, "Nos"]])
+			for query, expected in (("lens_b", [0]), ("Lens%", []), ("  LENS_A ", [7, 5]), (p+"FIN", [])):
+				result = inventory.execute({"company": self.company, "internal_model": query})
+				self.assertEqual([r.finished_qty for r in result[1]], expected)
+			for branch, expected, excluded in (("FG", (2, "—"), 2), ("OTHER", ("—", 2), 1)):
+				columns, (one,), message, *_ = inventory.execute({"company": self.company,
+					"item_code": json.dumps([p+"FIN"]), "warehouse": p+branch})
+				self.assertEqual((one.finished_qty, one.sample_qty), expected)
+				self.assertEqual(columns[excluded]["fieldtype"], "Data")
+				self.assertEqual(columns[3-excluded]["fieldtype"], "Float")
+				self.assertIn(frappe._("Selected items and warehouses"), message)
+				self.assertIn(frappe._("Selected items and warehouses"), columns[1]["label"])
+				self.assertNotIn(p, message)
+			columns, (one,), message, *_ = inventory.execute({"company": self.company, "item_code": [p+"FIN"]})
+			self.assertEqual((one.finished_qty, one.sample_qty), (2, 2))
+			self.assertIn(frappe._("Selected items"), message)
+			self.assertIn(frappe._("Selected items"), columns[2]["label"])
+			self.assertFalse(inventory.execute({"company": self.company, "item_code": p+"RAW"})[1])
+			with self.assertRaises(frappe.ValidationError):
+				inventory.execute({"company": self.company, "internal_model": ["Lens_A"]})
+			with self.assertRaises(frappe.PermissionError):
+				inventory.execute({"company": self.company, "warehouse": "foreign"})
+
+	def test_sales_product_stock_excludes_quarantine_and_foreign_warehouses(self):
+		from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
+
+		p = self.prefix
+		record("Company", p+"SECOND", company_name=p+"SECOND", abbr=p[-7:], default_currency="CNY")
+		frappe.db.set_value("Company", self.company, "default_fg_warehouse", p+"FG")
+		frappe.db.set_value("Warehouse", p+"OTHER", "custom_aki_is_sample_warehouse", 1)
+		frappe.db.set_value("Warehouse", p+"WIP", "custom_aki_stock_state", "Quarantine")
+		frappe.db.set_value("Bin", p+"WIPFIN", "actual_qty", 100)
+		frappe.db.set_value("Bin", p+"FGFIN", "actual_qty", 0)
+		frappe.db.set_value("Item", p+"FIN", {"custom_internal_model": "X", "stock_uom": "Nos"})
+		for profile in jobs.SELLERS:
+			frappe.set_user(self.users[profile])
+			args = dict(item_codes=[p+"FIN"], view="sales_product", include_zero_qty=1, company=self.company)
+			stock = get_item_list_stock_context(**args)["items"][p+"FIN"]
+			one, = inventory.execute({"company": self.company, "item_code": [p+"FIN"]})[1]
+			self.assertEqual((one.finished_qty, one.sample_qty), (0, 2))
+			self.assertEqual({r["warehouse"]: r["actual_qty"] for r in stock["warehouses"]},
+				{p+"FG": one.finished_qty, p+"OTHER": one.sample_qty})
+			with self.assertRaises(frappe.PermissionError):
+				get_item_list_stock_context(**args, warehouse=p+"WIP")
+			with self.assertRaises(frappe.PermissionError):
+				get_item_list_stock_context(**{**args, "company": p+"SECOND"})
+			with patch.object(frappe.defaults, "get_user_default", return_value=None):
+				self.assertEqual(get_item_list_stock_context(**{**args, "company": None})["items"][p+"FIN"], stock)
+		frappe.set_user("Administrator")
+		raw = get_item_list_stock_context(**args)["items"][p+"FIN"]
+		self.assertIn(p+"WIP", [r["warehouse"] for r in raw["warehouses"]])
+
+	def test_scoped_sales_inventory_downloads_preserve_scope_without_item_codes(self):
+		import csv
+		from io import StringIO
+
+		from openpyxl import load_workbook
+
+		from client_akivision.utils import access_policy_inventory
+
+		p = self.prefix
+		frappe.db.set_value("Company", self.company, "default_fg_warehouse", p+"FG")
+		frappe.db.set_value("Warehouse", p+"OTHER", "custom_aki_is_sample_warehouse", 1)
+		frappe.db.set_value("Item", p+"FIN", {"custom_internal_model": "X", "stock_uom": "Nos"})
+		filters = dict(company=self.company, item_code=[p+"FIN"], warehouse=p+"FG", internal_model="X")
+		for profile in jobs.SELLERS:
+			frappe.set_user(self.users[profile])
+			for fmt, ext in (("Excel", "xlsx"), ("CSV", "csv")):
+				for include in (0, 1):
+					params = frappe._dict(cmd="frappe.desk.query_report.export_query", report_name="Realtime Inventory",
+						file_format_type=fmt, filters=json.dumps(filters), include_filters=include,
+						applied_filters=json.dumps({"Item": p+"FIN"}))
+					response = frappe._dict()
+					request = Request.from_values(path="/api/method/" + params.cmd, method="POST")
+					with (
+						request,
+						patch.object(frappe.local, "request", request, create=True),
+						patch.object(frappe.local, "form_dict", params),
+						patch.object(frappe.local, "response", response),
+					):
+						policy.before_request()
+						frappe.handler.execute_cmd(params.cmd)
+					self.assertEqual(response.filename, frappe._("Realtime Inventory")+"."+ext)
+					if fmt == "Excel":
+						book = load_workbook(BytesIO(response.filecontent), read_only=True)
+						rows = list(book.active.values)
+						book.close()
+					else:
+						rows = list(csv.reader(StringIO(response.filecontent.decode())))
+					self.assertNotIn(p+"FIN", str(rows))
+					self.assertNotIn(p+"FG", str(rows))
+					self.assertEqual(self.company in str(rows), bool(include))
+					self.assertIn(frappe._("Selected items and warehouses"), rows[-2][1])
+					self.assertEqual((rows[-1][0], float(rows[-1][1]), rows[-1][2]), ("X", 2, "—"))
+			params.export_in_background = 1
+			with (
+				patch.object(frappe.local, "form_dict", params),
+				patch("frappe.desk.utils.send_report_email") as delivery,
+				patch.object(frappe, "enqueue") as queue,
+			):
+				access_policy_inventory.export_query()
+				task, = queue.call_args.args
+				options = queue.call_args.kwargs
+				task(options["params"], options["csv_params"], background=True)
+				self.assertEqual(delivery.call_args.args[1], frappe._("Realtime Inventory"))
+				self.assertNotIn(p+"FIN", delivery.call_args.args[3].decode())
+				with patch.object(job_scope, "sales_inventory_summary", return_value=False):
+					with self.assertRaises(frappe.PermissionError):
+						task(options["params"], options["csv_params"], background=True)
+				delivery.assert_called_once()
+
+	def test_inventory_export_hook_preserves_other_reports_and_export_permissions(self):
+		from client_akivision.utils import access_policy_inventory
+
+		params = frappe._dict(report_name="Realtime Inventory", filters={"company": self.company})
+		frappe.set_user(self.users[jobs.WAREHOUSE])
+		with patch.object(frappe.local, "form_dict", params), patch("frappe.desk.query_report.export_query") as native:
+			access_policy_inventory.export_query()
+			native.assert_called_once_with()
+		frappe.set_user(self.users[jobs.SALES])
+		with patch.object(frappe.local, "form_dict", params), patch("frappe.desk.query_report.export_query") as native:
+			params.report_name = "Stock Balance"
+			access_policy_inventory.export_query()
+			native.assert_called_once_with()
+			params.report_name = "Realtime Inventory"
+			with (
+				patch("frappe.permissions.can_export", side_effect=frappe.PermissionError) as can_export,
+				patch("frappe.desk.query_report._export_query") as export,
+				patch.object(frappe, "enqueue") as queue,
+			):
+				for background in (0, 1):
+					params.export_in_background = background
+					with self.assertRaises(frappe.PermissionError):
+						access_policy_inventory.export_query()
+					can_export.assert_called_with("Item", raise_exception=True)
+				queue.assert_not_called()
+				export.assert_not_called()
+
+	def test_sales_inventory_ignores_other_locations_and_distinguishes_unconfigured_samples(self):
+		p = self.prefix
+		frappe.db.set_value("Company", self.company, "default_fg_warehouse", p+"FG")
+		frappe.db.set_value("Item", p+"FIN", {"custom_internal_model": "A", "stock_uom": "Nos"})
+		frappe.set_user(self.users[jobs.SALES])
+		columns, rows = inventory.inventory_rows(frappe._dict(company=self.company), include_values=True)
+		self.assertEqual(columns[2]["fieldtype"], "Data")
+		self.assertEqual([dict(r) for r in rows], [dict(internal_model="A", finished_qty=2,
+			sample_qty=frappe._("Not configured"), stock_uom="Nos")])
+		frappe.set_user("Administrator")
+		frappe.db.set_value("Warehouse", p+"OTHER", "custom_aki_is_sample_warehouse", 1)
+		record("User Permission", p+"LIMIT", allow="Warehouse", user=self.users[jobs.SALES],
+			for_value=p+"FG", apply_to_all_doctypes=0, applicable_for="Warehouse")
+		self.addCleanup(frappe.clear_cache, user=self.users[jobs.SALES])
+		frappe.clear_cache(user=self.users[jobs.SALES])
+		frappe.set_user(self.users[jobs.SALES])
+		self.assertEqual(inventory.execute({"company": self.company})[1], rows)
+		with self.assertRaises(frappe.PermissionError):
+			inventory.execute({"company": self.company, "warehouse": p+"OTHER"})
 
 	def test_inventory_by_job(self):
 		for name in jobs.SELLERS:

@@ -1,4 +1,5 @@
 from collections import defaultdict
+from decimal import Decimal
 
 import frappe
 from frappe import _
@@ -11,6 +12,7 @@ from client_akivision.utils import access_policy as policy, job_profiles, job_sc
 from client_akivision.utils.access_policy_inventory import (
     get_finished_goods_bins,
     pending_production_column,
+    sales_warehouses,
     show_current_zero_finished_goods,
     visible_item_groups,
     visible_warehouse_names,
@@ -19,10 +21,10 @@ from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
 def execute(filters=None):
-    return inventory_rows(frappe._dict(filters or {}), include_values=policy.can_view_inventory_value())
+    return _inventory_report(frappe._dict(filters or {}), include_values=policy.can_view_inventory_value())
 
 
-def _item_scope(filters, item_groups):
+def _item_scope(filters, item_groups, *, sales=False):
     requested = filters.get("item_code")
     if isinstance(requested, str):
         requested = frappe.parse_json(requested) if requested.startswith("[") else [requested]
@@ -44,17 +46,107 @@ def _item_scope(filters, item_groups):
         item_filters["item_group"] = FINISHED_GOODS_ITEM_GROUP
     fields = ["name", "item_name", "stock_uom", "item_group"]
     meta = frappe.get_meta("Item")
-    fields.extend(field for field in ("custom_version", "custom_applicable_model") if meta.has_field(field))
+    if sales:
+        if not meta.has_field("custom_internal_model"):
+            return {}
+        item_filters["disabled"] = 0
+        fields = ["name", "stock_uom", "custom_internal_model"]
+    else:
+        fields.extend(field for field in ("custom_version", "custom_applicable_model") if meta.has_field(field))
     return {r.name: r for r in frappe.get_list("Item", filters=item_filters, fields=fields, limit_page_length=0)}
 
 
 def inventory_rows(filters, *, include_values):
+    """Keep the two-value contract for quantity-only callers."""
+    return _inventory_report(filters, include_values=include_values)[:2]
+
+
+def _source_scope(filters):
+    items = filters.get("item_code") or filters.get("item_group")
+    if filters.get("warehouse"):
+        return _("Selected items and warehouses") if items else _("Selected warehouses")
+    return _("Selected items") if items else None
+
+
+def _sales_inventory(company, filters, scope):
+    search = filters.get("internal_model")
+    if search is not None and not isinstance(search, str):
+        frappe.throw(_("Enter the internal model as text."))
+    search = (search or "").strip().casefold()
+    finished, samples = sales_warehouses(company)
+    # A category outside a link's scope is unknown, not a zero balance.
+    locations = finished | samples
+    if filters.get("warehouse"):
+        locations &= visible_warehouse_names(company, filters.warehouse, include_disabled=False)
+    show_finished = bool(finished & locations)
+    show_samples = bool(samples & locations)
+
+    def quantity_column(label, fieldname, included):
+        # Preserve the scope in print, CSV and Excel even when filter captions are off.
+        return {
+            "label": _("{0} ({1})").format(label, scope) if scope else label,
+            "fieldname": fieldname, "fieldtype": "Float" if included else "Data",
+            "width": 260 if scope else 150,
+        }
+
+    columns = [
+        {"label": _("Internal Model", context="Sales inventory"), "fieldname": "internal_model",
+         "fieldtype": "Data", "width": 220},
+        quantity_column(_("Finished Goods Inventory"), "finished_qty", show_finished),
+        quantity_column(_("Sample Stock"), "sample_qty", show_samples),
+        {"label": _("Unit"), "fieldname": "stock_uom", "fieldtype": "Data", "width": 90},
+    ]
+    if not locations:
+        return columns, []
+    groups = visible_item_groups(filters.item_group) if filters.get("item_group") else None
+    items = _item_scope(filters, groups, sales=True)
+    models = {}
+    for code, item in items.items():
+        model = (item.custom_internal_model or "").strip()
+        if model and search in model.casefold():
+            models[code] = (model, item.stock_uom or "")
+    if not models:
+        return columns, []
+
+    # Current physical balances only. Read neither valuation nor purchase/production projections.
+    bins = frappe.get_list(
+        "Bin", filters={"warehouse": ["in", sorted(locations)], "item_code": ["in", list(models)]},
+        fields=["item_code", "warehouse", "actual_qty"], limit_page_length=0,
+    )
+    finished_totals, sample_totals = defaultdict(Decimal), defaultdict(Decimal)
+    for position in bins:
+        totals = sample_totals if position.warehouse in samples else finished_totals
+        totals[models[position.item_code]] += Decimal(str(position.actual_qty or 0))
+
+    missing_finished = "—" if finished else _("Not configured")
+    missing_samples = "—" if samples else _("Not configured")
+    rows = []
+    for model, unit in sorted(set(models.values())):
+        finished_qty, sample_qty = finished_totals[model, unit], sample_totals[model, unit]
+        if not (finished_qty or sample_qty or search or filters.get("item_code")):
+            continue
+        rows.append(frappe._dict(
+            internal_model=model, stock_uom=unit,
+            finished_qty=flt(finished_qty) if show_finished else missing_finished,
+            sample_qty=flt(sample_qty) if show_samples else missing_samples,
+        ))
+    return columns, rows
+
+
+def _inventory_report(filters, *, include_values):
     company = filters.get("company") or frappe.defaults.get_user_default("Company")
     if not company:
         frappe.throw(_("Please select a company."))
     frappe.has_permission("Company", "select", doc=company, throw=True)
     for doctype in ("Item", "Bin", "Warehouse"):
         frappe.has_permission(doctype, "read", throw=True)
+
+    if job_scope.sales_inventory_summary():
+        scope = _source_scope(filters)
+        columns, rows = _sales_inventory(company, filters, scope)
+        message = _("Scope: {0}. A dash means this stock was excluded by the filter.").format(scope) if scope else None
+        # Never total across different units in the Desk table or its exports.
+        return columns, rows, message, None, None, True
 
     to_date = getdate(filters.get("to_date") or nowdate())
     from_date = getdate(filters.get("from_date") or to_date)

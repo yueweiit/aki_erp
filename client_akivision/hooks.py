@@ -890,6 +890,7 @@ boot_session.append("client_akivision.utils.customer_numbering.boot_session")
 
 override_whitelisted_methods.update({
 	"frappe.desk.desktop.get_desktop_page": "client_akivision.utils.inventory_navigation.get_desktop_page",
+	"frappe.desk.query_report.export_query": "client_akivision.utils.access_policy_inventory.export_query",
 	"erpnext.stock.utils.get_latest_stock_qty": "client_akivision.utils.access_policy_inventory.latest_stock_qty",
 	"erpnext.stock.dashboard.item_dashboard.get_data": "client_akivision.utils.access_policy_inventory.stock_dashboard",
 })

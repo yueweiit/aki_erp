@@ -362,6 +362,7 @@ def configure(bootinfo):
 	bootinfo["aki_inventory"] = {
 		"report": available, "details": details,
 		"values": full, "landing": only_stock and available, "reader": limited,
+		"sales_summary": job_scope.sales_inventory_summary(),
 	}
 	if protected and available:
 		# QueryReport normally opens the full Report document, including script and roles.

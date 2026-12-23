@@ -205,6 +205,9 @@ class TestAccessPolicy(unittest.TestCase):
 	def test_product_lookup_does_not_expose_other_sales_orders_or_warehouses(self):
 		from client_akivision.client_akivision.api.unified_sales_orders import product_progress
 
+		# Both locations qualify for sales. The warehouse permission must still exclude W2.
+		frappe.db.set_value("Company", PREFIX+"COMPANY", "default_fg_warehouse", PREFIX+"W1")
+		frappe.db.set_value("Warehouse", PREFIX+"W2", "custom_aki_is_sample_warehouse", 1)
 		record("AKI Finished Item Group", PREFIX+"PRODUCT-GROUP", parent=policy.SETTINGS,
 			parenttype=policy.SETTINGS, parentfield="finished_item_groups", item_group="成品")
 		frappe.clear_document_cache(policy.SETTINGS, policy.SETTINGS)

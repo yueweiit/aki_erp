@@ -93,6 +93,7 @@ class TestJobAccess(unittest.TestCase):
 				boot = self.boot(user)
 				full = name in ("AKI Finance", "AKI General Management")
 				master = name == "AKI Master Data"
+				self.assertEqual(boot.aki_inventory["sales_summary"], name in ("AKI Sales", "AKI Sales Lead"))
 				self.assertEqual("operations-kpi-dashboard" in boot.page_info, full)
 				self.assertEqual((boot.aki_job_home["target"] or {}).get("entity") == "operations-kpi-dashboard", full)
 				if master:

@@ -214,8 +214,13 @@ def get_sales_product_detail(item_code, product_scope=None):
 		frappe.throw(_("产品不存在或无权查看。"), frappe.PermissionError)
 	from client_akivision.client_akivision.api.item_list import get_item_list_stock_context
 	can_stock = all(frappe.has_permission(dt, "read") for dt in ("Bin", "Warehouse"))
-	stock = get_item_list_stock_context([item_code], include_zero_qty=1, view="sales_product",
-		product_scope=product_scope)["items"].get(item_code, {}) if can_stock else {}
+	stock = {}
+	if can_stock:
+		context = get_item_list_stock_context([item_code], include_zero_qty=1, view="sales_product",
+			product_scope=product_scope)
+		can_stock = not context.get("stock_unavailable")
+		if can_stock:
+			stock = context["items"].get(item_code, {})
 	return {"product": items[0], "stock": stock, "can_view_stock": can_stock,
 		"can_edit": policy.can_maintain_items() and bool(frappe.has_permission("Item", "write", doc=item_code)),
 		"prices": []}

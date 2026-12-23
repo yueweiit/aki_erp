@@ -73,3 +73,97 @@ test("unit cost keeps currency formatting on rows and has no additive total", ()
 	assert.equal(render(30, {is_total_row: true}), "");
 	assert.equal(col.fieldtype, "Data");
 });
+
+function loadReport(access) {
+	const frappe = {
+		query_reports: {},
+		boot: { aki_inventory: access },
+		defaults: { get_user_default: () => "Company 1" },
+		datetime: { system_datetime: () => "2026-12-23 10:11:12" },
+		utils: { escape_html: value => value.replaceAll("<", "&lt;") },
+	};
+	vm.runInNewContext(source, { frappe, __: (key, args, context) =>
+		key === "Internal Model" && context === "Sales inventory" ? "内部型号" : key });
+	return frappe.query_reports["Realtime Inventory"];
+}
+
+test("sales users filter by company and model, preserving only exact scope from legacy links", async () => {
+	const report = loadReport({sales_summary: true});
+	const visible = Array.from(report.filters).filter(f => !f.hidden);
+	assert.deepEqual(visible.map(f => f.fieldname), ["company", "internal_model"]);
+	assert.equal(visible[0].default, "Company 1");
+	assert.equal(visible[1].label, "内部型号");
+	assert.equal(report.formatter("<b>", {}, {fieldname: "internal_model"}), "&lt;b>");
+	const filters = {company: "Company 1", item_code: ["ITEM-1", "ITEM-2"], warehouse: "Store", internal_model: "ABC"};
+	let clear;
+	let refreshes = 0;
+	const view = {
+		page: {add_inner_button: (_, handler) => { clear = handler; return {remove() {}}; }},
+		get_filter_value: key => filters[key],
+		get_filter: key => ({set_value: value => { filters[key] = value; }}),
+		refresh() { refreshes++; },
+	};
+	report.onload(view);
+	assert.deepEqual(filters.item_code, ["ITEM-1", "ITEM-2"]);
+	await clear();
+	assert.deepEqual(filters, {company: "Company 1", item_code: "", warehouse: "", internal_model: "ABC"});
+	assert.equal(refreshes, 1);
+	assert.equal(view._no_refresh, false);
+});
+
+test("source filters stay in the live inventory query but out of PDF filenames", async () => {
+	const report = loadReport({sales_summary: true});
+	const filters = {company: "A", internal_model: "M", item_code: ["ITEM-1"], item_group: "FG", warehouse: "Store"};
+	const view = {
+		page: {add_inner_button() {}}, report_settings: report,
+		get_filter_value: key => filters[key], get_filter_values: () => filters,
+		async pdf_report() {return Object.values(this.get_filter_values()).join("_");},
+	};
+	report.onload(view);
+	report.onload(view);
+	assert.equal(await view.pdf_report(), "A_M");
+	assert.deepEqual(view.get_filter_values().item_code, ["ITEM-1"]);
+	view.report_settings = {};
+	assert.equal(await view.pdf_report(), "A_M_ITEM-1_FG_Store");
+});
+
+function orderStock(inventory, protectedMode = false) {
+	const script = fs.readFileSync(path.join(__dirname, "../sales_product_stock.js"), "utf8");
+	const handlers = {};
+	const calls = [];
+	const frappe = {
+		boot: {aki_inventory: inventory, aki_amount_protection: {enabled: protectedMode}},
+		user_roles: ["Sales User"], model: {can_read: () => true},
+		ui: {form: {on(dt, events) {handlers[dt] = events;}}},
+		set_route: (...args) => calls.push(args),
+		msgprint: message => calls.push(message),
+		call: options => {calls.push(options); return new Promise(() => {});},
+	};
+	vm.runInNewContext(script, {window: {}, frappe, __: key => key});
+	let open;
+	const doc = {company: "Selected Company", items: [{item_code: "A"}, {}, {item_code: "A"}, {item_code: "B"}]};
+	handlers["Sales Order"].refresh({doc, add_custom_button(_label, handler) {open = handler;}});
+	return {open, calls, doc};
+}
+
+test("sales order stock uses the scoped report and the order company, never the raw warehouse popup", async () => {
+	const {open, calls, doc} = orderStock({sales_summary: true, report: true});
+	await open();
+	assert.deepEqual(JSON.parse(JSON.stringify(calls)), [
+		["query-report", "Realtime Inventory", {company: doc.company, item_code: ["A", "B"]}],
+	]);
+	doc.company = "";
+	await open();
+	assert.equal(calls[1], "Please select a company.");
+	doc.items = [];
+	await open();
+	assert.equal(calls[2], "请先选择产品。");
+	assert.equal(orderStock({sales_summary: true, report: false}).open, undefined);
+	assert.equal(orderStock({sales_summary: true, report: true}, true).open, undefined);
+});
+
+test("inventory detail users keep the existing warehouse dialog", () => {
+	const {open, calls} = orderStock({sales_summary: false, report: true});
+	open();
+	assert.equal(calls[0].method, "client_akivision.client_akivision.api.item_list.get_item_list_stock_context");
+});

@@ -5,8 +5,30 @@ from frappe import _
 from frappe.utils import cint, flt, getdate, nowdate
 from frappe.utils.nestedset import get_descendants_of
 
-from client_akivision.utils import access_policy as policy, job_profiles, job_scope
+from client_akivision.utils import access_policy as policy, job_profiles, job_scope, sample_loan_settings
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
+
+
+def sales_warehouses(company):
+	"""Only usable storage locations count. Sample locations take precedence inside the FG tree."""
+	away = sample_loan_settings.warehouses(company)[1]
+	samples = set(sample_loan_settings.storage_warehouses(company, visible=True)) - {away}
+	default = frappe.db.get_value("Company", company, "default_fg_warehouse")
+	root = default and frappe.db.get_value(
+		"Warehouse", {"company": company, "name": default, "disabled": 0}, ["lft", "rgt"], as_dict=True
+	)
+	if not root:
+		return set(), samples
+	leaves = frappe.get_list(
+		"Warehouse",
+		filters={"company": company, "disabled": 0, "is_group": 0, "lft": ["between", [root.lft, root.rgt]]},
+		fields=["name", "warehouse_type", "custom_aki_stock_state"], limit_page_length=0,
+	)
+	finished = {
+		row.name for row in leaves
+		if row.warehouse_type != "Transit" and (row.custom_aki_stock_state or "Available") == "Available"
+	}
+	return finished - samples - {away}, samples
 
 
 def visible_warehouse_names(company, requested=None, *, include_disabled=True):
@@ -66,6 +88,63 @@ def execute(filters):
 	from client_akivision.client_akivision.report.realtime_inventory.realtime_inventory import inventory_rows
 
 	return inventory_rows(frappe._dict(filters or {}), include_values=False)
+
+
+@frappe.whitelist()
+def export_query():
+	"""Keep native report execution, but never name a sales download after its hidden item codes."""
+	from frappe.desk import query_report
+
+	form = frappe.form_dict
+	if form.get("report_name") != "Realtime Inventory" or not job_scope.sales_inventory_summary():
+		return query_report.export_query()
+
+	from frappe.desk.reportview import clean_params, parse_json
+	from frappe.desk.utils import pop_csv_params
+
+	params = frappe._dict(form)
+	csv_params = pop_csv_params(params)
+	clean_params(params)
+	parse_json(params)
+	params.custom_columns = []
+	# Only visible filters belong in the workbook, even with an older Desk client.
+	filters = params.filters or {}
+	if not isinstance(filters, dict):
+		frappe.throw(_("Invalid filters"))
+	params.applied_filters = {
+		_("Company"): filters.get("company"),
+		_("Internal Model", context="Sales inventory"): filters.get("internal_model"),
+	}
+	if not cint(params.export_in_background):
+		return _sales_export(params, csv_params)
+
+	_check_sales_export()
+	frappe.enqueue(_sales_export, params=params, csv_params=csv_params, background=True,
+		queue="long", now=frappe.flags.in_test)
+	frappe.msgprint(_("You will receive a download link by email when the inventory report is ready."))
+
+
+def _check_sales_export():
+	from client_akivision.utils import amount_protection
+
+	# Permissions and the sales layout may have changed while the request was queued.
+	if amount_protection.enabled() or not job_scope.sales_inventory_summary():
+		frappe.throw(_("Not permitted"), frappe.PermissionError)
+	ref_doctype = frappe.get_cached_value("Report", "Realtime Inventory", "ref_doctype")
+	frappe.permissions.can_export(ref_doctype, raise_exception=True)
+
+
+def _sales_export(params, csv_params, background=False):
+	from frappe.desk.query_report import _export_query
+	from frappe.desk.utils import provide_binary_file, send_report_email
+
+	_check_sales_export()
+	_native_name, extension, content = _export_query(frappe._dict(params), csv_params, populate_response=False)
+	name = _("Realtime Inventory")
+	if background:
+		email = frappe.get_cached_value("User", frappe.session.user, "email")
+		return send_report_email(email, name, extension, content, attached_to_name="Realtime Inventory")
+	provide_binary_file(name, extension, content)
 
 
 @frappe.whitelist()

@@ -4,8 +4,12 @@
 	const can_view = () => !frappe.boot.aki_amount_protection?.enabled &&
 		frappe.model.can_read("Warehouse") && frappe.model.can_read("Item") &&
 		["Sales User", "Sales Manager", "System Manager"].some(role => frappe.user_roles.includes(role));
-	async function show_stock(item_codes) {
+	async function show_stock(item_codes, company) {
 		if (!item_codes.length) return frappe.msgprint(__("请先选择产品。"));
+		if (frappe.boot.aki_inventory?.sales_summary) {
+			if (!company) return frappe.msgprint(__("Please select a company."));
+			return frappe.set_route("query-report", "Realtime Inventory", {company, item_code: item_codes});
+		}
 		const response = await frappe.call({
 			method: "client_akivision.client_akivision.api.item_list.get_item_list_stock_context",
 			args: { item_codes, include_zero_qty: 1, view: "sales_product" }, freeze: true,
@@ -40,7 +44,14 @@
 	});
 	frappe.ui.form.on("Sales Order", {
 		refresh(frm) {
-			if (can_view() && frappe.model.can_read("Bin")) frm.add_custom_button(__("查看产品库存"), () => show_stock([...new Set((frm.doc.items || []).map(row => row.item_code).filter(Boolean))]));
+			const inventory = frappe.boot.aki_inventory;
+			if (inventory?.sales_summary && !inventory.report) return;
+			if (can_view() && frappe.model.can_read("Bin")) {
+				frm.add_custom_button(__("查看产品库存"), () => {
+					const codes = (frm.doc.items || []).map(row => row.item_code).filter(Boolean);
+					return show_stock([...new Set(codes)], frm.doc.company);
+				});
+			}
 		},
 	});
 })();

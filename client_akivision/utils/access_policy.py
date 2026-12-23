@@ -583,6 +583,8 @@ def before_request():
 	form = frappe.form_dict
 	path = getattr(getattr(frappe.local, "request", None), "path", "")
 	cmd = form.get("cmd") or path.split("/method/")[-1]
+	if cmd == "client_akivision.utils.access_policy_inventory.export_query":
+		cmd = "frappe.desk.query_report.export_query"
 	if cmd.startswith("frappe.desk.query_report.") and not can_view_inventory_value():
 		# Never reuse prepared data or a saved custom layout with linked cost columns.
 		report = form.get("report_name")

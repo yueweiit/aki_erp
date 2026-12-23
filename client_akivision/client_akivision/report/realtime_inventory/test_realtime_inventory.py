@@ -1,4 +1,5 @@
-from unittest.mock import patch
+from contextlib import contextmanager
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import frappe
@@ -7,6 +8,20 @@ from frappe.utils import add_days, nowdate
 
 from client_akivision.client_akivision.report.realtime_inventory import realtime_inventory as report
 from client_akivision.utils import access_policy_inventory
+
+
+@contextmanager
+def inventory_lists(**options):
+	# Frappe also loads permissions via get_all -> get_list on a cold metadata cache.
+	original = frappe.get_list
+	visible = Mock(**options)
+
+	def get_list(doctype, *args, **kwargs):
+		fetch = visible if doctype in {"Item", "Warehouse"} else original
+		return fetch(doctype, *args, **kwargs)
+
+	with patch.object(frappe, "get_list", get_list):
+		yield visible
 
 
 class TestRealtimeInventory(IntegrationTestCase):
@@ -68,7 +83,7 @@ class TestRealtimeInventory(IntegrationTestCase):
 			patch.object(report, "unassigned_purchase", return_value=({}, {})),
 			patch.object(report, "get_historical_locations", return_value={}),
 			patch.object(report, "get_finished_goods_bins", return_value=bins) as finished_bins,
-			patch.object(frappe, "get_list", return_value=[
+			inventory_lists(return_value=[
 				frappe._dict(name=row.item_code, item_group="成品", item_name=row.item_code) for row in bins
 			]),
 		):
@@ -98,7 +113,7 @@ class TestRealtimeInventory(IntegrationTestCase):
 			patch.object(frappe, "has_permission", return_value=True),
 			patch.object(report, "visible_warehouse_names", return_value={"visible"}),
 			patch.object(report, "get_finished_goods_bins", return_value=bins) as finished_bins,
-			patch.object(frappe, "get_list", return_value=items),
+			inventory_lists(return_value=items),
 			patch.object(report, "execute_stock_balance", return_value=([], [])),
 			patch.object(report, "get_purchase_in_transit", return_value={}),
 			patch.object(report, "get_historical_locations", return_value={}),
@@ -166,7 +181,7 @@ class TestRealtimeInventory(IntegrationTestCase):
 			patch.object(report, "visible_warehouse_names", return_value={"inside"}),
 			patch.object(report, "inventory_locations", return_value={}),
 			patch.object(report, "execute_stock_balance", return_value=([], [])),
-			patch.object(frappe, "get_list", return_value=[
+			inventory_lists(return_value=[
 				frappe._dict(name=item, item_name=item, item_group=group, stock_uom="Nos")
 			]) as visible,
 		):
@@ -183,7 +198,7 @@ class TestRealtimeInventory(IntegrationTestCase):
 			patch.object(report, "execute_stock_balance", return_value=([], [
 				frappe._dict(warehouse=wh, item_code=item, bal_qty=4) for wh in ("inside", "outside")
 			])) as balance,
-			patch.object(frappe, "get_list", side_effect=[warehouse_rows,
+			inventory_lists(side_effect=[warehouse_rows,
 				[frappe._dict(name=item, item_name=item, stock_uom="Nos")]]),
 		):
 			_, restricted = access_policy_inventory.execute(
@@ -194,7 +209,7 @@ class TestRealtimeInventory(IntegrationTestCase):
 	def test_group_warehouse_only_returns_visible_leaves(self):
 		rows = [frappe._dict(name=name, lft=lft, rgt=rgt, is_group=group)
 			for name, lft, rgt, group in [("parent", 2, 9, 1), ("child", 3, 4, 0), ("outside", 10, 11, 0)]]
-		with patch.object(frappe, "get_list", return_value=rows):
+		with inventory_lists(return_value=rows):
 			self.assertEqual(report.visible_warehouse_names("one", "parent"), {"child"})
 			with self.assertRaises(frappe.PermissionError):
 				report.visible_warehouse_names("one", "hidden")

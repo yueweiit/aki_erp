@@ -677,6 +677,9 @@ def _rows(result, dt):
 def _stock_quantities(report):
 	# Reports can contain display totals and charts outside the result array.
 	safe = {
+		"internal_model",
+		"finished_qty",
+		"sample_qty",
 		"item_code",
 		"item_name",
 		"warehouses",
