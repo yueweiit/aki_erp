@@ -180,10 +180,8 @@ def action_for(doc):
 		return "available" if staging.can_offer(doc) else "preview"
 
 
-@frappe.whitelist(methods=["GET"])
-def get_list_history_source(reference_doctype: str):
-	"""Resolve the site's configured import task without exposing workbook content."""
-	name = next(
+def _configured_task_name(reference_doctype):
+	return next(
 		(
 			task
 			for (site, task), doctype in staging.TASKS.items()
@@ -191,6 +189,12 @@ def get_list_history_source(reference_doctype: str):
 		),
 		None,
 	)
+
+
+@frappe.whitelist(methods=["GET"])
+def get_list_history_source(reference_doctype: str):
+	"""Resolve the site's configured import task without exposing workbook content."""
+	name = _configured_task_name(reference_doctype)
 	if not name or not frappe.has_permission(reference_doctype, "read"):
 		return
 	try:
@@ -213,9 +217,8 @@ def _task(name, *, lock=False):
 	return doc
 
 
-def _legacy_attachment(doc, state):
+def _bound_archive_attachment(doc, state):
 	file = frappe.get_doc("File", state["attachment"])
-	file.check_permission("read")
 	if not (
 		file.is_private
 		and (file.file_url or "").startswith("/private/files/")
@@ -223,6 +226,12 @@ def _legacy_attachment(doc, state):
 		and file.attached_to_name == doc.name
 	):
 		frappe.throw(_("The archived workbook does not belong to this task."), frappe.PermissionError)
+	return file
+
+
+def _legacy_attachment(doc, state):
+	file = _bound_archive_attachment(doc, state)
+	file.check_permission("read")
 	return file.file_name, file.get_content(encodings=())
 
 
@@ -284,21 +293,28 @@ class SalesHistoryFileMixin:
 			frappe.throw(_("Archived workbooks are read-only."))
 
 
-def _workbook(doc, state):
+def _sealed_workbook(doc, state, read_attachment):
 	try:
-		if not state:
-			if not doc.import_file:
-				frappe.throw(_("The workbook attachment could not be read."))
-			file, content = staging.read_original(doc, staging.state_of(doc), attached_only=True)
-			return file.file_name, content
 		if state.get("snapshot"):
 			file_name = state["file_name"]
 			content = _snapshot_path(state["snapshot"]).read_bytes()
 		else:
-			file_name, content = _legacy_attachment(doc, state)
+			file_name, content = read_attachment(doc, state)
 		if hashlib.sha256(content).hexdigest() != state["source_hash"]:
 			frappe.throw(_("The archived workbook no longer matches the original."))
 		return file_name, content
+	except FileNotFoundError, frappe.DoesNotExistError:
+		frappe.throw(_("The workbook attachment could not be read."))
+
+
+def _workbook(doc, state):
+	if state:
+		return _sealed_workbook(doc, state, _legacy_attachment)
+	try:
+		if not doc.import_file:
+			frappe.throw(_("The workbook attachment could not be read."))
+		file, content = staging.read_original(doc, staging.state_of(doc), attached_only=True)
+		return file.file_name, content
 	except FileNotFoundError, frappe.DoesNotExistError:
 		frappe.throw(_("The workbook attachment could not be read."))
 

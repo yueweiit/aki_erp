@@ -1,12 +1,24 @@
 """Run on the disposable access site. No changes to responsibility settings or business records persist."""
 
+import hashlib
+import json
+import tempfile
 import unittest
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 import frappe
+import frappe.handler
+from frappe.core.doctype.file.file import File
+from openpyxl import Workbook
+from werkzeug.test import EnvironBuilder
+from werkzeug.wrappers import Request, Response
 
+from client_akivision.client_akivision.api import sales_import_history as archive, unified_sales_orders as orders
 from client_akivision.utils import access_policy as policy
+from client_akivision.utils import amount_guard
 from client_akivision.utils import job_profiles as jobs
 from client_akivision.utils import job_scope, project_workbench, test_job_access
 from client_akivision.utils.access_policy_inventory import visible_warehouse_names
@@ -91,6 +103,148 @@ class TestJobScope(unittest.TestCase):
 		self.assertTrue(frappe.has_permission("Sales Order", "write", doc=self.prefix+"SO1"))
 		self.check_scope(jobs.LEAD, "Delivery Note", "DN1")
 		self.check_scope(jobs.BUY, "Purchase Order", "PO0", "PO1")
+
+	def test_sales_leads_can_read_scoped_archived_orders_without_import_permission(self):
+		frappe.set_user("Administrator")
+		lead_and_seller = test_job_access.TestJobAccess.user(jobs.LEAD, jobs.SALES)
+		record("Employee", self.prefix+"ARCHIVE-LEAD", user_id=lead_and_seller, status="Active", company=self.company)
+		other = frappe.db.get_value("Company", {"name": ["!=", self.company]}, "name")
+		self.assertTrue(other)
+		book = Workbook()
+		book.active.append([
+			"编号", "公司", "公司 [company]", "客户名称", "客户订单号", "订单日期",
+			"货物名称", "数量", "含税单价", "含税总计", "币种", "采购成本", "明细不含税金额", "明细税额",
+		])
+		for index, (company, second_company) in enumerate((
+			(self.company, None), (other, None), (self.company, other), (None, None),
+		), 1):
+			book.active.append([
+				f"ARCHIVE-{index}", company, second_company, "Archive customer", f"PO-ARCHIVE-{index}",
+				"2024-04-25", "Archive lens", 2, 35, 70, "CNY", "COST-PRIVATE", "62.17", "7.83",
+			])
+		book.active.append([
+			"ARCHIVE-1", None, None, "Archive customer", "PO-ARCHIVE-1", "2024-04-25",
+			"Included sleeve", 1, 0, None, "CNY", None, 0, 0,
+		])
+		with BytesIO() as output:
+			book.save(output)
+			content = output.getvalue()
+		book.close()
+		digest = hashlib.sha256(content).hexdigest()
+		state = {"snapshot": "a"*32, "file_name": "Archive.xlsx", "source_hash": digest}
+		task = record("Data Import", self.prefix+"ARCHIVE", reference_doctype="Sales Order",
+			import_type="Insert New Records", owner="Administrator", template_options=json.dumps({archive.KEY: state}))
+		with tempfile.TemporaryDirectory() as private:
+			snapshot = Path(private)/"Archive.xlsx"
+			snapshot.write_bytes(content)
+			with (
+				patch.dict(archive.staging.TASKS, {(frappe.local.site, task.name): "Sales Order"}, clear=True),
+				patch.object(archive, "_snapshot_path", return_value=snapshot),
+			):
+				for user in (self.users[jobs.LEAD], lead_and_seller):
+					frappe.set_user(user)
+					self.assertIsNone(archive.get_list_history_source("Sales Order"))
+					page = orders.get_orders(company=self.company)
+					archived, = (r for r in page["rows"] if r["source"] == "archive")
+					self.assertEqual(page["total"], 4)
+					self.assertEqual(archived["number"], "ARCHIVE-1")
+					self.assertEqual(archived["amount"], 70)
+					self.assertEqual(len(archived["items"]), 2)
+					self.assertEqual(archived["items"][0]["unit_price"], 35)
+					self.assertEqual(orders.get_orders(source="archive", keyword="PO-ARCHIVE-1")["total"], 1)
+					self.assertEqual(orders.get_orders(source="archive", keyword="COST-PRIVATE")["total"], 0)
+					detail = orders.get_archived_order(2, digest)
+					self.assertIsNone(detail["data_import"])
+					self.assertEqual([row["row"] for row in detail["rows"]], [2, 6])
+					self.assertNotIn("采购成本", detail["columns"])
+					self.assertNotIn("COST-PRIVATE", detail["rows"][0]["values"])
+					with self.assertRaises(frappe.PermissionError):
+						archive.download_source(task.name)
+					with self.assertRaises(frappe.ValidationError):
+						orders.get_archived_order(2, "stale")
+					for row in (3, 4, 5):
+						with self.assertRaises(frappe.PermissionError):
+							orders.get_archived_order(row, digest)
+
+				native_fields = orders.get_permitted_fields
+
+				def restricted_fields(doctype, *args, **kwargs):
+					fields = native_fields(doctype, *args, **kwargs)
+					if doctype == orders.ITEM_DOCTYPE:
+						return set(fields) - {"qty", "net_amount", "tax_amount"}
+					return fields
+
+				with patch.object(orders, "get_permitted_fields", side_effect=restricted_fields):
+					result, = orders.get_orders(source="archive")["rows"]
+					self.assertTrue(all(item["qty"] is None for item in result["items"]))
+					self.assertEqual(result["amount"], 70)
+					self.assertEqual(result["items"][0]["unit_price"], 35)
+					self.assertEqual(orders.get_orders(source="archive", keyword="62.17")["total"], 0)
+					columns = orders.get_archived_order(2, digest)["columns"]
+					self.assertFalse({"数量", "明细不含税金额", "明细税额"} & set(columns))
+
+				with patch.object(orders.amount_protection, "allowed", return_value=False):
+					protected = orders.get_orders(source="archive")["rows"][0]
+					self.assertIsNone(protected["amount"])
+					self.assertNotIn("unit_price", protected["items"][0])
+					self.assertNotIn("含税单价", orders.get_archived_order(2, digest)["columns"])
+
+				self._check_protected_archive_request(2, digest, other)
+				frappe.set_user("Administrator")
+				self._check_protected_archive_request(2, digest, other)
+				self._check_protected_archive_request(4, digest, other, company_verified=False)
+
+				frappe.set_user(self.users[jobs.SALES])
+				self.assertEqual(orders.get_orders(source="archive")["total"], 0)
+				with self.assertRaises(frappe.PermissionError):
+					orders.get_archived_order(2, digest)
+
+				frappe.set_user("Administrator")
+				# A permissible company cannot stand in for a native restriction on a child link.
+				record("User Permission", self.prefix+"LEAD-ITEM", user=lead_and_seller, allow="Item",
+					for_value=self.prefix+"FIN", apply_to_all_doctypes=1)
+				frappe.clear_cache(user=lead_and_seller)
+				frappe.set_user(lead_and_seller)
+				self.assertEqual(orders.get_orders(source="archive")["total"], 0)
+
+				frappe.set_user("Administrator")
+				attachment = record("File", self.prefix+"ARCHIVE-FILE", file_name="Archive.xlsx",
+					file_url="/private/files/QA.xlsx", is_private=1, attached_to_doctype="Data Import",
+					attached_to_name=task.name, owner="Administrator")
+				legacy = {"attachment": attachment.name, "source_hash": digest}
+				frappe.db.set_value("Data Import", task.name, "template_options", json.dumps({archive.KEY: legacy}))
+				frappe.set_user(self.users[jobs.LEAD])
+				with patch.object(File, "get_content", return_value=content) as read_file:
+					self.assertEqual(orders.get_orders(source="archive")["total"], 1)
+					self.assertEqual(orders.get_archived_order(2, digest)["file_name"], "Archive.xlsx")
+					read_file.assert_called_with(encodings=())
+					frappe.set_user("Administrator")
+					frappe.db.set_value("File", attachment.name, "attached_to_name", "Another import")
+					frappe.set_user(self.users[jobs.LEAD])
+					self.assertEqual(orders.get_orders(source="archive")["total"], 0)
+					with self.assertRaises(frappe.PermissionError):
+						orders.get_archived_order(2, digest)
+
+	def _check_protected_archive_request(self, row, digest, other_company, *, company_verified=True):
+		cmd = amount_guard.ARCHIVED_ORDER
+		request = Request(EnvironBuilder(path=f"/api/method/{cmd}").get_environ())
+		for company in (other_company, self.company):
+			with (
+				patch.object(frappe.local, "request", request, create=True),
+				patch.object(frappe.local, "form_dict", frappe._dict(row=row, source_hash=digest)),
+				patch.dict(frappe.flags),
+				patch.object(orders.amount_protection, "enabled", return_value=True),
+				patch.object(orders.amount_protection, "grants", return_value={company: {"sales"}}),
+			):
+				amount_guard.authorize()
+				detail = frappe.handler.execute_cmd(cmd)
+				response = Response(frappe.as_json({"message": detail}), mimetype="application/json")
+				amount_guard.after_request(response, request)
+				self.assertEqual(response.status_code, 200)
+				detail = response.get_json()["message"]
+				self.assertIsNone(detail["data_import"])
+				self.assertNotIn("采购成本", detail["columns"])
+				self.assertEqual("含税单价" in detail["columns"], company_verified and company == self.company)
 
 	def _grant_warehouse(self, user):
 		record("User Permission", self.prefix+"GRANT"+uuid4().hex[:6], allow="Warehouse",

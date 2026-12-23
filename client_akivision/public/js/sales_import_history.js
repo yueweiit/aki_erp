@@ -371,11 +371,13 @@ client_akivision.sales_history = (function () {
 		$("<span>", {text: __("Worksheet {0}", [data.sheet])}).appendTo(meta);
 		const actions = $("<div>", {class: "aki-history-toolbar"}).appendTo(root);
 		const toggle = $("<button>", {type: "button", class: "btn btn-default btn-sm"}).appendTo(actions);
-		$("<a>", {
-			class: "btn btn-default btn-sm",
-			text: __("Download original workbook"),
-			href: url("download_source", {data_import: data.data_import}),
-		}).appendTo(actions);
+		if (data.data_import) {
+			$("<a>", {
+				class: "btn btn-default btn-sm",
+				text: __("Download original workbook"),
+				href: url("download_source", {data_import: data.data_import}),
+			}).appendTo(actions);
+		}
 		const grid = $("<div>", {
 			class: "aki-history-grid", role: "region", tabindex: 0, "aria-label": __("Historical sales records"),
 		}).appendTo(root);

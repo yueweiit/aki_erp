@@ -232,6 +232,22 @@ class TestUnifiedSalesOrders(TestCase):
 		self.assertEqual(list(orders._select_archive([alpha, beta], "ac012", "", date(2026, 8, 1), None)), [alpha])
 		self.assertEqual(list(orders._select_archive([alpha, beta], "po-12", "", None, None)), [alpha, beta])
 
+	def test_archive_continuation_cannot_inherit_a_company_from_an_ambiguous_order(self):
+		def line(company):
+			return [company, "Buyer Alpha", "AC012", "PO-12", "2026-08-01", "OLD-001",
+				None, "CNY", "Stock A", 2, 10]
+
+		for other in ("Other Company", "Unknown Company"):
+			with self.subTest(other=other):
+				book = orders.archive._read_rows(workbook_data(rows=[line("Test Company"), line(None), line(other)]),
+					limit=None, include_numbers=True, archive_doctype=orders.DOCTYPE)
+				with patch.object(orders.history, "_customers", return_value=defaultdict(set)):
+					groups = orders._archive_groups(book, ["Test Company", "Other Company"])
+				continuation_group = next(group for group in groups
+					if any(index == 3 for member in group for index, _ in member.rows))
+				self.assertFalse(orders._archive_group_visible(continuation_group, "Test Company",
+					{"Test Company"}, scoped=True))
+
 	def test_archive_search_matches_original_items_and_other_columns_on_continuation_rows(self):
 		active = self.read_test_archive()
 		for term in ("stock b", "archive-only note"):

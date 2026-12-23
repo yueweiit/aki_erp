@@ -32,6 +32,7 @@ OUTPUT = "client_akivision.utils.amount_output."
 INSPECT = "client_akivision.utils.amount_protection.inspect_access"
 PROJECT = "client_akivision.utils.project_purchasing.get_overview"
 ORDERS = "client_akivision.client_akivision.api.unified_sales_orders.get_orders"
+ARCHIVED_ORDER = "client_akivision.client_akivision.api.unified_sales_orders.get_archived_order"
 PROTECTED_KPI = "client_akivision.client_akivision.api.operations_kpi_protected.get_dashboard_data"
 STOCK_REPORT = "frappe.desk.query_report.run"
 STOCK_SCRIPT = "frappe.desk.query_report.get_script"
@@ -399,6 +400,14 @@ def authorize():
 	elif cmd == PROTECTED_KPI:
 		if not kpi.can_open_dashboard():
 			deny()
+	elif cmd == ARCHIVED_ORDER:
+		if (
+			request.method != "GET"
+			or frappe.session.user in (None, "", "Guest")
+			or request.path not in {f"/api/method/{cmd}", f"/api/v1/method/{cmd}", f"/api/v2/method/{cmd}"}
+			or frappe.override_whitelisted_method(cmd) != cmd
+		):
+			deny()
 	elif cmd == INSPECT or cmd in ADMIN_METHODS:
 		policy.require_admin()
 	elif cmd in {"frappe.client.delete", "frappe.desk.reportview.delete_items"}:
@@ -735,6 +744,11 @@ def filter_payload(payload, cmd):
 		return {key: data}
 	if cmd == STOCK_REPORT:
 		return {k: _stock_quantities(payload[k]) for k in ("message", "data") if k in payload}
+	if cmd == ARCHIVED_ORDER:
+		key = "message" if "message" in payload else "data"
+		if not frappe.flags.get("aki_protected_order_archive"):
+			deny()
+		return {key: payload[key]}
 	if cmd in DESK or cmd in {INSPECT, PROJECT, ORDERS, STOCK_SCRIPT, OUTPUT + "email"}:
 		return payload
 	result = {}

@@ -12,7 +12,7 @@ from frappe.permissions import get_role_permissions, get_user_permissions
 from client_akivision.client_akivision.api.data_import import _sales_excel_serial_date
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import sales_import_staging as staging
-from client_akivision.utils import access_policy, order_record_permissions, temporary_customer
+from client_akivision.utils import access_policy, job_profiles, job_scope, order_record_permissions, temporary_customer
 
 
 DOCUMENT_FIELDS = {
@@ -76,11 +76,18 @@ def _can_use_archive(doctype, company):
 		and not access_policy.enabled()
 	):
 		return False
+	return _archive_role_allows_company(doctype, company, user)
+
+
+def _archive_role_allows_company(doctype, company, user, *, include_children=False):
 	meta = frappe.get_meta(doctype)
 	roles = get_role_permissions(meta, user=user)
 	if not roles.get("read") or roles.get("if_owner", {}).get("read") is not None:
 		return False
-	links = {df.options for df in meta.get_link_fields() if not df.ignore_user_permissions}
+	metas = [meta]
+	if include_children:
+		metas.extend(frappe.get_meta(df.options) for df in meta.get_table_fields())
+	links = {df.options for record in metas for df in record.get_link_fields() if not df.ignore_user_permissions}
 	for link, entries in get_user_permissions(user).items():
 		applicable = [e["doc"] for e in entries if e.get("applicable_for") in (None, "", doctype)]
 		if not applicable:
@@ -90,6 +97,18 @@ def _can_use_archive(doctype, company):
 		if link != "Company" and link in links | {doctype}:
 			return False
 	return True
+
+
+def sales_lead_archive_companies():
+	"""Companies whose sales orders a sales lead can read without a row-level restriction."""
+	user = frappe.session.user
+	if (job_profiles.LEAD not in job_profiles.assigned(user)
+		or access_policy.SALES_READER not in access_policy.roles(user)):
+		return frozenset()
+	return frozenset(
+		company for company in job_scope.companies(user, "Sales Order")
+		if _archive_role_allows_company("Sales Order", company, user, include_children=True)
+	)
 
 
 def _source_rows(doctype, book, *, columns=None):
@@ -186,6 +205,7 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 			number=number, original=original, reference=reference, date=date,
 			company=company_by_id.get(_identity(company), "") if company else sole_company,
 			unassigned=bool(company and _identity(company) not in company_by_id),
+			company_conflict=company_conflict,
 			customer=party, label=label, rows=[(row_number, fields)],
 			customer_id=party if not customer_conflict and party in customers.get(_identity(party), ()) else "",
 			conflict=original_conflict or number_conflict or company_conflict or date_conflict,
@@ -197,11 +217,15 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 
 	scopes = defaultdict(set)
 	customer_conflicts = defaultdict(list)
+	uncertain_companies = defaultdict(set)
 	for block in blocks:
 		if block.reference:
-			scopes[block.reference].add((block.company, _identity(block.customer)))
+			customer_key = _identity(block.customer)
+			scopes[block.reference].add((block.company, customer_key))
 			if block.customer_conflict:
 				customer_conflicts[block.reference].append((block.company, block.candidates))
+			if block.unassigned or block.company_conflict:
+				uncertain_companies[block.reference].add(customer_key)
 	groups = defaultdict(list)
 	for block in blocks:
 		scope = (block.company, _identity(block.customer))
@@ -219,6 +243,13 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 				and (not scope[1] or scope[1] in candidates)
 				for company, candidates in customer_conflicts[reference]
 			)
+		# A continuation can inherit a unique company only from reliable source rows.
+		block.resolved_company = block.company
+		if not block.company and not any(
+			not customer or not scope[1] or customer == scope[1]
+			for customer in uncertain_companies.get(reference, ())
+		):
+			block.resolved_company = scope[0]
 		# Delivery numbers are unique per company even when customer names vary across rows.
 		key = (scope[0], reference, scope[1] if doctype == "Sales Order" else "")
 		groups[key if reference and not block.unassigned else (block.rows[0][0],)].append(block)

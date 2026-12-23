@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
+from unicodedata import normalize
 
 import frappe
 from frappe import _
@@ -43,6 +44,32 @@ ARCHIVE_DISPLAY_HEADERS = {
 	"sales_person": ("业务员", "业务人员", "Sales Person", "custom_excel_sales_person", "custom_sales_person"),
 	"delivery_date": ("订单交货日期", "订单交期", "交货日期", "Delivery Date"),
 }
+ARCHIVE_FIELDS = {
+	**{key: key for key in ("company", "customer", "customer_name", "docstatus", "status",
+		"po_no", "transaction_date", "delivery_date")},
+	"customer_code": "custom_excel_customer_code",
+	"original_order_no": "name",
+	"item_code": "items.item_code",
+	"item_name": "items.item_name",
+	"goods_name": "items.custom_excel_goods_name",
+	"internal_model": "items.custom_internal_model",
+	"external_model": "items.custom_external_model",
+	"source_model": "items.custom_excel_model",
+	"items.qty": "items.qty",
+	"uom": "items.uom",
+	"order_line": "items.name",
+}
+ARCHIVE_AMOUNTS = {
+	**{key: key for key in AMOUNT_FIELDS},
+	"unclassified_total": "total",
+	"items.rate": "items.rate",
+	"unclassified_rate": "items.rate",
+	"net_rate": "items.net_rate",
+	"gross_amount": "items.amount",
+	"net_amount": "items.net_amount",
+	"unclassified_amount": "items.amount",
+	"line_tax": "items.tax_amount",
+}
 
 
 @dataclass
@@ -53,6 +80,25 @@ class ArchivedOrder:
 	search_values: tuple[str, ...]
 	rows: tuple = ()
 	source_review: bool = False
+
+
+@dataclass
+class SalesOrderArchive:
+	source: dict | None
+	task: object | None
+	state: dict | None
+	companies: frozenset[str] | None = None
+
+	def read(self):
+		if self.companies is None:
+			return archive._workbook(self.task, self.state)
+
+		def read_attachment(task, state):
+			file = archive._bound_archive_attachment(task, state)
+			return file.file_name, file.get_content(encodings=())
+
+		# The approved company scope authorizes the sales-order view of this sealed archive.
+		return archive._sealed_workbook(self.task, self.state, read_attachment)
 
 
 def _check_read():
@@ -80,8 +126,36 @@ def _archive_task(source):
 	return None, None
 
 
+def _order_archive(source):
+	task, state = _archive_task(source)
+	companies = history.sales_lead_archive_companies()
+	if not companies or (state and any(history._can_use_archive(DOCTYPE, company) for company in companies)):
+		return SalesOrderArchive(source, task, state)
+
+	if not state and (name := archive._configured_task_name(DOCTYPE)):
+		task = frappe.get_doc("Data Import", name)
+		if archive._matches_task(task):
+			state = archive.state_of(task)
+	if not state:
+		return SalesOrderArchive(source, None, None)
+
+	return SalesOrderArchive({"archived": True, "can_archive": False}, task, state, companies)
+
+
 def _archive_groups(book, companies):
 	return history.sales_order_workbook_groups(book, companies, display_headers=ARCHIVE_DISPLAY_HEADERS)
+
+
+def _archive_group_visible(members, company, companies, *, scoped):
+	if not scoped:
+		return company in companies or (not company and frappe.session.user == "Administrator")
+	if company not in companies:
+		return False
+	# Reject mixed or unresolved source companies even if grouping matched the order number.
+	company_key = history._identity(company)
+	return all(member.resolved_company == company and all(
+		history._identity(value) == company_key for _, fields in member.rows for value in fields["company"]
+	) for member in members)
 
 
 def _restricted_columns(book, doctype, *, read_po_no, read_prices, read_amounts, read_sales_person=True,
@@ -107,6 +181,42 @@ def _restricted_columns(book, doctype, *, read_po_no, read_prices, read_amounts,
 	return hidden
 
 
+def _order_archive_columns(book, fields, item_fields, *, read_sales_person, read_amounts):
+	"""Resolve approved spreadsheet columns to the same fields used by system orders."""
+	permitted = fields | {f"items.{field}" for field in item_fields}
+	if read_amounts and "items.tax_amount" in permitted and "total_taxes_and_charges" in fields:
+		# Taxes without a document/line qualifier can describe either amount.
+		permitted.add("unclassified_tax")
+	if read_sales_person:
+		permitted.add("sales_person")
+	# Internal models in older sheets refer to the linked Item field.
+	if ("item_code" in item_fields and not frappe.get_meta(ITEM_DOCTYPE).has_field("custom_internal_model")
+		and frappe.has_permission("Item", "read") and "custom_internal_model" in get_permitted_fields("Item")):
+		permitted.add("items.custom_internal_model")
+
+	requirements = {**ARCHIVE_FIELDS, "sales_person": "sales_person"}
+	if read_amounts:
+		requirements.update(ARCHIVE_AMOUNTS, unclassified_tax="unclassified_tax")
+	extra = {**ARCHIVE_DISPLAY_HEADERS, **history.ORIGINAL_ORDER_HEADERS}
+	visible = {}
+	for index, key in archive.source_columns(DOCTYPE, book["columns"], extra_headers=extra):
+		required = requirements.get(key)
+		if required not in permitted:
+			continue
+		title = normalize("NFKC", book["columns"][index]).strip()
+		explicit = archive.FIELD_SUFFIX.search(title)
+		if explicit:
+			field = explicit[1].lower()
+			if "." not in field and required.startswith("items."):
+				field = f"items.{field}"
+			if field not in permitted:
+				continue
+		if key in ("original_order_no", "delivery_date") and not history._is_order_date_header(title):
+			continue
+		visible[index] = key
+	return visible
+
+
 def _display_rows(book, doctype, state, rows, permissions):
 	display = archive._display_archive_rows(book, doctype, state, rows)
 	hidden = _restricted_columns(book, doctype, **permissions)
@@ -116,6 +226,16 @@ def _display_rows(book, doctype, state, rows, permissions):
 			if "zero_rate_columns" in entry:
 				entry["zero_rate_columns"] = [i for i in entry["zero_rate_columns"] if i not in hidden]
 	return display
+
+
+def _project_archive_detail(book, state, rows, columns):
+	visible = {index: position for position, index in enumerate(columns)}
+	display = archive._display_archive_rows(book, DOCTYPE, state, rows)
+	for entry in display:
+		entry["values"] = [entry["values"][index] for index in visible]
+		if "zero_rate_columns" in entry:
+			entry["zero_rate_columns"] = [visible[i] for i in entry["zero_rate_columns"] if i in visible]
+	return [book["columns"][index] for index in visible], display
 
 
 def _customer_alias_fields():
@@ -162,17 +282,36 @@ def _archived_items(rows, read_prices, zero_rates):
 
 
 def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True, read_sales_person=True,
-	read_delivery_date=True):
+	read_delivery_date=True, supervisor_companies=None, visible_columns=None, parent_fields=frozenset(),
+	require_verified_company=False):
 	companies = {row.name: row.default_currency for row in frappe.get_all("Company", fields=["name", "default_currency"])}
 	groups = list(_archive_groups(book, list(companies)))
-	customers = _readable_customers({member.customer for group in groups for member in group if member.customer})
+	projected = visible_columns is not None
+	visible_fields = set(visible_columns.values()) if projected else set()
+	customers = {}
+	if not projected or "customer" in visible_fields:
+		customers = _readable_customers({member.customer for group in groups for member in group if member.customer})
+	if projected:
+		customers = {name: {field: value for field, value in row.items() if field in parent_fields}
+			for name, row in customers.items()}
 	currencies = set(frappe.get_all("Currency", pluck="name")) if read_amounts else set()
 	confirmed_currency = archive.currency_confirmation(state)["currency"]
 	blank_rates = {row["row"] for row in book["rows"] if row.get("blank_rate_columns")}
 	# Search customer numbers separately, using only the visible number on the grouped order.
-	hidden = _restricted_columns(book, DOCTYPE, read_po_no=False, read_prices=read_prices,
-		read_amounts=read_amounts, read_sales_person=read_sales_person, read_delivery_date=read_delivery_date)
-	allowed = {name for name in companies if history._can_use_archive(DOCTYPE, name)}
+	if projected:
+		visible_rows = dict(history._source_rows(DOCTYPE, book, columns=visible_columns.items()))
+		search_columns = {index for index, key in visible_columns.items() if key != "po_no"}
+		visible_blank_rates = {row["row"] for row in book["rows"] if any(
+			visible_columns.get(index) in ("items.rate", "net_rate", "unclassified_rate")
+			for index in row.get("blank_rate_columns", ())
+		)}
+	else:
+		hidden = _restricted_columns(book, DOCTYPE, read_po_no=False, read_prices=read_prices,
+			read_amounts=read_amounts, read_sales_person=read_sales_person, read_delivery_date=read_delivery_date)
+		search_columns = set(range(len(book["columns"]))) - hidden
+	allowed = supervisor_companies
+	if allowed is None:
+		allowed = {name for name in companies if history._can_use_archive(DOCTYPE, name)}
 	raw_values = {row["row"]: row["values"] for row in book["rows"]}
 	for members in groups:
 		rows = sorted((row for member in members for row in member.rows), key=lambda row: row[0])
@@ -180,7 +319,8 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True,
 		dates = {history._date(value) for _, row in rows for value in row["transaction_date"]}
 		day = next(iter(dates)) if len(dates) == 1 else None
 		company = next((member.company for member in members if member.company), "")
-		if company not in allowed and (company or frappe.session.user != "Administrator"):
+		if not _archive_group_visible(members, company, allowed,
+			scoped=supervisor_companies is not None or require_verified_company):
 			continue
 		party = next((member.customer for member in members if member.customer), "")
 		customer = customers.get(party, {})
@@ -206,11 +346,28 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True,
 			candidate = source_currency or confirmed_currency
 			if not currency_conflict and candidate in currencies:
 				price_currency = candidate
+
+		if projected:
+			# Keep the original group and its authorized header total intact.
+			# Project individual values before returning or searching the order.
+			rows = [(index, visible_rows.get(index, defaultdict(list))) for index in origins]
+			values = {key: [value for _, row in rows for value in row[key]] for key in (
+				"original_order_no", "po_no", "customer_name", "customer", "customer_code", "transaction_date", "status",
+			)}
+			original, original_conflict = history._collapse(values["original_order_no"])
+			po, po_conflict = history._collapse(values["po_no"], field="po_no")
+			label = history._collapse(values["customer_name"] or values["customer"])[0]
+			code = history._collapse(values["customer_code"])[0]
+			status, status_conflict = history._collapse(values["status"])
+			dates = {history._date(value) for value in values["transaction_date"]}
+			day = next(iter(dates)) if len(dates) == 1 else None
+			zero_rates &= visible_blank_rates
 		summary = {
 			"source": "archive", "number": "" if original_conflict else original,
 			"po_no": po if read_po_no and not po_conflict else "",
 			"customer_name": label, "customer_code": code or customer.get("custom_customer_code") or "",
-			"company": company, "date": day, "status": "" if status_conflict else status,
+			"company": company if not projected or "company" in parent_fields else "",
+			"date": day, "status": "" if status_conflict else status,
 			"amount": amount, "currency": currency, "amount_review": read_amounts and amount is None,
 			"unit_price_currency": price_currency,
 			"review": identity_review or status_conflict,
@@ -222,7 +379,7 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True,
 			due = {history._date(value) for _, row in rows for value in row["delivery_date"]}
 			summary["delivery_date"] = next(iter(due)) if len(due) == 1 else None
 		search = tuple(value for index in origins for col, value in enumerate(raw_values[index])
-			if value and col not in hidden)
+			if value and col in search_columns)
 		yield ArchivedOrder(
 			summary, origins, party, (*search, *(str(v) for v in customer.values() if v)),
 			tuple(rows), source_review=summary["review"],
@@ -618,21 +775,28 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 		else:
 			filters.append(["name", "=", ""])
 	historical, confirmed, unavailable = [], {}, False
-	all_historical, task = [], None
+	all_historical, selected_archive = [], None
 	history_source = None
 	if source != "formal" and (not po_no or read_po_no) and (not sales_person or read_sales_person):
 		try:
 			history_source = archive.get_list_history_source(DOCTYPE)
-			task, state = _archive_task(history_source)
-			if state:
-				_file_name, content = archive._workbook(task, state)
+			selected_archive = _order_archive(history_source)
+			history_source = selected_archive.source
+			if selected_archive.state:
+				_file_name, content = selected_archive.read()
 				book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=DOCTYPE)
-				all_historical = list(_archived_orders(book, state, read_amounts,
+				protected = amount_protection.enabled()
+				visible_columns = None
+				if selected_archive.companies is not None or protected:
+					visible_columns = _order_archive_columns(book, fields, item_fields,
+						read_sales_person=read_sales_person, read_amounts=read_amounts)
+				all_historical = list(_archived_orders(book, selected_archive.state, read_amounts,
 					read_prices=read_prices, read_po_no=read_po_no, read_sales_person=read_sales_person,
-					read_delivery_date="delivery_date" in fields))
+					read_delivery_date="delivery_date" in fields, supervisor_companies=selected_archive.companies,
+					visible_columns=visible_columns, parent_fields=fields, require_verified_company=protected and read_amounts))
 				historical = list(_select_archive(all_historical, term, company, first_date, last_date,
 					po_no=po_no, sales_person=sales_person))
-				historical, confirmed = _link_archive_orders(historical, task, fields, filters, search,
+				historical, confirmed = _link_archive_orders(historical, selected_archive.task, fields, filters, search,
 					collapse=source == "all")
 		except frappe.PermissionError:
 			frappe.clear_last_message()
@@ -663,10 +827,12 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 	page = rows[offset:offset + limit]
 	fulfilment_tasks.annotate_sales_steps(page, stage, company)
 	_add_formal_details(page, item_fields, read_prices)
-	if task and any(row["source"] == "archive" for row in page):
+	if selected_archive and selected_archive.task and selected_archive.companies is None and any(
+		row["source"] == "archive" for row in page
+	):
 		from client_akivision.client_akivision.api.unified_delivery_notes import add_archive_progress
 
-		add_archive_progress(page, all_historical, task)
+		add_archive_progress(page, all_historical, selected_archive.task)
 	return {"rows": page, "total": len(historical) + official_count,
 		"owner_export_total": _owner_export_total(DOCTYPE, filters, search, official_count, export_filters),
 		"page_size": limit, "history_source": history_source, "history_unavailable": unavailable,
@@ -686,31 +852,50 @@ def _page_size(export_filters):
 @frappe.whitelist(methods=["GET"])
 def get_archived_order(row: int, source_hash: str):
 	_check_read()
-	task, state = _archive_task(archive.get_list_history_source(DOCTYPE))
+	selected_archive = _order_archive(archive.get_list_history_source(DOCTYPE))
+	state = selected_archive.state
 	if not state:
 		frappe.throw(_("Historical records are unavailable for this import task."), frappe.PermissionError)
 	if state["source_hash"] != source_hash:
 		frappe.throw(_("The archived workbook has changed. Refresh the order list."))
-	file_name, content = archive._workbook(task, state)
+	file_name, content = selected_archive.read()
 	book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=DOCTYPE)
 	groups = _archive_groups(book, frappe.get_all("Company", pluck="name"))
 	for members in groups:
 		origins = {index for member in members for index, _ in member.rows}
 		if min(origins) == row:
 			company = next((member.company for member in members if member.company), "")
-			if not history._can_use_archive(DOCTYPE, company) or (not company and frappe.session.user != "Administrator"):
+			companies = selected_archive.companies
+			scoped = companies is not None
+			if not scoped:
+				companies = {company} if history._can_use_archive(DOCTYPE, company) else set()
+			if not _archive_group_visible(members, company, companies, scoped=scoped):
 				frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
 			rows = [entry for entry in book["rows"] if entry["row"] in origins]
 			fields = set(get_permitted_fields(DOCTYPE))
-			display = _display_rows(book, DOCTYPE, state, rows, {
+			item_fields = _readable_child_fields(ITEM_DOCTYPE, "items")
+			protected = amount_protection.enabled()
+			amount_allowed = amount_protection.allowed(company, "sales")
+			if protected and not _archive_group_visible(members, company, {company} - {""}, scoped=True):
+				amount_allowed = False
+			permissions = {
 				"read_po_no": "po_no" in fields, "read_delivery_date": "delivery_date" in fields,
 				"read_sales_person": bool({"custom_sales_person", "custom_excel_sales_person"} & fields)
 					or "sales_person" in _readable_child_fields("Sales Team", "sales_team"),
-				"read_amounts": AMOUNT_FIELDS <= fields and amount_protection.allowed(company, "sales"),
-				"read_prices": amount_protection.allowed(company, "sales") and "rate" in _readable_child_fields(ITEM_DOCTYPE, "items"),
-			})
+				"read_amounts": amount_allowed and AMOUNT_FIELDS <= fields,
+				"read_prices": amount_allowed and "rate" in item_fields,
+			}
+			if scoped or protected:
+				visible_columns = _order_archive_columns(book, fields, item_fields,
+					read_sales_person=permissions["read_sales_person"], read_amounts=permissions["read_amounts"])
+				columns, display = _project_archive_detail(book, state, rows, visible_columns)
+				if protected:
+					frappe.flags.aki_protected_order_archive = True
+			else:
+				columns, display = book["columns"], _display_rows(book, DOCTYPE, state, rows, permissions)
 			return {
-				"data_import": task.name, "file_name": file_name, "sheet": book["sheet"], "columns": book["columns"],
+				"data_import": None if scoped or protected else selected_archive.task.name,
+				"file_name": file_name, "sheet": book["sheet"], "columns": columns,
 				"rows": display,
 			}
 	frappe.throw(_("This historical order was not found."), frappe.DoesNotExistError)
