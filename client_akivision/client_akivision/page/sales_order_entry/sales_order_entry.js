@@ -12,7 +12,8 @@ class SalesOrderEntry {
 			.html(frappe.utils.icon("info", "sm"))
 			.insertAfter(this.page.get_title_area())
 			.tooltip({
-				title: __("Save creates a draft and prepares the next order. Open the saved order to review and submit it."),
+				title: __("Save creates a draft and prepares the next order. Open the saved order to review and submit it.") +
+					(frappe.boot?.aki_amount_protection?.enabled ? "" : " " + __("Use Save and Upload Contract / Attachment for PDFs. Item import only accepts CSV.")),
 				trigger: "manual",
 				placement: "bottom",
 				container: "body",
@@ -33,7 +34,9 @@ class SalesOrderEntry {
 		this.page.set_primary_action(__("Save and New"), () => { this.save(); }, "save");
 		this.page.set_secondary_action(__("Clear and Start New"), () => this.clear());
 		this.$attach = $('<button type="button" class="btn btn-default btn-sm"></button>')
-			.text(__("Save and Attach Contract")).on("click", () => this.save(true))
+			.text(__("Save and Upload Contract / Attachment"))
+			.attr("title", __("Save the order first, then upload private attachments such as PDF contracts."))
+			.on("click", () => this.save(true))
 			.insertAfter(this.page.btn_secondary);
 		this.$return = $('<button type="button" class="btn btn-default btn-sm"></button>')
 			.text(__("Return to Order Entry")).hide().on("click", () => this.return_to_order());
@@ -255,7 +258,7 @@ class SalesOrderEntry {
 	}
 
 	async save(attach = false) {
-		if (!this.can_edit_draft()) return;
+		if (!this.can_edit_draft() || (attach && frappe.boot?.aki_amount_protection?.enabled)) return;
 		const attempt = { frm: this.frm, name: this.draft_name };
 		this.save_attempt = attempt;
 		this.update_actions();
@@ -274,6 +277,8 @@ class SalesOrderEntry {
 			if (!saved || saved.docstatus !== 0 || saved.__islocal) return;
 			globalThis.client_akivision?.unreadDraftsChanged?.();
 			this.show_saved_order(name);
+			this.$attachment_retry?.remove();
+			this.attachment_order = attach ? name : null;
 			if (attach) this.upload_contract(name);
 			await this.new_draft(saved.company);
 		} catch (error) {
@@ -287,18 +292,61 @@ class SalesOrderEntry {
 
 	upload_contract(name) {
 		// Bind to the persisted order, never the new form displayed behind the uploader.
+		if (!name || name !== this.attachment_order || frappe.boot?.aki_amount_protection?.enabled) return;
+		this.$attachment_retry?.remove();
+		const order = frappe.utils.escape_html(name);
 		try {
-			new frappe.ui.FileUploader({
+			const uploader = new frappe.ui.FileUploader({
+				dialog_title: __("Upload attachments for order {0}", [order]),
 				doctype: "Sales Order", docname: name, allow_multiple: true,
 				make_attachments_public: false, allow_toggle_private: false,
-				on_success: () => frappe.show_alert({
-					message: __("Attachment saved to order {0}.", [frappe.utils.escape_html(name)]),
-					indicator: "green",
-				}),
+				disable_file_browser: true, allow_web_link: false, allow_google_drive: false,
+				on_success: file => {
+					if (file?.name) frappe.show_alert({
+						message: __("Attachment saved to order {0}.", [order]), indicator: "green",
+					});
+				},
 			});
+			this.track_attachment_upload(uploader, name);
 		} catch {
-			frappe.msgprint(__("Order {0} was saved. Open it to retry the attachment.", [frappe.utils.escape_html(name)]));
+			this.offer_attachment_retry(name);
 		}
+	}
+
+	track_attachment_upload(uploader, name) {
+		uploader.dialog.$wrapper.one("hidden.bs.modal", async () => {
+			// Frappe disables Upload when it starts sending the queue. Its upload
+			// promise tracks bytes sent, not the File response, and can stall on a 413.
+			const files = uploader.uploader.files;
+			const submitted = uploader.dialog.get_primary_btn?.().prop("disabled");
+			const pending = () => {
+				// After an interrupted transfer, later files may never start.
+				const interrupted = files.some(file => file.failed && (file.uploading || !file.total));
+				return files.some(file => !file.doc?.name && !file.failed && !file.request_succeeded &&
+					(file.uploading || file.total || (submitted && !interrupted)));
+			};
+			if (pending()) {
+				await new Promise(resolve => {
+					const stop = uploader.uploader.$watch(pending, waiting => {
+						if (waiting) return;
+						stop();
+						resolve();
+					});
+				});
+			}
+			if (!files.length || files.some(file => !file.doc?.name)) this.offer_attachment_retry(name);
+		});
+	}
+
+	offer_attachment_retry(name) {
+		if (name !== this.attachment_order || frappe.boot?.aki_amount_protection?.enabled) return;
+		const $notice = $('<div class="aki-entry-retry" role="status"></div>').prependTo(this.$body);
+		this.$attachment_retry = $notice;
+		$("<span>").text(__("Order {0} is saved. Retry only the missing attachments.", [name])).appendTo($notice);
+		$('<button type="button" class="btn btn-default btn-sm"></button>')
+			.text(__("Retry Attachment Upload")).on("click", () => this.upload_contract(name)).appendTo($notice);
+		$('<button type="button" class="btn btn-link btn-sm"></button>')
+			.text(__("Dismiss")).on("click", () => $notice.remove()).appendTo($notice);
 	}
 
 	show_saved_order(name) {

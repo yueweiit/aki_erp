@@ -688,6 +688,39 @@ class TestJobScope(unittest.TestCase):
 		with self.assertRaises(frappe.PermissionError):
 			policy.validate(frappe.new_doc("Item Price"))
 
+	def test_sales_upload_private_pdf_only_to_writable_order(self):
+		from pypdf import PdfWriter
+
+		frappe.set_user(self.users[jobs.SALES])
+		writer = PdfWriter()
+		writer.add_blank_page(width=100, height=100)
+		writer.add_metadata({"/Title": self.prefix})
+		content = BytesIO()
+		writer.write(content)
+		pdf = content.getvalue()
+		content.seek(0)
+		filename = self.prefix + "采购合同12-22(3).pdf"
+		request = Request.from_values(path="/api/method/upload_file", method="POST",
+			data={"file": (content, filename, "application/pdf")})
+		self.addCleanup(request.close)
+		params = frappe._dict(doctype="Sales Order", docname=self.prefix+"SO0", is_private="1")
+		with (
+			tempfile.TemporaryDirectory() as path,
+			patch.object(frappe.local, "site_path", path),
+			patch.object(frappe.local, "request", request, create=True),
+			patch.object(frappe.local, "form_dict", params),
+		):
+			Path(path, "private", "files").mkdir(parents=True)
+			file = frappe.handler.upload_file()
+			self.assertEqual((file.attached_to_doctype, file.attached_to_name), ("Sales Order", params.docname))
+			self.assertEqual(file.is_private, 1)
+			self.assertEqual(file.file_type, "PDF")
+			self.assertTrue(file.file_url.startswith("/private/files/"))
+			self.assertEqual(Path(file.get_full_path()).read_bytes(), pdf)
+			params.docname = self.prefix+"SO2"
+			with self.assertRaises(frappe.PermissionError):
+				frappe.handler.upload_file()
+
 	def test_inventory_by_job(self):
 		for name in jobs.SELLERS:
 			self.check_scope(name, "Bin", "WIPFIN", "FGFIN", "OTHERFIN")

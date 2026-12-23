@@ -40,6 +40,7 @@ frappe.ui.form.on("Sales Order", {
 
 	refresh(frm) {
 		apply_sales_order_header_layout(frm);
+		label_sales_order_item_import(frm);
 		if (frappe.user_roles.includes("Sales User")
 			&& !frappe.user_roles.includes("Sales Manager")
 			&& !frappe.user_roles.includes("System Manager")) {
@@ -82,6 +83,15 @@ frappe.ui.form.on("Sales Order", {
 		apply_tax_inclusive_sales_pricing(frm);
 	},
 });
+
+function label_sales_order_item_import(frm) {
+	// Keep the native grid handlers. The grid replaces rows from CSV, it never attaches files.
+	const wrapper = frm.fields_dict.items?.grid?.wrapper;
+	if (!wrapper) return;
+	$(wrapper).find(".grid-download").text(__("Download Items Template (CSV)"));
+	$(wrapper).find(".grid-upload").text(__("Import Items (CSV)"))
+		.attr("title", __("Importing a CSV replaces the item rows. Attach contracts and PDFs to the saved order."));
+}
 
 function apply_sales_order_header_layout(frm) {
 	const section = frm.fields_dict.company?.$wrapper.closest(".form-section");

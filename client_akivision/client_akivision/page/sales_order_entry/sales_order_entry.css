@@ -35,3 +35,11 @@ body[data-route="sales-order-entry"] #body,
 .aki-order-entry .aki-entry-status {
 	padding: 30px 16px;
 }
+.aki-order-entry .aki-entry-retry {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--margin-sm);
+	padding: var(--padding-sm);
+	background: var(--subtle-fg);
+}

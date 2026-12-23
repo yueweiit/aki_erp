@@ -26,8 +26,9 @@ function setup() {
 		Date,
 		setTimeout,
 		client_akivision: { unreadDraftsChanged: () => { gui.unreadUpdates = (gui.unreadUpdates || 0) + 1; } },
-		__: value => value,
+		__: (value, args) => args ? value.replace("{0}", args[0]) : value,
 		frappe: {
+			utils: { escape_html: value => value.replaceAll("<", "&lt;") },
 			pages: { "sales-order-entry": {} },
 			confirm: (message, yes) => gui.confirmations.push({ message, yes }),
 			msgprint: message => gui.messages.push(message),
@@ -336,7 +337,10 @@ test("contract attachments use the persisted order even after resetting the entr
 	const { entry, calls, desk, context, gui } = setup();
 	const uploads = [];
 	context.frappe.ui = {FileUploader: class {
-		constructor(options) { uploads.push(options); }
+		constructor(options) {
+			uploads.push(options);
+			this.dialog = { $wrapper: { one() {} } };
+		}
 	}};
 	calls.write = (frm, action, callback) => {
 		desk.model.new_names[frm.doc.name] = "SO-SAVED";
@@ -349,7 +353,184 @@ test("contract attachments use the persisted order even after resetting the entr
 	assert.equal(uploads[0].allow_multiple, true);
 	assert.equal(uploads[0].make_attachments_public, false);
 	assert.equal(uploads[0].allow_toggle_private, false);
+	assert.equal(uploads[0].disable_file_browser, true);
+	assert.equal(uploads[0].allow_web_link, false);
+	assert.equal(uploads[0].restrictions, undefined);
+	assert.equal(uploads[0].dialog_title, "Upload attachments for order SO-SAVED");
 	assert.equal(gui.resets.length, 1);
+});
+
+test("cancelled and partial uploads retry against the saved order without saving twice", async () => {
+	const { entry, calls, desk, context, gui } = setup();
+	const uploads = [];
+	const controls = [];
+	context.$ = () => {
+		const control = {
+			prependTo() { return this; }, appendTo() { return this; },
+			remove() { this.removed = true; },
+			text(text) { this.label = text; return this; },
+			on(event, action) { this[event] = action; return this; },
+		};
+		controls.push(control);
+		return control;
+	};
+	context.frappe.ui = {FileUploader: class {
+		constructor(options) {
+			this.options = options;
+			this.uploader = { files: [] };
+			this.dialog = { $wrapper: { one: (event, cb) => { this.close = cb; } } };
+			uploads.push(this);
+		}
+	}};
+	calls.write = (frm, action, callback) => {
+		desk.model.new_names[frm.doc.name] = "SO-1";
+		callback({});
+	};
+	await entry.save(true);
+	uploads[0].close();
+	assert.match(controls[1].label, /SO-1/);
+	entry.draft_name = "new-next-order";
+	controls[2].click();
+	assert.equal(controls[0].removed, true);
+	uploads[1].uploader.files = [{ doc: { name: "file1" } }, { failed: true }];
+	uploads[1].close();
+	controls[6].click();
+	uploads[2].uploader.files = [{ doc: { name: "file2" } }];
+	uploads[2].close();
+	assert.equal(controls.length, 8);
+	assert.deepEqual(uploads.map(u => u.options.docname), ["SO-1", "SO-1", "SO-1"]);
+	assert.equal(calls.validations, 1);
+	assert.deepEqual(gui.saved, ["SO-1"]);
+	assert.deepEqual(gui.resets, ["QA"]);
+});
+
+function delayedUpload(files, send = () => Promise.resolve()) {
+	const {entry, context, gui} = setup();
+	const retries = [];
+	entry.attachment_order = "SO-1";
+	let uploader;
+	let notify;
+	context.$ = () => ({
+		prependTo() {return this;}, appendTo() {return this;}, on() {return this;},
+		text(value) {if (value.includes("SO-1")) retries.push(value); return this;},
+	});
+	context.frappe.ui = {FileUploader: class {
+		constructor(options) {
+			uploader = this;
+			this.options = options;
+			this.dialog = {
+				$wrapper: {one: (event, handler) => {this.close = handler;}},
+				get_primary_btn: () => ({prop: () => this.submitted}),
+			};
+			this.uploader = {files, $watch: (pending, callback) => {
+				notify = () => callback(pending());
+				return () => {notify = null;};
+			}};
+		}
+		upload_files() {this.submitted = true; return send();}
+	}};
+	entry.upload_contract("SO-1");
+	return {entry, uploader, retries, gui, changed: () => notify?.(), watching: () => Boolean(notify)};
+}
+
+test("closing during a delayed response waits for the server and never offers retry on success", async () => {
+	const file = {uploading: false, progress: 200, total: 200};
+	const {uploader, retries, gui, changed, watching} = delayedUpload([file]);
+	await uploader.upload_files();
+	const closed = uploader.close();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(watching(), true);
+	assert.equal(retries.length, 0);
+	file.request_succeeded = true;
+	file.doc = {name: "FILE-1"};
+	uploader.options.on_success(file.doc);
+	changed();
+	await closed;
+	assert.equal(watching(), false);
+	assert.equal(retries.length, 0);
+	assert.deepEqual(gui.messages, ["Attachment saved to order SO-1."]);
+});
+
+test("out-of-order confirmations offer retry only for partial failure on the current order", async () => {
+	for (const nextOrder of [false, true]) {
+		const files = [{total: 100}, {uploading: true}];
+		const {entry, uploader, retries, changed} = delayedUpload(files);
+		await uploader.upload_files();
+		const closed = uploader.close();
+		await new Promise(resolve => setImmediate(resolve));
+		files[1].failed = true;
+		changed();
+		assert.equal(retries.length, 0);
+		if (nextOrder) entry.attachment_order = "SO-2";
+		files[0].request_succeeded = true;
+		files[0].doc = {name: "FILE-2"};
+		changed();
+		await closed;
+		assert.equal(retries.length, nextOrder ? 0 : 1);
+	}
+});
+
+test("cancel before upload and an interrupted queue both allow retry", async () => {
+	const cancelled = delayedUpload([{}]);
+	await cancelled.uploader.close();
+	assert.equal(cancelled.retries.length, 1);
+	const interrupted = delayedUpload([{failed: true}, {}], () => Promise.reject(new Error("network")));
+	await assert.rejects(interrupted.uploader.upload_files(), /network/);
+	await interrupted.uploader.close();
+	assert.equal(interrupted.retries.length, 1);
+});
+
+test("an early server rejection can finish before the browser fires upload.load", async () => {
+	const file = {uploading: true, total: 0};
+	const {uploader, retries, changed} = delayedUpload([file], () => new Promise(() => {}));
+	uploader.upload_files();
+	const closed = uploader.close();
+	assert.equal(retries.length, 0);
+	file.failed = true;
+	changed();
+	await closed;
+	assert.equal(retries.length, 1);
+});
+
+test("an unavailable uploader preserves the saved order and protection prevents retry or save-and-attach", async () => {
+	const { entry, calls, desk, context, gui } = setup();
+	const retries = [];
+	entry.offer_attachment_retry = name => retries.push(name);
+	calls.write = (frm, action, callback) => {
+		desk.model.new_names[frm.doc.name] = "SO-1";
+		callback({});
+	};
+	await entry.save(true);
+	assert.deepEqual(retries, ["SO-1"]);
+	assert.deepEqual(gui.resets, ["QA"]);
+	entry.upload_contract("SO-OLD");
+	context.frappe.boot = { aki_amount_protection: { enabled: true } };
+	entry.upload_contract("SO-1");
+	await entry.save(true);
+	assert.deepEqual(retries, ["SO-1"]);
+	assert.equal(calls.validations, 1);
+});
+
+test("only the Sales Order items grid labels its native CSV buttons", () => {
+	const labels = {};
+	const context = {
+		window: {}, __: key => key,
+		frappe: {realtime: {on() {}}, ui: {form: {on() {}}}},
+		$: wrapper => {
+			assert.equal(wrapper, "items only");
+			return { find: selector => ({
+				text(label) { labels[selector] = label; return this; },
+				attr(key, value) { labels[key] = value; },
+			}) };
+		},
+	};
+	vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../sales_order_delivery.js"), "utf8"), context);
+	context.label_sales_order_item_import({ fields_dict: {
+		items: {grid: {wrapper: "items only"}}, taxes: {grid: {wrapper: "taxes"}},
+	} });
+	assert.equal(labels[".grid-upload"], "Import Items (CSV)");
+	assert.equal(labels[".grid-download"], "Download Items Template (CSV)");
+	assert.match(labels.title, /replaces the item rows/);
 });
 
 test("only a confirmed native save opens the next draft and retains the company", async () => {

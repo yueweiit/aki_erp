@@ -2809,6 +2809,16 @@ Sales Contract,销售合同
 Sales Return,销售退货
 Save Alert,保存提醒
 Save and Attach Contract,保存并上传合同
+Save and Upload Contract / Attachment,保存并上传合同/附件
+"Save the order first, then upload private attachments such as PDF contracts.",先保存订单，再上传 PDF 合同等私有附件。
+Use Save and Upload Contract / Attachment for PDFs. Item import only accepts CSV.,上传 PDF 请点“保存并上传合同/附件”。导入明细只接受 CSV 文件。
+Download Items Template (CSV),下载明细模板（CSV）
+Import Items (CSV),导入明细（CSV）
+Importing a CSV replaces the item rows. Attach contracts and PDFs to the saved order.,导入 CSV 会替换现有明细。合同和 PDF 请作为附件上传到已保存的订单。
+Upload attachments for order {0},上传订单 {0} 的附件
+Order {0} is saved. Retry only the missing attachments.,订单 {0} 已保存，请只补传未成功上传的附件。
+Retry Attachment Upload,重新上传附件
+Dismiss,关闭
 Save your changes before printing.,请保存修改后再打印。
 Search,搜索
 Select an enabled Delivery Note print format.,请选择已启用的送货单打印格式。
