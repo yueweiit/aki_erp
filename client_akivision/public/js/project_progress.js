@@ -4,6 +4,21 @@ const PROJECT_PROGRESS_REFERENCE_DOCTYPES = [
 ];
 
 frappe.ui.form.on("Project", {
+	setup(frm) {
+		const scroll_to_field = frm.scroll_to_field.bind(frm);
+		frm.scroll_to_field = (fieldname, focus = true) => {
+			const field = frm.get_field(fieldname)?.wrapper;
+			const settings = field?.closest(".client-progress-settings");
+			if (settings?.hidden) {
+				// A folded control has no position when Frappe calculates the scroll target.
+				frm.__progress_settings_open = true;
+				set_progress_settings_open(settings.closest(".client-progress-panel"), true);
+			}
+			const found = scroll_to_field(fieldname, focus);
+			if (found && settings) scroll_progress_setting(frm, field, focus);
+			return found;
+		};
+	},
 	onload(frm) {
 		frm.__progress_template = frm.doc.custom_progress_template || "";
 		frm.__progress_template_request = (frm.__progress_template_request || 0) + 1;
@@ -40,8 +55,21 @@ frappe.ui.form.on("Project", {
 			}
 			pending = pending_progress_assignees(frm);
 		}
-		if (frm.doc !== project) frappe.validated = false;
+		if (frm.doc !== project) {
+			frappe.validated = false;
+			return;
+		}
 		if (frm.__progress_template_loading) frappe.throw(__("Wait for the progress template to finish loading before saving."));
+		if (can_edit_progress_nodes(frm)) {
+			const error = progress_weight_error(project.custom_project_progress_items);
+			if (error) {
+				frm.__progress_editing = true;
+				frm.__progress_filling = false;
+				render_progress_reference_summary(frm, false);
+				frm.scroll_to_field("custom_project_progress_items", false);
+				frappe.throw(error);
+			}
+		}
 	},
 	after_save(frm) {
 		frm.__progress_template_prefilled = false;
@@ -67,14 +95,12 @@ frappe.ui.form.on("Project", {
 		if (!frm.is_new() && frm.doc.docstatus === 0 && !frappe.boot?.aki_amount_protection?.enabled) {
 			add_project_progress_actions(frm);
 		}
-		for (const fieldname of ["custom_expected_progress", "custom_actual_process_progress", "custom_progress_variance",
-			"custom_progress_health", "custom_current_progress_step", "custom_current_progress_duration", "custom_progress_last_synced_on"]) {
-			frm.fields_dict[fieldname]?.wrapper.classList.add("client-progress-metric");
-		}
 		const health = frm.doc.custom_progress_health;
 		const color = { 延期: "red", 关注: "orange", 已完成: "green" }[health] || "blue";
 		const healthField = frm.fields_dict.custom_progress_health;
-		if (healthField) healthField.wrapper.dataset.progressColor = health && health !== "未配置" ? color : "gray";
+		if (healthField) {
+			healthField.wrapper.dataset.progressColor = {未配置: "gray", 正常: "green"}[health] || (health ? color : "gray");
+		}
 		if (health && health !== "未配置") {
 			frm.dashboard.add_indicator(__("流程进度 {0}% / 预期 {1}%", [
 				flt(frm.doc.custom_actual_process_progress, 2), flt(frm.doc.custom_expected_progress, 2),
@@ -92,6 +118,26 @@ frappe.ui.form.on("Project", {
 
 function format_progress_status(value, df) {
 	return frappe.utils.escape_html(__(value || "", null, df.parent));
+}
+
+function can_edit_progress_nodes(frm) {
+	return frm.fields_dict?.custom_project_progress_items?.get_status() === "Write" &&
+		!frm.read_only && !frappe.boot?.read_only && frm.has_perm("write") && frm.doc.docstatus === 0;
+}
+
+function progress_weight_error(rows) {
+	if (!rows?.length) return;
+	let total = 0;
+	for (const [index, row] of rows.entries()) {
+		const weight = Number(row.weight);
+		if (!Number.isFinite(weight) || weight <= 0) {
+			return __("The weight in row {0} must be greater than zero.", [index + 1]);
+		}
+		total += weight;
+	}
+	// Compare the total deviation at the stored Percent precision, as on the server.
+	const deviation = Number((total - 100).toFixed(9));
+	if (Math.abs(deviation) > 0.01) return __("The node weights must total 100%. Check the weights in Configure Nodes.");
 }
 
 function add_project_progress_actions(frm) {
@@ -349,7 +395,7 @@ function refresh_progress_conditions(frm) {
 	if (frm.__progress_stage_project !== frm.doc.name || frm.__progress_template_loading) return;
 	// The toggle only changes explanatory text. Keep the live Link and date controls.
 	const wrapper = frm.wrapper.querySelector(".client-progress-reference-summary");
-	if (!wrapper || !frm.doc.custom_project_progress_items?.length) return;
+	if (!wrapper?.querySelector("table") || !frm.doc.custom_project_progress_items?.length) return;
 	const enabled = progress_checks_enabled(frm.doc);
 	wrapper.querySelector(".client-progress-manual")?.remove();
 	if (!enabled) wrapper.querySelector("table").insertAdjacentHTML("beforebegin", progress_manual_hint());
@@ -359,6 +405,102 @@ function refresh_progress_conditions(frm) {
 		subject.querySelector(".client-progress-business")?.remove();
 		const latest = frm.__progress_references?.get(tr.dataset.progressName);
 		if (enabled && latest) subject.insertAdjacentHTML("beforeend", progress_business_summary(latest.progress_summary));
+	}
+}
+
+// Keep the native controls (including permissions, dependencies and help) mounted
+// outside the table, which is rebuilt when a user switches stage or edit mode.
+function setup_progress_panel(frm, summary) {
+	const panel = document.createElement("div");
+	panel.className = "client-progress-panel";
+	panel.innerHTML = `
+		<div class="client-progress-heading">
+			<span class="client-progress-pending text-muted">${frappe.utils.escape_html(__("Save the project to update progress."))}</span>
+			<button type="button" class="btn btn-default btn-xs" data-progress-settings
+				aria-controls="client-progress-settings">${frappe.utils.escape_html(__("Progress Settings"))}</button>
+		</div>
+		<div class="client-progress-stats"></div>
+		<div id="client-progress-settings" class="client-progress-settings"></div>`;
+	summary.before(panel);
+	const heading = panel.querySelector(".client-progress-heading");
+	const button = panel.querySelector("[data-progress-settings]");
+	const stats = panel.querySelector(".client-progress-stats");
+	const settings = panel.querySelector(".client-progress-settings");
+	const group = (parent, names) => {
+		for (const name of names) {
+			const control = frm.fields_dict[name]?.wrapper;
+			if (control && control.closest(".form-section") === summary.closest(".form-section")) parent.append(control);
+		}
+	};
+	group(heading, ["custom_project_stage", "custom_progress_health", "custom_progress_last_synced_on"]);
+	heading.append(heading.querySelector(".client-progress-pending"), button);
+	group(stats, ["custom_actual_process_progress", "custom_expected_progress", "custom_progress_variance",
+		"custom_current_progress_step", "custom_current_progress_duration"]);
+	group(settings, ["custom_progress_template", "custom_progress_mode", "custom_progress_sequence_mode",
+		"custom_check_progress_conditions", "collect_progress", "holiday_list", "frequency", "from_time", "to_time",
+		"first_email", "second_email", "daily_time_to_send", "day_to_send", "weekly_time_to_send", "subject", "message"]);
+	button.addEventListener("click", () => {
+		frm.__progress_settings_open = settings.hidden;
+		update_progress_panel(frm, summary);
+	});
+	// Frappe highlights a missing mandatory field even if it is in a folded group.
+	new MutationObserver(() => {
+		if (settings.hidden && settings.querySelector('.frappe-control:not(.hide-control):is(.has-error, .highlight), [aria-invalid="true"]')) {
+			frm.__progress_settings_open = true;
+			update_progress_panel(frm, summary);
+		}
+	}).observe(settings, {subtree: true, attributes: true, attributeFilter: ["class", "aria-invalid"]});
+	return panel;
+}
+
+function update_progress_panel(frm, summary) {
+	const panel = summary.parentElement.querySelector(".client-progress-panel") || setup_progress_panel(frm, summary);
+	const empty = !frm.doc.custom_project_progress_items?.length;
+	const open = frm.__progress_settings_open ?? empty;
+	panel.classList.toggle("is-empty", empty);
+	panel.classList.toggle("is-pending", !empty && (frm.is_new() || !!frm.__progress_template_prefilled));
+	set_progress_settings_open(panel, open);
+	const actual = Math.max(0, Math.min(100, flt(frm.doc.custom_actual_process_progress)));
+	panel.style.setProperty("--progress-actual", actual + "%");
+}
+
+function set_progress_settings_open(panel, open) {
+	panel.querySelector(".client-progress-settings").hidden = !open;
+	panel.querySelector("[data-progress-settings]").setAttribute("aria-expanded", String(open));
+}
+
+function scroll_progress_setting(frm, field, focus) {
+	const doc = frm.doc;
+	const center = () => {
+		if (frm === window.cur_frm && frm.doc === doc && !frappe.flags.disable_auto_scroll &&
+			field.getClientRects().length) field.scrollIntoView({block: "center", inline: "nearest", behavior: "instant"});
+	};
+	// Scroll the inner Desk container and keep the target after the dialog restores focus.
+	center();
+	if (!focus) {
+		queueMicrotask(() => {
+			// Frappe marks the message as open before Bootstrap attaches it to the DOM.
+			const dialog = frappe.msg_dialog;
+			if (dialog?.is_visible) dialog.$wrapper.one("hidden.bs.modal", () => requestAnimationFrame(center));
+		});
+	}
+}
+
+function sync_progress_view(frm) {
+	// Frappe replaces the temporary name on first save. Keep this project's
+	// chosen stage and settings, but never carry either into a different project.
+	const previous = frm.__progress_stage_project;
+	const changedProject = previous !== frm.doc.name && frappe.model.new_names?.[previous] !== frm.doc.name;
+	frm.__progress_stage_project = frm.doc.name;
+	if (changedProject) {
+		frm.__progress_settings_open = undefined;
+		frm.__progress_filling = false;
+		frm.__progress_editing = false;
+	}
+	if (changedProject || frm.__progress_stage_template !== frm.doc.custom_progress_template) {
+		frm.__progress_stage_template = frm.doc.custom_progress_template;
+		frm.__progress_stage_filter = undefined;
+		frm.__progress_expanded = new Set();
 	}
 }
 
@@ -373,18 +515,12 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 	}
 	const wrapper = get_progress_reference_summary_wrapper(frm);
 	if (!wrapper) return;
-	if (frm.__progress_stage_project !== frm.doc.name) {
-		frm.__progress_stage_project = frm.doc.name;
-		frm.__progress_stage_filter = undefined;
-		frm.__progress_expanded = new Set();
-	}
+	sync_progress_view(frm);
+	update_progress_panel(frm, wrapper);
 	// Only show documents from the permission-filtered response for this refresh.
 	if (fetchReferences || frappe.boot?.aki_amount_protection?.enabled) frm.__progress_references = new Map();
-	// Use the latest read-only execution state across stage changes, never modifying a draft.
-	const rows = (frm.doc.custom_project_progress_items || []).map(row => ({
-		...row, references: [], progress_summary: "", ...frm.__progress_references?.get(row.name),
-	}));
-	const canWrite = !frm.read_only && !frappe.boot?.read_only && frm.has_perm("write") && frm.doc.docstatus === 0;
+	const rows = progress_view_rows(frm);
+	const canWrite = can_edit_progress_nodes(frm);
 	const filling = canWrite && !!frm.__progress_filling;
 	const editing = canWrite && !!frm.__progress_editing;
 	const checksEnabled = progress_checks_enabled(frm.doc);
@@ -423,12 +559,16 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 		args: {project: project.name},
 		callback(response) {
 			if (frm.doc !== project || frm.__progress_reference_request !== request || frappe.boot?.aki_amount_protection?.enabled) return;
-			frm.__progress_references = new Map((response.message || []).map(row => [row.name, {
-				references: row.references || [], status: row.status, actual_completed_on: row.actual_completed_on,
-				progress_summary: row.progress_summary,
-			}]));
+			frm.__progress_references = new Map((response.message || []).map(row => [row.name, progress_reference_state(row)]));
 			for (const name of frm.__progress_expanded) {
 				if (!frm.__progress_references.get(name)?.references.length) frm.__progress_expanded.delete(name);
+			}
+			// Follow the latest execution state only in automatic view mode.
+			// In fill mode, keep the live inputs until the user finishes filling.
+			const active = wrapper.querySelector(".client-progress-stages [aria-pressed='true']");
+			if (frm.__progress_stage_filter === undefined && !frm.__progress_filling && active &&
+				(active.dataset.progressStage ?? null) !== first_incomplete_progress_stage(progress_view_rows(frm))) {
+				return render_progress_reference_summary(frm, false);
 			}
 			// Requests can finish after a stage switch or while a field is being edited.
 			const enabled = progress_checks_enabled(project);
@@ -438,7 +578,9 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 				const latest = frm.__progress_references.get(tr.dataset.progressName);
 				if (!latest || row?.name !== tr.dataset.progressName) continue;
 				tr.querySelector('[data-column="status"]').textContent = progress_node_status(latest);
-				tr.querySelector('[data-column="actual_completed_on"]').textContent = format_project_completion_time(latest.actual_completed_on);
+				for (const key of ["actual_started_on", "actual_completed_on"]) {
+					if (key in latest) tr.querySelector(`[data-column="${key}"]`).textContent = format_project_completion_time(latest[key]);
+				}
 				const open = frm.__progress_expanded.has(row.name);
 				const subject = tr.querySelector('[data-column="subject"]');
 				subject.innerHTML = progress_subject_html({...row, ...latest}, index, enabled, open);
@@ -450,12 +592,28 @@ function render_progress_reference_summary(frm, fetchReferences = true) {
 	});
 }
 
+function progress_view_rows(frm) {
+	return (frm.doc.custom_project_progress_items || []).map(row => ({
+		...row, references: [], progress_summary: "", ...frm.__progress_references?.get(row.name),
+	}));
+}
+
+function progress_reference_state(row) {
+	const state = {references: row.references || [], status: row.status, progress_summary: row.progress_summary};
+	// An older response can omit the start time. An explicit null clears an old timestamp.
+	for (const key of ["actual_started_on", "actual_completed_on"]) {
+		if (row[key] !== undefined) state[key] = row[key];
+	}
+	return state;
+}
+
 function bind_progress_navigation(frm, wrapper) {
 	const head = wrapper.querySelector("thead");
 	const pageHead = frm.wrapper.querySelector(".page-head");
 	const tabs = frm.wrapper.querySelector(".form-tabs-list");
 	// Allow for a wrapped Desk toolbar and translated headings in the shared page scroller.
 	frm.__progress_head_observer?.disconnect();
+	if (!head) return;
 	frm.__progress_head_observer = new ResizeObserver(() => {
 		const pageBottom = pageHead ? (parseFloat(getComputedStyle(pageHead).top) || 0) + pageHead.offsetHeight : 0;
 		// Frappe applies the sticky tab offset only after the first page scroll.
@@ -619,6 +777,11 @@ function progress_node_status(row) {
 	return __(row.status || "待开始", null, "Project Progress Item");
 }
 
+function first_incomplete_progress_stage(rows) {
+	const current = rows.find(row => row.status !== "已完成");
+	return current ? current.progress_category || "" : null;
+}
+
 function build_progress_reference_summary_html(rows, checksEnabled = true, filling = false, canWrite = false, selectedStage, editing = false, expanded = new Set()) {
 	const escape = frappe.utils.escape_html;
 	const text = value => escape(String(value || "—"));
@@ -630,9 +793,25 @@ function build_progress_reference_summary_html(rows, checksEnabled = true, filli
 		stages.get(stage).count++;
 		return {row, index, stage};
 	});
-	const activeStage = selectedStage === null || stages.has(selectedStage) ? selectedStage : stages.keys().next().value;
+	const activeStage = selectedStage === null || stages.has(selectedStage)
+		? selectedStage : first_incomplete_progress_stage(rows);
 	const visibleRows = activeStage === null ? indexedRows : indexedRows.filter(({stage}) => stage === activeStage);
 	const stageLabel = stage => escape(stage ? __(stage) : __("No Stage"));
+	const toolbar = `
+		<div class="client-progress-toolbar">
+			<strong>${escape(__("项目节点进度"))}</strong>
+			${stages.size === 1 ? `<span>${stageLabel(stages.keys().next().value)} (${rows.length})</span>` : ""}
+			${canWrite ? `
+				${rows.length ? `<button type="button" class="btn btn-default btn-xs" data-fill-progress>${filling ? __("Finish Filling") : __("Fill Node Details")}</button>` : ""}
+				<button type="button" class="btn btn-default btn-xs" data-edit-progress aria-expanded="${editing}">${editing ? __("Close Node Configuration") : __("Configure Nodes")}</button>
+			` : ""}
+		</div>`;
+	if (editing && canWrite) return toolbar;
+	if (!rows.length) {
+		const hint = canWrite ? __("Select a progress template to load all stages and nodes, or add custom nodes in the node editor.")
+			: __("No progress nodes configured.");
+		return toolbar + `<div class="client-progress-empty text-muted">${escape(hint)}</div>`;
+	}
 	const stageButton = (stage, label, count) => `
 		<button type="button" class="btn btn-xs ${stage === activeStage ? "btn-primary" : "btn-default"}"
 			${stage === null ? "data-progress-all-stages" : `data-progress-stage="${escape(stage)}"`}
@@ -646,14 +825,13 @@ function build_progress_reference_summary_html(rows, checksEnabled = true, filli
 	const columns = {
 		subject: __("节点名称", null, "Project Progress Item"),
 		responsible_user: __("负责人", null, "Project Progress Item"),
-		weight: __("权重", null, "Project Progress Item"),
 		expected_start_date: __("Planned Start"), expected_end_date: __("Planned Finish"),
-		actual_completed_on: __("Actual Completion Time"),
+		actual_started_on: __("Actual Start Time"), actual_completed_on: __("Actual Completion Time"),
 		status: __("状态", null, "Project Progress Item"),
 		remarks: __("备注", null, "Project Progress Item"),
 	};
 	const columnCount = Object.keys(columns).length;
-	const editable = new Set(["responsible_user", "weight", "expected_start_date", "expected_end_date", "remarks"]);
+	const editable = new Set(["responsible_user", "expected_start_date", "expected_end_date", "remarks"]);
 	const jump = showGroups ? `
 		<tr><th colspan="${columnCount}" class="client-progress-jump">
 			<select data-progress-jump aria-label="${escape(__("Jump to Stage"))}">
@@ -675,33 +853,24 @@ function build_progress_reference_summary_html(rows, checksEnabled = true, filli
 			<tr data-progress-row="${index}" data-progress-name="${escape(row.name || "")}">
 				<td data-column="subject">${progress_subject_html(row, index, checksEnabled, open)}</td>
 				${cell("responsible_user", text(row.responsible_user))}
-				${cell("weight", escape(String(flt(row.weight, 2))) + "%")}
 				${cell("expected_start_date", date(row.expected_start_date))}
 				${cell("expected_end_date", date(row.expected_end_date))}
+				${cell("actual_started_on", escape(format_project_completion_time(row.actual_started_on)))}
 				${cell("actual_completed_on", escape(format_project_completion_time(row.actual_completed_on)))}
 				${cell("status", text(progress_node_status(row)))}
 				${cell("remarks", text(row.remarks))}
 			</tr>
 			${progress_detail_html(row.references, index, open, columnCount, checksEnabled)}`;
 	}).join("");
-	return `
-		<div class="client-progress-toolbar">
-			<strong>${escape(__("项目节点进度"))}</strong>
-			${stages.size === 1 ? `<span>${stageLabel(stages.keys().next().value)} (${rows.length})</span>` : ""}
-			${canWrite ? `
-				${rows.length ? `<button type="button" class="btn btn-default btn-xs" data-fill-progress>${filling ? __("Finish Filling") : __("Fill Node Details")}</button>` : ""}
-				<button type="button" class="btn btn-default btn-xs" data-edit-progress aria-expanded="${editing}">${editing ? __("Close Node Configuration") : __("Configure Nodes")}</button>
-				<span class="text-muted">${__("Select a template to load all stages and nodes. Save the project after filling in the details.")}</span>
-			` : ""}
-		</div>
+	return `${toolbar}
 		${navigation}
-		${rows.length && !checksEnabled ? progress_manual_hint() : ""}
+		${checksEnabled ? "" : progress_manual_hint()}
 		<table class="client-project-progress-overview" aria-label="${escape(__("项目节点进度"))}">
 			<colgroup>${Object.keys(columns).map(key => `<col data-column="${key}">`).join("")}</colgroup>
 			<thead>${jump}<tr class="client-progress-headings">
 				${Object.values(columns).map(label => `<th scope="col">${escape(label)}</th>`).join("")}
 			</tr></thead>
-			<tbody>${body || `<tr><td colspan="${columnCount}" class="text-muted">${__("Select a progress template to load all stages and nodes, or add custom nodes in the node editor.")}</td></tr>`}</tbody>
+			<tbody>${body}</tbody>
 		</table>`;
 }
 
@@ -741,10 +910,19 @@ frappe.ui.form.on("Project Progress Item", {
 });
 
 function invoke_progress(frm, method, args = {}) {
+	const project = frm.doc;
 	return frappe.call({
 		method: `client_akivision.utils.project_progress.${method}`,
-		args: { project: frm.doc.name, ...args }, freeze: true,
-		callback: () => frm.reload_doc(),
+		args: { project: project.name, ...args }, freeze: true,
+		callback: () => {
+			if (frm.doc !== project) return;
+			// Replacing a subset from the same template also changes the initial stage.
+			if (method === "apply_progress_template" && args.mode === "replace_unlinked") {
+				frm.__progress_stage_filter = undefined;
+				frm.__progress_expanded = new Set();
+			}
+			return frm.reload_doc();
+		},
 	});
 }
 

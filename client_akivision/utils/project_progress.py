@@ -388,7 +388,8 @@ def calculate_project_progress(doc, as_of=None, *, missing_sources=()):
 				row.actual_completed_on = None
 				row.completed_by = None
 	total_weight = sum(flt(row.weight) for row in rows)
-	if abs(total_weight - 100) > 0.01:
+	# Use the stored Percent precision for the deviation, matching Desk validation.
+	if abs(round(total_weight - 100, 9)) > 0.01:
 		frappe.throw(_("项目进度节点权重合计必须等于 100%"))
 	expected = sum(_expected_contribution(row, doc.expected_start_date, as_of) for row in rows)
 	actual = sum(flt(row.weight) for row in rows if row.status == "已完成")
@@ -630,7 +631,7 @@ def get_project_progress_reference_summary(project):
 		"Project Progress Item",
 		filters={"parent": project, "parenttype": "Project"},
 		fields=[
-			"name", "parent", "milestone_code", "subject", "status", "actual_completed_on", "idx",
+			"name", "parent", "milestone_code", "subject", "status", "actual_started_on", "actual_completed_on", "idx",
 			"reference_doctype", "reference_name", "business_details", "business_summary", "completion_rule",
 		],
 		order_by="idx asc",
@@ -639,7 +640,8 @@ def get_project_progress_reference_summary(project):
 	return [
 		frappe._dict(
 			name=row.name, milestone_code=row.milestone_code, subject=row.subject, status=row.status,
-			actual_completed_on=row.actual_completed_on, idx=row.idx, references=views[row.name].references,
+			actual_started_on=row.actual_started_on, actual_completed_on=row.actual_completed_on,
+			idx=row.idx, references=views[row.name].references,
 			progress_summary=views[row.name].progress_summary,
 			reference_count=len(views[row.name].references),
 			completed_reference_count=sum(link.status == "Completed" for link in views[row.name].references),

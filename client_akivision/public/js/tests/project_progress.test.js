@@ -456,17 +456,19 @@ test("grouped filling leaves stage and subject as text and exposes only planning
 	const html = context.build_progress_reference_summary_html(rows, true, true, true);
 	assert(!html.includes("rowspan"));
 	assert.equal((html.match(/scope="col"/g) || []).length, 8);
-	assert.match(html, /Planned Finish<\/th><th scope="col">Actual Completion Time<\/th><th scope="col">状态/);
+	assert.match(html, /Planned Finish<\/th><th scope="col">Actual Start Time<\/th><th scope="col">Actual Completion Time<\/th><th scope="col">状态/);
 	assert(!html.includes("data-progress-jump"));
 	assert(!html.includes("data-progress-group"));
 	assert(html.includes("Project Initiation (2)"));
 	assert(html.includes("&lt;one&gt;"));
 	assert(!html.includes('data-progress-field="subject"'));
 	assert(!html.includes('data-progress-field="progress_category"'));
-	assert.equal((html.match(/data-progress-field=/g) || []).length, 10);
+	assert(!html.includes('"weight"'));
+	assert.equal((html.match(/data-progress-field=/g) || []).length, 8);
 	const readonly = context.build_progress_reference_summary_html(rows, true, false, false);
 	assert(!readonly.includes("data-fill-progress"));
 	assert(!readonly.includes("data-edit-progress"));
+	assert(!readonly.includes('"weight"'));
 	assert(readonly.includes("&lt;note&gt;"));
 });
 
@@ -503,11 +505,104 @@ test("stage navigation keeps later-stage edits bound to their original row", () 
 	assert(!closure.includes("data-progress-jump"));
 });
 
+test("the first incomplete row sets the stage, including repeated subjects and an ungrouped row", () => {
+	const context = setup("zh");
+	const rows = [
+		{subject: "QA", progress_category: "A", status: "已完成"},
+		{subject: "QA", progress_category: "B", status: "进行中"},
+		{subject: "QA", status: "待开始"},
+	];
+	const display = stage => context.build_progress_reference_summary_html(rows, true, false, true, stage);
+	assert.match(display(), /data-progress-stage="B"\s+aria-pressed="true"/);
+	assert.match(display("removed"), /data-progress-stage="B"\s+aria-pressed="true"/);
+	assert.match(display("A"), /data-progress-stage="A"\s+aria-pressed="true"/);
+	assert.match(display(null), /data-progress-all-stages\s+aria-pressed="true"/);
+	rows[1].status = "已完成";
+	assert.match(display(), /data-progress-stage=""\s+aria-pressed="true"/);
+	rows[2].status = "已完成";
+	assert.match(display(), /data-progress-all-stages\s+aria-pressed="true"/);
+});
+
+test("manual view choices survive first save and refresh, but don't follow another template or project", () => {
+	const context = setup("zh");
+	const frm = template_form(context);
+	context.sync_progress_view(frm);
+	frm.__progress_stage_filter = "R&D Design";
+	frm.__progress_settings_open = true;
+	frm.__progress_filling = true;
+	context.frappe.model.new_names = {[frm.doc.name]: "PROJ-1"};
+	frm.doc.name = "PROJ-1";
+	context.sync_progress_view(frm);
+	assert.equal(frm.__progress_stage_filter, "R&D Design");
+	assert.equal(frm.__progress_settings_open, true);
+	frm.__progress_stage_filter = null;
+	context.sync_progress_view(frm);
+	assert.equal(frm.__progress_stage_filter, null);
+	frm.doc.custom_progress_template = "New Flow";
+	context.sync_progress_view(frm);
+	assert.equal(frm.__progress_stage_filter, undefined);
+	frm.__progress_stage_filter = "Project Initiation";
+	frm.doc.name = "PROJ-2";
+	context.sync_progress_view(frm);
+	assert.equal(frm.__progress_stage_filter, undefined);
+	assert.equal(frm.__progress_settings_open, undefined);
+	assert.equal(frm.__progress_filling, false);
+});
+
+test("replacing nodes from the same template resets the stage only after a successful response", () => {
+	const context = setup("en");
+	const frm = template_form(context);
+	context.sync_progress_view(frm);
+	frm.__progress_stage_filter = "R&D Design";
+	frm.reload_doc = () => context.sync_progress_view(frm);
+	context.frappe.call = options => options.callback;
+	const callback = context.invoke_progress(frm, "apply_progress_template", {mode: "replace_unlinked"});
+	assert.equal(frm.__progress_stage_filter, "R&D Design");
+	callback();
+	assert.equal(frm.__progress_stage_filter, undefined);
+});
+
+test("invalid weights open configuration before save, while valid fractional weights keep their precision", async () => {
+	const context = setup("en");
+	const rows = Array.from({length: 38}, () => ({weight: 100 / 38}));
+	const frm = template_form(context, rows);
+	Object.assign(frm, {
+		fields_dict: {custom_project_progress_items: {get_status: () => "Write"}},
+		__progress_filling: true, has_perm: () => true, scroll_to_field(name) { this.scrolled = name; },
+	});
+	frm.doc.docstatus = 0;
+	await context.project_handlers.before_save(frm);
+	assert(frm.__progress_filling);
+	for (const value of [null, 0, -1, "invalid", 5]) {
+		rows[33].weight = value;
+		frm.__progress_editing = false;
+		await assert.rejects(context.project_handlers.before_save(frm), value === 5 ? /total 100%/ : /greater than zero/);
+		assert.equal(frm.scrolled, "custom_project_progress_items");
+		assert(!frm.__progress_filling && frm.__progress_editing);
+	}
+	assert(!context.progress_weight_error([{weight: 99.995}]));
+	assert(!context.progress_weight_error([]));
+	frm.read_only = true;
+	frm.__progress_editing = false;
+	await context.project_handlers.before_save(frm);
+	assert(!frm.__progress_editing);
+});
+
+test("weight sums include both ends of the 0.01 percentage-point tolerance", () => {
+	const context = setup("en");
+	for (const weights of [[21.38, 38.14, 32.17, 8.3], [99.99], [100.01]]) {
+		assert(!context.progress_weight_error(weights.map(weight => ({weight}))));
+	}
+	for (const weight of [99.989999999, 100.010000001]) {
+		assert.match(context.progress_weight_error([{weight}]), /total 100%/);
+	}
+});
+
 test("manual completion is explained once and actual seconds are always read-only with no empty expanders", () => {
 	const context = setup("zh");
 	const rows = Array.from({length: 38}, (_, i) => ({
 		name: "node-" + i, progress_category: "stage-" + Math.floor(i / 5),
-		business_summary: hint, actual_completed_on: "2027-01-02 11:23:37.295000",
+		business_summary: hint, actual_started_on: "2027-01-01 14:30:55.000000", actual_completed_on: "2027-01-02 11:23:37.295000",
 	}));
 	const html = context.build_progress_reference_summary_html(rows, false, true, true, null);
 	assert.equal(html.split(zh).length - 1, 1);
@@ -517,8 +612,19 @@ test("manual completion is explained once and actual seconds are always read-onl
 	assert(!/data-progress-toggle=|client-progress-detail|client-progress-business/.test(html));
 	assert.equal(html.match(/colspan="8"/g).length, 9);
 	assert.equal(html.match(/data-column="actual_completed_on"[^>]*>2027-01-02 11:23:37<\/td>/g).length, 38);
-	assert(!html.includes('data-progress-field="actual_completed_on"'));
-	assert.equal(html.match(/data-progress-field=/g).length, 38 * 5);
+	assert.equal(html.match(/data-column="actual_started_on"[^>]*>2027-01-01 14:30:55<\/td>/g).length, 38);
+	assert(!html.includes('data-progress-field="actual_'));
+	assert.equal(html.match(/data-progress-field=/g).length, 38 * 4);
+});
+
+test("legacy summary responses preserve start time while explicit null clears it", () => {
+	const context = setup("en");
+	const saved = {actual_started_on: "2027-01-01 14:30:55"};
+	const display = response => context.build_progress_reference_summary_html([{...saved, ...context.progress_reference_state(response)}]);
+	assert.match(display({}), /2027-01-01 14:30:55/);
+	assert.match(display({actual_started_on: null}), /data-column="actual_started_on"[^>]*>—<\/td>/);
+	assert.match(display({actual_started_on: "2027-01-01 15:31:58"}), /2027-01-01 15:31:58/);
+	assert.equal(saved.actual_started_on, "2027-01-01 14:30:55");
 });
 
 test("completion times use the viewer's date and time zone without changing planned dates", () => {
@@ -577,7 +683,7 @@ test("read-only and empty overviews cannot expose inputs or an unusable jump men
 		assert(!/data-fill-progress|data-edit-progress|data-progress-field|data-progress-jump/.test(html));
 		assert(!html.includes("data-progress-toggle="));
 		assert.equal((html.match(/<td data-column="actual_completed_on"/g) || []).length, result.length);
-		if (!result.length) assert(html.includes('colspan="8"'));
+		if (!result.length) assert(!html.includes("<table") && html.includes("No progress nodes configured."));
 		if (!result.length) assert(!html.includes(hint));
 	}
 });

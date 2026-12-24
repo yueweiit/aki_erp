@@ -17,7 +17,9 @@ async function checkLayout(root, count) {
 		return {
 			available, rows: rows.length, levels: levels.length,
 			actual: table.querySelectorAll('td[data-column="actual_completed_on"]').length,
-			editableTime: !!table.querySelector('[data-progress-field="actual_completed_on"]'),
+			start: table.querySelectorAll('td[data-column="actual_started_on"]').length,
+			editableTime: !!table.querySelector('[data-progress-field^="actual_"]'),
+			weight: !!table.querySelector('[data-column="weight"], [data-progress-field="weight"]'),
 			clipped: [...el.querySelectorAll('[data-progress-field^="expected_"] input')].some(input =>
 				input.scrollWidth > input.clientWidth + 1),
 			overflow: [el.closest(".section-body"), el, table, table.tBodies[0], ...rows].some(node =>
@@ -27,6 +29,8 @@ async function checkLayout(root, count) {
 	});
 	assert.equal(result.rows, count);
 	assert.equal(result.actual, count);
+	assert.equal(result.start, count);
+	assert(!result.weight);
 	assert(!result.editableTime);
 	assert(!result.overflow, "Unexpected inner scrolling at " + result.available);
 	assert(!result.clipped, "A date is clipped at " + result.available);
@@ -55,6 +59,31 @@ export async function verifyProjectProgressLayout(page) {
 	};
 	try {
 		assert.equal(await stages.count(), 8);
+		const settings = page.locator("[data-progress-settings]:visible");
+		assert.equal(await settings.getAttribute("aria-expanded"), "false");
+		await settings.click();
+		await page.locator('.client-progress-settings input[data-fieldname="custom_progress_template"]:visible').waitFor();
+		await settings.click();
+		await resize(390, 550, false);
+		const collection = await page.evaluate(async () => {
+			const {collect_progress, subject, message} = cur_frm.doc;
+			await cur_frm.set_value("collect_progress", 1);
+			cur_frm.scroll_to_field("subject", false);
+			frappe.msgprint("QA missing required setting");
+			return {collect_progress, subject, message};
+		});
+		const warning = page.locator(".msgprint-dialog:visible");
+		await page.waitForFunction(() => frappe.msg_dialog?.display);
+		await page.keyboard.press("Escape");
+		await warning.waitFor({state: "hidden"});
+		await page.waitForFunction(() => {
+			const input = cur_frm.get_field("subject").$input[0];
+			const rect = input.getBoundingClientRect();
+			return rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight;
+		});
+		assert.equal(await settings.getAttribute("aria-expanded"), "true");
+		await page.evaluate(values => cur_frm.set_value(values), collection);
+		await settings.click();
 		assert.equal(await root.locator(".client-progress-manual").count(), 1);
 		await resize(320, 800, false);
 		await checkLayout(root, 4);
@@ -73,7 +102,7 @@ export async function verifyProjectProgressLayout(page) {
 		await row(4).locator("textarea").fill("Stage 2");
 		await root.locator("[data-progress-all-stages]").click();
 		assert.equal(await root.locator("[data-progress-group]").count(), 8);
-		assert.equal(await root.locator("[data-progress-field]").count(), 38 * 5);
+		assert.equal(await root.locator("[data-progress-field]").count(), 38 * 4);
 		const input = await row(10).locator("textarea").elementHandle();
 		for (const viewport of [[1920, 1080, true], [1366, 768, false], [1060, 820, true], [820, 1024, false], [390, 844, false], [320, 800, false]]) {
 			await resize(...viewport);
@@ -99,6 +128,7 @@ export async function verifyProjectProgressLayout(page) {
 		const grid = page.locator('[data-fieldname="custom_project_progress_items"] .form-grid-container:visible');
 		await grid.locator(".btn-open-row:visible").first().click();
 		const editor = grid.locator(".grid-row-open");
+		await editor.locator('[data-fieldname="weight"] input:visible').waitFor();
 		const subject = editor.locator('[data-fieldname="subject"] input:visible');
 		await subject.waitFor();
 		assert(await subject.evaluate(el => el.clientWidth > el.closest(".section-body").clientWidth / 2),
@@ -116,6 +146,7 @@ export async function verifyProjectProgressLayout(page) {
 // Use two distinct, enabled test accounts and a fresh, unsaved project.
 export async function verifyProjectProgressAssignees(page, firstUser, secondUser) {
 	const root = section(page);
+	await page.locator('[data-progress-settings][aria-expanded="false"]:visible').click();
 	const checks = page.locator('[data-fieldname="custom_check_progress_conditions"] input:visible').first();
 	const row = root.locator('[data-progress-row="0"]');
 	const input = row.locator('[data-progress-field="responsible_user"] input');
@@ -146,7 +177,7 @@ export async function verifyProjectProgressAssignees(page, firstUser, secondUser
 		assert(await original.evaluate(el => el.isConnected));
 		assert.equal(await root.locator(".client-progress-manual").count(), Number(enabled));
 		await input.fill(secondUser);
-		await row.locator('[data-progress-field="weight"] input').click();
+		await row.locator('[data-progress-field="remarks"] textarea').click();
 		await root.locator("[data-progress-all-stages]").click();
 		await gate.evaluate(state => state.resume());
 		await root.locator("[data-progress-jump]").waitFor();
@@ -192,10 +223,54 @@ export async function verifyProjectProgressReferences(page, {expectedLinks, read
 	assert.equal(total, expectedLinks);
 }
 
+// Use a saved QA project with incomplete nodes in at least two stages.
+export async function verifyProjectProgressAutomaticStage(page, base, project) {
+	const api = "**/api/method/client_akivision.utils.project_progress.get_project_progress_reference_summary";
+	let release;
+	const gate = new Promise(resolve => { release = resolve; });
+	const mock = async route => {
+		const response = await route.fetch();
+		const data = await response.json();
+		const completed = await gate;
+		for (const row of data.message || []) {
+			if (completed?.includes(row.name)) row.status = "已完成";
+		}
+		await route.fulfill({response, json: data});
+	};
+	await page.route(api, mock);
+	try {
+		await page.goto(base + "/desk/project/" + encodeURIComponent(project));
+		await page.waitForFunction(name => window.cur_frm?.doc?.name === name && cur_frm.__progress_reference_request, project);
+		const {first, next, completed} = await page.evaluate(() => {
+			cur_frm.layout.tabs.find(tab => tab.df.fieldname === "custom_progress_tab").set_active();
+			const pending = cur_frm.doc.custom_project_progress_items.filter(row => row.status !== "已完成");
+			const stage = row => row.progress_category || "";
+			if (!pending.length) throw new Error("Expected incomplete project nodes");
+			const first = stage(pending[0]);
+			const next = pending.find(row => stage(row) !== first);
+			if (!next) throw new Error("Expected incomplete nodes in a second stage");
+			return {
+				first, next: stage(next),
+				completed: pending.filter(row => stage(row) === first).map(row => row.name),
+			};
+		});
+		const active = section(page).locator("[data-progress-stage][aria-pressed='true']");
+		assert.equal(await active.getAttribute("data-progress-stage"), first);
+		release(completed);
+		await page.waitForFunction(stage => cur_frm.wrapper.querySelector(
+			".client-progress-stages [aria-pressed='true']")?.dataset.progressStage === stage, next);
+		assert.equal(await page.evaluate(() => cur_frm.__progress_stage_filter), undefined);
+	} finally {
+		release();
+		await page.unroute(api, mock);
+	}
+}
+
 // Use a disposable tab on a saved QA project with checks off and at least one readable link.
 // The response is delayed until a stage has changed and an unsaved input is live.
 export async function verifyProjectProgressLateSummary(page, base, project) {
 	const api = "**/api/method/client_akivision.utils.project_progress.get_project_progress_reference_summary";
+	const times = {actual_started_on: "2026-12-01 12:23:45", actual_completed_on: "2026-12-02 13:34:56"};
 	let release;
 	const gate = new Promise(resolve => { release = resolve; });
 	const mock = async route => {
@@ -204,6 +279,7 @@ export async function verifyProjectProgressLateSummary(page, base, project) {
 		const row = data.message.find(item => item.references.length);
 		assert(row);
 		row.progress_summary = "QA <80%>";
+		Object.assign(row, times);
 		row.references = Array.from({length: 12}, (_, index) => ({
 			...row.references[0], reference_name: "QA-" + index, progress_summary: "QA <" + (12 - index) + "%>",
 		}));
@@ -221,12 +297,19 @@ export async function verifyProjectProgressLateSummary(page, base, project) {
 		const input = root.locator("textarea").first();
 		await input.fill("Draft");
 		const original = await input.elementHandle();
+		await page.locator('[data-progress-settings][aria-expanded="false"]:visible').click();
 		const checks = page.locator('[data-fieldname="custom_check_progress_conditions"] input:visible').first();
 		await checks.check();
 		assert.equal(await root.locator("[data-progress-toggle]").count(), 0);
 		release();
 		const label = root.locator('[data-column="subject"] .client-progress-business').first();
 		await label.filter({hasText: "QA <80%>"}).waitFor();
+		const linkedRow = root.locator("tr[data-progress-row]").filter({hasText: "QA <80%>"}).first();
+		for (const [field, value] of Object.entries(times)) {
+			const local = await page.evaluate(date => frappe.datetime.convert_to_user_tz(date, false)
+				.format(frappe.datetime.get_user_date_fmt().toUpperCase() + " HH:mm:ss"), value);
+			assert.equal(await linkedRow.locator('[data-column="' + field + '"]').innerText(), local);
+		}
 		assert.equal(await root.locator(".client-progress-detail:visible").count(), 0);
 		const toggle = root.locator("[data-progress-toggle]").first();
 		await toggle.press("Enter");

@@ -1704,6 +1704,11 @@ Select a valid system user for the node assignee.,请为节点选择有效的系
 Could not verify the node assignee. Please select the user again.,未能校验节点负责人，请重新选择用户。
 Fill Node Details,填写节点信息
 Configure Nodes,配置节点
+Progress Settings,进度设置
+Save the project to update progress.,保存项目后更新进度。
+No progress nodes configured.,尚未配置进度节点。
+The weight in row {0} must be greater than zero.,第 {0} 行的节点权重必须大于零。
+The node weights must total 100%. Check the weights in Configure Nodes.,节点权重合计必须为 100%，请在「配置节点」中调整。
 Close Node Configuration,收起节点配置
 Select a template to load all stages and nodes. Save the project after filling in the details.,选择模板后自动带出全部业务阶段和节点，填写完成后请保存项目。
 "Select a progress template to load all stages and nodes, or add custom nodes in the node editor.",请选择进度模板，或通过「配置节点」添加自定义节点。

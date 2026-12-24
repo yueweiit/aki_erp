@@ -88,3 +88,17 @@ class TestProjectProgress(IntegrationTestCase):
 		])
 		with self.assertRaises(frappe.ValidationError):
 			calculate_project_progress(doc, "2026-09-01")
+
+	def test_weight_tolerance_at_the_stored_precision(self):
+		def project_with_weights(weights):
+			return make_project([
+				{"subject": f"Node {idx}", "weight": weight, "expected_end_date": "2026-09-05", "status": "待开始"}
+				for idx, weight in enumerate(weights, 1)
+			])
+
+		for weights in ([21.38, 38.14, 32.17, 8.3], [99.99], [100.01]):
+			with self.subTest(weights=weights):
+				self.assertEqual(calculate_project_progress(project_with_weights(weights), "2026-09-01")["actual"], 0)
+		for weight in (99.989999999, 100.010000001):
+			with self.subTest(weight=weight), self.assertRaises(frappe.ValidationError):
+				calculate_project_progress(project_with_weights([weight]), "2026-09-01")

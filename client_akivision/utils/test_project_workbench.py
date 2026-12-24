@@ -33,8 +33,9 @@ class TestProjectWorkbench(unittest.TestCase):
 	@patch.object(summaries, "_existing_names", new=lambda dt, names: names)
 	def test_overview_limits_progress_to_readable_current_bindings_and_keeps_actual_time(self):
 		actual = now_datetime().replace(microsecond=0)
+		start = actual - timedelta(days=1, seconds=45)
 		frappe.db.set_value("Project Progress Item", self.first.name, {
-			"status": "已完成", "actual_completed_on": actual,
+			"status": "已完成", "actual_started_on": start, "actual_completed_on": actual,
 			"reference_doctype": "Work Order", "reference_name": "LEGACY",
 			"business_summary": "TEST-SOURCE：80%；LEGACY：60%；REMOVED：25%",
 			"business_details": frappe.as_json([
@@ -51,6 +52,7 @@ class TestProjectWorkbench(unittest.TestCase):
 			):
 				row = get_project_progress_reference_summary(self.project.name)[0]
 				self.assertEqual(row.progress_summary, summary)
+				self.assertEqual(row.actual_started_on, start)
 				self.assertEqual(row.actual_completed_on, actual)
 				self.assertEqual({link.reference_name for link in row.references}, allowed)
 				self.assertEqual(row.reference_count, len(allowed))
