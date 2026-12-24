@@ -4,6 +4,7 @@
 	let activeHelp;
 	let dismissTimer;
 	let nextId = 0;
+	const rejectedSeries = new WeakMap();
 
 	function mountSidebar(frm, expanded) {
 		const { page, toolbar } = frm;
@@ -366,19 +367,38 @@
 	function watchNamingSeries(frm) {
 		const field = frm.fields_dict.naming_series;
 		if (!frm.is_new() || frm.meta.autoname !== "naming_series:" || field?.df.fieldtype !== "Select") return;
+		const doc = frm.doc;
 		const { wrapper } = field;
 		const sync = () => wrapper.classList.toggle("aki-single-naming-series",
-			frm.is_new() && hasSingleSeries(field, frm.doc.naming_series));
+			frm.doc === doc && frm.is_new() && rejectedSeries.get(doc) !== doc.naming_series &&
+			hasSingleSeries(field, doc.naming_series));
+		const showRejectedSeries = (_, xhr, request) => {
+			if (xhr.responseJSON?.exc_type !== "InvalidNamingSeriesError" ||
+				frm !== window.cur_frm || frm.doc !== doc || !frm.is_new() ||
+				!request.url?.split("?")[0].endsWith("/api/method/frappe.desk.form.save.savedocs")) return;
+			let sent;
+			try {
+				sent = JSON.parse(new URLSearchParams(request.data).get("doc"));
+			} catch {
+				return;
+			}
+			// Match the rejected save, including the value, before touching the live control.
+			if (sent?.doctype !== doc.doctype || sent.name !== doc.name || sent.naming_series !== doc.naming_series) return;
+			rejectedSeries.set(doc, sent.naming_series);
+			sync();
+		};
 		const observer = new MutationObserver(sync);
 		observer.observe(wrapper, {
 			subtree: true, childList: true, attributes: true,
 			attributeFilter: ["class", "value", "disabled", "selected", "role", "aria-invalid", "aria-live"],
 		});
 		$(wrapper).on("change.akiSeries select-change.akiSeries", "select", sync);
+		$(document).on("ajaxError.akiSeries", showRejectedSeries);
 		sync();
 		return () => {
 			observer.disconnect();
 			$(wrapper).off(".akiSeries");
+			$(document).off("ajaxError.akiSeries", showRejectedSeries);
 			wrapper.classList.remove("aki-single-naming-series");
 		};
 	}

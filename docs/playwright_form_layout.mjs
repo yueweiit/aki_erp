@@ -40,6 +40,30 @@ export async function verifyNamingSeriesLayout(page) {
 		await field.waitFor({state: "visible"});
 		await field.evaluate(el => el.querySelector("select").removeAttribute("aria-invalid"));
 		await field.waitFor({state: "hidden"});
+
+		const rejected = "LAYOUT!-.YYYY.-";
+		await set(rejected, rejected);
+		await field.waitFor({state: "hidden"});
+		const saveError = (type, fields = {}) => field.evaluate((el, {type, fields}) => {
+			const {doctype, name, naming_series} = el.fieldobj.frm.doc;
+			$(document).triggerHandler("ajaxError", [
+				{responseJSON: {exc_type: type}},
+				{
+					url: "/api/method/frappe.desk.form.save.savedocs",
+					data: new URLSearchParams({doc: JSON.stringify({doctype, name, naming_series, ...fields})}).toString(),
+				},
+			]);
+		}, {type, fields});
+		await saveError("ValidationError");
+		await saveError("InvalidNamingSeriesError", {name: "older-draft"});
+		await saveError("InvalidNamingSeriesError", {naming_series: series});
+		assert(!(await field.isVisible()));
+		await saveError("InvalidNamingSeriesError");
+		await field.waitFor({state: "visible"});
+		await field.evaluate(el => el.fieldobj.frm.refresh());
+		await field.waitFor({state: "visible"});
+		await set(series, series);
+		await field.waitFor({state: "hidden"});
 	} finally {
 		await set(original.options, original.value);
 	}
