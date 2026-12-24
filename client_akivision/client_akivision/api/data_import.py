@@ -3869,7 +3869,7 @@ def _sample_opening_balance(row):
 def import_sample_loan_excel(import_file, company=None, doctype=None, use_sniffer=False):
 	"""Load a historical ledger as drafts. A later submission always checks live stock and ownership."""
 	from hashlib import sha256
-	from client_akivision.utils import sample_loan_settings
+	from client_akivision.utils import sample_loan_access, sample_loan_settings
 	if not doctype:
 		doctype = "Sample Loan In" if "借回" in import_file or "Sample Loan In" in import_file else "Sample Loan Out"
 	if doctype not in ("Sample Loan Out", "Sample Loan In"):
@@ -3882,6 +3882,8 @@ def import_sample_loan_excel(import_file, company=None, doctype=None, use_sniffe
 	if first is None:
 		frappe.throw(_("The sample workbook contains no data."))
 	headers = [_excel_text(v) for v in matrix[first]]
+	inward = doctype == "Sample Loan In"
+	own_only = not inward and sample_loan_access.sales_only(frappe.session.user)
 	names = []
 	frappe.db.savepoint("aki_sample_import")
 	try:
@@ -3909,7 +3911,11 @@ def import_sample_loan_excel(import_file, company=None, doctype=None, use_sniffe
 					names.append(existing)
 					continue
 				previous.check_permission("write")
-			inward = doctype == "Sample Loan In"
+			person = _excel_text(_row_value(row, "借用人", "借出人")) if inward else _excel_text(
+				_row_value(row, "handled_by", "Sample Handler", "经办人", "借出人", "借用人")
+			)
+			if own_only and person != frappe.session.user:
+				frappe.throw(_("Enter your own system account as the sample handler in the outgoing loan workbook."))
 			party_type = "Supplier" if _excel_text(row.get("供应商")) else "Customer"
 			party = (_ensure_excel_supplier(row.get("供应商"), ignore_permissions=False) if party_type == "Supplier" else
 				_ensure_excel_customer(_excel_text(row.get("客户")), ignore_permissions=False))
@@ -3965,8 +3971,13 @@ def import_sample_loan_excel(import_file, company=None, doctype=None, use_sniffe
 				doc.remarks = "\n".join(filter(None, [doc.remarks, _("Original contract number: {0}").format(doc.contract_no)]))
 			doc.contact_person = _excel_text(_row_value(row, "联系人", "客户联系人"))
 			doc.phone = _excel_text(_row_value(row, "供应商电话", "客户电话"))
-			person = _excel_text(_row_value(row, "借用人", "借出人"))
-			doc.loaned_by = person if not inward or (person and frappe.db.exists("User",person)) else frappe.session.user
+			# None triggers Frappe's __user default again on insert. Explicitly leave unknown handlers blank.
+			account = person if person and frappe.db.get_value("User", person, "name") == person else ""
+			doc.loaned_by = account if inward else person
+			if not inward:
+				doc.handled_by = account
+			elif person and not account:
+				sample_loan_access.remember_handler(doc, person)
 			form = _excel_text(row.get("借样形式"))
 			if form in ("书面合同", "口头协议", "免费试用", "付费借用"):
 				doc.loan_form = form
@@ -4000,6 +4011,8 @@ def import_sample_loan_excel(import_file, company=None, doctype=None, use_sniffe
 					_set_if_field(target,field,value)
 			doc.flags.aki_sample_history_import = True
 			doc.insert()
+			if own_only:
+				doc.check_permission("read")
 			names.append(doc.name)
 	except Exception as exc:
 		frappe.db.rollback(save_point="aki_sample_import")

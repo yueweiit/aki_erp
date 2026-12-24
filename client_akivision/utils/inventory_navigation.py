@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import frappe
 
 from client_akivision.utils import access_policy as policy
-from client_akivision.utils import amount_protection, job_scope
+from client_akivision.utils import amount_protection, job_scope, sample_loan_access
 from client_akivision.utils import job_profiles as jobs
 from client_akivision.utils import kpi_page_permissions as kpi
 from client_akivision.utils.operations_management import DASHBOARD_SIDEBAR_NAME
@@ -101,7 +101,9 @@ def _apply_job_rules(bootinfo):
 	known = hidden | policy.ITEM_MASTERS | {"Bin", "Project", "BOM", "User", "Role", "Stock Entry",
 		"Delivery Note", "Purchase Order", "Purchase Receipt", "Sales Invoice", "Purchase Invoice"}
 	known.update(job.entity for job in JOB_HOMES.values() if job.kind == "DocType")
+	known.update(sample_loan_access.DOCUMENTS)
 	access.update({
+		"sales_samples": sample_loan_access.sales_only(frappe.session.user),
 		"can_maintain_items": maintains,
 		"read_only_doctypes": sorted(readonly),
 		"project_finance": is_project_finance_user(),

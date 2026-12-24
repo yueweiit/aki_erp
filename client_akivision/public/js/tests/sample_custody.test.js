@@ -5,6 +5,76 @@ const test = require("node:test");
 
 const script = fs.readFileSync(require.resolve("../sample_custody.js"), "utf8");
 
+test("sales sees only the handler, dates, quantities and status beside the loan number", () => {
+	const source = fs.readFileSync(require.resolve("../sample_loan_list.js"), "utf8");
+	const frappe = {boot:{aki_permission_policy:{}}, listview_settings:{}, meta:{
+		get_docfield: (_,fieldname) => ({fieldname}),
+	}};
+	const ctx = vm.createContext({frappe, __:s=>s});
+	vm.runInContext(source, ctx);
+	const warehouse = {link_field_title_fields:{handled_by:"full_name", customer:"customer_name"}};
+	frappe.listview_settings["Sample Loan Out"].onload(warehouse);
+	assert.deepEqual(warehouse.link_field_title_fields, {customer:"customer_name"});
+	assert.equal(warehouse.setup_columns, undefined);
+	frappe.listview_settings = {};
+	frappe.boot.aki_permission_policy.sales_samples = true;
+	vm.runInContext(source, ctx);
+	vm.runInContext(source, ctx);
+	frappe.utils = {escape_html: value => value.replaceAll("<", "&lt;")};
+	const out = frappe.listview_settings["Sample Loan Out"];
+	assert.ok(out.add_fields.includes("loaned_by"));
+	assert.match(out.formatters.handled_by("", {}, {loaned_by:"<old>"}), /&lt;old/);
+	frappe.boot.user_info = {seller:{fullname:"Seller Name"}};
+	assert.match(out.formatters.handled_by("seller", {}, {}), /Seller Name/);
+	for (const [dt, handler] of [["Sample Loan In","loaned_by"],["Sample Loan Out","handled_by"]]) {
+		const list = {setup_columns(){this.columns=[{type:"Subject",df:{fieldname:"name"}},{type:"Field",df:{fieldname:"phone"}}];}, render_header(){}};
+		list.link_field_title_fields = {[handler]:"full_name"};
+		frappe.listview_settings[dt].onload(list);
+		assert.deepEqual(list.link_field_title_fields, {});
+		list.setup_columns();
+		assert.deepEqual(list.columns.map(col=>col.df.fieldname),
+			["name",handler,"loan_date","expected_return_date","total_qty","returned_qty","status"]);
+		assert.deepEqual([...frappe.listview_settings[dt+" Return"].add_fields],
+			[dt === "Sample Loan Out" ? "sample_loan_out" : "sample_loan_in", "return_date", "return_qty", "status"]);
+	}
+});
+
+test("read-only loans link to their returns without offering processing or changing a draft", async () => {
+	for (const type of ["Sample Loan Out", "Sample Loan In"]) {
+		const out = type.endsWith("Out");
+		const handlers = [], buttons = new Map();
+		let route;
+		const frappe = {ui:{form:{on(dt, events){if(dt===type) handlers.push(events);}}},
+			model:{can_read:()=>true,can_create:()=>true},set_route:(...args)=>{route=args;}};
+		const ctx = vm.createContext({frappe, __:s=>s, flt:Number});
+		const name = type.toLowerCase().replaceAll(" ","_");
+		vm.runInContext(script,ctx);
+		vm.runInContext(fs.readFileSync(require.resolve(`../../../client_akivision/doctype/${name}/${name}.js`),"utf8"),ctx);
+		const frm = {doc:{company:"Co",name:"L-01",docstatus:0,status:"Loaned",total_qty:3,returned_qty:1,
+			items:[{serial_no:"S-1"}]}, perm:[{write:0}], is_new:()=>false,
+			fields_dict:{items:{grid:{update_docfield_property(){}}}},set_query(){},refresh_field(){},
+			add_custom_button:(label,action)=>buttons.set(label,action)};
+		for (const h of handlers) await h.refresh(frm);
+		assert.equal(buttons.size,0);
+		frm.doc.docstatus = 1;
+		for (const h of handlers) await h.refresh(frm);
+		assert.equal(buttons.size,1);
+		buttons.get(out ? "View Sample Receipts" : "View Sample Returns")();
+		assert.deepEqual(route.slice(0,2),["List", type+" Return"]);
+		assert.deepEqual({...route[2]}, {[name]:"L-01"});
+		frm.perm[0].write = 1;
+		for (const h of handlers) await h.refresh(frm);
+		assert.ok(buttons.has(out ? "Receive Lent Samples" : "Return to Original Lender"));
+		assert.equal(buttons.has("Convert to Sales"),out);
+		frappe.boot = {aki_amount_protection: {enabled: true}};
+		buttons.clear();
+		for (const h of handlers) await h.refresh(frm);
+		assert.ok(buttons.has(out ? "Receive Lent Samples" : "Return to Original Lender"));
+		assert.ok(buttons.has(out ? "View Sample Receipts" : "View Sample Returns"));
+		assert.equal(buttons.has("Convert to Sales"),false);
+	}
+});
+
 function form(type, load) {
 	const handlers = {}, queries = {};
 	const row = {doctype: type + " Item", name: "r"};

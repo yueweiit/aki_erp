@@ -2,11 +2,14 @@ registerSampleWarehouses("Sample Loan Out");
 
 frappe.ui.form.on("Sample Loan Out", {
     refresh(frm) {
-        if (frm.doc.docstatus === 1 && ["Loaned", "Partially Returned"].includes(frm.doc.status)) {
+        if (!frm.perm[0]?.write) return;
+        if (frm.doc.docstatus === 1 && ["Loaned", "Partially Returned"].includes(frm.doc.status) &&
+            frappe.model.can_create("Sample Loan Out Return")) {
             frm.add_custom_button(__("Receive Lent Samples"), () => frappe.new_doc("Sample Loan Out Return", {sample_loan_out: frm.doc.name, company: frm.doc.company}));
         }
 
         if (frm.doc.docstatus === 1 && ["Loaned", "Partially Returned"].includes(frm.doc.status) &&
+            !frappe.boot?.aki_amount_protection?.enabled && frappe.model.can_create("Sales Order") &&
             (frm.doc.items || []).some(row => row.serial_no && !row.loan_in_item && !row.returned && !row.disposition && !row.supplier)) {
             frm.add_custom_button(__("Convert to Sales"), () => {
                 convert_to_sales(frm);

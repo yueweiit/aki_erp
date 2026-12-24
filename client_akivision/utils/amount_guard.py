@@ -13,6 +13,7 @@ from frappe import _
 from client_akivision.utils import amount_fields as money
 from client_akivision.utils import amount_protection as policy
 from client_akivision.utils import kpi_page_permissions as kpi
+from client_akivision.utils import sample_loan_access
 
 PRICE_DIALOG = "custom_filters.item_supplier_pricing.get_pricing_dialog_context"
 PRICE_SAVE = "custom_filters.item_supplier_pricing.save_item_supplier_pricing_rule"
@@ -112,6 +113,9 @@ DESK = {
 	"client_akivision.utils.job_home.choose_job",
 }
 DATA = {
+	"client_akivision.utils.sample_loan_settings.get_sample_warehouses",
+	"client_akivision.utils.sample_loan_ui.sample_numbers",
+	"client_akivision.utils.sample_loan_ui.row_details",
 	"frappe.desk.notifications.get_notifications",
 	BADGE_STATE,
 	"frappe.desk.desktop.get_onboarding_data",
@@ -184,6 +188,11 @@ DATA = {
 	"client_akivision.utils.auto_draft_read.mark_auto_draft_read",
 	"client_akivision.client_akivision.api.unified_delivery_notes.get_deliveries",
 	"client_akivision.client_akivision.api.unified_delivery_notes.get_order_delivery_progress",
+}
+SAMPLE_LINK_QUERIES = {
+	"Item": "client_akivision.utils.sample_loan_ui.available_items",
+	"Sample Loan In Item": "client_akivision.utils.sample_loan_ui.loan_rows",
+	"Sample Loan Out Item": "client_akivision.utils.sample_loan_ui.loan_rows",
 }
 LINK_QUERIES = {
 	"erpnext.controllers.queries." + q
@@ -267,8 +276,7 @@ MASTERS = {
 	"Lead",
 	"Source",
 	"Market Segment",
-	"Sample Loan In",
-	"Sample Loan Out",
+	*sample_loan_access.DOCUMENTS,
 	"Letter Head",
 	"Naming Series",
 }
@@ -549,6 +557,14 @@ def search_document_names(doctype, txt, searchfield, start, page_len, filters, a
 
 def guard_query(form, cmd):
 	dt = form.get("doctype")
+	# Allow only the scoped picker for child rows. Do not expose generic child-list queries.
+	sample_picker = (
+		cmd in {"frappe.desk.search.search_link", "frappe.client.validate_link_and_fetch"}
+		and dt in SAMPLE_LINK_QUERIES
+		and form.get("query") == SAMPLE_LINK_QUERIES[dt]
+	)
+	if sample_picker and dt != "Item" and _list(form.get("fields_to_fetch")):
+		deny()
 	if dt == "Gender" and cmd in {
 		"frappe.desk.search.search_link",
 		"frappe.client.validate_link_and_fetch",
@@ -572,7 +588,7 @@ def guard_query(form, cmd):
 			deny()
 	elif dt in policy.INTERNAL or dt in ADMIN_READ or (dt in ADMIN_FORMS and dt not in LOOKUP):
 		policy.require_admin()
-	elif dt not in LOOKUP:
+	elif dt not in LOOKUP and not sample_picker:
 		deny()
 	if dt in ADMIN_READ and cmd not in {
 		"frappe.desk.reportview.get",
@@ -582,7 +598,7 @@ def guard_query(form, cmd):
 		"frappe.client.get_count",
 	}:
 		deny()
-	if form.get("query") and form.query not in LINK_QUERIES:
+	if form.get("query") and not sample_picker and form.query not in LINK_QUERIES:
 		if dt != "DocType" or form.query != USER_PERMISSIONS + "get_applicable_for_doctype_list":
 			deny()
 		policy.require_admin()
@@ -609,7 +625,7 @@ def guard_query(form, cmd):
 	if form.get("debug"):
 		form.debug = False
 	rules = money.fields(dt, dt)
-	if cmd in {"frappe.client.validate_link_and_fetch", "frappe.desk.search.search_link"}:
+	if not sample_picker and cmd in {"frappe.client.validate_link_and_fetch", "frappe.desk.search.search_link"}:
 		if set(frappe.get_meta(dt).get_search_fields()) & rules.keys():
 			form.query = "client_akivision.utils.amount_guard.search_document_names"
 

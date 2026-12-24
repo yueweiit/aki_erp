@@ -74,6 +74,22 @@ Territory Wise Sales,Converted Opportunity Amount by Territory
 已暂停,Paused,Project Workbench
 AKI Engineering Projects,AKI Engineering Projects
 AKI Project Reader,AKI Project Reader
+AKI Sample Loan Reader,AKI Borrowed Sample Reader
+Sample Handler,Sample Handler
+Borrow Date,Borrow Date
+Borrowed Qty,Borrowed Qty
+Lent Qty,Lent Qty
+Received Back Qty,Received Back Qty
+Received Back Date,Received Back Date
+View Sample Receipts,View Sample Receipts
+View Sample Returns,View Sample Returns
+You can only handle your own sample loans.,You can only handle your own sample loans.
+You can only receive samples from your own loans.,You can only receive samples from your own loans.
+Use one sample handler per loan. Split different handlers into separate loans.,Use one sample handler per loan. Split different handlers into separate loans.
+Original sample handler: {0},Original sample handler: {0}
+Enter your own system account as the sample handler in the outgoing loan workbook.,Enter your own system account as the sample handler in the outgoing loan workbook.
+"Own and team orders, own sample loans and returns","Own and team orders, own sample loans and returns"
+"All company sample loans and returns, edit only own sales orders and outgoing loans","All company sample loans and returns, edit only own sales orders and outgoing loans"
 AKI Production Reader,AKI Production Reader
 AKI BOM Maintainer,AKI BOM Maintainer
 Unread notifications: {0},Unread notifications: {0}

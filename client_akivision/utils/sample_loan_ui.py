@@ -10,7 +10,7 @@ from frappe.utils import cint, flt
 from frappe.utils.formatters import format_value
 from pypika.terms import Criterion, ExistsCriterion
 
-from client_akivision.utils import sample_custody as custody
+from client_akivision.utils import access_policy, sample_custody as custody, sample_loan_access
 from client_akivision.utils import sample_loan_settings as settings
 from client_akivision.utils.supply_stock import EPSILON
 
@@ -31,6 +31,42 @@ def context(company, warehouse):
 	stores = settings.storage_warehouses(company, visible=True)
 	selected = warehouse or (stores[0] if len(stores) == 1 else None)
 	return settings.require_warehouse(company, selected) if selected in stores else None
+
+
+def _visible_receipts(company):
+	"""A lead can read the team's receipts but only lend samples from their own receipts."""
+	if not frappe.has_permission("Sample Loan In", "read"):
+		return None
+	return frappe.qb.get_query(
+		"Sample Loan In",
+		fields=["name"],
+		filters={"company": company, "docstatus": 1, **sample_loan_access.receipt_filters()},
+		ignore_permissions=False,
+	)
+
+
+def _lending_unit_choices(filters):
+	"""Apply ownership in SQL, before limiting the list of non-serial sample numbers."""
+	unit = frappe.qb.DocType("AKI Sample Unit")
+	allowed = Coalesce(unit.origin_row, "") == ""
+	receipts = _visible_receipts(filters["company"])
+	if receipts is not None:
+		row = frappe.qb.DocType("Sample Loan In Item")
+		origin = (
+			frappe.qb.from_(row).select(row.name)
+			.where(
+				(row.name == unit.origin_row)
+				& (row.parenttype == "Sample Loan In")
+				& (row.parentfield == "items")
+				& (row.item_code == unit.item_code)
+				& row.parent.isin(receipts)
+			)
+		)
+		allowed |= ExistsCriterion(origin)
+	query = frappe.qb.get_query(
+		"AKI Sample Unit", filters=filters, fields=["sample_number"], order_by="sample_number asc", limit=NUMBER_LIMIT
+	)
+	return query.where(allowed).run(pluck=True)
 
 
 def _lending_serial_choices(filters):
@@ -63,7 +99,6 @@ def _lending_serial_choices(filters):
 				condition |= Coalesce(serial.batch_no, "") == ""
 			conditions.append(condition)
 
-	# An active borrowed unit can only be lent onward by someone who can read its receipt.
 	receipt = frappe.qb.DocType("Sample Loan In")
 	row = frappe.qb.DocType("Sample Loan In Item")
 	restricted_receipts = (
@@ -79,11 +114,8 @@ def _lending_serial_choices(filters):
 			)
 		)
 	)
-	if frappe.has_permission("Sample Loan In", "read"):
-		visible_receipts = frappe.qb.get_query(
-			"Sample Loan In", fields=["name"],
-			filters={"company": filters["company"], "docstatus": 1}, ignore_permissions=False,
-		)
+	visible_receipts = _visible_receipts(filters["company"])
+	if visible_receipts is not None:
 		restricted_receipts = restricted_receipts.where(receipt.name.notin(visible_receipts))
 	conditions.append(~ExistsCriterion(restricted_receipts))
 	return query.where(Criterion.all(conditions)).run(pluck=True)
@@ -125,39 +157,7 @@ def sample_numbers(
 			return []
 	elif outward:
 		filters.update(warehouse=warehouse, sample_number=["like", f"%{txt or ''}%"])
-		units = frappe.get_all(
-			"AKI Sample Unit",
-			filters=filters,
-			fields=["sample_number", "origin_row"],
-			order_by="sample_number",
-			limit_page_length=NUMBER_LIMIT,
-		)
-		origins = {u.origin_row for u in units if u.origin_row}
-		parents = (
-			dict(
-				frappe.get_all(
-					"Sample Loan In Item",
-					filters={"name": ["in", list(origins)]},
-					fields=["name", "parent"],
-					as_list=True,
-				)
-			)
-			if origins
-			else {}
-		)
-		visible = (
-			set(
-				frappe.get_list(
-					"Sample Loan In",
-					filters={"name": ["in", list(set(parents.values()))]},
-					pluck="name",
-					limit_page_length=0,
-				)
-			)
-			if parents and frappe.has_permission("Sample Loan In", "read")
-			else set()
-		)
-		numbers = [u.sample_number for u in units if not u.origin_row or parents.get(u.origin_row) in visible]
+		numbers = _lending_unit_choices(filters)
 	else:
 		return []
 	return [{"value": n, "label": frappe.utils.escape_html(n)} for n in numbers]
@@ -205,6 +205,12 @@ def loan_rows(doctype, txt, searchfield, start, page_len, filters):
 		"IFNULL(r.disposition,'') NOT IN ('Sold','Scrapped')",
 	]
 	args = [filters.company]
+	if sample_loan_access.sales_only(frappe.session.user):
+		if parent == sample_loan_access.OUT:
+			clauses.append(f"({access_policy.condition(parent, ptype='write')})")
+		else:
+			clauses.append(f"{table}.loaned_by=%s")
+			args.append(frappe.session.user)
 	for key, value in (
 		("parent", filters.parent),
 		("item_code", filters.item_code),

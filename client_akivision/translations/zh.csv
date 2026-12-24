@@ -180,6 +180,22 @@ Serial No,序列号
 Supplier,供应商
 Customer,客户
 Sample Loan Out,借出样品单
+Sample Handler,经办人
+AKI Sample Loan Reader,AKI借回样品只读
+Borrow Date,借回日期
+Borrowed Qty,借回数量
+Lent Qty,借出数量
+Received Back Qty,已收回数量
+Received Back Date,收回日期
+View Sample Receipts,查看收回记录
+View Sample Returns,查看归还记录
+You can only handle your own sample loans.,只能办理本人经办的样品单据。
+You can only receive samples from your own loans.,只能收回本人经办的借出样品。
+Use one sample handler per loan. Split different handlers into separate loans.,一张样品单只能有一位经办人，请按经办人分单。
+Original sample handler: {0},原样品经办人：{0}
+Enter your own system account as the sample handler in the outgoing loan workbook.,请在借出样品表的「经办人」或「借出人」列填写本人的系统账号。
+"Own and team orders, own sample loans and returns",本人负责或参与销售团队的订单、本人经办的样品借还单据
+"All company sample loans and returns, edit only own sales orders and outgoing loans",可查看授权公司全部样品借还单据，仅可办理本人订单及借出、收回
 Sample Loan Out Item,借出样品明细
 Sample Loan Out Return,借出样品收回单
 Sample Loan Out Return Item,借出样品收回明细

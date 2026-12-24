@@ -143,9 +143,12 @@ class TestAccessPolicy(unittest.TestCase):
 		from client_akivision.utils.sample_loan_ui import loan_rows, row_details
 
 		company, item = PREFIX + "COMPANY", PREFIX + "ITEM"
+		frappe.db.set_value("Employee", PREFIX+"EMP1", "company", company)
+		frappe.flags.get("aki_job_companies", {}).pop(self.users["sales"], None)
+		self.addCleanup(lambda: frappe.flags.get("aki_job_companies", {}).pop(self.users["sales"], None))
 		own, mixed = PREFIX + "SAMPLE-OWN", PREFIX + "SAMPLE-MIXED"
 		for name, customers in ((own, [1]), (mixed, [1, 2])):
-			record("Sample Loan Out", name, company=company, docstatus=1, status="Loaned")
+			record("Sample Loan Out", name, company=company, loaned_by=self.users["sales"], docstatus=1, status="Loaned")
 			for idx, customer in enumerate(customers, 1):
 				record("Sample Loan Out Item", f"{name}-{idx}", parent=name, parenttype="Sample Loan Out",
 					parentfield="items", docstatus=1, idx=idx, customer=PREFIX+f"CUSTOMER{customer}",

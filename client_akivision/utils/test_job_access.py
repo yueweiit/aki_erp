@@ -94,6 +94,15 @@ class TestJobAccess(unittest.TestCase):
 				full = name in ("AKI Finance", "AKI General Management")
 				master = name == "AKI Master Data"
 				self.assertEqual(boot.aki_inventory["sales_summary"], name in ("AKI Sales", "AKI Sales Lead"))
+				self.assertEqual(boot.aki_permission_policy["sales_samples"], name in ("AKI Sales", "AKI Sales Lead"))
+				if name in ("AKI Sales", "AKI Sales Lead"):
+					menu = {row.get("link_to") for row in boot.workspace_sidebar_item["selling"]["items"]}
+					self.assertTrue({"Sample Loan Out", "Sample Loan In"}.issubset(menu))
+					for dt in ("Sample Loan In", "Sample Loan In Return"):
+						self.assertIn(dt, boot.user.can_read)
+						for action in ("can_create", "can_write", "can_submit", "can_export"):
+							self.assertNotIn(dt, boot.user[action])
+					self.assertNotIn("Stock User", frappe.get_roles(user))
 				self.assertEqual("operations-kpi-dashboard" in boot.page_info, full)
 				self.assertEqual((boot.aki_job_home["target"] or {}).get("entity") == "operations-kpi-dashboard", full)
 				if master:

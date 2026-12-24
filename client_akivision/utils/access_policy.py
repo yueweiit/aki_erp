@@ -9,7 +9,7 @@ import re
 import frappe
 from frappe import _
 
-from client_akivision.utils import job_profiles as jobs, job_scope
+from client_akivision.utils import job_profiles as jobs, job_scope, sample_loan_access as samples
 
 SETTINGS = "AKI Permission Settings"
 ADMIN = "AKI Business Administrator"
@@ -279,6 +279,13 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 	if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", alias or "record"):
 		frappe.throw(_("Invalid SQL table alias"))
 	a = alias or f"`tab{doctype}`"
+	if doctype in samples.DOCUMENTS:
+		sample_scope = samples.condition(doctype, a, user, ptype)
+		if sample_scope is not None and (
+			not enabled() or sample_scope == job_scope.DENY or doctype in samples.RETURNS
+			or is_admin(user) or (jobs.LEAD in jobs.assigned(user) and ptype in READ)
+		):
+			return sample_scope
 	if not enabled():
 		if doctype not in job_scope.SCOPED | COST_DOCUMENTS | {"Version", "Prepared Report"}:
 			return ""
@@ -307,24 +314,28 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		return warehouse_condition(a, user, "warehouse")
 	if doctype == "Delivery Note" and ptype in READ and WAREHOUSE_SCOPE in roles(user) and roles(user) & {"Stock User", "Stock Manager"}:
 		return f"NOT EXISTS (SELECT 1 FROM `tabDelivery Note Item` wi WHERE wi.parent={a}.name AND NOT ({warehouse_condition('wi', user, 'warehouse')}))"
-	if doctype in {"Sample Loan In Return", "Sample Loan Out Return"}:
-		parent = doctype.removesuffix(" Return")
-		link = "sample_loan_in" if parent == "Sample Loan In" else "sample_loan_out"
-		return f"EXISTS (SELECT 1 FROM `tab{parent}` sl WHERE sl.name={a}.{link} AND ({condition(parent, user, 'sl', ptype)}))"
-	if doctype in {"Sample Loan In", "Sample Loan Out"}:
+	if doctype in samples.RETURNS:
+		parent, link = samples.RETURNS[doctype]
+		source = condition(parent, user, "sl", ptype)
+		return f"""EXISTS (SELECT 1 FROM `tab{parent}` sl
+			WHERE sl.name={a}.{link} AND sl.company={a}.company AND ({source or '1=1'}))"""
+	if doctype in samples.LOANS:
 		def sample_party(row):
 			customer = f"EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={row}.customer AND ({customer_condition('c', user)}))"
 			supplier = (f"{a}.owner={u}" if settings().get("procurement_scope") == "Creator" else
 				f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={row}.supplier AND ({supplier_condition('s', user)}))")
 			return f"(({row}.customer IS NOT NULL AND {customer}) OR (IFNULL({row}.supplier,'')!='' AND {supplier}))"
 		if doctype == "Sample Loan In":
-			return f"({sample_party(a)}) AND ({warehouse_rows_condition('Sample Loan In Item', a, user, ('loan_warehouse',))})" if WAREHOUSE_SCOPE in roles(user) else sample_party(a)
+			parties = sample_party(a)
+			if WAREHOUSE_SCOPE in roles(user):
+				parties += f" AND ({warehouse_rows_condition('Sample Loan In Item', a, user, ('loan_warehouse',))})"
+			return f"({sample_scope}) AND ({parties})" if sample_scope else parties
 		valid = sample_party("si")
 		legacy = f"(IFNULL(si.customer,'')='' AND IFNULL(si.supplier,'')='' AND EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={a}.customer AND ({customer_condition('c',user)})))"
 		parties = f"EXISTS (SELECT 1 FROM `tabSample Loan Out Item` si WHERE si.parent={a}.name) AND NOT EXISTS (SELECT 1 FROM `tabSample Loan Out Item` si WHERE si.parent={a}.name AND NOT ({valid} OR {legacy}))"
 		if WAREHOUSE_SCOPE in roles(user):
 			parties += f" AND ({warehouse_rows_condition('Sample Loan Out Item', a, user, ('source_warehouse','loan_warehouse'))})"
-		return parties
+		return f"({sample_scope}) AND ({parties})" if sample_scope else parties
 	if doctype in SALES:
 		if doctype == "Sales Order" and ptype in READ and SALES_READER in roles(user):
 			return ""
@@ -419,6 +430,15 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 
 
 def query_conditions(user=None, doctype=None):
+	if doctype == "File" and samples.sales_only(user or frappe.session.user):
+		# Native File lists filter by DocType. Limit attachments to the same individual loans.
+		checks = []
+		for dt in sorted(samples.DOCUMENTS):
+			allowed = condition(dt, user, "sample_file") or "1=1"
+			checks.append(f"""(COALESCE(`tabFile`.attached_to_doctype,'')!={frappe.db.escape(dt)}
+				OR EXISTS (SELECT 1 FROM `tab{dt}` sample_file
+					WHERE sample_file.name=`tabFile`.attached_to_name AND ({allowed})))""")
+		return " AND ".join(checks)
 	scope = condition(doctype, user)
 	if (doctype in {"Sales Order", "Delivery Note"} and not frappe.flags.aki_dispatch_lookup
 		and job_scope.mixed_sales(user)):
@@ -444,12 +464,16 @@ def has_permission(doc, ptype=None, user=None, debug=False):
 	if not enabled() and doc.doctype not in job_scope.SCOPED | COST_DOCUMENTS | {"File", "Version", "Prepared Report"}:
 		return True
 	profiles = jobs.assigned(user)
-	if not enabled() and not profiles:
+	if not enabled() and not profiles and doc.doctype not in samples.INBOUND | {"File"}:
 		return True
 	if ptype not in READ and doc.doctype in job_scope.read_only(profiles):
 		return False
 	if doc.doctype in COST_DOCUMENTS and not can_view_costs(user):
 		return False
+	if doc.doctype == "File" and doc.get("attached_to_doctype") in samples.DOCUMENTS:
+		return bool(doc.get("attached_to_name") and matches(
+			doc.attached_to_doctype, doc.attached_to_name, user, ptype
+		))
 	if ptype == "create" or doc.is_new():
 		return not (enabled() and doc.doctype in MASTERS and settings().get("centralized_master_data")
 			and not is_admin(user) and MAINTAINER not in roles(user))

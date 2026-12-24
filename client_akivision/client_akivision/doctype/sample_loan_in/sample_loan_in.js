@@ -6,7 +6,8 @@ frappe.ui.form.on("Sample Loan In", {
     },
     refresh(frm) {
         set_item_query(frm);
-        if (frm.doc.docstatus === 1 && flt(frm.doc.returned_qty) < flt(frm.doc.total_qty)) {
+        if (frm.doc.docstatus === 1 && frm.perm[0]?.write && frappe.model.can_create("Sample Loan In Return")
+            && flt(frm.doc.returned_qty) < flt(frm.doc.total_qty)) {
             frm.add_custom_button(__("Return to Original Lender"), () => frappe.new_doc("Sample Loan In Return", {sample_loan_in: frm.doc.name, company: frm.doc.company}));
         }
     },

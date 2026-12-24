@@ -15,7 +15,7 @@ function registerSampleWarehouses(doctype) {
 	async function fill(frm) {
 		const doc = frm.doc;
 		const company = doc.company;
-		if (doc.docstatus !== 0 || !company) return;
+		if (doc.docstatus !== 0 || !company || (frm.perm && !frm.perm[0]?.write && !frm.is_new())) return;
 		if (frm._sample_company !== company) {
 			frm._sample_company = company;
 			frm._sample_roles = frappe.xcall("client_akivision.utils.sample_loan_settings.get_sample_warehouses",
@@ -39,8 +39,24 @@ function registerSampleWarehouses(doctype) {
 		refresh(frm) {
 			displayHistoricalSampleNumbers(frm);
 			frm.fields_dict.items.grid.update_docfield_property("sample_number", "ignore_validation", true);
+			if (outward && frm.fields_dict.handled_by) {
+				frm.toggle_enable("handled_by", !frappe.boot?.aki_permission_policy?.sales_samples);
+				frm.fields_dict.items.grid.update_docfield_property("loaned_by", "read_only", 1);
+			}
+			const returns = doctype + " Return";
+			if (frm.doc.docstatus !== 0 && frappe.model.can_read(returns)) {
+				const link = outward ? "sample_loan_out" : "sample_loan_in";
+				const name = frm.doc.name;
+				frm.add_custom_button(outward ? __("View Sample Receipts") : __("View Sample Returns"),
+					() => frappe.set_route("List", returns, { [link]: name }));
+			}
 			frm._sample_company = null;
 			return fill(frm);
+		},
+		handled_by(frm) {
+			if (!outward || !frm.doc.handled_by || frm.doc.docstatus !== 0) return;
+			for (const row of frm.doc.items || []) row.loaned_by = frm.doc.handled_by;
+			frm.refresh_field("items");
 		},
 		company: fill,
 		setup(frm) {
@@ -66,7 +82,10 @@ function registerSampleWarehouses(doctype) {
 		},
 	});
 	frappe.ui.form.on(doctype + " Item", {
-		items_add: frm => fill(frm),
+		items_add(frm, cdt, cdn) {
+			if (outward && frm.doc.handled_by) locals[cdt][cdn].loaned_by = frm.doc.handled_by;
+			return fill(frm);
+		},
 		async [physical](frm) {
 			const request = frm._sample_roles;
 			if (!request) return;

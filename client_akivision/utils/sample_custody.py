@@ -8,7 +8,7 @@ from frappe import _
 from frappe.utils import flt, getdate
 
 from client_akivision.utils import sample_loan_settings as settings
-from client_akivision.utils import sample_units
+from client_akivision.utils import sample_loan_access, sample_units
 from client_akivision.utils.quality_release import state, warehouse_allowed
 from client_akivision.utils.supply_stock import EPSILON, available_stock, lock_company
 
@@ -31,6 +31,7 @@ def current_rows(sql, args, lock=False):
 
 def check_source(doc):
 	doc.check_permission("read")
+	sample_loan_access.check_operable_source(doc)
 	if doc.docstatus != 1:
 		frappe.throw(_("Select a submitted sample loan."))
 

@@ -503,6 +503,7 @@ class TestSampleCustody(unittest.TestCase):
 			names = load()
 			self.assertEqual(load(), names)
 		doc = frappe.get_doc("Sample Loan In", names[0])
+		self.assertFalse(doc.loaned_by)
 		self.assertEqual((doc.items[0].loan_warehouse, doc.items[0].sample_number), (second, "00017"))
 		doc.submit()
 		self.assertEqual(self.qty(second), 1)
@@ -1214,6 +1215,151 @@ class TestSampleCustody(unittest.TestCase):
 		self.assertEqual((self.qty(self.storage), self.qty(self.away)), (1, 2))
 		out.cancel()
 		self.assertEqual((self.qty(self.storage), self.qty(self.away)), (3, 0))
+
+	def _sample_actors(self):
+		from unittest.mock import patch
+
+		from client_akivision.utils import access_policy, job_profiles as jobs
+		from client_akivision.utils.test_job_access import TestJobAccess
+
+		self.direct_receipts()
+		self.enterContext(patch.object(access_policy, "enabled", return_value=False))
+		self.addCleanup(frappe.set_user, "Administrator")
+		seller = TestJobAccess.user(jobs.SALES)
+		lead = TestJobAccess.user(jobs.LEAD)
+		warehouse = TestJobAccess.user(jobs.WAREHOUSE)
+		for user in (seller, lead, warehouse):
+			for kind, target in [("Company", self.company.name)] + (
+				[("Warehouse", self.storage), ("Warehouse", self.away)] if user == warehouse else []
+			):
+				frappe.get_doc(doctype="User Permission", user=user, allow=kind, for_value=target,
+					apply_to_all_doctypes=1).insert()
+			frappe.clear_cache(user=user)
+		return seller, lead, warehouse
+
+	def test_sales_workbook_requires_own_handler_and_warehouse_can_resolve_a_name(self):
+		from unittest.mock import patch
+
+		from frappe.core.doctype.file.file import File
+
+		from client_akivision.client_akivision.api import data_import
+		from client_akivision.utils.test_customer_numbering import TestCustomerNumbering
+
+		seller, lead, warehouse = self._sample_actors()
+		self.movement(2, target=self.storage)
+		doctype = "Sample Loan Out"
+
+		def load(*handlers):
+			url, content = TestCustomerNumbering().workbook(
+				["客户", "物料编码", "数量", "借出样品仓", "借出人"],
+				[[self.customer, self.item, 1, self.storage, handler] for handler in handlers],
+			)
+			with patch.object(File, "get_content", return_value=content):
+				result = data_import.import_sample_loan_excel(url, self.company.name, doctype)
+				self.assertEqual(result, data_import.import_sample_loan_excel(url, self.company.name, doctype))
+				return frappe.get_doc(doctype, result["names"][0])
+
+		for actor, invalid in ((seller, None), (lead, seller)):
+			frappe.set_user(actor)
+			with self.assertRaisesRegex(frappe.ValidationError, "row 3: .*own system account"):
+				load(actor, invalid)
+			frappe.clear_messages()
+			self.assertFalse(frappe.db.exists(doctype, {"company": self.company.name}))
+		frappe.set_user(seller)
+		own = load(seller)
+		own.check_permission("read")
+		self.assertEqual(own.handled_by, seller)
+		frappe.set_user(warehouse)
+		draft = load("Legacy Handler")
+		self.assertFalse(draft.handled_by)
+		self.assertFalse(frappe.has_permission(doctype, "read", doc=draft.name, user=seller))
+		draft.handled_by = seller
+		draft.items[0].loaned_by = seller  # Desk already updated this row but left the hidden header.
+		draft.save()
+		draft.reload().save()
+		self.assertEqual(draft.remarks.count("Legacy Handler"), 1)
+		self.assertEqual((draft.loaned_by, draft.items[0].loaned_by), (seller, seller))
+		frappe.set_user(seller)
+		draft.check_permission("read")
+
+	def test_lead_copy_does_not_inherit_the_original_handler(self):
+		seller, lead, warehouse = self._sample_actors()
+		self.movement(2, target=self.storage)
+		frappe.set_user(warehouse)
+		source = frappe.get_doc(dict(
+			doctype="Sample Loan Out", company=self.company.name, handled_by=seller, loan_date=today(),
+			items=[dict(item_code=self.item, customer=self.customer, qty=1)],
+		)).insert()
+		frappe.set_user(lead)
+		source.check_permission("read")
+		duplicate = frappe.copy_doc(source, ignore_no_copy=False)
+		self.assertFalse(duplicate.handled_by or duplicate.loaned_by or duplicate.items[0].loaned_by)
+		duplicate.insert()
+		self.assertEqual((duplicate.handled_by, duplicate.loaned_by, duplicate.items[0].loaned_by), (lead,) * 3)
+		self.assertEqual(frappe.db.get_value(source.doctype, source.name, "handled_by"), seller)
+
+	def test_sample_numbers_limit_is_applied_after_onward_lending_scope(self):
+		from client_akivision.utils import sample_loan_ui as ui
+
+		seller, lead, warehouse = self._sample_actors()
+		frappe.set_user(warehouse)
+		own = [f"QA-SN-{i:03d}" for i in range(ui.NUMBER_LIMIT)]
+		last = "QA-SN-999"
+		for actor, numbers in ((seller, own), (lead, [last])):
+			self.post("Sample Loan In", [dict(item_code=self.item, qty=1, sample_number=n) for n in numbers],
+				supplier=self.supplier, party_type="Supplier", loaned_by=actor, loan_date=today())
+
+		def choices(txt=""):
+			return [row["value"] for row in ui.sample_numbers(
+				self.company.name, self.item, self.storage, outward=1, txt=txt
+			)]
+
+		frappe.set_user(seller)
+		self.assertEqual(choices(), own)
+		self.assertFalse(choices(last))
+		frappe.set_user(lead)
+		for txt in ("", "QA-SN", last):
+			self.assertEqual(choices(txt), [last])
+
+	def test_sales_handler_can_receive_partial_loans_but_lead_only_observes(self):
+		seller, lead, warehouse = self._sample_actors()
+		self.movement(3, target=self.storage)
+		frappe.set_user(warehouse)
+		out = self.post("Sample Loan Out", [dict(item_code=self.item, customer=self.customer, qty=3)],
+			handled_by=seller, loan_date=today())
+		self.assertEqual(out.items[0].loaned_by, seller)
+		self.assertEqual(self.qty(self.away), 3)
+		frappe.set_user(lead)
+		self.assertTrue(frappe.has_permission(out.doctype, "read", doc=out.name))
+		self.assertFalse(frappe.has_permission(out.doctype, "write", doc=out.name))
+		with self.assertRaises(frappe.PermissionError):
+			self.post("Sample Loan Out Return", [dict(loan_out_item=out.items[0].name, qty=1)],
+				sample_loan_out=out.name)
+		self.assertEqual(self.qty(self.away), 3)
+		frappe.set_user(seller)
+		for qty, remaining in ((1, 2), (2, 0)):
+			back = self.post("Sample Loan Out Return", [dict(loan_out_item=out.items[0].name, qty=qty)],
+				sample_loan_out=out.name)
+			self.assertEqual(self.qty(self.away), remaining)
+			self.assertEqual(self.qty(self.storage), 3-remaining)
+			self.assertTrue(frappe.has_permission(back.doctype, "read", doc=back.name, user=lead))
+			self.assertFalse(frappe.has_permission(back.doctype, "write", doc=back.name, user=lead))
+		self.assertEqual(frappe.db.get_value(out.doctype, out.name, "returned_qty"), 3)
+		frappe.set_user(warehouse)
+		incoming = self.post("Sample Loan In", [dict(item_code=self.item, qty=1)],
+			supplier=self.supplier, party_type="Supplier", loaned_by=seller, loan_date=today())
+		frappe.set_user(lead)
+		self.assertTrue(frappe.has_permission(incoming.doctype, "read", doc=incoming.name))
+		with self.assertRaises(frappe.PermissionError):
+			self.lend(1, incoming.items[0].name)
+		frappe.set_user(warehouse)
+		returned = self.post("Sample Loan In Return", [dict(loan_in_item=incoming.items[0].name, qty=1)],
+			sample_loan_in=incoming.name, return_date=today())
+		for user in (lead, seller):
+			for doc in (incoming, returned):
+				self.assertTrue(frappe.has_permission(doc.doctype, "read", doc=doc.name, user=user))
+				self.assertFalse(frappe.has_permission(doc.doctype, "write", doc=doc.name, user=user))
+		self.assertEqual(self.qty(self.storage), 3)
 
 	def test_existing_sale_reservation_and_unlinked_stock_entry_are_blocked(self):
 		from client_akivision.utils import automatic_delivery

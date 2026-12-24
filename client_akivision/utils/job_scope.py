@@ -6,7 +6,7 @@ import frappe
 from frappe import _
 from frappe.permissions import get_allowed_docs_for_doctype, get_user_permissions
 
-from client_akivision.utils import job_profiles as jobs
+from client_akivision.utils import job_profiles as jobs, sample_loan_access
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 DENY = "1=0"
@@ -18,7 +18,7 @@ AMOUNTS = {"Purchase Order", "Purchase Receipt", "Purchase Invoice", "Supplier Q
 	"Sales Order", "Delivery Note", "Sales Invoice", "Quotation"}
 COMPANY_DOCS = AMOUNTS | {"Work Order", "Job Card", "Quality Inspection", "Project", "Stock Entry",
 	"Stock Reconciliation", "Material Request", "Purchase Receiving Notice", "BOM", "Warehouse", "Production Plan"}
-SCOPED = COMPANY_DOCS | PROJECT_DOCS | STOCK_DOCS | SUPPLIER_PRICES | {
+SCOPED = COMPANY_DOCS | PROJECT_DOCS | STOCK_DOCS | SUPPLIER_PRICES | sample_loan_access.DOCUMENTS | {
 	"Item", "Supplier", "Company", "Operation", "Workstation", "Routing", "Project Progress Template",
 }
 OPERATORS = {jobs.WAREHOUSE, jobs.PRODUCTION}
@@ -303,6 +303,8 @@ def read_only(profiles):
 		blocked.update({"Purchase Order", "Purchase Receiving Notice", "Purchase Invoice", "Supplier Quotation"})
 	if not profiles & jobs.SELLERS:
 		blocked.update({"Sales Order", "Sales Invoice", "Quotation"})
+	elif jobs.WAREHOUSE not in profiles:
+		blocked.update(sample_loan_access.INBOUND)
 	if jobs.WAREHOUSE not in profiles and not profiles & jobs.SELLERS:
 		blocked.add("Delivery Note")
 	return blocked
@@ -494,6 +496,9 @@ def validate(doc, user, profiles):
 	from client_akivision.utils import access_policy as p
 
 	dt = doc.doctype
+	if dt in sample_loan_access.DOCUMENTS:
+		sample_loan_access.validate(doc, user)
+		return
 	if not profiles or p.can_view_inventory_value(user):
 		return
 

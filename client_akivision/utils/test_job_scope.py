@@ -104,6 +104,180 @@ class TestJobScope(unittest.TestCase):
 		for name in frappe.get_all(dt, filters={"name": ["like", self.prefix+"%"]}, pluck="name"):
 			self.assertEqual(bool(frappe.has_permission(dt, "read", doc=name)), name in seen, name)
 
+	def test_sample_loan_company_handler_returns_and_attachments(self):
+		from client_akivision.utils import sample_loan_access as samples
+
+		p = self.prefix
+		a, lead = self.users[jobs.SALES], self.users[jobs.LEAD]
+		b = test_job_access.TestJobAccess.user(jobs.SALES)
+		record("User Permission", p+"second", user=b, allow="Company", for_value=self.company,
+			apply_to_all_doctypes=1)
+		frappe.clear_cache(user=b)
+		for dt in samples.LOANS:
+			rt = dt+" Return"
+			key = samples.RETURNS[rt][1]
+			for suffix, handler in (("A", a), ("B", b), ("LEAD", lead), ("UNKNOWN", None), ("OTHER", a)):
+				name = p+suffix
+				company = self.company if suffix != "OTHER" else "Other Company"
+				values = {"handled_by": handler} if dt == samples.OUT else {"loaned_by": handler}
+				record(dt, name, company=company, owner=self.users[jobs.WAREHOUSE], **values)
+				record(dt+" Item", name, parent=name, parenttype=dt, parentfield="items", qty=2)
+				record(rt, name, company=company, owner=self.users[jobs.WAREHOUSE], **{key: name})
+				record("File", name+dt, attached_to_doctype=dt, attached_to_name=name, is_private=1)
+			record(rt, p+"CROSS", company=self.company, **{key: p+"OTHER"})
+			record(rt, p+"ORPHAN", company=self.company, **{key: p+"MISSING"})
+			for doctype in (dt, rt):
+				for actor, expected in ((a, ["A"]), (b, ["B"]), (lead, ["A","B","LEAD","UNKNOWN"])):
+					frappe.set_user(actor)
+					visible = frappe.get_list(doctype, filters={"name": ["like", p+"%"]}, pluck="name")
+					self.assertEqual(set(visible), {p+s for s in expected}, doctype)
+					for suffix in ("A", "B", "LEAD", "UNKNOWN", "OTHER"):
+						self.assertEqual(frappe.has_permission(doctype, "read", doc=p+suffix), suffix in expected)
+						own = (suffix, actor) in (("A", a), ("B", b), ("LEAD", lead))
+						for action in ("write", "submit"):
+							self.assertEqual(frappe.has_permission(doctype, action, doc=p+suffix),
+								own and dt == samples.OUT, (doctype, suffix, action))
+					self.assertEqual(frappe.has_permission(doctype, "create"), dt == samples.OUT)
+				frappe.set_user("Administrator")
+			frappe.set_user(a)
+			self.assertFalse(frappe.has_permission("File", "read", doc=p+"B"+dt))
+			self.assertTrue(frappe.has_permission("File", "read", doc=p+"A"+dt))
+			self.assertEqual(frappe.get_list("File", filters={"attached_to_doctype":dt,
+				"name":["like",p+"%"]}, pluck="name"), [p+"A"+dt])
+			frappe.set_user("Administrator")
+
+	def test_sample_history_and_row_picker_during_amount_protection(self):
+		from client_akivision.utils import sample_loan_access as samples
+
+		def request(cmd, **args):
+			req = Request.from_values(path=f"/api/method/{cmd}", method="POST")
+			with (
+				patch.object(frappe.local, "request", req, create=True),
+				patch.object(frappe.local, "form_dict", frappe._dict(args)),
+				patch.dict(frappe.flags),
+				patch.object(amount_guard.policy, "enabled", return_value=True),
+			):
+				amount_guard.authorize()
+				value = frappe.handler.execute_cmd(cmd)
+				response = Response(frappe.as_json({"message": value}), mimetype="application/json")
+				amount_guard.after_request(response, req)
+				self.assertEqual(response.status_code, 200)
+				return response.get_json()["message"]
+
+		p = self.prefix
+		seller, lead = self.users[jobs.SALES], self.users[jobs.LEAD]
+		for rt, (dt, key) in samples.RETURNS.items():
+			for name, actor in ((p+"A", seller), (p+"B", lead)):
+				record(dt, name, company=self.company, loaned_by=actor, docstatus=1)
+				record(dt+" Item", name, parent=name, parenttype=dt, parentfield="items",
+					item_code=p+"FIN", docstatus=1, qty=3, returned=0)
+				record(rt, name, company=self.company, docstatus=1, return_qty=1, **{key: name})
+			frappe.set_user(seller)
+			filters = json.dumps({"name": ["like", p+"%"]})
+			handler = "handled_by" if dt == samples.OUT else "loaned_by"
+			for loan, columns in ((dt, ["name", handler]), (rt, ["name", "return_qty"])):
+				data = request("frappe.desk.reportview.get", doctype=loan, filters=filters,
+					fields=json.dumps(columns))
+				self.assertEqual([row[data["keys"].index("name")] for row in data["values"]], [p+"A"])
+			frappe.set_user("Administrator")
+
+		frappe.set_user(lead)
+		child = samples.OUT+" Item"
+		search = "frappe.desk.search.search_link"
+		ui = "client_akivision.utils.sample_loan_ui."
+		frappe.db.set_value("Warehouse", p+"FG", "custom_aki_is_sample_warehouse", 1)
+		stores = request("client_akivision.utils.sample_loan_settings.get_sample_warehouses",
+			company=self.company, include_away=0)
+		self.assertEqual(stores["storages"], [p+"FG"])
+		location = {"company": self.company, "warehouse": p+"FG"}
+		items = request(search, doctype="Item", txt=p+"FIN", query=ui+"available_items",
+			filters=json.dumps(location))
+		self.assertEqual([row["value"] for row in items], [p+"FIN"])
+		self.assertEqual(request(ui+"sample_numbers", item_code=p+"FIN", outward=1, **location), [])
+		with self.assertRaises(frappe.PermissionError):
+			request(ui+"row_details", doctype=child, name=p+"A", company=self.company)
+		picker = dict(doctype=child, query="client_akivision.utils.sample_loan_ui.loan_rows",
+			filters=json.dumps({"company": self.company}))
+		self.assertEqual([row["value"] for row in request(search, txt="", **picker)], [p+"B"])
+		self.assertEqual(request("frappe.client.validate_link_and_fetch", docname=p+"B", **picker)["name"], p+"B")
+		for cmd, args in (
+			("frappe.client.get_list", {"doctype": child}),
+			(search, {"doctype": child, "txt": ""}),
+			("frappe.client.validate_link_and_fetch", dict(picker, docname=p+"B", fields_to_fetch='["qty"]')),
+			("frappe.desk.reportview.get", {"doctype": samples.OUT, "fields": '["handled_by.email as email"]'}),
+			("frappe.client.get_list", {"doctype": samples.IN, "filters": '{"valuation_rate": 1}'}),
+		):
+			with self.subTest(cmd=cmd, args=args), self.assertRaises(frappe.PermissionError):
+				request(cmd, **args)
+
+	def test_sample_reader_alone_and_old_shares_cannot_expand_sales_access(self):
+		from client_akivision.utils import job_shares, sample_loan_access as samples
+
+		job_shares.install()
+		user = self.users[jobs.SALES]
+		unassigned = test_job_access.TestJobAccess.user(roles=(jobs.SAMPLE_READER,))
+		name = self.prefix + "UNASSIGNED"
+		record(samples.IN, name, company=self.company, loaned_by=self.users[jobs.LEAD])
+		record("DocShare", name, share_doctype=samples.IN, share_name=name, user=user, read=1, write=1)
+		for actor in (user, unassigned):
+			frappe.set_user(actor)
+			self.assertFalse(frappe.has_permission(samples.IN, "read", doc=name))
+			self.assertFalse(frappe.get_list(samples.IN, filters={"name": name}))
+
+	def test_sample_handler_legacy_rows_and_delegation(self):
+		from client_akivision.utils import sample_loan_access as samples
+		from client_akivision.utils.sample_loan_ui import loan_rows, row_details
+
+		p = self.prefix
+		a, b = self.users[jobs.SALES], self.users[jobs.LEAD]
+		for suffix, header, rows in (("OWN", a, [a, ""]), ("ONLYROWS", None, [a,a]), ("MIXED", a, [a,b]),
+			("TEXT", "QA", ["QA"]), ("BLANK", None, [None]), ("LEAD", b, [b])):
+			record(samples.OUT, p+suffix, company=self.company, loaned_by=header, docstatus=1, status="Loaned")
+			for idx, actor in enumerate(rows, 1):
+				record(samples.OUT+" Item", p+suffix+str(idx), parent=p+suffix, parenttype=samples.OUT,
+					parentfield="items", loaned_by=actor, idx=idx, item_code=p+"FIN", docstatus=1, qty=1, returned=0)
+		self.check_scope(jobs.SALES, samples.OUT, "OWN", "ONLYROWS")
+		rows = loan_rows(samples.OUT+" Item", "", "name", 0, 20, {"company":self.company})
+		self.assertEqual({row[1] for row in rows}, {p+"OWN",p+"ONLYROWS"})
+		with self.assertRaises(frappe.PermissionError):
+			row_details(samples.OUT+" Item", p+"MIXED1", self.company, p+"MIXED")
+		doc = frappe.get_doc(dict(doctype=samples.OUT, __islocal=1, company=self.company, items=[{"qty":1}]))
+		doc.set_defaults()
+		self.assertEqual((doc.handled_by, doc.items[0].loaned_by), (a, a))
+		doc.handled_by = b
+		with self.assertRaises(frappe.PermissionError):
+			policy.validate(doc)
+		frappe.set_user(b)
+		choices = loan_rows(samples.OUT+" Item", "", "name", 0, 20, {"company":self.company})
+		self.assertEqual({row[1] for row in choices}, {p+"LEAD"})
+		with self.assertRaises(frappe.PermissionError):
+			row_details(samples.OUT+" Item", p+"OWN1", self.company, p+"OWN")
+		other = frappe.get_doc(samples.OUT, p+"OWN")
+		other.handled_by = other.loaned_by = b
+		for item in other.items:
+			item.loaned_by = b
+		with self.assertRaises(frappe.PermissionError):
+			policy.validate(other)
+		with self.assertRaises(frappe.PermissionError):
+			policy.validate(frappe.get_doc(dict(doctype=samples.OUT+" Return", __islocal=1, company=self.company,
+				sample_loan_out=p+"OWN")))
+		frappe.set_user(self.users[jobs.WAREHOUSE])
+		delegated = frappe.get_doc(dict(doctype=samples.OUT, company=self.company, handled_by=a, items=[{"qty":1}]))
+		delegated.set_defaults()
+		self.assertEqual(delegated.items[0].loaned_by,a)
+		delegated.append("items", {"loaned_by": b})
+		with self.assertRaises(frappe.ValidationError):
+			delegated.set_defaults()
+		# Changing the handler in Desk updates all displayed rows, but must not merge mixed historical handlers.
+		frappe.db.set_value(samples.OUT, p+"MIXED", "docstatus", 0)
+		draft = frappe.get_doc(samples.OUT, p+"MIXED")
+		draft.load_doc_before_save()
+		draft.handled_by = a
+		for row in draft.items:
+			row.loaned_by = a
+		with self.assertRaises(frappe.ValidationError):
+			draft.set_defaults()
+
 	def test_orders_and_mixed_delivery(self):
 		self.check_scope(jobs.SALES, "Sales Order", "SO0", "SO1")
 		self.check_scope(jobs.SALES, "Delivery Note", "DN0", "DN1")

@@ -182,6 +182,10 @@ doctype_js["Sales Order"].append("public/js/sales_product_stock.js")
 doctype_js["Sales Order"].append("public/js/sales_order_pricing.js")
 doctype_js["Sales Order"].append("public/js/sales_order_export.js")
 doctype_list_js = {
+	"Sample Loan Out": "public/js/sample_loan_list.js",
+	"Sample Loan In": "public/js/sample_loan_list.js",
+	"Sample Loan Out Return": "public/js/sample_loan_list.js",
+	"Sample Loan In Return": "public/js/sample_loan_list.js",
 	"UOM": "public/js/uom_list.js",
 	"Material Request": ["public/js/material_request_list.js"],
 	"Purchase Order": "public/js/purchase_order_list.js",
@@ -869,6 +873,7 @@ for _event in ("before_insert", "validate", "before_submit", "before_cancel"):
 doc_events["*"].setdefault("before_validate", []).append("client_akivision.utils.access_policy.protect_cost_inputs")
 before_request.append("client_akivision.utils.access_policy.before_request")
 after_request.append("client_akivision.utils.access_policy_output.after_request")
+after_request.append("client_akivision.utils.sample_loan_access.after_request")
 after_request.append("client_akivision.utils.project_progress_summary.after_request")
 after_migrate.append("client_akivision.utils.access_policy_setup.ensure_schema")
 after_install.append("client_akivision.utils.access_policy_setup.ensure_schema")

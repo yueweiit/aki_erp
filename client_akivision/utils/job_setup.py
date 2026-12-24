@@ -93,6 +93,8 @@ def _grant(dt, role, level=0, **rights):
 
 def _grants():
 	_grant("Project", jobs.PROJECT_READER, read=1)
+	for dt in ("Sample Loan In", "Sample Loan In Return"):
+		_grant(dt, jobs.SAMPLE_READER, read=1)
 	for dt in ("Work Order", "Job Card", "BOM"):
 		_grant(dt, jobs.PRODUCTION_READER, read=1)
 	_grant("BOM", jobs.BOM_MAINTAINER, read=1, create=1, write=1, submit=1, cancel=1, amend=1)

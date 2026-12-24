@@ -5,7 +5,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import today
 
-from client_akivision.utils import sample_custody as custody, sample_loan_settings as settings
+from client_akivision.utils import sample_custody as custody, sample_loan_access, sample_loan_settings as settings
 
 
 class SampleLoanOut(Document):
@@ -38,15 +38,14 @@ class SampleLoanOut(Document):
             self.company = frappe.defaults.get_user_default("Company")
         if not self.loan_date:
             self.loan_date = today()
-        if not self.loaned_by:
-            self.loaned_by = frappe.session.user
+        sample_loan_access.set_outgoing_handler(self)
 
     def set_item_customer_defaults(self, row):
         """Carry legacy header values into rows while new documents use row-level data."""
         if not row.customer and not row.get("supplier") and self.customer:
             row.customer = self.customer
-        if not row.loaned_by:
-            row.loaned_by = self.loaned_by or frappe.session.user
+        if not row.loaned_by and self.loaned_by:
+            row.loaned_by = self.loaned_by
         if not row.contact_person and self.contact_person:
             row.contact_person = self.contact_person
         if not row.phone and self.phone:

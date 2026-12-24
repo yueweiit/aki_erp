@@ -31,7 +31,7 @@ class SampleLoanIn(Document):
             self.company = frappe.defaults.get_user_default("Company")
         if not self.loan_date:
             self.loan_date = today()
-        if not self.loaned_by:
+        if not self.loaned_by and self.is_new() and not self.flags.aki_sample_history_import:
             self.loaned_by = frappe.session.user
 
     def on_submit(self):
