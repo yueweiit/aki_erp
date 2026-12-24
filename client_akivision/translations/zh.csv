@@ -2173,8 +2173,19 @@ Set the source warehouse on the demand before planning.,请先为这项需求指
 Source Document,来源单据
 Source Sales Order Line,来源销售订单行
 Source Line,来源明细
+Source Stock Entry Line,来源出入库明细
+Material Request Line,采购申请明细
+Purchase Order Line,采购订单明细
+Production Plan Line,生产计划明细
+Delivery Note Line,送货单明细
+Select Source Line,选择来源明细
+Select the source document first.,请先选择来源单据。
+"Search by row, item code or name",按行号、物料编码或名称搜索
+Clear Source Line,清除来源明细
+No matching source lines.,没有匹配的来源明细。
 Source line unavailable,来源明细不可查看
 Source line needs verification,来源行待核对
+Row {0}: Select a source line that matches the item and source document.,第 {0} 行请选择与物料和来源单据一致的明细。
 Source details are available after saving,保存后可查看来源明细
 Verified Material Request Item,已核实的采购申请明细
 Source Row,来源明细

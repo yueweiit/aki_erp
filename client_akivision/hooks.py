@@ -57,7 +57,7 @@ app_include_js = [
 	"/assets/client_akivision/js/company_header_logo.js?v=2026122203",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
 	"/assets/client_akivision/js/form_layout.js?v=2026122403",
-	"/assets/client_akivision/js/source_line_display.js?v=2026122402",
+	"/assets/client_akivision/js/source_line_display.js?v=2026122405",
 	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026122101",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
@@ -90,7 +90,7 @@ app_include_css = [
 	"/assets/client_akivision/css/hide_fieldname_tooltips.css?v=2026102201",
 	"/assets/client_akivision/css/company_header_logo.css?v=2026122202",
 	"/assets/client_akivision/css/project_form_layout.css?v=2026122204",
-	"/assets/client_akivision/css/purchase_order_form.css?v=2026101312",
+	"/assets/client_akivision/css/purchase_order_form.css?v=2026122401",
 	"/assets/client_akivision/css/stock_entry_form.css?v=2026122201",
 	"/assets/client_akivision/css/purchase_return_form.css?v=2026101301",
 	"/assets/client_akivision/css/data_import.css?v=2026122201",
@@ -544,6 +544,8 @@ doc_events = {
 	"Material Request": {
 		"onload": "client_akivision.utils.material_request_sources.onload",
 		"validate": [
+			"client_akivision.utils.source_line_display.validate_source_lines",
+			"client_akivision.utils.supplier_purchase_consolidation.sync_legacy_shortage_header",
 			"client_akivision.utils.material_request_sources.capture_source_units",
 			"client_akivision.utils.engineering_drawing.set_material_request_drawing_reference",
 			"client_akivision.utils.misc_purchase.validate_misc_purchase_request",
@@ -923,8 +925,14 @@ def _aki_add_event(doctype, event, handler):
 	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
 
 
-for _dt in ("Stock Entry", "Quality Inspection", "Purchase Comparison", "Material Request", "Project"):
+for _dt in (
+	"Sales Order", "Sales Invoice", "Delivery Note", "Work Order", "Stock Entry", "Quality Inspection",
+	"Purchase Order", "Purchase Receipt", "Purchase Comparison", "Material Request", "Project",
+):
 	_aki_add_event(_dt, "onload", "client_akivision.utils.source_line_display.onload")
+
+for _dt in ("Sales Order", "Delivery Note"):
+	_aki_add_event(_dt, "validate", "client_akivision.utils.source_line_display.validate_source_lines")
 
 
 for _dt in ("Delivery Note", "Sales Invoice"):

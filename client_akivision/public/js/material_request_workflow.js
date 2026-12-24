@@ -130,10 +130,10 @@ function source_groups(doc) {
 }
 
 function invalidate_request_source(frm, cdt, cdn) {
-	// A changed link needs a fresh permission check on save. Never reuse the old document's details.
+	// Cached payloads without a source snapshot remain hidden after any edit.
 	for (const [, sources] of source_groups(frm.doc)) {
 		for (const source of sources) {
-			if (source.allocation === cdn) stale_sources.add(source);
+			if (source.allocation === cdn && !source.allocation_context) stale_sources.add(source);
 		}
 	}
 	update_request_detail_layout(frm);
@@ -199,6 +199,9 @@ function index_request_details(doc) {
 				}
 				const allocation = allocations.get(source.allocation);
 				if (!allocation || allocation.item_code !== source.item_code) continue;
+				if (source.allocation_company && source.allocation_company !== doc.company) continue;
+				if (source.allocation_context && Object.entries(source.allocation_context)
+					.some(([field, value]) => (allocation[field] || "") !== (value || ""))) continue;
 				const item = match_allocation(byCode.get(source.item_code), allocation);
 				if (item) add(item, "sources", {
 					...source, qty: allocation.qty, warehouse: allocation.warehouse || item.warehouse,

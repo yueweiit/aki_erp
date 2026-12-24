@@ -122,7 +122,7 @@ def create_purchase_requests_for_shortages(source_doctype, source_name, shortage
 				if not matching or requested_stock_qty > flt(matching.required_qty):
 					frappe.throw(_("缺料物料或数量与生产工单不一致，请刷新后重试。"))
 				row_id = ""
-			existing = _find_open_shortage_request(source_name, item_code, warehouse, row_id)
+			existing = _find_open_shortage_request(company, source_doctype, source_name, item_code, warehouse, row_id)
 			if existing:
 				created.append({"item_code": item_code, "material_request": existing, "status": "existing"})
 				continue
@@ -147,17 +147,74 @@ def create_purchase_requests_for_shortages(source_doctype, source_name, shortage
 	return {"created": created, "failures": failures}
 
 
-def _find_open_shortage_request(source_name, item_code, warehouse, source_row):
-	rows = frappe.db.sql("""select mr.name from `tabMaterial Request` mr
+def _find_open_shortage_request(company, source_doctype, source_name, item_code, warehouse, source_row):
+	rows = frappe.db.sql("""
+		select mr.name from `tabMaterial Request` mr
 		join `tabMaterial Request Item` mri on mri.parent=mr.name
-		where mr.docstatus<2 and mr.custom_production_shortage_request=1
-		and (mr.docstatus=0 or coalesce(mri.ordered_qty,0)<mri.stock_qty)
-		and coalesce(mr.custom_shortage_source_stock_entry, mr.custom_shortage_source_work_order)=%s
-		and mri.item_code=%s and (mri.warehouse=%s or (ifnull(mri.warehouse,'')='' and exists (
-			select 1 from `tabMaterial Request Source Detail` src where src.parent=mr.name
-			and src.item_code=mri.item_code and src.warehouse=%s)))
-		and coalesce(mr.custom_shortage_source_item_row,'')=%s limit 1""", (source_name, item_code, warehouse, warehouse, source_row), as_dict=True)
+			and mri.parenttype='Material Request' and mri.parentfield='items'
+		where mr.company=%(company)s and mr.docstatus<2 and mr.custom_production_shortage_request=1
+			and (mr.docstatus=0 or coalesce(mri.ordered_qty,0)<mri.stock_qty)
+			and mri.item_code=%(item_code)s
+			and (
+				exists (
+					select 1 from `tabMaterial Request Source Detail` src
+					where src.parent=mr.name and src.parenttype='Material Request'
+						and src.parentfield='custom_shortage_source_allocations'
+						and src.source_doctype=%(source_doctype)s and src.source_name=%(source_name)s
+						and (coalesce(src.source_row,'')=%(source_row)s or (%(source_doctype)s='Work Order' and %(source_row)s=''))
+						and src.item_code=mri.item_code
+						and coalesce(nullif(src.warehouse,''),mri.warehouse)=%(warehouse)s
+				)
+				or (
+					not exists (
+						select 1 from `tabMaterial Request Source Detail` src
+						where src.parent=mr.name and src.parenttype='Material Request'
+							and src.parentfield='custom_shortage_source_allocations'
+					)
+					and mri.warehouse=%(warehouse)s
+					and ((%(source_doctype)s='Stock Entry' and mr.custom_shortage_source_stock_entry=%(source_name)s)
+						or (%(source_doctype)s='Work Order' and coalesce(mr.custom_shortage_source_stock_entry,'')=''
+							and mr.custom_shortage_source_work_order=%(source_name)s))
+					and coalesce(mr.custom_shortage_source_item_row,'')=%(source_row)s
+				)
+			)
+		limit 1
+	""", {"company": company, "source_doctype": source_doctype, "source_name": source_name, "source_row": source_row,
+		"item_code": item_code, "warehouse": warehouse}, as_dict=True)
 	return rows[0].name if rows else None
+
+
+def sync_legacy_shortage_header(doc, method=None):
+	"""Keep the header used by downstream legacy purchasing in sync when the draft's allocations change."""
+	if not doc.get("custom_production_shortage_request") or doc.get("custom_aki_supply_demand") or doc.get("custom_layered_work_order"):
+		return
+	previous = doc.get_doc_before_save()
+	if not previous:
+		return
+	rows = doc.get("custom_shortage_source_allocations") or []
+	old = previous.get("custom_shortage_source_allocations") or []
+	fields = ("source_doctype", "source_name", "source_row")
+	if [tuple(row.get(f) for f in fields) for row in rows] == [tuple(row.get(f) for f in fields) for row in old]:
+		return
+	stock_entry = stock_line = work_order = sales_order = None
+	if len(rows) == 1:
+		row = rows[0]
+		if row.source_doctype == "Stock Entry":
+			stock_entry, stock_line = row.source_name, row.source_row
+			work_order = frappe.db.get_value("Stock Entry", {"name": stock_entry, "company": doc.company}, "work_order")
+		elif row.source_doctype == "Work Order":
+			work_order = row.source_name
+		elif row.source_doctype == "Sales Order":
+			sales_order = row.source_name
+		row.work_order = work_order
+		if work_order:
+			sales_order = frappe.db.get_value("Work Order", {"name": work_order, "company": doc.company}, "sales_order")
+	doc.update({
+		"custom_shortage_source_stock_entry": stock_entry,
+		"custom_shortage_source_item_row": stock_line,
+		"custom_shortage_source_work_order": work_order,
+		"custom_shortage_source_sales_order": sales_order,
+	})
 
 
 @frappe.whitelist()

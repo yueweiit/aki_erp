@@ -140,6 +140,9 @@ def _sources(doc):
 			row=item.name,
 			item_code=item.item_code,
 			allocation=src.name,
+			allocation_company=doc.company if src.name else None,
+			allocation_context={key: src.get(key) for key in ("source_doctype", "source_name", "source_row", "work_order")}
+			if src.name else None,
 			warehouse=src.warehouse or item.warehouse,
 			qty=src.qty if src.name else item.qty,
 			uom=_source_unit(doc, item, src),
@@ -371,10 +374,8 @@ def onload(doc, method=None):
 				},
 			),
 		):
-			if any(
-				df.fieldname in fields and df.permlevel not in levels
-				for df in frappe.get_meta(doctype).high_permlevel_fields
-			):
+			if any(df.fieldname in fields and (df.mask or (df.permlevel and df.permlevel not in levels))
+				for df in frappe.get_meta(doctype).fields):
 				return
 	sources = list(_sources(doc))
 	if not sources:

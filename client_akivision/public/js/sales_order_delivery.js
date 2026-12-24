@@ -98,14 +98,20 @@ function apply_sales_order_header_layout(frm) {
 	if (!section?.length) return;
 	if (!document.getElementById("akv-sales-order-header-style")) {
 		$(`<style id="akv-sales-order-header-style">
+			.akv-so-header { container: akv-so-header / inline-size; }
 			.akv-so-header .section-body > .form-column { flex:0 0 100%; max-width:100%; }
-			.akv-so-header .akv-so-header-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 24px; width:100%; }
-			.akv-so-header .akv-so-header-grid > .frappe-control { width:100%; min-width:0; margin-bottom:16px; }
+			.akv-so-header .akv-so-header-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:0 24px; width:100%; align-items:start; }
+			.akv-so-header .akv-so-header-grid > :is(.frappe-control, .akv-so-settlement) { width:100%; min-width:0; margin-bottom:16px; }
 			.akv-so-header .akv-so-header-grid .control-input,
 			.akv-so-header .akv-so-header-grid .control-value { width:100%; max-width:none; }
-			.akv-so-header .akv-so-header-grid > .akv-so-header-check { padding-top:27px; }
-			@media(max-width:991px) { .akv-so-header .akv-so-header-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
-			@media(max-width:575px) { .akv-so-header .akv-so-header-grid { grid-template-columns:minmax(0,1fr); } .akv-so-header .akv-so-header-grid > .akv-so-header-check { padding-top:0; } }
+			.akv-so-header .akv-so-header-options { grid-column:1 / -1; display:flex; flex-wrap:wrap; align-items:start; gap:8px 28px; margin-bottom:12px; }
+			.akv-so-header :is(.akv-so-header-options, .akv-so-settlement) > .frappe-control { margin-bottom:0; }
+			.akv-so-header :is(.akv-so-header-options, .akv-so-settlement):not(:has(> .frappe-control:not(.hide, .hidden, .hide-control, .akv-so-override-inactive, [hidden]))) { display:none; }
+			.akv-so-header .akv-so-settlement-override { color:var(--text-muted); margin-top:4px; }
+			.akv-so-header .akv-so-settlement-override .checkbox > label > :is(.input-area, .disp-area),
+			.akv-so-header .akv-so-settlement-override.akv-so-override-inactive { display:none; }
+			@container akv-so-header (max-width:959px) { .akv-so-header .akv-so-header-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
+			@container akv-so-header (max-width:639px) { .akv-so-header .akv-so-header-grid { grid-template-columns:minmax(0,1fr); } }
 		</style>`).appendTo(document.head);
 	}
 	section.addClass("akv-so-header");
@@ -113,7 +119,7 @@ function apply_sales_order_header_layout(frm) {
 	const target = forms.first().addClass("akv-so-header-grid");
 	if (!target.length) return;
 	// Reuse native controls so queries, validation and dependency rules remain active.
-	forms.each((_, form) => $(form).children(".frappe-control").appendTo(target));
+	forms.slice(1).each((_, form) => $(form).children(".frappe-control").appendTo(target));
 	forms.slice(1).parent().hide();
 	const settlement = frm.fields_dict.custom_china_settlement_mode;
 	const settlement_section = settlement?.$wrapper.closest(".form-section");
@@ -121,47 +127,67 @@ function apply_sales_order_header_layout(frm) {
 		settlement_section.find(".section-body > .form-column > form > .frappe-control").appendTo(target);
 		settlement_section.hide();
 	}
-	frm.fields_dict.is_subcontracted?.$wrapper.appendTo(target);
-	// Also support sites whose saved field order still places this control in More Info.
-	move_sales_order_customer_po_to_header(frm, target);
+	const options = header_group(target, "akv-so-header-options");
+	for (const name of ["custom_is_high_tech_revenue", "is_subcontracted"]) {
+		move_header_control(frm.fields_dict[name], options);
+	}
+	let settlement_group;
+	if (settlement) {
+		settlement_group = header_group(target, "akv-so-settlement");
+		move_header_control(settlement, settlement_group);
+		const override = frm.fields_dict.custom_china_settlement_override;
+		move_header_control(override, settlement_group);
+		override?.$wrapper.addClass("akv-so-settlement-override")
+			.toggleClass("akv-so-override-inactive", !cint(frm.doc.custom_china_settlement_override));
+	}
+	// Support sites whose saved field order still places the customer PO in More Info.
+	move_header_control(frm.fields_dict.po_no, target);
 	const order = [
 		"company", "order_type", "naming_series", "customer", "po_no", "custom_sales_person",
 		"transaction_date", "custom_excel_year", "custom_excel_month", "delivery_date",
-		"custom_china_settlement_mode", "custom_is_high_tech_revenue", "is_subcontracted",
 	];
-	target.children(".frappe-control").css("order", order.length);
-	order.forEach((name, index) => frm.fields_dict[name]?.$wrapper.css("order", index));
-	["custom_is_high_tech_revenue", "is_subcontracted"].forEach((name) => {
-		frm.fields_dict[name]?.$wrapper.addClass("akv-so-header-check");
+	const fields = order.map(name => frm.fields_dict[name]?.wrapper).filter(wrapper => wrapper?.parentNode === target[0]);
+	const extras = target.children(".frappe-control").get().filter(wrapper => !fields.includes(wrapper));
+	const blocks = [...fields, settlement_group?.[0], ...extras, options[0]].filter(Boolean);
+	blocks.forEach((wrapper, index) => {
+		const current = target[0].children[index];
+		if (current !== wrapper) target[0].insertBefore(wrapper, current || null);
 	});
+	sync_sales_order_header_navigation(frm, target);
 }
 
-function move_sales_order_customer_po_to_header(frm, target) {
-	const field = frm.fields_dict.po_no;
-	const customer = frm.fields_dict.customer;
-	if (!field?.$wrapper || !customer?.section) return;
+function header_group(target, class_name) {
+	const group = target.children(`.${class_name}`);
+	return group.length ? group : $("<div>").addClass(class_name).appendTo(target);
+}
 
-	// Keep browser Tab navigation consistent with the visible customer/PO order.
-	field.$wrapper.insertAfter(customer.$wrapper);
-	field.parent = target[0];
-	if (field.section !== customer.section) {
+function move_header_control(field, target) {
+	if (field?.wrapper && field.wrapper.parentNode !== target[0]) field.$wrapper.appendTo(target);
+}
+
+function sync_sales_order_header_navigation(frm, target) {
+	const anchor = frm.fields_dict.company;
+	if (!anchor?.section) return;
+	const controls = target.find(".frappe-control").get()
+		.map(wrapper => wrapper.fieldobj).filter(field => field && frm.fields_dict[field.df.fieldname] === field);
+	for (const field of controls) {
+		field.parent = field.wrapper.parentNode;
 		const old_section = field.section;
-		const index = old_section?.fields_list.indexOf(field) ?? -1;
-		if (index !== -1) old_section.fields_list.splice(index, 1);
-		if (old_section?.fields_dict.po_no === field) delete old_section.fields_dict.po_no;
-		customer.section.add_field(field);
+		if (old_section !== anchor.section) {
+			const index = old_section?.fields_list.indexOf(field) ?? -1;
+			if (index !== -1) old_section.fields_list.splice(index, 1);
+			if (old_section?.fields_dict[field.df.fieldname] === field) delete old_section.fields_dict[field.df.fieldname];
+			anchor.section.add_field(field);
+		}
+		field.tab = anchor.tab;
 	}
-	field.tab = customer.tab;
-
-	// Native field location and keyboard navigation use these bindings, not the DOM.
-	for (const fields of [frm.layout?.fields_list, customer.section.fields_list]) {
-		if (!fields) continue;
-		const customer_code = frm.fields_dict.custom_excel_customer_code;
-		const anchor = fields.includes(customer_code) ? customer_code : customer;
-		const index = fields.indexOf(field);
-		if (index === -1 || !fields.includes(anchor)) continue;
-		fields.splice(index, 1);
-		fields.splice(fields.indexOf(anchor) + 1, 0, field);
+	// Frappe uses these lists for Tab navigation and locating fields in hidden tabs.
+	const ordered = new Set(controls);
+	for (const list of [frm.layout?.fields_list, anchor.section.fields_list]) {
+		const index = list?.findIndex(field => ordered.has(field)) ?? -1;
+		if (index === -1) continue;
+		const remaining = list.slice(index).filter(field => !ordered.has(field));
+		list.splice(index, list.length - index, ...controls, ...remaining);
 	}
 }
 

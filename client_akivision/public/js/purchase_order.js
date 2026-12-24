@@ -30,8 +30,12 @@ frappe.ui.form.on("Purchase Order", {
 		// Keep the table's title and dropdown, without a duplicate section heading.
 		frm.fields_dict.custom_source_allocations_section?.wrapper
 			?.find(".section-head").hide();
-		frm.fields_dict.custom_source_allocations?.$wrapper
-			?.find(".control-label").css("font-weight", "600");
+		const allocations = frm.fields_dict.custom_source_allocations?.$wrapper;
+		const sources = frm.doc.custom_source_allocations || [];
+		allocations?.addClass("po-source-allocations")
+			.toggleClass("po-no-comparison", !sources.some(row => row.purchase_comparison))
+			.toggleClass("po-no-work-order", !sources.some(row => row.work_order))
+			.find(".control-label").css("font-weight", "600");
 		if (frappe.user_roles.includes("Purchase User")
 			&& !frappe.user_roles.includes("Purchase Manager")
 			&& !frappe.user_roles.includes("System Manager")) {

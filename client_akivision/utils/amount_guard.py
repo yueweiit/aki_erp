@@ -113,6 +113,7 @@ DESK = {
 	"client_akivision.utils.job_home.choose_job",
 }
 DATA = {
+	"client_akivision.utils.source_line_display.get_source_rows",
 	"client_akivision.utils.sample_loan_settings.get_sample_warehouses",
 	"client_akivision.utils.sample_loan_ui.sample_numbers",
 	"client_akivision.utils.sample_loan_ui.row_details",

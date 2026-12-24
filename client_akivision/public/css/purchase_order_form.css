@@ -284,6 +284,60 @@
 	background-color: #fff;
 }
 
+.po-source-allocations {
+	container: po-source-allocations / inline-size;
+}
+
+.po-source-allocations .form-grid {
+	min-width: 0;
+}
+
+.po-source-allocations .data-row > .grid-static-col[data-fieldname] {
+	flex: 1 1 0;
+	min-width: 0;
+	max-width: none;
+	height: auto;
+	min-height: 32px;
+}
+
+.po-source-allocations .data-row > [data-fieldname="material_request_item"] {
+	flex-grow: 2;
+}
+
+.po-source-allocations .data-row > [data-fieldname="qty"] {
+	flex: 0 0 6rem;
+}
+
+.po-source-allocations .data-row > [data-fieldname] .static-area {
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.po-source-allocations .data-row > .col:last-child:not([data-fieldname]) {
+	flex: 0 0 2rem;
+}
+
+.po-source-allocations.po-no-comparison .data-row > [data-fieldname="purchase_comparison"],
+.po-source-allocations.po-no-work-order .data-row > [data-fieldname="work_order"] {
+	display: none;
+}
+
+@container po-source-allocations (max-width: 959px) {
+	.po-source-allocations .data-row > :is([data-fieldname="purchase_comparison"], [data-fieldname="work_order"]) {
+		display: none;
+	}
+}
+
+@container po-source-allocations (max-width: 539px) {
+	.po-source-allocations .data-row > .row-index {
+		display: none;
+	}
+
+	.po-source-allocations .data-row > [data-fieldname="qty"] {
+		flex-basis: 3.25rem;
+	}
+}
+
 @media (max-width: 767px) {
 	.form-section[data-fieldname="supplier_section"] .section-body > .form-column {
 		padding-right: 0;

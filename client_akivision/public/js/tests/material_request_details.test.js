@@ -108,6 +108,26 @@ test("shortage counts only current, matching sources and escapes the displayed d
 	assert.equal(field.hidden, 1);
 });
 
+test("returning a shortage allocation to its saved source restores its requirement details", () => {
+	const saved = {source_doctype: "Stock Entry", source_name: "STE-1", source_row: "first"};
+	const {frm, doc, field, inputs, events} = form({
+		company: "AKI", custom_production_shortage_request: 1,
+		custom_shortage_source_allocations: [{name: "a", item_code: "A", qty: 2, ...saved}],
+		__onload: {aki_material_sources: {line: [
+			{allocation: "a", item_code: "A", uom: "kg", allocation_context: saved, allocation_company: "AKI"},
+		]}},
+	});
+	const allocation = doc.custom_shortage_source_allocations[0];
+	assert.equal(inputs[0].label, "Requirement Details (1)");
+	allocation.source_name = "STE-2";
+	events[sourceType].source_name(frm, sourceType, "a");
+	assert.equal(field.hidden, 1);
+	allocation.source_name = saved.source_name;
+	events[sourceType].source_name(frm, sourceType, "a");
+	assert.equal(field.hidden, 0);
+	assert.equal(inputs[0].visible, true);
+});
+
 test("unlinked historical details stay accessible without counting them on every duplicate line", () => {
 	const {frm, doc, inputs, visible, update} = form({
 		items: [{name: "line", idx: 1, item_code: "A"}, {name: "second", idx: 2, item_code: "A"}],
