@@ -924,6 +924,7 @@ No quotations or pricing rules found for the selected items.,所选物料暂无�
 Purchase Comparison,采购比价单
 Compare Suppliers,比价供应商
 Run Comparison,运行比价
+Run the comparison again to verify the source row for item {0}.,请重新比价，核实物料 {0} 的需求来源行。
 Running comparison...,比价计算中…
 Re-running clears the existing comparison rows. Continue?,"重新比价会清空现有比价明细,是否继续?"
 No quotations for: {0},以下物料暂无报价:{0}
@@ -2170,6 +2171,12 @@ Select a single component BOM version for this item.,请为该组件明确一个
 Selected Supply Method,选定供应方式
 Set the source warehouse on the demand before planning.,请先为这项需求指定发料仓库。
 Source Document,来源单据
+Source Sales Order Line,来源销售订单行
+Source Line,来源明细
+Source line unavailable,来源明细不可查看
+Source line needs verification,来源行待核对
+Source details are available after saving,保存后可查看来源明细
+Verified Material Request Item,已核实的采购申请明细
 Source Row,来源明细
 Source Type,来源类型
 Stock Quantity,库存单位数量

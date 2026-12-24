@@ -1,8 +1,11 @@
 """Purchase commitments; never feed these amounts into actual project costs."""
+
+from contextlib import contextmanager
+
 import frappe
 from frappe import _
+from frappe.model import get_permitted_fields
 from frappe.utils import cint, now_datetime
-from contextlib import contextmanager
 
 TABLE = "custom_purchase_links"
 
@@ -57,8 +60,22 @@ def available_items(project, purchase_order):
 	if po.docstatus != 1 or po.company != doc.company:
 		frappe.throw(_("Select a submitted purchase order from the project's company."))
 	linked = set(frappe.get_all("Project Purchase Link", filters={"purchase_order": po.name}, pluck="purchase_order_item"))
-	return [{"name": r.name, "item_code": r.item_code, "qty": r.qty, "base_net_amount": r.base_net_amount}
-		for r in po.items if not (r.project or po.project or r.name in linked)]
+	readable = get_permitted_fields("Purchase Order Item", parenttype=po.doctype, permission_type="read")
+	name_field = frappe.get_meta("Purchase Order Item").get_field("item_name")
+	show_items = po.has_permlevel_access_to("items")
+	show_item_name = show_items and "item_name" in readable and not name_field.mask
+	return [
+		{
+			"name": r.name,
+			"idx": r.idx if show_items and "idx" in readable else None,
+			"item_code": r.item_code,
+			"item_name": r.item_name if show_item_name else None,
+			"qty": r.qty,
+			"base_net_amount": r.base_net_amount,
+		}
+		for r in po.items
+		if not (r.project or po.project or r.name in linked)
+	]
 
 
 @frappe.whitelist(methods=["POST"])

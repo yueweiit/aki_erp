@@ -55,13 +55,16 @@
 				if (!po) return;
 				const {message} = await frappe.call({method: method + "available_items", args: {project: frm.doc.name, purchase_order: po}});
 				if (seq !== request) return;
-				dialog.fields_dict.items.df.data = message.map(r => ({purchase_order_item: r.name, item_code: r.item_code, qty: r.qty, selected: 1}));
+				dialog.fields_dict.items.df.data = message.map(r => ({
+					purchase_order_item: r.name, source_line: frappe.aki_source_lines.lineText(r), qty: r.qty, selected: 1,
+				}));
 				dialog.fields_dict.items.grid.refresh();
 			}},
 			{fieldname: "items", fieldtype: "Table", label: __("Purchase Items"), cannot_add_rows: true, cannot_delete_rows: true, fields: [
 				{fieldname: "selected", fieldtype: "Check", label: __("Select"), in_list_view: 1},
-				{fieldname: "purchase_order_item", fieldtype: "Data", label: __("Purchase Order Item"), read_only: 1, in_list_view: 1},
-				{fieldname: "item_code", fieldtype: "Data", label: __("Item"), read_only: 1, in_list_view: 1},
+				{fieldname: "purchase_order_item", fieldtype: "Data", hidden: 1},
+				{fieldname: "source_line", fieldtype: "Data", label: __("Source Line"), read_only: 1,
+					in_list_view: 1, columns: 6, formatter: (_value, _df, _options, row) => esc(row?.source_line)},
 				{fieldname: "qty", fieldtype: "Float", label: __("Qty"), read_only: 1, in_list_view: 1}
 			]}
 		], primary_action_label: __("Associate"), primary_action: async values => {

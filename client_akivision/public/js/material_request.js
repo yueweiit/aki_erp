@@ -169,11 +169,13 @@ function refresh_supplier_comparison(frm) {
 		frappe.msgprint(__("零星采购不支持供应商比价。"));
 		return;
 	}
+	const doc = frm.doc;
 	frappe.call({
 		method: "client_akivision.utils.purchase_comparison.get_material_request_comparison",
-		args: { mr_name: frm.doc.name },
+		args: { mr_name: doc.name },
 		freeze: true,
 		callback(r) {
+			if (frm.doc !== doc) return;
 			const result = r.message || {};
 			frm.clear_table("custom_supplier_comparison_results");
 			(result.rows || []).forEach((row) => {

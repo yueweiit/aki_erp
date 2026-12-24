@@ -4,6 +4,8 @@ The pricing engine is reused from the Purchase Recommendation report module so
 report and document stay consistent.
 """
 
+from collections import defaultdict
+
 import frappe
 from frappe import _
 from frappe.utils import cint, flt, getdate, today
@@ -88,9 +90,24 @@ def create_from_material_request(mr_name):
 @frappe.whitelist()
 def get_material_request_comparison(mr_name):
 	"""Return the current comparison rows for display on a submitted Material Request."""
+	from client_akivision.utils.source_line_display import fields_readable
+
+	mr = frappe.get_doc("Material Request", mr_name)
+	mr.check_permission("read")
 	comparison_name = create_from_material_request(mr_name)
 	doc = frappe.get_doc(COMPARISON_DOCTYPE, comparison_name)
 	doc.check_permission("read")
+	sources = set()
+	if (
+		doc.material_request == mr.name
+		and doc.company == mr.company
+		and fields_readable(doc, "material_request", table="rows", line_fields=("material_request_item", "item_code"))
+		and fields_readable(doc, table="items", line_fields=("material_request_item", "item_code"))
+		and fields_readable(mr, table="items", line_fields=("item_code",))
+	):
+		sources = {(row.name, row.item_code) for row in mr.items} & {
+			(row.material_request_item, row.item_code) for row in doc.items
+		}
 	return {
 		"comparison": doc.name,
 		"preferred_supplier": doc.get("custom_preferred_supplier"),
@@ -108,6 +125,10 @@ def get_material_request_comparison(mr_name):
 				"supplier_quotation": row.get("supplier_quotation"),
 				"is_best_item": row.is_best_item,
 				"selected": row.selected,
+				**({
+					"material_request_item": row.material_request_item,
+					"material_request_item_verified": cint(row.get("material_request_item_verified")),
+				} if (row.material_request_item, row.item_code) in sources else {}),
 			}
 			for row in doc.get("rows", [])
 		],
@@ -146,7 +167,13 @@ def run_comparison(doc, *, for_supply_plan=False):
 	if doc.material_request and not for_supply_plan:
 		_sync_remaining_mr_items(doc)
 	items = [
-		{"item_code": row.item_code, "item_name": row.item_name, "qty": flt(row.qty), "uom": row.uom}
+		{
+			"item_code": row.item_code,
+			"item_name": row.item_name,
+			"qty": flt(row.qty),
+			"uom": row.uom,
+			"material_request_item": row.material_request_item,
+		}
 		for row in doc.get("items", [])
 	]
 	doc.set("rows", [])
@@ -267,21 +294,23 @@ def run_comparison(doc, *, for_supply_plan=False):
 		})
 
 	for item_index, item_rows in item_rows_by_index.items():
+		item = items[item_index]
+		source = item["material_request_item"]
 		candidate_suppliers = [row["supplier"] for row in item_rows if row["supplier"] in preferred_suppliers]
 		selected_supplier = sorted(candidate_suppliers, key=lambda supplier: (supplier_totals[supplier], supplier))[0] if candidate_suppliers else item_rows[0]["supplier"]
-		for index, row_data in enumerate(item_rows):
-			doc.append(
+		for row_data in item_rows:
+			row = doc.append(
 				"rows",
 				{
 					"selected": 1 if row_data["supplier"] == selected_supplier else 0,
-					"material_request_item": next((source.get("material_request_item") for source in doc.get("items", []) if source.item_code == items[item_index]["item_code"]), None),
+					"material_request_item": source,
 					"is_best_item": 1 if row_data["supplier"] == selected_supplier else 0,
-					"item_code": items[item_index]["item_code"],
-					"item_name": items[item_index].get("item_name"),
+					"item_code": item["item_code"],
+					"item_name": item["item_name"],
 					"supplier": row_data["supplier"],
 					"supplier_name": row_data["supplier_name"],
 					"price_source": row_data["price_source"],
-					"demanded_qty": items[item_index]["qty"],
+					"demanded_qty": item["qty"],
 					"recommended_qty": row_data["recommended_qty"],
 					"recommended_rate": row_data["recommended_rate"],
 					"recommended_total": row_data["recommended_total"],
@@ -312,6 +341,7 @@ def run_comparison(doc, *, for_supply_plan=False):
 					"note": row_data["note"],
 				},
 			)
+			row.flags.verified_material_request_item = source
 
 	doc.status = "Compared" if doc.get("rows") else "Draft"
 	return unquoted_items
@@ -524,21 +554,12 @@ def _create_po_drafts(comparison_name):
 	)
 	from client_akivision.utils.supply_stock import EPSILON
 
-	demand_by_item = {row.item_code: row for row in doc.items}
-	demand_by_request_item = {row.material_request_item: row for row in doc.items if row.material_request_item}
-	shortage_items = _production_shortage_items(doc)
+	request_items, shortage_items = _order_request_items(doc)
+	order_rows, skipped = _prepare_order_rows(doc, rows, request_items)
 	existing_orders, ordered, batches = shortage_order_quantities(shortage_items, shortage_items, lock=True)
 	covered_rows = set()
 	purchase_orders = []
-	skipped = []
-	for row in rows:
-		qty = flt(row.get("order_qty")) or flt(row.recommended_qty)
-		if qty <= 0 or row.recommended_rate is None:
-			skipped.append(f"{row.item_code} / {row.supplier}")
-			continue
-		demand = demand_by_item.get(row.item_code)
-		mr_item = row.get("material_request_item") or (demand and demand.material_request_item)
-		demand = demand_by_request_item.get(mr_item) or demand
+	for row, qty, demand, mr_item in order_rows:
 		unit = {}
 		if shortage_items:
 			request_item = shortage_items.get(mr_item)
@@ -600,16 +621,47 @@ def _create_po_drafts(comparison_name):
 	return purchase_orders
 
 
-def _production_shortage_items(comparison):
+def _prepare_order_rows(comparison, rows, request_items):
+	demand_by_item = defaultdict(list)
+	for demand in comparison.items:
+		demand_by_item[demand.item_code].append(demand)
+	prepared, skipped = [], []
+	for row in rows:
+		qty = flt(row.get("order_qty")) or flt(row.recommended_qty)
+		if qty <= 0 or row.recommended_rate is None:
+			skipped.append(f"{row.item_code} / {row.supplier}")
+			continue
+		candidates = demand_by_item[row.item_code]
+		ref = row.material_request_item
+		matches = [d for d in candidates if d.material_request_item == ref] if ref else candidates
+		demand = matches[-1] if matches else None
+		if not comparison.material_request:
+			prepared.append((row, qty, demand or (candidates[-1] if candidates else None), None))
+			continue
+		source = ref or (demand and demand.material_request_item)
+		if (
+			(len(candidates) > 1 and not (ref and cint(row.get("material_request_item_verified"))))
+			or (ref and len(matches) != 1)
+			or (source and (source not in request_items or request_items[source].item_code != row.item_code))
+		):
+			frappe.throw(_("Run the comparison again to verify the source row for item {0}.").format(row.item_code))
+		prepared.append((row, qty, demand, source))
+	return prepared, skipped
+
+
+def _order_request_items(comparison):
 	if not comparison.material_request:
-		return {}
+		return {}, {}
 	request = frappe.get_doc("Material Request", comparison.material_request, for_update=True)
-	if not cint(request.get("custom_production_shortage_request")):
-		return {}
-	request.check_permission("read")
-	if request.docstatus != 1 or request.company != comparison.company or request.material_request_type != "Purchase":
+	items = {row.name: row for row in request.items if row.item_code}
+	if request.company != comparison.company:
 		frappe.throw(_("Refresh the supply plan before selecting a source."))
-	return {row.name: row for row in request.items if row.item_code}
+	if not cint(request.get("custom_production_shortage_request")):
+		return items, {}
+	request.check_permission("read")
+	if request.docstatus != 1 or request.material_request_type != "Purchase":
+		frappe.throw(_("Refresh the supply plan before selecting a source."))
+	return items, items
 
 
 @frappe.whitelist()

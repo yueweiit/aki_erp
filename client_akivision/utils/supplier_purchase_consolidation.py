@@ -201,6 +201,10 @@ def _get_pending_sources(company=None, supplier=None, *, locked_requests=(), com
 	if comparison_rows:
 		filters.append("pcr.name in %(comparison_rows)s")
 		values["comparison_rows"] = tuple(comparison_rows)
+	verified = (
+		"pcr.material_request_item_verified=1"
+		if frappe.db.has_column("Purchase Comparison Row", "material_request_item_verified") else "1=0"
+	)
 	lock_sql = "FOR UPDATE" if locked_requests else ""
 	rows = frappe.db.sql(f"""select mr.company, mr.name material_request, mri.name material_request_item,
 		pc.name purchase_comparison, pc.status comparison_status, {managed} supply_demand,
@@ -213,7 +217,23 @@ def _get_pending_sources(company=None, supplier=None, *, locked_requests=(), com
 		from `tabMaterial Request` mr join `tabMaterial Request Item` mri on mri.parent=mr.name
 		join `tabPurchase Comparison` pc on pc.material_request=mr.name and pc.company=mr.company and pc.docstatus<2
 		join `tabPurchase Comparison Row` pcr on pcr.parent=pc.name and pcr.item_code=mri.item_code
-		and (pcr.material_request_item=mri.name or (pcr.material_request_item is null and not exists (select 1 from `tabPurchase Comparison Row` pr2 where pr2.parent=pc.name and pr2.material_request_item is not null)))
+		and pcr.parenttype='Purchase Comparison' and pcr.parentfield='rows'
+		and (
+			(pcr.material_request_item=mri.name and ({verified} or (
+				select count(*) from `tabPurchase Comparison Item` demand
+				where demand.parent=pc.name and demand.parenttype='Purchase Comparison'
+					and demand.parentfield='items' and demand.item_code=pcr.item_code
+			) <= 1))
+			or (pcr.material_request_item is null and not exists (
+				select 1 from `tabPurchase Comparison Row` other_row
+				where other_row.parent=pc.name and other_row.parenttype='Purchase Comparison'
+					and other_row.parentfield='rows' and other_row.material_request_item is not null
+			) and not exists (
+				select 1 from `tabMaterial Request Item` other_item
+				where other_item.parent=mr.name and other_item.parenttype='Material Request'
+					and other_item.parentfield='items' and other_item.item_code=mri.item_code and other_item.name!=mri.name
+			))
+		)
 		and not exists (select 1 from `tabPurchase Comparison` newer where newer.material_request=mr.name
 			and newer.docstatus<2 and (newer.creation>pc.creation or (newer.creation=pc.creation and newer.name>pc.name)))
 		where {' and '.join(filters)} order by pcr.supplier, mr.name {lock_sql}""", values, as_dict=True)

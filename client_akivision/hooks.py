@@ -57,6 +57,7 @@ app_include_js = [
 	"/assets/client_akivision/js/company_header_logo.js?v=2026122203",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
 	"/assets/client_akivision/js/form_layout.js?v=2026122403",
+	"/assets/client_akivision/js/source_line_display.js?v=2026122402",
 	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026122101",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
@@ -920,6 +921,10 @@ def _aki_add_event(doctype, event, handler):
 	mapping = doc_events.setdefault(doctype, {})
 	previous = mapping.get(event, [])
 	mapping[event] = ([previous] if isinstance(previous, str) else list(previous)) + [handler]
+
+
+for _dt in ("Stock Entry", "Quality Inspection", "Purchase Comparison", "Material Request", "Project"):
+	_aki_add_event(_dt, "onload", "client_akivision.utils.source_line_display.onload")
 
 
 for _dt in ("Delivery Note", "Sales Invoice"):
