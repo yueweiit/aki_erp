@@ -202,6 +202,10 @@ AKI 运行环境移除 MES 接入后，本 App 承接普通采购及库存辅助
 - `utils/material_issue_status.py`：库存移动提交、取消时，仅对本地发料类型重算物料需求已发数量和状态，独立于任何外部系统开关；普通调拨等原生类型保持 ERPNext 的数量及状态处理。
 - `utils/purchase_order_pricing.py`：同物料不同仓库合并数量报价，使用原生采购规则；含仓库、累计等不支持的规则保留原行价并提示。同物料按库存单位合并数量，再按各行采购单位判断阶梯。优先取采购单位的有效报价，回退到库存单位报价时只换算一次。百分比折扣与其金额表达只应用一次；后端改价后调用原生计算重算金额、税费、大写金额和付款计划。预览校验采购订单写权限及公司、供应商读取权限；实际到货从已提交 Purchase Receipt 读取。
 - `utils/local_procurement.py:ensure_schema`、`config/local_procurement_fields.json`：幂等维护 10 个业务扩展字段和本地生产用库存类型，归属 `Client Akivision`。`AKI Material Request Item Detail` 保留旧明细字段 ID，并在退役前复制旧表行及父子关联；重复迁移遇到不一致数据会停止。
+- 采购申请默认收起「物料具体明细」。`public/js/material_request_workflow.js` 只在有可对应记录的物料行显示「需求明细（条数）」。有历史手填数据时，可用「查看原物料明细」展开原表。领料等非采购用途保留原入口。
+- `utils/material_request_sources.py` 按当前账号的读取权限和申请公司查询生产缺料来源。采购申请的缺料分摊行（`custom_shortage_source_allocations`）在新增时保存只读的缺料单位（`Material Request Source Detail.source_uom`）。此字段随子表 DocType 同步。采购换算单位时保留原需求量及其单位。历史单据按原补料方式使用库存单位或匹配库存移动明细，无法核实单位时标为「原单位待确认」。无分摊行时沿用申请行的数量和单位。
+- 工单按实际展开方式读取 BOM 的直接组件或展开用料，跟踪半成品的 BOM 使用直接组件。需求量、工单数量、订单数量与 BOM 用量分别展示，查看明细不写回单据。物料重复时先匹配销售订单行，再按仓库区分。换仓后立即重新匹配，无法唯一定位时隐藏该来源。
+- `utils/material_request_workflow.py` 按物料行的稳定编号保留采购申请手填明细的关联。调整顺序时同步行号，删除被引用行后需重新选择或移除相应的手填明细。回归见 `utils/test_material_request_sources.py` 和 `public/js/tests/material_request_details.test.js`。
 - `public/js/material_request_workflow*.js` 和 `purchase_order_pricing.js`：本地发料表单、列表与采购报价提示；对话框辅助通过独立命名空间复用，复用表单脚本时避免重复注册。批量发料忽略本次数量为 0 的明细及整单，只将有效行发往后端；全部跳过时提示且不请求发料。新增标签及消息沿用 Frappe 翻译并补充中文资源。
 
 AKI 两个站点已通过定向 schema 同步和原生 App 卸载移除 MES；`retire_mes_metadata` 为退役时使用的非公开维护入口，删除 9 个专用字段元数据及旧模块限制，物理遗留列按 Frappe 默认机制保留。MES 门户、日志模型、对外接口、回写任务和公司开关均不再参与运行。原生送货单恢复正常控制器，不依赖 CRM。此变更不修改 BOM 成本角色、物料树或 Desk 全局宽度。

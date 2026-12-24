@@ -6,19 +6,57 @@ const INJECTION_MOLDING_PURPOSE = "Injection Molding Issuance";
 const INJECTION_MOLDING_WEIGHT_FIELDS = ["custom_new_material_weight", "custom_recycled_material_weight"];
 const CUSTOM_ISSUE_MATERIAL_REQUEST_TYPES = ["Material Issue", "Material Transfer for Manufacture", INJECTION_MOLDING_PURPOSE];
 const SUBMIT_AND_ISSUE_MATERIAL_REQUEST_TYPES = ["Material Issue", INJECTION_MOLDING_PURPOSE];
+const DETAIL_BUTTON = "custom_material_request_item_detail_button";
+const stale_sources = new WeakSet();
+const manual_links = new WeakMap();
+const detail_indexes = new WeakMap();
 frappe.ui.form.on("Material Request", {
- setup: set_item_detail_queries,
+ setup(frm) {
+	set_item_detail_queries(frm);
+	$(frm.wrapper).on("grid-row-render.aki-request-details", (_event, row) => {
+		if (row.grid === frm.fields_dict.items?.grid) render_request_detail_button(frm, row);
+	});
+ },
  refresh(frm) { refresh_local_material_request_ui(frm); },
  onload_post_render(frm) { refresh_local_material_request_ui(frm); },
  company(frm) { refresh_local_material_request_ui(frm); },
- material_request_type(frm) { refresh_local_material_request_ui(frm); },
+ custom_production_shortage_request(frm) { update_request_detail_layout(frm); },
+ material_request_type(frm) {
+	frm._aki_open_manual_details = null;
+	refresh_local_material_request_ui(frm);
+ },
  on_submit(frm) { if (!frm._aki_submit_and_issue) show_issue_stock_entry_prompt(frm); }
 });
 frappe.ui.form.on("Material Request Item", {
- items_add: toggle_injection_molding_weight_fields,
+ items_add(frm) {
+	sync_manual_indexes(frm);
+	toggle_injection_molding_weight_fields(frm);
+ },
+ items_remove: items_reordered,
+ items_move: items_reordered,
+ item_code: update_request_detail_layout,
+ warehouse: update_request_detail_layout,
+ sales_order_item: update_request_detail_layout,
+ form_render(frm, cdt, cdn) {
+	render_request_detail_button(frm, frm.fields_dict.items.grid.grid_rows_by_docname[cdn]);
+ },
  custom_material_request_item_detail_button: show_material_request_item_details
 });
-frappe.ui.form.on("AKI Material Request Item Detail", { material_request_item_idx: set_item_detail_from_item_row });
+frappe.ui.form.on("AKI Material Request Item Detail", {
+	material_request_item_idx: set_item_detail_from_item_row,
+	material_request_item: update_request_detail_layout,
+	item_code: update_request_detail_layout,
+	custom_item_details_remove: update_request_detail_layout,
+});
+frappe.ui.form.on("Material Request Source Detail", {
+	source_doctype: invalidate_request_source,
+	source_name: invalidate_request_source,
+	source_row: invalidate_request_source,
+	work_order: invalidate_request_source,
+	item_code: invalidate_request_source,
+	warehouse: update_request_detail_layout,
+	custom_shortage_source_allocations_remove: update_request_detail_layout,
+});
 function refresh_local_material_request_ui(frm) {
  toggle_injection_molding_weight_fields(frm);
  apply_injection_molding_material_issue_warehouse_labels(frm);
@@ -43,6 +81,7 @@ function set_item_detail_queries(frm) {
 
 function set_item_detail_from_item_row(frm, cdt, cdn) {
 	const detail = locals[cdt][cdn];
+	manual_links.delete(detail);
 	const item_row = (frm.doc.items || []).find(function(row) {
 		return cint(row.idx) === cint(detail.material_request_item_idx);
 	});
@@ -52,6 +91,7 @@ function set_item_detail_from_item_row(frm, cdt, cdn) {
 		return;
 	}
 
+	manual_links.set(detail, item_row.name);
 	frappe.model.set_value(cdt, cdn, {
 		item_code: item_row.item_code,
 		item_name: item_row.item_name,
@@ -60,20 +100,223 @@ function set_item_detail_from_item_row(frm, cdt, cdn) {
 	});
 }
 
+function sync_manual_indexes(frm) {
+	if (frm.doc.material_request_type !== "Purchase" || !frm.doc.custom_item_details?.length) return;
+	const items = new Map(frm.doc.items.map(row => [row.name, row]));
+	let changed = false;
+	for (const detail of frm.doc.custom_item_details) {
+		const id = manual_links.get(detail) || detail.material_request_item;
+		if (!id) continue;
+		const index = items.get(id)?.idx || null;
+		if (index !== detail.material_request_item_idx || detail.material_request_item !== id) {
+			detail.material_request_item = id;
+			detail.material_request_item_idx = index;
+			changed = true;
+		}
+	}
+	if (changed) frm.refresh_field("custom_item_details");
+}
 
+function items_reordered(frm) {
+	sync_manual_indexes(frm);
+	update_request_detail_layout(frm);
+}
 
+function source_groups(doc) {
+	const groups = Object.entries(doc.__onload?.aki_material_sources || {});
+	const unmatched = doc.__onload?.aki_unmatched_material_sources;
+	if (unmatched?.length) groups.push([null, unmatched]);
+	return groups;
+}
+
+function invalidate_request_source(frm, cdt, cdn) {
+	// A changed link needs a fresh permission check on save. Never reuse the old document's details.
+	for (const [, sources] of source_groups(frm.doc)) {
+		for (const source of sources) {
+			if (source.allocation === cdn) stale_sources.add(source);
+		}
+	}
+	update_request_detail_layout(frm);
+}
+
+// Keep the matching order in sync with material_request_sources._match_rows.
+function match_allocation(rows, allocation) {
+	let matches = rows || [];
+	if (matches.length > 1 && allocation.source_doctype === "Sales Order" && allocation.source_row
+			&& matches.some(item => item.sales_order_item)) {
+		matches = matches.filter(item => item.sales_order_item === allocation.source_row);
+	}
+	if (matches.length > 1 && allocation.warehouse) {
+		matches = matches.filter(item => item.warehouse === allocation.warehouse);
+	}
+	return matches.length === 1 ? matches[0] : null;
+}
+
+function index_request_details(doc) {
+	const result = new Map();
+	const byName = new Map(), byIndex = new Map(), byCode = new Map();
+	for (const row of doc.items || []) {
+		byName.set(row.name, row);
+		byIndex.set(cint(row.idx), row);
+		if (!row.item_code) continue;
+		if (!byCode.has(row.item_code)) byCode.set(row.item_code, []);
+		byCode.get(row.item_code).push(row);
+	}
+	function add(item, type, value) {
+		if (!result.has(item.name)) result.set(item.name, {sources: [], manual: [], count: 0});
+		const group = result.get(item.name);
+		group[type].push(value);
+		group.count++;
+	}
+	for (const detail of doc.custom_item_details || []) {
+		let name = manual_links.get(detail);
+		if (!name) {
+			// Resolve old index-only links once, before moving or deleting any row.
+			const original = byName.get(detail.material_request_item) || byIndex.get(cint(detail.material_request_item_idx));
+			if (original) {
+				name = original.name;
+				manual_links.set(detail, name);
+			}
+		}
+		let item = byName.get(name);
+		if (!name && !detail.material_request_item && !cint(detail.material_request_item_idx)) {
+			const rows = byCode.get(detail.item_code);
+			if (rows?.length === 1) item = rows[0];
+		}
+		if (item?.item_code && item.item_code === detail.item_code) add(item, "manual", detail);
+	}
+	if (cint(doc.custom_production_shortage_request)) {
+		const allocations = new Map((doc.custom_shortage_source_allocations || []).map(a => [a.name, a]));
+		for (const [origin, sources] of source_groups(doc)) {
+			for (const source of sources) {
+				if (stale_sources.has(source)) continue;
+				if (!source.allocation) {
+					const item = byName.get(origin);
+					if (item?.item_code === source.item_code) {
+						add(item, "sources", {...source, qty: item.qty, uom: item.uom || item.stock_uom});
+					}
+					continue;
+				}
+				const allocation = allocations.get(source.allocation);
+				if (!allocation || allocation.item_code !== source.item_code) continue;
+				const item = match_allocation(byCode.get(source.item_code), allocation);
+				if (item) add(item, "sources", {
+					...source, qty: allocation.qty, warehouse: allocation.warehouse || item.warehouse,
+					uom: source.uom || allocation.source_uom,
+				});
+			}
+		}
+	}
+	detail_indexes.set(doc, result);
+	return result;
+}
+
+function update_request_detail_layout(frm) {
+	const grid = frm.fields_dict.items?.grid;
+	const field = grid?.get_docfield(DETAIL_BUTTON);
+	if (!field) return;
+	const purchase = frm.doc.material_request_type === "Purchase";
+	const show = !purchase || index_request_details(frm.doc).size > 0;
+	// Keep the counted button on one line within Frappe's ten-column default layout.
+	// Explicit user column settings and the dedicated injection grid take precedence.
+	const defaults = grid.__aki_default_docfield_properties;
+	if (defaults && frm.doc.material_request_type !== INJECTION_MOLDING_PURPOSE
+			&& !frappe.get_user_settings(frm.doctype, "GridView")?.[grid.doctype]?.length) {
+		for (const key of ["item_code", "warehouse", DETAIL_BUTTON]) {
+			const df = grid.get_docfield(key);
+			if (df && defaults[key]) df.columns = purchase && show ? 2 : defaults[key].columns;
+		}
+	}
+	if (frm.fields_dict.custom_item_details) {
+		frm.toggle_display("custom_item_details", !purchase || frm._aki_open_manual_details === frm.doc);
+		// Keep historical manual rows accessible, including rows without an unambiguous item link.
+		const label = __("Original Material Details");
+		if (purchase && frm.doc.custom_item_details?.length) {
+			if (!frm.custom_buttons[label]) frm.add_custom_button(label, () => {
+				frm._aki_open_manual_details = frm.doc;
+				frm.toggle_display("custom_item_details", true);
+				frm.scroll_to_field("custom_item_details");
+			});
+		} else if (frm.custom_buttons[label]) {
+			frm.remove_custom_button(label);
+		}
+	}
+	field.label = purchase ? "Requirement Details" : "Material Details";
+	field.hidden = Number(!show);
+	if (Boolean(grid.column_disp_overrides?.[DETAIL_BUTTON]) !== Boolean(field.hidden)) {
+		grid.set_column_disp_in_list_view(DETAIL_BUTTON, show);
+	}
+	for (const row of grid.grid_rows || []) render_request_detail_button(frm, row);
+}
+
+function render_request_detail_button(frm, row) {
+	if (!row?.doc || frm.doc.material_request_type !== "Purchase") return;
+	const details = detail_indexes.get(frm.doc) || index_request_details(frm.doc);
+	const count = details.get(row.doc.name)?.count || 0;
+	const label = __("Requirement Details ({0})", [count]);
+	const cell = row.columns?.[DETAIL_BUTTON];
+	const expanded = row.grid_form?.fields_dict?.[DETAIL_BUTTON];
+	expanded?.$wrapper.toggle(Boolean(count));
+	expanded?.$input?.text(label).attr("title", label);
+	if (!cell) return;
+	let button = cell.field?.$input;
+	if (!button) {
+		// Submitted and read-only grids do not instantiate Frappe's Button control.
+		cell.static_area.empty();
+		if (!count) return;
+		button = $('<button type="button" class="btn btn-xs btn-default"></button>')
+			.appendTo(cell.static_area)
+			.on("click", event => {
+				event.stopPropagation();
+				show_material_request_item_details(frm, row.doc.doctype, row.doc.name);
+			});
+	}
+	button.toggle(Boolean(count)).text(label).attr({
+		title: label, "aria-label": label, "data-aki-detail-count": count,
+	});
+}
+
+function request_source_html(sources) {
+	const qty = (value, unit) => value == null ? null : [aki_format_detail_qty(value), unit].filter(Boolean).join(" ");
+	const cells = sources.map(s => {
+		const usage = qty(s.bom_qty, s.bom_uom);
+		const output = qty(s.output_qty, s.output_uom);
+		const fields = [
+			[__("Required Quantity"), qty(s.qty, s.uom || __("Original UOM unconfirmed"))],
+			[__("Source Warehouse"), s.warehouse],
+			[__("Stock Entry"), s.stock_entry],
+			[__("Work Order"), s.work_order],
+			[__("Work Order Quantity"), qty(s.work_qty, s.work_uom)],
+			[__("Article Code"), s.product],
+			[__("Model"), s.model],
+			[__("Customer Order No."), s.customer_order],
+			[__("Sales Order"), s.sales_order],
+			[__("Order Quantity"), qty(s.order_qty, s.order_uom)],
+			[__("BOM No"), s.bom_no],
+			[__("BOM Consumption / Output"), usage && output ? usage + " / " + output : usage],
+		];
+		return '<div class="row mx-0 border rounded mb-3 pt-3">' + fields
+			.filter(([, value]) => value != null && value !== "")
+			.map(([label, value]) => `<div class="col-12 col-sm-6 col-md-4 mb-3">
+				<div class="text-muted small">${aki_escape_html(label)}</div>
+				<div class="text-break">${aki_escape_html(value)}</div></div>`).join("") + "</div>";
+	});
+	return cells.join("");
+}
 
 function show_material_request_item_details(frm, cdt, cdn) {
 	const item_row = locals[cdt][cdn];
 
 	if (!item_row || !item_row.item_code) {
-		frappe.msgprint(__("请先选择物料编码"));
+		frappe.msgprint(__("Select an item code first."));
 		return;
 	}
 
-	const details = get_material_request_item_details(frm, item_row);
+	const purchase = frm.doc.material_request_type === "Purchase";
+	const {sources, manual} = purchase ? index_request_details(frm.doc).get(item_row.name) || {sources: [], manual: []}
+		: {sources: [], manual: get_material_request_item_details(frm, item_row)};
 	const dialog = new frappe.ui.Dialog({
-		title: __("物料具体明细 - {0}", [item_row.item_code]),
+		title: purchase ? __("Requirement Details") : __("Material Details"),
 		size: "large",
 		fields: [
 			{
@@ -83,9 +326,13 @@ function show_material_request_item_details(frm, cdt, cdn) {
 		]
 	});
 
-	dialog.fields_dict.details_html.$wrapper.html(
-		get_material_request_item_details_html(item_row, details)
-	);
+	const content = dialog.fields_dict.details_html.$wrapper;
+	if (sources.length) {
+		$('<div class="font-weight-bold mb-3"></div>').text([item_row.item_code, item_row.item_name]
+			.filter(Boolean).join(" · ")).appendTo(content);
+		content.append(request_source_html(sources));
+	}
+	if (manual.length || !sources.length) content.append(get_material_request_item_details_html(item_row, manual));
 	dialog.show();
 	dialog.$wrapper.addClass("aki-item-detail-dialog");
 }
@@ -109,7 +356,7 @@ function get_material_request_item_details_html(item_row, details) {
 	if (!details.length) {
 		return `
 			<div class="text-muted">
-				${__("当前物料在物料具体明细中没有记录")}
+				${__("No material details for this item.")}
 			</div>
 		`;
 	}
@@ -202,16 +449,16 @@ function get_material_request_item_details_html(item_row, details) {
 			<table class="table table-bordered table-hover aki-item-detail-table">
 				<thead>
 					<tr>
-						<th style="width: 64px;">${__("明细行号")}</th>
-						<th style="width: 160px;">${__("物料")}</th>
-						<th style="width: 190px;">${__("型号")}</th>
-						<th style="width: 140px;">${__("颜色")}</th>
-						<th style="width: 150px;">${__("成品货号")}</th>
-						<th style="width: 170px;">${__("生产批次号")}</th>
-						<th class="text-right" style="width: 110px;">${__("订单数量")}</th>
-						<th class="text-right" style="width: 110px;">${__("需求量")}</th>
-						<th style="width: 80px;">${__("单位")}</th>
-						<th style="width: 180px;">${__("备注")}</th>
+						<th style="width: 64px;">${__("Request Line No.")}</th>
+						<th style="width: 160px;">${__("Item Code")}</th>
+						<th style="width: 190px;">${__("Model")}</th>
+						<th style="width: 140px;">${__("Color")}</th>
+						<th style="width: 150px;">${__("Article Code")}</th>
+						<th style="width: 170px;">${__("Production Batch No")}</th>
+						<th class="text-right" style="width: 110px;">${__("Order Quantity")}</th>
+						<th class="text-right" style="width: 110px;">${__("Required Quantity")}</th>
+						<th style="width: 80px;">${__("UOM")}</th>
+						<th style="width: 180px;">${__("Remarks")}</th>
 					</tr>
 				</thead>
 				<tbody>
@@ -219,7 +466,7 @@ function get_material_request_item_details_html(item_row, details) {
 				</tbody>
 				<tfoot>
 					<tr>
-						<th colspan="6" class="text-right">${__("合计")}</th>
+						<th colspan="6" class="text-right">${__("Total")}</th>
 						<th class="text-right aki-detail-number">${aki_format_detail_qty(total_order_qty)}</th>
 						<th class="text-right aki-detail-number">${aki_format_detail_qty(total_issue_qty)}</th>
 						<th></th>
@@ -1011,6 +1258,7 @@ function toggle_injection_molding_weight_fields(frm) {
 		hide_injection_molding_weight_fields(grid);
 	}
 
+	update_request_detail_layout(frm);
 	rebuild_material_request_item_grid(grid);
 	globalThis.aki?.purchaseDestination?.(frm);
 }

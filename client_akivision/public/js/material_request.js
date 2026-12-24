@@ -71,6 +71,13 @@ function apply_material_request_layout(frm) {
 		.akv-material-request-form .akv-mr-table-section .section-body { display:block!important; width:100%; }
 		.akv-material-request-form .akv-mr-table-section [data-fieldname="custom_shortage_source_allocations"] { width:100%!important; }
 		.akv-material-request-form .akv-mr-table-section [data-fieldname="custom_shortage_source_allocations"] .form-grid-container { width:100%; }
+		.akv-material-request-form .grid-static-col[data-fieldname="custom_material_request_item_detail_button"] {
+			container: aki-mr-details / inline-size;
+		}
+		@container aki-mr-details (width < 112px) {
+			button[data-aki-detail-count] { font-size:0; min-width:30px; padding-inline:6px; white-space:nowrap; }
+			button[data-aki-detail-count]::before { content:attr(data-aki-detail-count); font-size:var(--text-sm, 13px); }
+		}
 		@media(max-width:900px){.akv-material-request-form .akv-mr-field-grid{grid-template-columns:repeat(2,minmax(0,1fr));}}
 		@media(max-width:600px){.akv-material-request-form .akv-mr-field-grid{grid-template-columns:minmax(0,1fr);}}
 		</style>`).appendTo(document.head);

@@ -1177,6 +1177,17 @@ Conflicting material detail row: {0},物料具体明细行存在冲突：{0}
 AKI Material Request Item Detail,物料具体明细
 Invalid JSON payload.,JSON 请求格式不正确。
 Material Details,物料具体明细
+Requirement Details,需求明细
+Requirement Details ({0}),需求明细（{0}）
+Original Material Details,查看原物料明细
+Shortage UOM,缺料单位
+Original UOM unconfirmed,原单位待确认
+Material detail row {0} refers to a removed item. Select the request line again or remove the detail.,物料明细第 {0} 行关联的物料行已删除。请重新选择需求行号或删除该条明细。
+Work Order Quantity,工单数量
+BOM Consumption / Output,BOM 用量／产出
+Select an item code first.,请先选择物料编码。
+No material details for this item.,当前物料没有具体明细。
+Request Line No.,需求行号
 Issued Quantity,已发料数量
 Specifications,规格
 Item Short Name,物料简称

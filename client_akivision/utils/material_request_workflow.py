@@ -768,10 +768,41 @@ def build_batch_issue_rows(mr):
 
 
 
+def _align_purchase_detail_rows(doc, details):
+    """Follow child IDs across reordering, including temporary IDs during the first save."""
+    by_id = {ref: row for row in doc.items for ref in (row.name, row.get("localname")) if ref}
+    previous = doc.get_doc_before_save()
+    old_items = {row.name: row for row in previous.items} if previous else {}
+    old_indexes = {cint(row.idx): row for row in old_items.values()}
+    old_details = {d.name: d for d in previous.get("custom_item_details") or []} if previous else {}
+
+    for detail in details:
+        ref = detail.get("material_request_item")
+        old = old_details.get(detail.name)
+        if (
+            old and ref == old.get("material_request_item")
+            and (ref or detail.material_request_item_idx == old.material_request_item_idx)
+        ):
+            # Imports sometimes retained only an index or an expired temporary ID.
+            original = old_items.get(ref) or old_indexes.get(cint(old.material_request_item_idx))
+            if original:
+                ref = original.name
+        row = by_id.get(ref)
+        if row:
+            detail.material_request_item_idx = row.idx
+        elif ref in old_items:
+            frappe.throw(
+                _("Material detail row {0} refers to a removed item. Select the request line again or remove the detail.").format(detail.idx)
+            )
+
+
 def validate_item_details(doc, method=None):
     details = doc.get("custom_item_details") or []
     if not details:
         return
+
+    if doc.material_request_type == "Purchase":
+        _align_purchase_detail_rows(doc, details)
 
     item_rows_by_idx = {cint(row.idx): row for row in doc.get("items") if row.idx}
     item_codes = {row.item_code for row in doc.get("items") if row.item_code}

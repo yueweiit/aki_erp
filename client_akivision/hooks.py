@@ -541,7 +541,9 @@ doc_events = {
 		"on_cancel": "client_akivision.utils.bom_version.on_cancel",
 	},
 	"Material Request": {
+		"onload": "client_akivision.utils.material_request_sources.onload",
 		"validate": [
+			"client_akivision.utils.material_request_sources.capture_source_units",
 			"client_akivision.utils.engineering_drawing.set_material_request_drawing_reference",
 			"client_akivision.utils.misc_purchase.validate_misc_purchase_request",
 		],
