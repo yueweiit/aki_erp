@@ -56,7 +56,7 @@ app_include_js = [
 	"/assets/client_akivision/js/supplier_quick_entry.js?v=2026103002",
 	"/assets/client_akivision/js/company_header_logo.js?v=2026122203",
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
-	"/assets/client_akivision/js/form_layout.js?v=2026122202",
+	"/assets/client_akivision/js/form_layout.js?v=2026122403",
 	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026122101",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
@@ -82,7 +82,7 @@ app_include_js = [
 ]
 app_include_css = [
 	"/assets/client_akivision/css/job_home.css?v=2026122204",
-	"/assets/client_akivision/css/desk_layout.css?v=2026122201",
+	"/assets/client_akivision/css/desk_layout.css?v=2026122402",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",

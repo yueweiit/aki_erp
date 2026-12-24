@@ -344,10 +344,163 @@
 		};
 	}
 
+	// Only a populated, unambiguous naming series is redundant. Use the live
+	// control as well as its DocField: scripts can replace options on company change.
+	function hasSingleSeries(field, value) {
+		const { df, wrapper } = field;
+		if (df.fieldtype !== "Select" || df.hidden || df.hidden_due_to_dependency || df.invalid ||
+			!value || wrapper.matches(".has-error, .invalid, .highlight, " + feedback) ||
+			wrapper.querySelector(".has-error, .invalid, " + feedback)) return false;
+		const options = typeof df.options === "string" ? df.options.split("\n") : df.options;
+		if (!Array.isArray(options)) return false;
+		const series = options.filter(option => !option?.disabled)
+			.map(option => typeof option === "string" ? option : option?.value)
+			.filter(option => typeof option === "string" && option.trim());
+		if (series.length !== 1 || series[0] !== value || ["[Select]", "Loading..."].includes(value)) return false;
+		const input = field.$input?.[0];
+		if (!input || field.disp_status === "Read") return true;
+		const choices = Array.from(input.options).filter(option => !option.disabled && option.value.trim());
+		return choices.length === 1 && input.value === value && choices[0].value === value;
+	}
+
+	function watchNamingSeries(frm) {
+		const field = frm.fields_dict.naming_series;
+		if (!frm.is_new() || frm.meta.autoname !== "naming_series:" || field?.df.fieldtype !== "Select") return;
+		const { wrapper } = field;
+		const sync = () => wrapper.classList.toggle("aki-single-naming-series",
+			frm.is_new() && hasSingleSeries(field, frm.doc.naming_series));
+		const observer = new MutationObserver(sync);
+		observer.observe(wrapper, {
+			subtree: true, childList: true, attributes: true,
+			attributeFilter: ["class", "value", "disabled", "selected", "role", "aria-invalid", "aria-live"],
+		});
+		$(wrapper).on("change.akiSeries select-change.akiSeries", "select", sync);
+		sync();
+		return () => {
+			observer.disconnect();
+			$(wrapper).off(".akiSeries");
+			wrapper.classList.remove("aki-single-naming-series");
+		};
+	}
+
+	// Only reflow native Desk columns. Sections with their own markup or layout
+	// (including column headings and descriptions) keep control of their space.
+	const nativeSectionClasses = new Set([
+		"form-section", "card-section", "visible-section", "empty-section", "hide-border", "hide-control",
+	]);
+	const compactFields = new Set([
+		"Data", "Link", "Dynamic Link", "Select", "Date", "Datetime", "Time", "Check",
+		"Int", "Float", "Currency", "Percent", "Duration", "Read Only", "Phone",
+	]);
+
+	function columnLayout(section) {
+		const wrapper = section.wrapper[0];
+		const body = section.body[0];
+		if (!wrapper.matches(".form-section") || wrapper.closest(".akv-quality-inspection-layout") ||
+			[...wrapper.classList].some(name => !nativeSectionClasses.has(name)) ||
+			body.children.length !== section.columns.length || getComputedStyle(body).display !== "flex") return;
+
+		const empty = new Set();
+		const visible = [];
+		for (const column of section.columns) {
+			const el = column.wrapper[0];
+			const form = column.form[0];
+			if (el.parentElement !== body || el.children.length !== 1 || form.parentElement !== el ||
+				form.classList.length || form.style.display || el.style.display) return;
+			if (el.matches(".hide-control, .hide, .hidden, [hidden]")) {
+				empty.add(el);
+				continue;
+			}
+			const start = visible.length;
+			for (const node of form.childNodes) {
+				if (node.nodeType === Node.TEXT_NODE && !node.textContent.trim()) continue;
+				if (node.nodeType !== Node.ELEMENT_NODE || node.fieldobj?.layout !== section.layout ||
+					!node.matches(".frappe-control")) return;
+				// Check the field itself, not its ancestors. A previously empty
+				// column or inactive tab must still be able to reveal a field.
+				if (getComputedStyle(node).display !== "none") visible.push(node);
+			}
+			if (visible.length === start) empty.add(el);
+		}
+		if (!empty.size || !visible.length) return;
+		const compact = empty.size === section.columns.length - 1 &&
+			visible.every(node => compactFields.has(node.dataset.fieldtype));
+		return { empty, compact };
+	}
+
+	function applyColumns(section, layout) {
+		const body = section.body[0];
+		body.toggleAttribute("data-aki-fit-columns", !!layout);
+		body.toggleAttribute("data-aki-compact-fields", !!layout?.compact);
+		for (const column of section.columns) {
+			const el = column.wrapper[0];
+			el.toggleAttribute("data-aki-empty-column", !!layout?.empty.has(el));
+		}
+	}
+
+	function watchColumns(frm) {
+		const sections = new Map(frm.layout.sections
+			.filter(section => section.columns.length > 1)
+			.map(section => [section.wrapper[0], section]));
+		if (!sections.size) return () => {};
+		// Resolve all display rules before changing any widths. Frappe can
+		// refresh dozens of sections together after applying dependencies.
+		const sync = changed => {
+			const layouts = Array.from(changed, section => [section, columnLayout(section)]);
+			for (const [section, layout] of layouts) applyColumns(section, layout);
+		};
+		const observer = new MutationObserver(records => {
+			const changed = new Set();
+			for (const { target, type } of records) {
+				// Input redraws, dropdowns and child-table rows do not move columns.
+				if (type === "childList" && target.matches(".frappe-control")) continue;
+				if (!target.matches(".form-section, .section-body, .form-column, .form-column > form, " +
+					".form-column > form > .frappe-control")) continue;
+				const section = sections.get(target.closest(".form-section"));
+				if (section) changed.add(section);
+			}
+			if (changed.size) sync(changed);
+		});
+		for (const wrapper of sections.keys()) {
+			observer.observe(wrapper, {
+				subtree: true, childList: true, attributes: true, attributeFilter: ["class", "style", "hidden"],
+			});
+		}
+
+		let resizeFrame = null;
+		const syncOnResize = () => {
+			if (resizeFrame !== null) return;
+			resizeFrame = requestAnimationFrame(() => {
+				resizeFrame = null;
+				sync(sections.values());
+			});
+		};
+		let formWidth;
+		const resize = new ResizeObserver(([entry]) => {
+			const width = entry.contentRect.width;
+			if (width === formWidth) return;
+			formWidth = width;
+			syncOnResize();
+		});
+		resize.observe(frm.page.main[0]);
+		// Viewport media queries can change visibility even at a fixed form width.
+		window.addEventListener("resize", syncOnResize);
+		sync(sections.values());
+		return () => {
+			observer.disconnect();
+			resize.disconnect();
+			window.removeEventListener("resize", syncOnResize);
+			if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
+			for (const section of sections.values()) applyColumns(section, null);
+		};
+	}
+
 	function unmount() {
 		if (!current) return;
 		current.sidebar?.dispose();
 		current.stopHeader?.();
+		current.stopColumns();
+		current.stopSeries?.();
 		current.stopWatching();
 		current = null;
 	}
@@ -362,6 +515,8 @@
 			frm, name: frm.doc.name,
 			sidebar: mountSidebar(frm, expanded),
 			stopHeader: watchHeader(frm),
+			stopSeries: watchNamingSeries(frm),
+			stopColumns: watchColumns(frm),
 			stopWatching: watchFields(frm.page.main[0]),
 		};
 	}).on("form-unload.akiLayout", (_, frm) => {

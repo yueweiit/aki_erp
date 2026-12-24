@@ -6,6 +6,35 @@
 	--page-max-width: 100%;
 }
 
+/* Leave the native numbering control and mandatory checks in the form. */
+.aki-document-form .frappe-control.aki-single-naming-series {
+	display: none !important;
+}
+
+/* Keep Frappe's column classes intact so it can restore its original layout. */
+.aki-document-form [data-aki-fit-columns] > .form-column[data-aki-empty-column] {
+	display: none;
+}
+
+.aki-document-form [data-aki-fit-columns] > .form-column {
+	flex: 1 1 280px;
+	max-width: 100%;
+}
+
+/* Size by the form's available width, including when a sidebar is open.
+ * The 30% floor caps a wide row at three fields. */
+.aki-document-form [data-aki-compact-fields] > .form-column > form {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(clamp(30%, 280px, 100%), 1fr));
+	column-gap: 24px;
+	align-items: start;
+}
+
+.aki-document-form [data-aki-compact-fields] > .form-column > form > .input-max-width {
+	max-width: 100%;
+	padding-inline-end: 0;
+}
+
 /* Keep the document menu, sidebar switch and Save reachable on busy forms. */
 .aki-document-form .page-head-content {
 	height: auto;

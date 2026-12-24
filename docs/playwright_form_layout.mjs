@@ -2,6 +2,231 @@
 import assert from "node:assert/strict";
 import { pathToFileURL } from "node:url";
 
+// Run on an unsaved Material Request. Only the browser-local control is varied.
+export async function verifyNamingSeriesLayout(page) {
+	const field = page.locator('.aki-document-form:visible .frappe-control[data-fieldname="naming_series"]');
+	const original = await field.evaluate(el => {
+		const { frm, df } = el.fieldobj;
+		if (frm.doctype !== "Material Request" || !frm.is_new()) throw Error("Expected a new Material Request");
+		return {options: df.options, value: frm.doc.naming_series, required: df.reqd, hidden: df.hidden};
+	});
+	const set = (options, value) => field.evaluate((el, {options, value}) => {
+		const { frm, df } = el.fieldobj;
+		df.options = options;
+		frm.doc.naming_series = value;
+		frm.refresh_field("naming_series");
+	}, {options, value});
+	const series = "MAT-MR-.YYYY.-";
+	try {
+		await set(series, series);
+		await field.waitFor({state: "hidden"});
+		assert.deepEqual(await field.evaluate(el => {
+			const { frm, df } = el.fieldobj;
+			return [frm.doc.naming_series, df.reqd, df.hidden, el.offsetHeight];
+		}), [series, original.required, original.hidden, 0]);
+		for (const value of ["", "DELETED-.YYYY.-"]) {
+			await set(series, value);
+			await field.waitFor({state: "visible"});
+		}
+		await set(series + "\nOTHER-.YYYY.-", series);
+		await field.waitFor({state: "visible"});
+		await set("\n" + series, series);
+		await field.waitFor({state: "hidden"});
+		await field.evaluate(el => el.classList.add("has-error"));
+		await field.waitFor({state: "visible"});
+		await field.evaluate(el => el.classList.remove("has-error"));
+		await field.waitFor({state: "hidden"});
+		await field.evaluate(el => el.querySelector("select").setAttribute("aria-invalid", "true"));
+		await field.waitFor({state: "visible"});
+		await field.evaluate(el => el.querySelector("select").removeAttribute("aria-invalid"));
+		await field.waitFor({state: "hidden"});
+	} finally {
+		await set(original.options, original.value);
+	}
+}
+
+// Use full forms even for DocTypes that usually open Quick Entry. All changes
+// below are to unsaved, browser-local documents on a demo site.
+export async function verifyFormColumns(page) {
+	const errors = [];
+	page.on("pageerror", error => errors.push(error.message));
+	const open = async (doctype) => {
+		const name = await page.evaluate(async dt => {
+			await frappe.model.with_doctype(dt);
+			const doc = frappe.model.get_new_doc(dt, null, null, true);
+			frappe.set_route("Form", dt, doc.name);
+			return doc.name;
+		}, doctype);
+		await page.waitForFunction(id => window.cur_frm?.doc?.name === id &&
+			cur_frm.$wrapper.is(":visible") && cur_frm.cscript?.is_onload === false, name);
+		await page.evaluate(() => new Promise(resolve => frappe.after_ajax(resolve)));
+	};
+	const measure = field => page.evaluate(name => {
+		const body = cur_frm.fields_dict[name].wrapper.closest(".section-body");
+		const controls = [...body.querySelectorAll(":scope > .form-column > form > .frappe-control")]
+			.filter(el => el.offsetWidth && el.offsetHeight && getComputedStyle(el).visibility === "visible");
+		return {
+			width: body.clientWidth,
+			overflow: body.scrollWidth - body.clientWidth,
+			columns: [...body.children].filter(el => el.offsetWidth).map(el => el.offsetWidth),
+			fields: controls.map(el => el.dataset.fieldname),
+			rows: new Set(controls.map(el => Math.round(el.getBoundingClientRect().top))).size,
+		};
+	}, field);
+	const checkFull = async (fields, columnsPerRow = [3]) => {
+		const layout = await measure(fields[0]);
+		assert(layout.width > 0 && layout.overflow <= 1, fields[0] + " should fit inside the section");
+		assert.deepEqual(layout.columns, [layout.width], fields[0] + " should have no empty sibling column");
+		assert.deepEqual(layout.fields.filter(field => fields.includes(field)), fields,
+			fields[0] + " should keep every expected field visible and in order");
+		// Additional visible fields (such as a sample custodian) also need space.
+		const expectedRows = columnsPerRow.map(columns => Math.ceil(layout.fields.length / columns));
+		assert(expectedRows.includes(layout.rows),
+			fields[0] + " has " + layout.rows + " rows, expected " + expectedRows.join(" or "));
+	};
+
+	await page.setViewportSize({width: 1920, height: 1000});
+	await open("Request for Quotation");
+	const rfqFields = ["transaction_date", "schedule_date", "status"];
+	const companyVisible = await page.evaluate(() => !!cur_frm.fields_dict.company.wrapper.offsetWidth);
+	const toggleCompany = show => page.evaluate(value => cur_frm.toggle_display("company", value), show);
+	if (companyVisible) {
+		assert.equal((await measure("transaction_date")).columns.length, 2);
+		await toggleCompany(false);
+	}
+	const company = page.locator('.aki-document-form:visible .frappe-control[data-fieldname="company"]').first();
+	const series = page.locator('.aki-document-form:visible .frappe-control[data-fieldname="naming_series"]').first();
+	const options = await series.evaluate(el => el.fieldobj.df.options);
+	const companyHadHiddenXs = await company.evaluate(el => el.classList.contains("hidden-xs"));
+	const setOptions = choices => series.evaluate((el, choices) => {
+		el.fieldobj.df.options = choices;
+		cur_frm.refresh_field("naming_series");
+	}, choices);
+	const waitForCompanyColumn = visible => page.waitForFunction(expected => {
+		const field = cur_frm.fields_dict.company.wrapper;
+		const column = field.closest(".form-column");
+		return Boolean(field.offsetWidth) === expected && Boolean(column.offsetWidth) === expected;
+	}, visible, {timeout: 5000});
+	try {
+		for (const [width, columns] of [[1920, [3]], [1366, [3]], [1024, [2, 3]], [390, [1]]]) {
+			await page.setViewportSize({width, height: 900});
+			await checkFull(rfqFields, columns);
+		}
+		await page.setViewportSize({width: 1580, height: 974});
+		await toggleCompany(true);
+		assert.equal((await measure("transaction_date")).columns.length, 2);
+		// A media query changes field visibility without a Frappe field refresh.
+		await company.evaluate(el => el.classList.add("hidden-xs"));
+		await page.setViewportSize({width: 390, height: 844});
+		await waitForCompanyColumn(false);
+		await checkFull(rfqFields, [1]);
+		await page.setViewportSize({width: 1580, height: 974});
+		await waitForCompanyColumn(true);
+		assert.equal((await measure("transaction_date")).columns.length, 2);
+
+		// The form can also get narrower when an adjacent pane opens.
+		const main = await page.evaluateHandle(() => cur_frm.page.main[0]);
+		const mainStyle = await main.evaluate(el => el.getAttribute("style"));
+		const rule = await page.addStyleTag({content: `
+			@container rfq-test (max-width: 640px) {
+				.frappe-control[data-fieldname="company"] { display: none !important; }
+			}
+		`});
+		const resizeForm = width => main.evaluate((el, width) => {
+			el.style.container = "rfq-test / inline-size";
+			el.style.width = el.style.minWidth = el.style.maxWidth = width + "px";
+		}, width);
+		try {
+			await resizeForm(540);
+			await waitForCompanyColumn(false);
+			await checkFull(rfqFields, [1]);
+			await resizeForm(960);
+			await waitForCompanyColumn(true);
+			assert.equal((await measure("transaction_date")).columns.length, 2);
+		} finally {
+			await rule.evaluate(el => el.remove());
+			await main.evaluate((el, style) => {
+				if (style === null) el.removeAttribute("style");
+				else el.setAttribute("style", style);
+			}, mainStyle);
+			await main.dispose();
+		}
+		await toggleCompany(false);
+		await setOptions(options + "\nTEST-RFQ-.YYYY.-");
+		await series.waitFor({state: "visible"});
+		assert.equal((await measure("transaction_date")).columns.length, 2);
+		await setOptions(options);
+		await series.waitFor({state: "hidden"});
+		await series.evaluate(el => el.classList.add("has-error"));
+		await series.waitFor({state: "visible"});
+		assert.equal((await measure("transaction_date")).columns.length, 2);
+		await series.evaluate(el => el.classList.remove("has-error"));
+		await series.waitFor({state: "hidden"});
+		await checkFull(rfqFields);
+		assert(await page.evaluate(() => ["items", "suppliers", "email_template"].every(name =>
+			!cur_frm.fields_dict[name].wrapper.closest("[data-aki-compact-fields]"))));
+	} finally {
+		await company.evaluate((el, keep) => el.classList.toggle("hidden-xs", keep), companyHadHiddenXs);
+		await setOptions(options);
+		await series.evaluate(el => el.classList.remove("has-error"));
+		await toggleCompany(companyVisible);
+	}
+
+	// Three columns with one disappearing should distribute the remaining two
+	// evenly without reordering their fields or losing the user's focus.
+	await open("Quotation");
+	assert.equal((await measure("order_type")).columns.length, 3);
+	const original = await page.evaluate(() => {
+		const { company, transaction_date } = cur_frm.fields_dict;
+		transaction_date.input.focus();
+		const showCompany = !company.df.hidden;
+		cur_frm.toggle_display(["order_type", "company"], false);
+		return showCompany;
+	});
+	const pair = await measure("order_type");
+	assert.equal(pair.columns.length, 2);
+	assert(pair.columns.every(w => Math.abs(w - pair.width / 2) <= 1));
+	assert(await page.evaluate(() => document.activeElement === cur_frm.fields_dict.transaction_date.input));
+	await page.evaluate(show => {
+		cur_frm.toggle_display("order_type", true);
+		cur_frm.toggle_display("company", show);
+	}, original);
+	assert.equal((await measure("order_type")).columns.length, 3);
+
+	for (const [dt, fields, detail] of [
+		["Sample Loan Out", ["company", "loan_date", "expected_return_date"], "contract_no"],
+		["Sample Loan Out Return", ["sample_loan_out", "company", "return_date"]],
+		["Item Price", ["item_code", "uom", "packing_unit"], "brand"],
+		["Item Group", ["item_group_name", "parent_item_group", "is_group"]],
+		["Activity Cost", ["activity_type", "employee"], "employee_name"],
+		["Asset Category", ["asset_category_name"]],
+		["Quality Meeting", ["status"]],
+		["Item Lead Time", ["item_code"]],
+	]) {
+		await open(dt);
+		await checkFull(fields);
+		if (!detail) continue;
+		const change = value => page.evaluate(([field, val]) => {
+			cur_frm.doc[field] = val;
+			cur_frm.refresh_field(field);
+		}, [detail, value]);
+		await change("Layout test");
+		const layout = await measure(fields[0]);
+		assert.equal(layout.columns.length, 2, dt);
+		assert(layout.fields.includes(detail), detail + " should reappear in the restored column");
+		await change(null);
+		await checkFull(fields);
+	}
+	await open("Material Request");
+	assert(await page.evaluate(() => {
+		const field = cur_frm.fields_dict.material_request_type.wrapper;
+		return !!field.closest(".akv-mr-field-grid") && !field.closest("[data-aki-fit-columns]");
+	}));
+	await verifyNamingSeriesLayout(page);
+	assert.deepEqual(errors, []);
+	return { forms: 11, companyVisible };
+}
+
 export async function verifyFormLayout(page, { user, other, customer, so }) {
 	assert(user && other && other !== user && customer && so, "Provide two demo users, a customer and a sales order");
 	const errors = [];
@@ -277,6 +502,7 @@ export async function verifyFormLayout(page, { user, other, customer, so }) {
 		await page.evaluate(dt => { frappe.new_doc(dt); }, doctype);
 		await page.waitForFunction(dt => window.cur_frm?.doctype === dt && cur_frm.is_new(), doctype);
 		await wait();
+		if (doctype === "Material Request") await verifyNamingSeriesLayout(page);
 		const control = page.locator('.aki-document-form:visible .frappe-control[data-fieldname="' + fieldname + '"]').first();
 		await control.evaluate(el => {
 			el.fieldobj.df.description = "Layout test";
@@ -309,7 +535,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
 		await page.click(".btn-login");
 		await page.waitForURL("**/desk**");
 		await page.waitForFunction(() => window.frappe?.boot?.user);
-		console.log(await verifyFormLayout(page, {
+		console.log(process.argv.includes("--columns") ? await verifyFormColumns(page) : await verifyFormLayout(page, {
 			user: env.ERP_LAYOUT_USER, other: env.ERP_LAYOUT_SECOND_USER,
 			customer: env.ERP_LAYOUT_CUSTOMER, so: env.ERP_LAYOUT_ORDER,
 		}));
