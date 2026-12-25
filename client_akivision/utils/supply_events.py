@@ -73,21 +73,23 @@ def changed(doc, method=None):
 	if old:
 		items.update(r.item_code for r in (old.get("items") or []) if r.get("item_code"))
 	if items:
-		frappe.enqueue(
+		from client_akivision.utils import fulfilment_queue
+
+		fulfilment_queue.enqueue(
 			replan_affected,
 			company=doc.company,
 			items=sorted(items),
-			enqueue_after_commit=True,
-			queue="short",
+			queue="default",
 		)
 
 
-def enqueue_order(order):
+def enqueue_order(order, *, bulk=False):
 	frappe.enqueue(
 		"client_akivision.utils.automatic_delivery.process",
 		sales_order=order,
 		enqueue_after_commit=True,
-		queue="short",
+		queue="default" if bulk else "short",
+		**({"background_queue": "default"} if bulk else {}),
 	)
 
 
@@ -134,9 +136,9 @@ def refresh_due_supply(after=""):
 		pluck=True,
 	)
 	for order in rows:
-		enqueue_order(order)
+		enqueue_order(order, bulk=True)
 	if len(rows) == 100:
-		frappe.enqueue(refresh_due_supply, after=rows[-1], enqueue_after_commit=True, queue="short")
+		frappe.enqueue(refresh_due_supply, after=rows[-1], enqueue_after_commit=True, queue="default")
 
 
 def replan_affected(company, items, after_date=None, after_name=""):
@@ -153,7 +155,7 @@ def replan_affected(company, items, after_date=None, after_name=""):
 		as_dict=True,
 	)
 	for r in orders:
-		enqueue_order(r.sales_order)
+		enqueue_order(r.sales_order, bulk=True)
 	if len(orders) == 100:
 		frappe.enqueue(
 			replan_affected,
@@ -162,7 +164,7 @@ def replan_affected(company, items, after_date=None, after_name=""):
 			after_date=orders[-1].need_date,
 			after_name=orders[-1].sales_order,
 			enqueue_after_commit=True,
-			queue="short",
+			queue="default",
 		)
 
 
@@ -266,10 +268,11 @@ def master_changed(doc, method=None):
 		if doc.get("company") and doc.company != company:
 			continue
 		frappe.enqueue(
-			replan_affected, company=company, items=sorted(items), enqueue_after_commit=True, queue="short"
+			replan_affected, company=company, items=sorted(items), enqueue_after_commit=True, queue="default",
 		)
 		if doc.doctype not in ("BOM", "Item"):
-			retry_prices(company, items)
+			frappe.enqueue(retry_prices, company=company, items=sorted(items),
+				enqueue_after_commit=True, queue="default")
 
 
 def retry_prices(company, items):
@@ -299,5 +302,5 @@ def retry_prices(company, items):
 			material_request=row.name,
 			comparison_name=row.comparison_name,
 			enqueue_after_commit=True,
-			queue="short",
+			queue="default",
 		)

@@ -15,8 +15,12 @@ class QuarantineStockEntry(StockEntry):
 	def check_if_latest(self):
 		from client_akivision.utils.purchase_receiving_automation import lock_before_document_save
 		from client_akivision.utils import supply_setup, supply_stock
+		from client_akivision.utils.supply_transfer import LINK
 
-		if self.work_order and supply_setup.enabled(self.company):
+		moves_claims = self.docstatus != 0 and (
+			self.get("custom_quality_inspection") or any(row.get(LINK) for row in self.items)
+		)
+		if (self.work_order or moves_claims) and supply_setup.enabled(self.company):
 			# Use the same lock as a production plan adjustment before validating any stock movement.
 			supply_stock.lock_company(self.company)
 		lock_before_document_save(self)

@@ -1,0 +1,117 @@
+import unittest
+from unittest.mock import Mock, patch
+
+import frappe
+from frappe.utils import CallbackManager
+
+from client_akivision.utils import submit_retry
+
+
+class TestSubmitRetry(unittest.TestCase):
+	def setUp(self):
+		self.callbacks = CallbackManager()
+		self.state = Mock(db=Mock(after_commit=self.callbacks, rollback=Mock(side_effect=self.callbacks.reset)),
+			QueryDeadlockError=frappe.QueryDeadlockError)
+		self.state.QueryTimeoutError = frappe.QueryTimeoutError
+		self.state.local.message_log = ["Existing message"]
+		self.state.local.cache = {}
+		self.state.local.aki_submit_retry_cleanup = None
+		self.state.flags.currently_saving = []
+
+	def test_retry_clears_aborted_callbacks_and_reuses_original_payload(self):
+		attempts, jobs = [], []
+
+		def submit(doc):
+			attempts.append(doc)
+			self.callbacks.add(lambda: jobs.append(doc))
+			if len(attempts) == 1:
+				self.state.local.message_log.append("Aborted message")
+				self.state.local.cache["discarded"] = True
+				self.state.flags.currently_saving.append(("Purchase Order", "PO-1"))
+				raise frappe.QueryDeadlockError()
+			return "submitted"
+
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
+			self.assertEqual(submit_retry._retry(submit, "original"), "submitted")
+		self.callbacks.run()
+		self.assertEqual(attempts, ["original", "original"])
+		self.assertEqual(jobs, ["original"])
+		self.assertEqual(self.state.local.message_log, ["Existing message"])
+		self.assertEqual(self.state.local.cache, {})
+		self.assertEqual(self.state.flags.currently_saving, [])
+
+	def test_failure_after_commit_is_not_retried(self):
+		def submit():
+			self.callbacks.run()
+			raise frappe.QueryDeadlockError()
+
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep") as delay:
+			with self.assertRaises(frappe.QueryDeadlockError):
+				submit_retry._retry(submit)
+		delay.assert_not_called()
+
+	def test_worker_retry_keeps_its_job_and_user(self):
+		job = object()
+		self.state.local.job = job
+		self.state.session.user = "warehouse@example.test"
+		attempts = []
+
+		@submit_retry.retry_job
+		def process(name):
+			attempts.append((name, self.state.local.job, self.state.session.user))
+			if len(attempts) == 1:
+				raise frappe.QueryDeadlockError()
+
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
+			process("PR-1")
+		self.assertEqual(attempts, [("PR-1", job, "warehouse@example.test")] * 2)
+
+	def test_purchase_retry_gate_is_released_only_with_the_transaction(self):
+		self.state.cache.make_key.return_value = b"site|purchase"
+		self.state.db.after_rollback = CallbackManager()
+		lock = self.state.cache.lock.return_value
+		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
+			self.assertEqual(submit_retry._retry(operation, lock_key="purchase"), "submitted")
+			self.state.cache.lock.assert_called_once_with(b"site|purchase", timeout=120, blocking_timeout=25)
+			lock.acquire.assert_called_once()
+			lock.release.assert_not_called()
+			self.callbacks.run()
+		lock.release.assert_called_once()
+
+	def test_purchase_retry_gate_releases_before_failing_enqueue_callback(self):
+		self.state.db.after_rollback = CallbackManager()
+		lock = self.state.cache.lock.return_value
+
+		def failed_enqueue():
+			lock.release.assert_called_once()
+			raise ConnectionError("Queue service disconnected")
+
+		def submit():
+			self.callbacks.add(failed_enqueue)
+			return "submitted"
+
+		operation = Mock(side_effect=[frappe.QueryDeadlockError(), None])
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
+			def action():
+				operation()
+				return submit()
+
+			self.assertEqual(submit_retry._retry(action, lock_key="purchase"), "submitted")
+			self.state.db.after_rollback.reset()
+			with self.assertRaises(ConnectionError):
+				self.callbacks.run()
+			submit_retry.cleanup_request()
+		lock.release.assert_called_once()
+
+	def test_request_cleanup_releases_gate_when_commit_callbacks_do_not_run(self):
+		self.state.db.after_rollback = CallbackManager()
+		lock = self.state.cache.lock.return_value
+		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
+			submit_retry._retry(operation, lock_key="purchase")
+			self.state.db.after_rollback.reset()
+			submit_retry.cleanup_request()
+			submit_retry.cleanup_request()
+		self.assertEqual(self.state.db.rollback.call_count, 2)
+		lock.release.assert_called_once()

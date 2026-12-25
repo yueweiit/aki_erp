@@ -665,15 +665,18 @@ doc_events["Project"]["on_update"] = ([_project_update] if isinstance(_project_u
 # ---------------
 
 scheduler_events = {
+	"all": ["client_akivision.utils.fulfilment_queue.recover_pending"],
 	"cron": {"*/10 * * * *": ["client_akivision.utils.project_business_progress.refresh_active_projects"]},
 	# 每日自检：是否到达设置的评级周期（周/月/季），未到期立即返回。
 	"daily": [
-		"client_akivision.utils.inventory_impairment.scheduled_assess_items",
 		"client_akivision.utils.supplier_rating.scheduled_update_supplier_ratings",
 		"client_akivision.utils.temporary_customer.clear_retired_search_entries",
 		"client_akivision.utils.project_progress.scheduled_recalculate_project_progress",
-		"client_akivision.utils.purchase_order_payment_flow.backfill_purchase_order_flow_status",
 		"client_akivision.utils.auto_draft_origin.clear_expired_templates",
+	],
+	"daily_long": [
+		"client_akivision.utils.inventory_impairment.scheduled_assess_items",
+		"client_akivision.utils.purchase_order_payment_flow.backfill_purchase_order_flow_status",
 	],
 }
 
@@ -709,13 +712,20 @@ scheduler_events = {
 # }
 extend_doctype_class = {
 	"User": ["client_akivision.utils.user_form.JobModuleUserMixin"],
-	"Sales Order": ["client_akivision.utils.job_scope.SalesPriceMixin"],
+	"Sales Order": [
+		"client_akivision.utils.job_scope.SalesPriceMixin",
+		"client_akivision.utils.supply_stock.SalesOrderSupplyLockMixin",
+	],
 	"Delivery Note": ["client_akivision.utils.job_scope.SalesPriceMixin"],
 	"Recorder": ["client_akivision.overrides.virtual_pagination.PagedRecorderMixin"],
 	"RQ Job": ["client_akivision.overrides.virtual_pagination.PagedRQJobMixin"],
 	"Bulk Transaction Log": ["client_akivision.overrides.bulk_transaction_log.PagedBulkTransactionLogMixin"],
 	"Purchase Order": ["client_akivision.utils.supply_buying.SupplyPurchaseOrderMixin"],
-	"Work Order": ["client_akivision.utils.customer_order_reference.WorkOrderSalesLineMixin"],
+	"Work Order": [
+		"client_akivision.utils.customer_order_reference.WorkOrderSalesLineMixin",
+		"client_akivision.utils.supply_stock.SupplyDemandLockMixin",
+	],
+	"Material Request": ["client_akivision.utils.supply_stock.SupplyDemandLockMixin"],
 	"Job Card": ["client_akivision.utils.auto_draft_origin.JobCardDraftOriginMixin"],
 	"Customer": ["client_akivision.overrides.customer.CustomerNumberingMixin"],
 	"Data Import": ["client_akivision.client_akivision.api.data_import.AKIDataImportMixin"],
@@ -834,6 +844,7 @@ override_whitelisted_methods.update({
 
 after_migrate.append("client_akivision.utils.bom_cost_permissions.ensure_schema")
 after_migrate.append("client_akivision.utils.user_form.ensure_schema")
+after_migrate.append("client_akivision.utils.project_progress_events.ensure_indexes")
 after_install = [
 	"client_akivision.utils.custom_field_schema.sync_standard_custom_fields",
 	"client_akivision.utils.list_quick_entry.ensure_schema",
@@ -845,6 +856,7 @@ after_install = [
 	"client_akivision.utils.buying_dashboard_metrics.ensure_buying_dashboard_chart",
 	"client_akivision.utils.order_numbering.sync_order_naming_series",
 	"client_akivision.utils.other_forms_sidebar.sync_sales_receivables_label",
+	"client_akivision.utils.project_progress_events.ensure_indexes",
 ]
 
 # Procurement and stock helpers belong to this App, independent of MES.
@@ -964,6 +976,8 @@ for _dt in _unread_draft_template_origins:
 	_aki_add_event(_dt, "before_insert", "client_akivision.utils.auto_draft_origin.lock_generated_draft_template")
 
 override_whitelisted_methods.update({
+	"frappe.desk.form.save.savedocs": "client_akivision.utils.submit_retry.savedocs",
+	"frappe.client.submit": "client_akivision.utils.submit_retry.submit",
 	"erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry":
 		"client_akivision.utils.auto_draft_origin.make_work_order_stock_entry",
 	"erpnext.buying.doctype.purchase_order.purchase_order.make_purchase_receipt":
@@ -1110,7 +1124,7 @@ for _dt, _event in (("Work Order", "on_submit"), ("Stock Entry", "on_submit"), (
 
 for _dt in ("Sales Order", "Work Order", "Material Request", "Purchase Order", "Purchase Receiving Notice",
 	"Purchase Receipt", "Quality Inspection", "Stock Entry", "Delivery Note"):
-	if _dt not in ("Sales Order", "Material Request", "Delivery Note"):
+	if _dt not in ("Material Request", "Delivery Note"):
 		_aki_add_event(_dt, "onload", "client_akivision.utils.fulfilment_tasks.onload")
 	if _dt == "Purchase Receiving Notice":
 		continue
@@ -1163,6 +1177,7 @@ app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=202612
 app_include_js.append("/assets/client_akivision/js/protected_desk.js?v=2026122204")
 auth_hooks.append("client_akivision.utils.amount_guard.authorize")
 after_request.insert(0, "client_akivision.utils.amount_guard.after_request")
+after_request.insert(0, "client_akivision.utils.submit_retry.cleanup_request")
 extend_bootinfo.append("client_akivision.utils.amount_protection.boot")
 for _dt in ("AKI Temporary Amount Protection", "AKI Amount Grant", "AKI Price Review"):
 	has_permission[_dt] = "client_akivision.utils.amount_protection.settings_permission"

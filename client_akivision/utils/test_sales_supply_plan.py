@@ -1123,12 +1123,15 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.assertTrue(self.demand(order).buying_note)
 		frappe.enqueue.reset_mock()
 		self.quote()
+		retry_prices = next(call for call in frappe.enqueue.call_args_list if call.args == (supply_events.retry_prices,))
+		self.assertEqual(retry_prices.kwargs["queue"], "default")
+		supply_events.retry_prices(retry_prices.kwargs["company"], retry_prices.kwargs["items"])
 		frappe.enqueue.assert_any_call(
 			supply_buying.process_request,
 			material_request=mr.name,
 			comparison_name=comp2.name,
 			enqueue_after_commit=True,
-			queue="short",
+			queue="default",
 		)
 		(second_po,) = supply_buying.process_request(mr.name, comparison_name=comp2.name)
 		self.assertNotEqual(second_po, po_name)
@@ -1299,7 +1302,8 @@ class TestSalesSupplyPlan(unittest.TestCase):
 			"client_akivision.utils.automatic_delivery.process",
 			sales_order=second.name,
 			enqueue_after_commit=True,
-			queue="short",
+			queue="default",
+			background_queue="default",
 		)
 		with self.assertRaises(frappe.ValidationError):
 			mr.submit()
@@ -1370,7 +1374,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		auto.process(urgent.name)
 		frappe.enqueue.assert_any_call(
 			"client_akivision.utils.automatic_delivery.process", sales_order=late.name,
-			enqueue_after_commit=True, queue="short",
+			enqueue_after_commit=True, queue="default", background_queue="default",
 		)
 		d = self.demand(late)
 		self.assertNotEqual(d.modified, late_revision)
@@ -1475,7 +1479,10 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.purchase(self.item, 21)
 		first = self.fixture.order(21, items=[self.sales_line(self.item, 1, 5) for _ in range(21)])
 		later = self.fixture.order(1)
-		result = auto.process(later.name)
+		with patch("client_akivision.utils.auto_draft_read.notify_follow_up") as notify:
+			result = auto.process(later.name)
+			notify.assert_any_call("Sales Order", first.name)
+			notify.assert_any_call("Sales Order", later.name)
 		self.assertTrue(result["queued"])
 		self.assertEqual(
 			frappe.db.count("AKI Supply Demand", {"sales_order": first.name, "incoming_qty": 1}), 20

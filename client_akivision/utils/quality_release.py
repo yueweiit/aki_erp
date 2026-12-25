@@ -198,18 +198,33 @@ def source_details(qi, lock=False):
 		frappe.db.sql(f"SELECT name FROM `tab{qi.reference_type}` WHERE name=%s FOR UPDATE", qi.reference_name)
 	source = frappe.get_doc(qi.reference_type, qi.reference_name, for_update=lock)
 	row = next((r for r in source.items if r.name == qi.custom_aki_source_row), None)
+	warehouse, qty = _source_item_quantity(qi, source, row)
+	return source, row, warehouse, qty - flt(returned_quantities(source, (row.name,)).get(row.name))
+
+
+def _source_item_quantity(qi, source, row):
 	if source.docstatus != 1 or not source.get("custom_aki_quarantine_receipt") or not row or source.company != qi.company or row.item_code != qi.item_code:
 		frappe.throw(_("The inspection must reference a submitted quarantine receipt item in the same company."))
 	warehouse = row.warehouse if source.doctype == "Purchase Receipt" else row.t_warehouse
 	if not warehouse or state(warehouse) != "Quarantine":
 		frappe.throw(_("The source item is not in a quarantine warehouse."))
 	qty = flt(row.stock_qty if source.doctype == "Purchase Receipt" else row.transfer_qty)
-	if source.doctype == "Purchase Receipt":
-		returned = frappe.db.sql("""SELECT COALESCE(SUM(ABS(i.stock_qty)),0) FROM `tabPurchase Receipt Item` i
-			JOIN `tabPurchase Receipt` p ON p.name=i.parent WHERE p.docstatus=1 AND p.is_return=1
-			AND p.return_against=%s AND i.purchase_receipt_item=%s""", (source.name, row.name))[0][0]
-		qty -= flt(returned)
-	return source, row, warehouse, qty
+	return warehouse, qty
+
+
+def returned_quantities(source, rows):
+	if source.doctype != "Purchase Receipt":
+		return {}
+	return dict(frappe.db.sql("""SELECT i.purchase_receipt_item, SUM(ABS(i.stock_qty))
+		FROM `tabPurchase Receipt Item` i JOIN `tabPurchase Receipt` p ON p.name=i.parent
+		WHERE p.docstatus=1 AND p.is_return=1 AND p.return_against=%s AND i.purchase_receipt_item IN %s
+		GROUP BY i.purchase_receipt_item""", (source.name, rows)))
+
+
+def inspected_quantities(source, rows):
+	return dict(frappe.db.sql("""SELECT custom_aki_source_row, SUM(custom_inspection_qty)
+		FROM `tabQuality Inspection` WHERE reference_type=%s AND reference_name=%s AND docstatus=1
+		AND custom_aki_source_row IN %s GROUP BY custom_aki_source_row""", (source.doctype, source.name, rows)))
 
 
 def validate_inspection(doc, method=None):
@@ -246,6 +261,13 @@ def used_release(qi, kind, exclude="", *, lock=True):
 	return flt(frappe.db.sql(f"""SELECT COALESCE(SUM(i.transfer_qty),0) FROM `tabStock Entry Detail` i
 		JOIN `tabStock Entry` s ON s.name=i.parent WHERE s.docstatus=1 AND s.custom_quality_inspection=%s
 		AND i.custom_aki_release_kind=%s AND s.name!=%s {"FOR UPDATE" if lock else ""}""", (qi, kind, exclude))[0][0])
+
+
+def released_quantities(inspection, *, lock=True):
+	return dict(frappe.db.sql(f"""SELECT i.custom_aki_release_kind, SUM(i.transfer_qty)
+		FROM `tabStock Entry Detail` i JOIN `tabStock Entry` s ON s.name=i.parent
+		WHERE s.docstatus=1 AND s.custom_quality_inspection=%s
+		GROUP BY i.custom_aki_release_kind {"FOR UPDATE" if lock else ""}""", inspection))
 
 
 def validate_transfer(doc, method=None):
@@ -348,19 +370,25 @@ def make_inspection(source_type, source_name, source_row):
 def build_inspection(source_type, source_name, source_row):
 	if source_type not in ("Purchase Receipt", "Stock Entry"):
 		frappe.throw(_("Unsupported quality receipt type."))
-	source = frappe.get_doc(source_type, source_name); source.check_permission("read")
-	frappe.has_permission("Quality Inspection", "create", throw=True)
+	source = frappe.get_doc(source_type, source_name)
+	source.check_permission("read")
 	row = next((r for r in source.items if r.name == source_row), None)
 	if not row: frappe.throw(_("Receipt item not found."))
+	rows = (row.name,)
+	return build_inspection_for_row(source, row, returned=returned_quantities(source, rows).get(row.name),
+		inspected=inspected_quantities(source, rows).get(row.name))
+
+
+def build_inspection_for_row(source, row, *, returned, inspected):
+	source.check_permission("read")
+	frappe.has_permission("Quality Inspection", "create", throw=True)
 	qi = frappe.new_doc("Quality Inspection")
-	qi.update({"reference_type": source_type, "reference_name": source_name, "item_code": row.item_code,
+	qi.update({"reference_type": source.doctype, "reference_name": source.name, "item_code": row.item_code,
 		"company": source.company, "custom_aki_source_row": row.name, "child_row_reference": row.name,
-		"inspection_type": "Incoming" if source_type == "Purchase Receipt" else "In Process", "inspected_by": frappe.session.user})
-	receipt, receipt_row, warehouse, quantity = source_details(qi)
+		"inspection_type": "Incoming" if source.doctype == "Purchase Receipt" else "In Process", "inspected_by": frappe.session.user})
+	warehouse, quantity = _source_item_quantity(qi, source, row)
 	warehouse_allowed(warehouse, source.company, "Quarantine")
-	inspected = frappe.db.sql("""SELECT COALESCE(SUM(custom_inspection_qty),0) FROM `tabQuality Inspection`
-		WHERE reference_type=%s AND reference_name=%s AND custom_aki_source_row=%s AND docstatus=1""", (source_type, source_name, row.name))[0][0]
-	qi.custom_inspection_qty = max(quantity - flt(inspected), 0)
+	qi.custom_inspection_qty = max(quantity - flt(returned) - flt(inspected), 0)
 	if qi.custom_inspection_qty <= EPSILON:
 		return None
 	qi.sample_size = qi.custom_inspection_qty

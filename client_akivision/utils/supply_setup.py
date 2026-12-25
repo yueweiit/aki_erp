@@ -102,6 +102,10 @@ def ensure_work_order_plan_schema():
 	frappe.db.add_index("Pick List", ["work_order"], "aki_plan_pick_work_order")
 	frappe.db.add_index("Batch", ["reference_name"], "aki_plan_batch_work_order")
 	frappe.db.add_index("Serial No", ["work_order"], "aki_plan_serial_work_order")
+	frappe.db.add_index("Work Order", ["sales_order", "production_item", "docstatus"], "aki_work_order_sales_item")
+	if frappe.db.has_column("Work Order", "custom_parent_work_order"):
+		frappe.db.add_index("Work Order", ["custom_parent_work_order", "production_item", "fg_warehouse", "docstatus"],
+			"aki_work_order_parent_item")
 
 
 def has_stock_build_field():

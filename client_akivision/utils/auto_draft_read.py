@@ -4,7 +4,7 @@ import frappe
 from frappe import _
 from frappe.permissions import get_allowed_docs_for_doctype, get_role_permissions, get_user_permissions
 from frappe.query_builder.functions import Coalesce, Count
-from frappe.realtime import get_site_room, get_user_room
+from frappe.realtime import get_doc_room, get_site_room, get_user_room
 from frappe.utils import cint, now_datetime
 from pypika import Order
 from pypika.terms import Criterion, ExistsCriterion
@@ -22,7 +22,16 @@ from client_akivision.utils.finance_auto_draft_settings import get_enabled_at
 SAVEDOCS = "frappe.desk.form.save.savedocs"
 READ_RECORD = "Auto Draft Read Record"
 CHANGED_EVENT = "aki_unread_drafts_changed"
+FOLLOW_UP_EVENT = "aki_follow_up_changed"
 COUNT_KEYS = {doctype: frappe.scrub(doctype) for doctype in SOURCE_FIELDS}
+
+
+def notify_follow_up(doctype, name):
+	"""Invalidate just the source form; linked documents are fetched under the viewer's permissions."""
+	frappe.publish_realtime(
+		FOLLOW_UP_EVENT, {"doctype": doctype, "name": name},
+		room=get_doc_room(doctype, name), after_commit=True,
+	)
 
 
 def extend_bootinfo(bootinfo):

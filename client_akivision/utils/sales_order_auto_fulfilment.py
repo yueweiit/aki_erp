@@ -393,6 +393,9 @@ def _notify_production_users(sales_order_doc, work_orders):
 
 def _publish_completion_notice(sales_order_doc, result, notify_user=None):
 	"""Show a one-time in-app completion notice to the submitting user."""
+	from client_akivision.utils.auto_draft_read import notify_follow_up
+
+	notify_follow_up("Sales Order", sales_order_doc.name)
 	message = {
 		"sales_order": sales_order_doc.name,
 		"delivery_note": result.get("delivery_note"),

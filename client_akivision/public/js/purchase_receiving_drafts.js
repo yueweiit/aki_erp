@@ -9,12 +9,13 @@
 	const formTypes = [...plans, "Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"];
 
 	function current(frm, doc) {
-		return frm.doc === doc && frappe.get_route()[0] === "Form" && window.cur_frm === frm;
+		const [view, type, name] = frappe.get_route();
+		return frm.doc === doc && view === "Form" && type === doc.doctype && name === doc.name && window.cur_frm === frm;
 	}
 
 	function applicable(doc) {
 		return doc.docstatus === 1 && (doc.__onload?.aki_batch_progress || (plans.includes(doc.doctype)
-			? doc.__onload?.aki_has_supply_plan : doc.__onload?.aki_auto_receiving));
+			? doc.__onload?.aki_has_supply_plan || doc.__onload?.aki_sales_follow_up : doc.__onload?.aki_auto_receiving));
 	}
 
 	for (const doctype of formTypes) {
@@ -32,7 +33,7 @@
 			},
 			refresh(frm) {
 				const doc = frm.doc;
-				if (frm._akiPollGeneration && (frm._akiPollGeneration.doc !== doc || !applicable(doc))) {
+				if (frm._akiPollGeneration && (!sameSource(frm._akiPollGeneration, doc) || doc.docstatus !== 1)) {
 					stopPolling(frm);
 				}
 				frm._akiProgress?.remove();
@@ -104,6 +105,10 @@
 				const doc = frm.doc;
 				if (applicable(doc) || doc.custom_aki_production_draft || doc.custom_quality_inspection) {
 					frappe.show_alert(__("Submitted. Follow-up documents are processed in the background."));
+				}
+				if (doc.docstatus === 1) {
+					// Native submit may trigger this before the refreshed onload
+					// data and progress panel arrive.
 					schedule(frm, doc);
 				}
 			},
@@ -115,36 +120,88 @@
 		frm._akiPollGeneration = null;
 	}
 
+	function sameSource(generation, doc) {
+		return generation?.doctype === doc.doctype && generation.name === doc.name;
+	}
+
 	function schedule(frm, doc, retry = null) {
-		// The original form may have been refreshed, edited or replaced while the worker was running.
+		// Reloading the same source must not cancel the pending check.
 		stopPolling(frm);
-		// A badge request started before the retry was queued cannot report its result.
+		// A progress request started before the retry was queued cannot report its result.
 		if (retry) frm._akiProgressToken = null;
-		const delays = [450, 1000, 2000, 4000, 8000];
-		const generation = frm._akiPollGeneration = {doc, retry};
+		const delays = [250, 750, 1500, 3500, 8000];
+		const generation = frm._akiPollGeneration = {doctype: doc.doctype, name: doc.name, retry};
 		const poll = async () => {
 			if (generation !== frm._akiPollGeneration) return;
-			if (!current(frm, doc) || !frm._akiProgress) return stopPolling(frm);
+			const source = frm.doc;
+			if (!sameSource(generation, source) || !current(frm, source) || source.docstatus !== 1) {
+				return stopPolling(frm);
+			}
 			// The worker may finish with the very same error. Show it again at the deadline.
-			if (!delays.length) generation.retry = null;
+			if (!delays.length) {
+				generation.retry = null;
+				generation.timedOut = true;
+			}
 			const completed = await update(frm, delays.length ? __("Checking follow-up drafts…") :
 				__("Check the latest progress before retrying. Do not submit the same document twice."));
 			if (generation !== frm._akiPollGeneration) return;
-			if (completed || !delays.length || !current(frm, doc)) return stopPolling(frm);
+			if (completed || !delays.length || !sameSource(generation, frm.doc) || !current(frm, frm.doc)) {
+				return stopPolling(frm);
+			}
 			frm._akiProgressTimer = setTimeout(poll, delays.shift());
 		};
 		frm._akiProgressTimer = setTimeout(poll, delays.shift());
 	}
 
-	$(document).on("aki-unread-drafts-refresh", frappe.utils.debounce(() => {
+	async function refreshSource({doctype, name}) {
 		const frm = window.cur_frm;
-		if (frm?._akiProgress && current(frm, frm.doc)) update(frm);
-	}, 500));
+		const doc = frm?.doc;
+		if (!frm?._akiProgress || !doc || doc.doctype !== doctype || doc.name !== name || !current(frm, doc)) return;
+		// A request started before the commit may have returned the old state.
+		// Coalesce concurrent invalidations into the next read for this panel.
+		const inFlight = frm._akiProgressRequest;
+		if (inFlight?.panel === frm._akiProgress) await inFlight.promise;
+		if (!current(frm, doc)) return;
+		const generation = frm._akiPollGeneration;
+		if (await update(frm, generation && __("Checking follow-up drafts…"))
+			&& generation === frm._akiPollGeneration) stopPolling(frm);
+	}
 
-	async function update(frm, pending) {
+	frappe.realtime.on("aki_follow_up_changed", refreshSource);
+	frappe.realtime.on("connect", () => {
+		const frm = window.cur_frm;
+		const doc = frm?.doc;
+		if (!doc || !frm._akiProgress || !current(frm, doc)) return;
+		// Socket.IO clears its document rooms when reconnecting.
+		frappe.realtime.emit("doc_subscribe", doc.doctype, doc.name);
+		refreshSource(doc);
+	});
+
+	function nextDocuments(data, doctype) {
+		if (data.next_documents) return data.next_documents;
+		const types = {
+			"Sales Order": ["Delivery Note", "Work Order", "Material Request"],
+			"Material Request": ["Purchase Order"],
+			"Work Order": ["Stock Entry"],
+		};
+		// Forms can remain open on an older server response during deployment.
+		return data.links.filter(link => types[doctype].includes(link.doctype));
+	}
+
+	function update(frm, pending) {
 		const panel = frm._akiProgress;
 		const doc = frm.doc;
 		if (!panel || !applicable(doc)) return;
+		if (frm._akiProgressRequest?.panel === panel) return frm._akiProgressRequest.promise;
+		const request = {panel};
+		frm._akiProgressRequest = request;
+		request.promise = readProgress(frm, doc, panel, pending).finally(() => {
+			if (frm._akiProgressRequest === request) frm._akiProgressRequest = null;
+		});
+		return request.promise;
+	}
+
+	async function readProgress(frm, doc, panel, pending) {
 		const batch = doc.__onload?.aki_batch_progress;
 		const plan = batch || plans.includes(doc.doctype);
 		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
@@ -171,18 +228,20 @@
 		const links = plan ? [...data.links] : data.drafts.map(name => ({doctype: data.doctype, name}));
 		if (batch) links.unshift(args);
 		const issues = plan ? data.issues : [data.issue].filter(Boolean);
-		const drafts = plan ? links.filter(link => link.doctype === "Stock Entry").map(link => link.name) : data.drafts;
+		const drafts = plan ? nextDocuments(data, args.doctype).map(link => `${link.doctype}/${link.name}`) : data.drafts;
+		const blocked = args.doctype === "Work Order" ? data.production_issue : issues.length;
 		// Retrying queues a job without clearing the prior error or existing partial drafts.
-		// Badge refreshes and timed polls must use the same pre-retry snapshot.
-		const retry = frm._akiPollGeneration?.doc === doc && frm._akiPollGeneration.retry;
-		const waiting = retry && !data.needs_destination && (issues.length || !drafts.length || data.retry_production)
+		// Realtime refreshes and timed polls must use the same pre-retry snapshot.
+		const generation = frm._akiPollGeneration;
+		const retry = sameSource(generation, doc) && generation.retry;
+		const waiting = retry && !data.needs_destination
 			&& issues.every(issue => retry.issues.includes(issue))
 			&& drafts.every(name => retry.drafts.includes(name));
 		if (retry && !waiting) stopPolling(frm);
 		const button = (label, method, values) => {
 			$("<button>", {type: "button", class: "btn btn-xs btn-default", text: label}).appendTo(panel)
 				.on("click", async function () {
-					if (!active() || (frm._akiPollGeneration?.doc === doc && frm._akiPollGeneration.retry)) return;
+					if (!active() || (sameSource(frm._akiPollGeneration, doc) && frm._akiPollGeneration.retry)) return;
 					await frappe.call({method, args: values, type: "POST", btn: $(this), freeze: true});
 					if (!current(frm, doc)) return;
 					if (data.claim_purchase) await update(frm);
@@ -207,7 +266,7 @@
 		}
 		if (data.claim_purchase) button(__("Take Over Purchase Draft"), utils + "supply_buying.claim_purchase_draft",
 			{material_request: doc.name});
-		if (data.retry_production) button(__("Prepare Next Draft Again"), utils + "production_drafts.retry",
+		if (data.retry_production && !waiting) button(__("Prepare Next Draft Again"), utils + "production_drafts.retry",
 			{work_order: args.name});
 		if (data.needs_destination) {
 			$("<button>", {type: "button", class: "btn btn-xs btn-primary", text: __("Choose Putaway Location")})
@@ -229,11 +288,12 @@
 					}, __("Choose Putaway Location"), __("Prepare Release Draft"));
 				});
 		}
-		if (data.can_retry && (!links.length || issues.length)) {
+		if (data.can_retry && (!links.length || issues.length) && !waiting
+			&& (!generation || generation.timedOut || issues.length)) {
 			button(__("Prepare Next Draft Again"), receiving + "retry_next_step", args);
 		}
-		const ready = Boolean(issues.length || data.needs_destination || drafts.length);
-		if (!ready && pending && (data.retry_production || data.can_retry)) {
+		const ready = !waiting && Boolean(blocked || data.needs_destination || drafts.length);
+		if (!ready && pending && (plan || data.can_retry)) {
 			$("<span>", {class: "text-muted", text: pending}).appendTo(panel);
 		}
 		if (panel.children().length) panel.show();

@@ -164,9 +164,9 @@ def stock_changed(doc, method=None):
 	if codes and frappe.db.exists(
 		WATCH, {"company": doc.company, "status": "Waiting", "item_code": ["in", codes]}
 	):
-		frappe.enqueue(
-			check_arrivals, company=doc.company, codes=codes, queue="short", enqueue_after_commit=True
-		)
+		from client_akivision.utils import fulfilment_queue
+
+		fulfilment_queue.enqueue(check_arrivals, company=doc.company, codes=codes, queue="default")
 
 
 def check_arrivals(company=None, codes=None, after=""):
@@ -183,7 +183,7 @@ def check_arrivals(company=None, codes=None, after=""):
 			company=company,
 			codes=codes,
 			after=names[-1],
-			queue="short",
+			queue="default",
 			enqueue_after_commit=True,
 		)
 

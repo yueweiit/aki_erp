@@ -222,6 +222,11 @@ def _active_allocations(rows, refs):
 @frappe.whitelist()
 def get_plan(doctype, name):
 	doc, filters = scope(doctype, name)
+	return _get_plan(doc, filters)
+
+
+def _get_plan(doc, filters):
+	doctype = doc.doctype
 	if not supply_setup.enabled(doc.company) or (
 		doctype == "Sales Order" and not doc.get("custom_aki_plan_supply")
 	):
@@ -293,6 +298,7 @@ def get_plan(doctype, name):
 	refs.extend(delivery_refs)
 	actions = {name: set() for name in rows}
 	seen = set()
+	read_access = {}
 	for r in refs:
 		if r.get("kind") == "Incoming" and flt(r.qty) + flt(r.held_qty) <= EPSILON:
 			continue
@@ -310,8 +316,12 @@ def get_plan(doctype, name):
 			}.get((r.reference_type, states.get((r.reference_type, r.reference_name))))
 			if action:
 				actions[r.parent].add(action)
-		if key not in seen and frappe.has_permission(r.reference_type, "read", doc=r.reference_name):
-			rows[r.parent].references.append(dict(doctype=r.reference_type, name=r.reference_name))
+		if key not in seen:
+			target = r.reference_type, r.reference_name
+			if target not in read_access:
+				read_access[target] = frappe.has_permission(r.reference_type, "read", doc=r.reference_name)
+			if read_access[target]:
+				rows[r.parent].references.append(dict(doctype=r.reference_type, name=r.reference_name))
 		seen.add(key)
 	for d in demands:
 		if d.held_qty:

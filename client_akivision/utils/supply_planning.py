@@ -412,7 +412,7 @@ def _reassign_incoming(displaced):
 	# Displacing incoming stock also invalidates the quantity shown in an open choice dialog.
 	frappe.db.bulk_update(DEMAND, demands, update_modified=True)
 	for name in sorted(orders):
-		enqueue_order(name)
+		enqueue_order(name, bulk=True)
 
 
 def plan_line(
@@ -550,7 +550,7 @@ def plan_components(order, row, work, date, seen, result, ancestors=(), unused_o
 	# Re-evaluate only after the complete allocation transaction commits.
 	from client_akivision.utils.production_drafts import enqueue
 
-	enqueue(work)
+	enqueue(work, queue="default")
 
 
 def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None):

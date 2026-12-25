@@ -276,7 +276,7 @@ class TestProjectWorkbench(unittest.TestCase):
 
 	def test_only_projects_with_condition_checks_refresh_after_business_changes(self):
 		purchase_order = frappe._dict(doctype="Purchase Order", name="TEST-SOURCE")
-		with patch("client_akivision.utils.project_progress_events.frappe.enqueue") as enqueue:
+		with patch("client_akivision.utils.project_progress_events.fulfilment_queue.enqueue") as enqueue:
 			frappe.db.set_value("Project", self.project.name, "custom_check_progress_conditions", 0)
 			on_business_change(purchase_order)
 			enqueue.assert_not_called()
@@ -285,7 +285,7 @@ class TestProjectWorkbench(unittest.TestCase):
 			enqueue.assert_called_once_with(
 				"client_akivision.utils.project_business_progress.refresh_project",
 				project=self.project.name,
-				enqueue_after_commit=True,
+				queue="default",
 			)
 
 	def test_legacy_completion_persists_native_status_on_recalculation(self):
@@ -384,8 +384,10 @@ class TestProjectWorkbench(unittest.TestCase):
 		queries = []
 		def sql(query, *args, **kwargs):
 			queries.append(query)
-			return [(80,)] if "sum(i.qty" in query and "tabPurchase Receipt Item" in query else [(0,)] if "sum(i.qty" in query else []
-		with patch("frappe.db.get_value", return_value=1), patch("frappe.get_all", return_value=[]), patch("frappe.db.sql", side_effect=sql):
+			return [("LINE", 80)] if "sum(i.qty" in query and "tabPurchase Receipt Item" in query else []
+		with patch("frappe.get_all", side_effect=lambda dt, **kwargs: ["ITEM"] if dt == "Item" else []), patch(
+			"frappe.db.sql", side_effect=sql,
+		):
 			self.assertFalse(evaluate_purchase(doc)["complete"])
 			self.assertTrue(any("i.warehouse=original.rejected_warehouse" in query for query in queries))
 		self.assertFalse(reached(99.98, 100, 2))

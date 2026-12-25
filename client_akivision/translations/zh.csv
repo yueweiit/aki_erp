@@ -3164,3 +3164,9 @@ Select a pricing unit configured for this item.,请选择此物料已配置的�
 Row {0}: The pricing details changed. Re-enter the unit price or restore automatic pricing.,第 {0} 行的计价条件已变更，请重新填写单价或恢复自动报价。
 Row {0}: No matching supplier price. Enter a unit price.,第 {0} 行未匹配到有效的供应商报价，请填写单价。
 Supplier prices changed. Save and review this purchase order before submitting.,供应商报价已变更，请先保存采购订单并核对价格后再提交。
+AKI Fulfilment Job,AKI 履约后台任务
+Method,方法
+Arguments,参数
+Queue,队列
+Queue at Front,优先入队
+Next Dispatch Attempt,下次投递时间

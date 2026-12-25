@@ -1,6 +1,7 @@
 """Opt-in sales fulfilment using native reservations and submitted Delivery Notes."""
 from collections import defaultdict
 from contextlib import contextmanager
+from functools import partial
 from itertools import groupby
 
 import frappe
@@ -11,6 +12,7 @@ from client_akivision.utils import sales_order_auto_fulfilment as legacy
 from client_akivision.utils import supply_setup, supply_stock
 from client_akivision.utils.quality_release import state, warehouse_allowed
 from client_akivision.utils.sample_loan_settings import check_sales_warehouse, reserved_warehouses as sample_warehouses
+from client_akivision.utils.submit_retry import run_job
 
 EPSILON = 0.000001
 
@@ -250,16 +252,30 @@ def finish(doc, result):
 	return result
 
 
-def process(sales_order, notify_user=None, priority_after=None, *, balance_retry=False):
-	try:
-		return _process(sales_order, notify_user, priority_after=priority_after, balance_retry=balance_retry)
-	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as error:
-		# Frappe converts driver errors; RQ retries RetryBackgroundJobError explicitly.
-		frappe.db.rollback()
-		raise frappe.RetryBackgroundJobError from error
+def process(sales_order, notify_user=None, priority_after=None, *, balance_retry=False, background_queue="short"):
+	# On retry, take this lock before the first regular read establishes the
+	# new snapshot. Otherwise waiting behind another planner can stale it again.
+	before_retry = None
+	if getattr(frappe.local, "job", None):
+		company = frappe.db.get_value("Sales Order", sales_order, "company")
+		if supply_setup.enabled(company):
+			before_retry = partial(supply_stock.lock_company, company)
+	return run_job(_process_and_notify, sales_order, notify_user, priority_after=priority_after,
+		balance_retry=balance_retry, background_queue=background_queue, before_retry=before_retry)
 
 
-def process_earlier_lines(order, result, after, balance_retry):
+def _process_and_notify(sales_order, notify_user, *, priority_after, balance_retry, background_queue):
+	from client_akivision.utils.auto_draft_read import notify_follow_up
+
+	result = _process(sales_order, notify_user, priority_after=priority_after,
+		balance_retry=balance_retry, background_queue=background_queue)
+	if result is not None:
+		notify_follow_up("Sales Order", sales_order)
+	return result
+
+
+def process_earlier_lines(order, result, after, balance_retry, background_queue):
+	from client_akivision.utils.auto_draft_read import notify_follow_up
 	from client_akivision.utils.supply_events import earlier_lines
 
 	rows = earlier_lines(order, after)
@@ -286,10 +302,12 @@ def process_earlier_lines(order, result, after, balance_retry):
 			))
 	for name, group in groupby(sorted(contenders, key=priority), key=lambda r: r.sales_order):
 		partial = _process(name, sales_rows={r.name for r in group}, balance_retry=balance_retry)
+		if name != order.name and partial is not None:
+			notify_follow_up("Sales Order", name)
 		if partial and partial.get("balance_changed"):
 			# Stop the whole priority pass. A later line must not take this stock.
 			if not balance_retry:
-				queue_balance_retry(order.name, after)
+				queue_balance_retry(order.name, after, background_queue)
 				result["queued"] = True
 			else:
 				result["issues"].append(_("An earlier order is blocked by a stock balance discrepancy."))
@@ -304,19 +322,21 @@ def process_earlier_lines(order, result, after, balance_retry):
 	if len(rows) > len(page):
 		frappe.enqueue(
 			process, sales_order=order.name, priority_after=priority(page[-1]),
-			enqueue_after_commit=True, queue="short",
+			enqueue_after_commit=True, queue="default", background_queue="default",
 		)
 		result["queued"] = True
 		return True
 	return False
 
 
-def queue_balance_retry(sales_order, after):
+def queue_balance_retry(sales_order, after, background_queue):
 	frappe.enqueue(process, sales_order=sales_order, balance_retry=True, enqueue_after_commit=True,
-		queue="short", **({"priority_after": after} if after else {}))
+		queue=background_queue, **({"background_queue": background_queue} if background_queue != "short" else {}),
+		**({"priority_after": after} if after else {}))
 
 
-def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=None, balance_retry=False):
+def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=None, balance_retry=False,
+	background_queue="short"):
 	company = frappe.db.get_value("Sales Order", sales_order, "company")
 	if not enabled(company): return None
 	with service_user(company):
@@ -332,8 +352,9 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			return {"skipped": True}
 		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
 		if sales_rows is None and managed:
-			if process_earlier_lines(doc, result, priority_after, balance_retry):
+			if process_earlier_lines(doc, result, priority_after, balance_retry, background_queue):
 				return result
+			# The priority pass may have fulfilled some of this order's rows.
 			doc.reload()
 			if doc.get("custom_aki_fulfilment_paused"):
 				return result
@@ -412,7 +433,7 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 					if not balance_retry:
 						return result
 				elif not balance_retry:
-					queue_balance_retry(sales_order, priority_after)
+					queue_balance_retry(sales_order, priority_after, background_queue)
 					return {**result, "queued": True}
 			block_delivery(doc, baseline, result, error)
 			return finish(doc, result)
@@ -498,11 +519,15 @@ def stock_changed(doc, method=None):
 		if warehouse and state(warehouse) == "Available" and warehouse not in excluded:
 			items.add(row.item_code)
 	if items:
-		frappe.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=doc.company, items=sorted(items),
-			enqueue_after_commit=True, queue="short")
+		from client_akivision.utils import fulfilment_queue
+
+		fulfilment_queue.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=doc.company,
+			items=sorted(items), queue="default")
 
 
 def replan_items(company, items, after=""):
+	from client_akivision.utils.supply_events import enqueue_order
+
 	# Bounded batches, with continuations rather than an unbounded event scan.
 	orders = frappe.db.sql("""SELECT DISTINCT so.name FROM `tabSales Order` so JOIN `tabSales Order Item` i ON i.parent=so.name
 		WHERE so.company=%s AND so.docstatus=1 AND so.status NOT IN ('Closed','On Hold','Cancelled')
@@ -511,11 +536,10 @@ def replan_items(company, items, after=""):
 	for name in orders:
 		# Do not deduplicate against an already running job: it may have read
 		# stock before this receipt committed. The order lock makes repeats safe.
-		frappe.enqueue("client_akivision.utils.automatic_delivery.process", sales_order=name, enqueue_after_commit=True,
-			queue="short")
+		enqueue_order(name, bulk=True)
 	if len(orders) == 100:
 		frappe.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=company, items=items,
-			after=orders[-1], enqueue_after_commit=True, queue="short")
+			after=orders[-1], enqueue_after_commit=True, queue="default")
 
 
 def delivery_cancelled(doc, method=None):

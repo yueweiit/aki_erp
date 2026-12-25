@@ -11,11 +11,12 @@ from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, flt
 from pypika.terms import ExistsCriterion
 
-from client_akivision.utils import automatic_delivery, quality_release, supply_setup, supply_stock
+from client_akivision.utils import automatic_delivery, fulfilment_queue, quality_release, supply_setup, supply_stock
 from client_akivision.utils import purchase_receiving_automation as receiving
 from client_akivision.utils.auto_draft_origin import register_generated_draft
 from client_akivision.utils.sample_loan_settings import reserved_warehouses
 from client_akivision.utils.stock_entry_types import STOCK_ENTRY_REASON_MAP, is_work_order_return
+from client_akivision.utils.submit_retry import retry_job
 from client_akivision.utils.supply_planning import (
 	DEMAND, EPSILON, demand_key, production_shares, work_references,
 )
@@ -373,27 +374,29 @@ def _prepare(work):
 		return ""
 
 
-def process(work_order):
-	try:
-		company = frappe.db.get_value("Work Order", work_order, "company")
-		if not enabled(company):
-			return
-		supply_stock.lock_company(company)
-		work = frappe.get_doc("Work Order", work_order, for_update=True)
-		if work.company != company or not managed(work) or not active_source(work):
-			return
-		issue = receiving._attempt(_prepare, work, savepoint="aki_production_batch") or ""
-		if issue != (work.get(ISSUE) or ""):
-			frappe.db.set_value("Work Order", work.name, ISSUE, frappe.utils.strip_html(issue), update_modified=False)
-			work.notify_update()
-	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as error:
-		frappe.db.rollback()
-		raise frappe.RetryBackgroundJobError from error
+@retry_job
+def process(work_order, source_entry=None):
+	from client_akivision.utils.auto_draft_read import notify_follow_up
+
+	company = frappe.db.get_value("Work Order", work_order, "company")
+	if not enabled(company):
+		return
+	supply_stock.lock_company(company)
+	work = frappe.get_doc("Work Order", work_order, for_update=True)
+	if work.company != company or not managed(work) or not active_source(work):
+		return
+	issue = receiving._attempt(_prepare, work, savepoint="aki_production_batch") or ""
+	if issue != (work.get(ISSUE) or ""):
+		frappe.db.set_value("Work Order", work.name, ISSUE, frappe.utils.strip_html(issue), update_modified=False)
+	notify_follow_up("Work Order", work.name)
+	if source_entry:
+		notify_follow_up("Stock Entry", source_entry)
 
 
-def enqueue(work):
+def enqueue(work, source_entry=None, *, queue="short"):
 	if managed(work):
-		frappe.enqueue(process, queue="short", work_order=work.name, enqueue_after_commit=True)
+		fulfilment_queue.enqueue(process, queue=queue, work_order=work.name,
+			**({"source_entry": source_entry} if source_entry else {}))
 
 
 def _record_stock_build(doc, method):
@@ -422,7 +425,7 @@ def changed(doc, method=None):
 		if doc.purpose == MAKE:
 			_record_stock_build(doc, method)
 		if enabled(doc.company):
-			enqueue(frappe.get_doc("Work Order", doc.work_order))
+			enqueue(frappe.get_doc("Work Order", doc.work_order), source_entry=doc.name)
 
 
 @frappe.whitelist(methods=["POST"])

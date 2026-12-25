@@ -616,7 +616,11 @@ def prepare_production_entry(work_order: str, purpose: str, qty: float, version:
 
 
 def onload(doc, method=None):
-	if doc.doctype == "Work Order":
+	if doc.doctype == "Sales Order":
+		from client_akivision.utils.sales_order_auto_fulfilment import _is_production_candidate
+
+		doc.set_onload("aki_sales_follow_up", any(_is_production_candidate(row) for row in doc.items))
+	elif doc.doctype == "Work Order":
 		doc.set_onload("aki_auto_entries", production_drafts.managed(doc))
 	elif doc.doctype in receiving.STAGES:
 		doc.set_onload("aki_auto_receiving", bool(receiving._applies(doc)))
@@ -655,38 +659,44 @@ def get_progress(doctype: str, name: str):
 	"""Compact form summary. Cross-document references require independent read access."""
 	from client_akivision.utils import supply_buying, supply_view
 
-	doc, _filters = supply_view.scope(doctype, name)
-	if doc.docstatus != 1 or not supply_setup.enabled(doc.company):
+	doc, filters = supply_view.scope(doctype, name)
+	if doc.docstatus != 1:
 		return None
-	if not (doc.get("custom_aki_plan_supply") or doc.get(SUPPLY_DEMAND)):
+	managed = supply_setup.enabled(doc.company) and (doc.get("custom_aki_plan_supply") or doc.get(SUPPLY_DEMAND))
+	if not managed and doctype != "Sales Order":
 		return None
-	result = frappe._dict(links=[], steps=[], issues=[], claim_purchase=False, retry_production=False)
+	result = frappe._dict(links=[], next_documents=[], steps=[], issues=[], claim_purchase=False, retry_production=False)
 	seen = set()
 
-	def add_link(dt, number):
+	def add_link(dt, number, *, next_document=False):
 		key = (dt, number)
 		if key in seen or len(result.links) >= 10:
 			return
 		seen.add(key)
 		if frappe.has_permission(dt, "read", doc=number):
-			result.links.append({"doctype": dt, "name": number})
+			link = {"doctype": dt, "name": number}
+			result.links.append(link)
+			if next_document:
+				result.next_documents.append(link)
 
 	if doctype == "Material Request":
 		result.claim_purchase = supply_buying.can_claim_purchase_draft(doc)
 		for order in supply_buying.orders_by_request([row.name for row in doc.items]):
-			add_link("Purchase Order", order.name)
+			add_link("Purchase Order", order.name, next_document=True)
 	elif doctype == "Work Order":
 		if not production_drafts.active_source(doc, lock=False):
 			if doc.status in ACTIVE_WORK:
-				result.issues.append(_("The source demand is inactive. Review its linked documents."))
+				result.production_issue = _("The source demand is inactive. Review its linked documents.")
+				result.issues.append(result.production_issue)
 			return result
 		entries = production_drafts._drafts(doc, lock=False, limit=10)
 		for entry in entries:
-			add_link("Stock Entry", entry)
+			add_link("Stock Entry", entry, next_document=True)
 		if entries and not result.links and "production" in available_roles():
 			result.steps.append(_("A production draft is waiting for another authorized operator."))
 		if doc.get(production_drafts.ISSUE) and production_drafts.managed(doc):
-			result.issues.append(doc.get(production_drafts.ISSUE))
+			result.production_issue = doc.get(production_drafts.ISSUE)
+			result.issues.append(result.production_issue)
 		if production_drafts.managed(doc) and not entries and "production" in available_roles():
 			purpose, capacity = production_drafts.preview(doc)
 			result.retry_production = bool(capacity > quality_release.EPSILON and
@@ -698,10 +708,15 @@ def get_progress(doctype: str, name: str):
 	elif doctype == "Sales Order":
 		for entry in frappe.get_all("Delivery Note Item", filters={"against_sales_order": name,
 			"docstatus": ["<", 2]}, pluck="parent", distinct=True, order_by="parent", limit=10):
-			add_link("Delivery Note", entry)
+			add_link("Delivery Note", entry, next_document=True)
 		if doc.get("custom_aki_fulfilment_paused"):
 			result.issues.append(_("Automatic fulfilment is paused. Review the sales order."))
-	for row in supply_view.get_plan(doctype, name):
+		if not managed:
+			for work in frappe.get_all("Work Order", filters={"sales_order": name, "docstatus": ["<", 2]},
+				pluck="name", order_by="name", limit=10):
+				add_link("Work Order", work, next_document=True)
+			return result
+	for row in supply_view._get_plan(doc, filters):
 		if row.status == "Released":
 			continue
 		for reason in (row.reason, row.buying_note):
@@ -712,7 +727,9 @@ def get_progress(doctype: str, name: str):
 				result.steps.append(action)
 		for ref in row.references:
 			if ref["doctype"] != doctype or ref["name"] != name:
-				add_link(ref["doctype"], ref["name"])
+				add_link(ref["doctype"], ref["name"], next_document=(
+					doctype == "Sales Order" and ref["doctype"] in ("Work Order", "Material Request")
+				))
 	if doctype == "Work Order" and production_drafts.managed(doc) and not entries and not result.issues:
 		if not result.steps and not result.retry_production:
 			result.steps.append("Awaiting Materials")

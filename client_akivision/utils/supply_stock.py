@@ -18,6 +18,34 @@ def lock_company(company):
 	frappe.db.sql("SELECT name FROM tabCompany WHERE name=%s FOR UPDATE", company)
 
 
+class SupplyDemandLockMixin:
+	def check_if_latest(self):
+		# Native save locks the document before before_submit runs. Follow the
+		# same company-first order as replanning and batch generation.
+		if self.get("custom_aki_supply_demand"):
+			lock_company(self.company)
+		return super().check_if_latest()
+
+
+class SalesOrderSupplyLockMixin:
+	def _lock_supply_plan(self):
+		from client_akivision.utils import supply_setup
+
+		if self.get(supply_setup.PLAN_SUPPLY_FIELD) or supply_setup.enabled(self.company):
+			lock_company(self.company)
+
+	def check_if_latest(self):
+		if self.docstatus != 0:
+			# The planner locks the same order and its lines under the company
+			# lock. Keep a submit from changing those rows during that pass.
+			self._lock_supply_plan()
+		return super().check_if_latest()
+
+	def update_status(self, status):
+		self._lock_supply_plan()
+		return super().update_status(status)
+
+
 def reference(kind, doctype, name, row="", qty=0, held=0, batch=""):
 	return frappe._dict(
 		kind=kind,

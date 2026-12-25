@@ -1,5 +1,7 @@
 """Keep purchase-order workflow status aligned with reconciliation, invoicing and payment."""
 
+from collections import defaultdict
+
 import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
@@ -34,16 +36,21 @@ def sync_purchase_order_flow(doc=None, method=None, purchase_order=None):
 		for source in doc.get("sources") or []:
 			if source.get("purchase_order"):
 				orders.add(source.purchase_order)
+		details = set()
 		for item in doc.get("items") or []:
 			if item.get("purchase_order"):
 				orders.add(item.purchase_order)
 			if item.get("pr_detail"):
-				orders.add(frappe.db.get_value("Purchase Receipt Item", item.pr_detail, "purchase_order"))
-		for reference in doc.get("references") or []:
-			if reference.reference_doctype == "Purchase Invoice":
-				for po in frappe.db.sql("select distinct purchase_order from `tabPurchase Invoice Item` where parent=%s and purchase_order is not null", reference.reference_name, pluck=True):
-					orders.add(po)
-	for name in filter(None, orders):
+				details.add(item.pr_detail)
+		if details:
+			orders.update(frappe.get_all("Purchase Receipt Item", filters={"name": ["in", details]},
+				pluck="purchase_order", distinct=True))
+		invoices = {row.reference_name for row in doc.get("references") or []
+			if row.reference_doctype == "Purchase Invoice"}
+		if invoices:
+			orders.update(frappe.get_all("Purchase Invoice Item", filters={"parent": ["in", invoices]},
+				pluck="purchase_order", distinct=True))
+	for name in sorted(filter(None, orders)):
 		values = _recalculate(name)
 		if values and doc and doc.doctype == "Purchase Order" and doc.name == name:
 			doc.update(values)
@@ -76,8 +83,8 @@ def _reconciliation_status(name):
 
 
 def _recalculate(name):
-	po = frappe.get_doc("Purchase Order", name)
-	if po.docstatus != 1:
+	po = frappe.db.get_value("Purchase Order", name, ["docstatus", "per_received", "per_billed"], as_dict=True)
+	if not po or po.docstatus != 1:
 		return
 	received = flt(po.per_received)
 	recon_status = _reconciliation_status(name)
@@ -105,15 +112,21 @@ def validate_invoice_reconciliation(doc, method=None):
 	"""Order-backed purchases must be received and reconciled before posting an invoice."""
 	if doc.get("is_return"):
 		return
-	for row in doc.get("items") or []:
-		if not row.get("purchase_order") and not row.get("purchase_receipt"):
-			continue
+	rows = [row for row in doc.get("items") or [] if row.get("purchase_order") or row.get("purchase_receipt")]
+	if not rows:
+		return
+	receipt_names = {row.purchase_receipt for row in rows if row.get("purchase_receipt")}
+	detail_names = {row.pr_detail for row in rows if row.get("pr_detail")}
+	receipts = {row.name: row for row in frappe.get_all("Purchase Receipt", filters={"name": ["in", receipt_names]},
+		fields=["name", "docstatus", "company", "supplier", "currency", "is_return"])}
+	details = {row.name: row for row in frappe.get_all("Purchase Receipt Item", filters={"name": ["in", detail_names]},
+		fields=["name", "parent", "item_code", "purchase_order", "purchase_order_item"])}
+	confirmations = None
+	for row in rows:
 		if doc.get("update_stock") or not row.get("pr_detail") or not row.get("purchase_receipt"):
 			frappe.throw(_("第 {0} 行请先完成采购入库和对账，再从入库单生成采购发票。").format(row.idx))
-		receipt = frappe.db.get_value("Purchase Receipt", row.purchase_receipt,
-			["docstatus", "company", "supplier", "currency", "is_return"], as_dict=True)
-		source = frappe.db.get_value("Purchase Receipt Item", row.pr_detail,
-			["parent", "item_code", "purchase_order", "purchase_order_item"], as_dict=True)
+		receipt = receipts.get(row.purchase_receipt)
+		source = details.get(row.pr_detail)
 		if not receipt or receipt.docstatus != 1 or receipt.is_return or not source or (
 			source.parent != row.purchase_receipt or source.item_code != row.item_code
 			or source.purchase_order != row.get("purchase_order")
@@ -121,21 +134,31 @@ def validate_invoice_reconciliation(doc, method=None):
 			or (receipt.company, receipt.supplier, receipt.currency) != (doc.company, doc.supplier, doc.currency)
 		):
 			frappe.throw(_("第 {0} 行采购入库来源不匹配或尚未提交。").format(row.idx))
-		if not reconciliation_available():
-			frappe.throw(_("Purchase reconciliation must be installed and confirmed before submitting an order-backed invoice."))
-		confirmed = frappe.db.sql("""select f.name from `tabPurchase Follow Up` f
-			join `tabPurchase Follow Up Item` i on i.parent=f.name
-			where i.source_type='Purchase Receipt' and i.source_detail=%s and i.source_name=%s
-			and f.docstatus=1 and f.status in ('待财务处理','财务处理中','部分付款','已结清')
-			and f.company=%s and f.supplier=%s and f.currency=%s for update
-		""", (row.pr_detail, row.purchase_receipt, doc.company, doc.supplier, doc.currency), pluck=True)
+		if confirmations is None:
+			if not reconciliation_available():
+				frappe.throw(_("Purchase reconciliation must be installed and confirmed before submitting an order-backed invoice."))
+			confirmations = defaultdict(set)
+			keys = tuple(sorted({(item.pr_detail, item.purchase_receipt) for item in rows
+				if item.get("pr_detail") and item.get("purchase_receipt")}))
+			for detail, receipt_name, reconciliation in frappe.db.sql("""select i.source_detail, i.source_name, f.name
+				from `tabPurchase Follow Up` f join `tabPurchase Follow Up Item` i on i.parent=f.name
+				where i.source_type='Purchase Receipt' and (i.source_detail, i.source_name) in %s
+				and f.docstatus=1 and f.status in ('待财务处理','财务处理中','部分付款','已结清')
+				and f.company=%s and f.supplier=%s and f.currency=%s for update
+			""", (keys, doc.company, doc.supplier, doc.currency)):
+				confirmations[(detail, receipt_name)].add(reconciliation)
+		confirmed = confirmations.get((row.pr_detail, row.purchase_receipt))
 		if not confirmed or (doc.get("custom_purchase_follow_up") and doc.custom_purchase_follow_up not in confirmed):
 			frappe.throw(_("第 {0} 行采购入库明细尚未完成对账确认，不能提交采购发票。").format(row.idx))
 
 
-def backfill_purchase_order_flow_status():
-	for name in frappe.get_all("Purchase Order", filters={"docstatus": 1}, pluck="name"):
+def backfill_purchase_order_flow_status(after=""):
+	orders = frappe.get_all("Purchase Order", filters={"docstatus": 1, "name": [">", after]},
+		pluck="name", order_by="name", limit=100)
+	for name in orders:
 		_recalculate(name)
+	if len(orders) == 100:
+		frappe.enqueue(backfill_purchase_order_flow_status, after=orders[-1], queue="long", enqueue_after_commit=True)
 
 
 def prevent_cancel_reconciled_receipt(doc, method=None):

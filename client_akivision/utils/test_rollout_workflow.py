@@ -10,6 +10,12 @@ from client_akivision.utils import quality_release as quality
 from client_akivision.utils.stock_entry_types import OTHER_RECEIPT_REASON
 
 
+def capture_fulfilment_enqueue(method, *, queue, at_front=False, **kwargs):
+	"""Keep the business suite's queue assertions independent of transaction commits."""
+	options = {"at_front": True} if at_front else {}
+	frappe.enqueue(method, queue=queue, enqueue_after_commit=True, **kwargs, **options)
+
+
 def historical_notice(po, *, automatic=False):
 	"""Seed a pre-cutover draft and exercise normal save/submit on the persisted record."""
 	from client_akivision.utils import purchase_receiving_automation as receiving
@@ -63,6 +69,10 @@ class TestNativeRollout(unittest.TestCase):
 		frappe.set_user("Administrator")
 		cls.queue_patch = patch("frappe.enqueue")
 		cls.queue_patch.start()
+		cls.fulfilment_queue_patch = patch(
+			"client_akivision.utils.fulfilment_queue.enqueue", side_effect=capture_fulfilment_enqueue
+		)
+		cls.fulfilment_queue_patch.start()
 		cls.company, cls.warehouses = setup_company()
 		for field, value in {"enable_stock_reservation": 1, "allow_partial_reservation": 1,
 			"allow_negative_stock": 0}.items():
@@ -106,6 +116,7 @@ class TestNativeRollout(unittest.TestCase):
 
 	@classmethod
 	def tearDownClass(cls):
+		cls.fulfilment_queue_patch.stop()
 		cls.queue_patch.stop()
 		frappe.db.rollback()
 		frappe.clear_cache()
@@ -242,17 +253,17 @@ class TestNativeRollout(unittest.TestCase):
 			opening = reconciliation(available, 5, 20, "00:00:01", purpose="Opening Stock").insert()
 			self.assertFalse(any(call.args and call.args[0] == job for call in enqueue.call_args_list))
 			opening.submit()
-			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="short")
+			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="default")
 			enqueue.reset_mock()
 			reconciliation(available, 5, 21, "00:00:02").insert().submit()
 			reconciliation(available, 4, 21, "00:00:03").insert().submit()
 			reconciliation(self.warehouses["Quarantine"], 2, 20, "00:00:04").insert().submit()
 			self.assertFalse(any(call.args and call.args[0] == job for call in enqueue.call_args_list))
 			reconciliation(available, 6, 21, "00:00:05").insert().submit()
-			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="short")
+			enqueue.assert_any_call(job, company=self.company.name, items=[self.item.name], enqueue_after_commit=True, queue="default")
 			auto.replan_items(self.company.name, [self.item.name])
 			enqueue.assert_any_call("client_akivision.utils.automatic_delivery.process", sales_order=order.name,
-				enqueue_after_commit=True, queue="short")
+				enqueue_after_commit=True, queue="default", background_queue="default")
 		self.assertTrue(auto.process(order.name)["delivery_note"])
 		self.assertEqual(order.reload().items[0].delivered_qty, 3)
 

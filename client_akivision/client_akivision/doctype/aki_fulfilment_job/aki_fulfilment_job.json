@@ -1,0 +1,18 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Fulfilment Job",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "permissions": [],
+ "field_order": ["method", "arguments", "queue", "at_front", "retry_after"],
+ "fields": [
+  {"fieldname": "method", "label": "Method", "fieldtype": "Data", "reqd": 1},
+  {"fieldname": "arguments", "label": "Arguments", "fieldtype": "Long Text", "reqd": 1},
+  {"fieldname": "queue", "label": "Queue", "fieldtype": "Select", "options": "short\ndefault", "reqd": 1},
+  {"fieldname": "at_front", "label": "Queue at Front", "fieldtype": "Check", "default": "0"},
+  {"fieldname": "retry_after", "label": "Next Dispatch Attempt", "fieldtype": "Datetime", "search_index": 1}
+ ],
+ "sort_field": "creation",
+ "sort_order": "ASC"
+}

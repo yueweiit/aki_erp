@@ -1,4 +1,6 @@
 """Read business evidence without changing source documents or legacy references."""
+from collections import defaultdict
+
 import frappe
 from frappe.utils import flt, now_datetime
 
@@ -52,23 +54,31 @@ def evaluate_purchase(doc):
 	completed = 0
 	lines = []
 	exceptions = []
+	stock_items = set(frappe.get_all("Item", filters={
+		"name": ["in", [row.item_code for row in doc.items]], "is_stock_item": 1,
+	}, pluck="name"))
+	stock_rows = [row.name for row in doc.items if row.item_code in stock_items and not row.get("delivered_by_supplier")]
+	net_received = defaultdict(float)
+	if stock_rows:
+		# qty is accepted quantity. Exclude rejected-only returns and invoices
+		# already counted through their receipt.
+		for child, parent, field, condition in (
+			("Purchase Receipt Item", "Purchase Receipt", "purchase_order_item",
+				"""not (p.is_return=1 and exists(select 1 from `tabPurchase Receipt Item` original
+					where original.name=i.purchase_receipt_item and ifnull(original.rejected_warehouse,'')!=''
+					and i.warehouse=original.rejected_warehouse))"""),
+			("Purchase Invoice Item", "Purchase Invoice", "po_detail",
+				"p.update_stock=1 and ifnull(i.purchase_receipt, '')=''"),
+		):
+			for row, qty in frappe.db.sql(f"""select i.`{field}`, sum(i.qty * ifnull(nullif(i.conversion_factor,0),1))
+				from `tab{child}` i join `tab{parent}` p on p.name=i.parent
+				where i.`{field}` in %s and p.docstatus=1 and {condition} group by i.`{field}`""", (tuple(stock_rows),)):
+				net_received[row] += flt(qty)
 	for item in doc.items:
-		if item.get("delivered_by_supplier") or not frappe.db.get_value("Item", item.item_code, "is_stock_item"):
+		if item.get("delivered_by_supplier") or item.item_code not in stock_items:
 			exceptions.append("含非库存或供应商直送行，需核实完成口径")
 			continue
-		# qty is accepted quantity, received_qty also includes rejected stock.
-		accepted = 0
-		for child, parent, field in (("Purchase Receipt Item", "Purchase Receipt", "purchase_order_item"), ("Purchase Invoice Item", "Purchase Invoice", "po_detail")):
-			condition = " and p.update_stock=1" if parent == "Purchase Invoice" else ""
-			if parent == "Purchase Receipt":
-				condition += """ and not (p.is_return=1 and exists(select 1 from `tabPurchase Receipt Item` original
-					where original.name=i.purchase_receipt_item and ifnull(original.rejected_warehouse,'')!=''
-					and i.warehouse=original.rejected_warehouse))"""
-			# An invoice linked to a receipt must not double-count the same stock.
-			condition += " and ifnull(i.purchase_receipt, '')=''" if parent == "Purchase Invoice" else ""
-			accepted += flt(frappe.db.sql(f"""select sum(i.qty * ifnull(nullif(i.conversion_factor,0),1))
-				from `tab{child}` i join `tab{parent}` p on p.name=i.parent
-				where i.`{field}`=%s and p.docstatus=1 {condition}""", item.name)[0][0])
+		accepted = net_received[item.name]
 		planned = flt(item.qty) * (flt(item.conversion_factor) or 1)
 		precision = item.precision("stock_qty") or 6
 		ok = reached(accepted, planned, precision)
@@ -76,9 +86,14 @@ def evaluate_purchase(doc):
 		lines.append(f"行{item.idx} {item.item_code}：合格净入库 {flt(accepted, precision)}/{flt(planned, precision)} {item.stock_uom}")
 	# Consolidated and historical single-line inspections are both supported.
 	inspections = frappe.get_all("Quality Inspection", filters={"custom_purchase_order": doc.name, "docstatus": ["!=", 2]}, fields=["name", "docstatus", "status", "custom_inspection_qty", "custom_purchase_order_item"])
+	inspection_rows = defaultdict(list)
+	if inspections:
+		for row in frappe.get_all("Purchase Quality Inspection Item", filters={"parent": ["in", [q.name for q in inspections]]},
+			fields=["parent", "name", "purchase_order_item", "inspection_qty", "accepted_qty", "rejected_qty"]):
+			inspection_rows[row.parent].append(row)
 	quality = []
 	for qi in inspections:
-		rows = frappe.get_all("Purchase Quality Inspection Item", filters={"parent": qi.name}, fields=["name", "purchase_order_item", "inspection_qty", "accepted_qty", "rejected_qty"])
+		rows = inspection_rows[qi.name]
 		quality.append(f"{qi.name}：{'草稿' if qi.docstatus == 0 else qi.status}；检验 {sum(flt(r.inspection_qty) for r in rows) or flt(qi.custom_inspection_qty)}；合格 {sum(flt(r.accepted_qty) for r in rows)}；不合格 {sum(flt(r.rejected_qty) for r in rows)}")
 		if qi.docstatus == 0:
 			exceptions.append("存在未提交质检")
@@ -128,9 +143,16 @@ def _refresh_locked_project(doc, *, auto_complete=True):
 
 	if doc.get("custom_progress_mode") != MODE:
 		return
+	checks = checks_enabled(doc)
+	links_by_item = defaultdict(list)
+	if checks:
+		for link in frappe.get_all("Project Progress Reference", filters={"project": doc.name},
+			fields=["progress_item", "reference_doctype", "reference_name"]):
+			links_by_item[link.progress_item].append(link)
+	evidence = {}
 	missing_sources = set()
 	for row in sorted(doc.custom_project_progress_items, key=lambda r: r.idx):
-		if not checks_enabled(doc):
+		if not checks:
 			# The switch is the language-neutral state. Views translate its hint
 			# per viewer; never cache a worker's language in the project document.
 			values = {"business_summary": "",
@@ -139,12 +161,15 @@ def _refresh_locked_project(doc, *, auto_complete=True):
 			row.update(values)
 			_sync_row_duration(row, row.actual_completed_on if row.status == "已完成" else None)
 			continue
-		links = frappe.get_all("Project Progress Reference", filters={"project": doc.name, "progress_item": row.name}, fields=["reference_doctype", "reference_name"])
+		links = links_by_item[row.name]
 		if not links and row.reference_doctype and row.reference_name:
 			links = [frappe._dict(reference_doctype=row.reference_doctype, reference_name=row.reference_name)]
 		details = []
 		for link in links:
-			detail = evaluate(link.reference_doctype, link.reference_name)
+			key = link.reference_doctype, link.reference_name
+			if key not in evidence:
+				evidence[key] = evaluate(*key)
+			detail = evidence[key]
 			details.append(detail)
 			if detail.get("missing"):
 				missing_sources.add((row.name, link.reference_doctype, link.reference_name))
@@ -165,9 +190,10 @@ def _refresh_locked_project(doc, *, auto_complete=True):
 	return _persist_project_totals(doc, missing_sources=missing_sources)
 
 
-def refresh_active_projects():
-	for project in frappe.get_all("Project", filters={"custom_progress_mode": MODE, "is_active": "Yes"}, pluck="name"):
-		try:
-			refresh_project(project)
-		except Exception:
-			frappe.log_error(title="项目业务进度补偿失败", message=frappe.get_traceback())
+def refresh_active_projects(after=""):
+	projects = frappe.get_all("Project", filters={"custom_progress_mode": MODE, "is_active": "Yes",
+		"name": [">", after]}, pluck="name", order_by="name", limit=50)
+	for project in projects:
+		frappe.enqueue(refresh_project, project=project, queue="default", enqueue_after_commit=True)
+	if len(projects) == 50:
+		frappe.enqueue(refresh_active_projects, after=projects[-1], queue="default", enqueue_after_commit=True)

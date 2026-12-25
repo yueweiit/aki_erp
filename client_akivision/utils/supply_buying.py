@@ -12,6 +12,7 @@ from client_akivision.utils.auto_draft_origin import register_generated_draft
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
 from client_akivision.utils.purchase_order_payment_flow import sync_purchase_order_flow
 from client_akivision.utils.purchase_destination import matches_demand
+from client_akivision.utils.submit_retry import retry_job
 from client_akivision.utils.supply_stock import EPSILON, excess_supply, lock_company
 
 
@@ -88,6 +89,13 @@ def sync_submitted_qty(item, orders):
 
 
 class SupplyPurchaseOrderMixin:
+	def check_if_latest(self):
+		if (
+			self.get("custom_source_allocations") or any(row.get("material_request_item") for row in self.items)
+		) and supply_setup.enabled(self.company):
+			lock_company(self.company)
+		return super().check_if_latest()
+
 	def update_billing_percentage(self, update_modified=True):
 		super().update_billing_percentage(update_modified=update_modified)
 		# Update Items recalculates the received percentage before updating billing.
@@ -244,34 +252,34 @@ def validate_order(doc, method=None):
 			frappe.throw(_("Existing purchase orders already cover this request quantity."))
 
 
+@retry_job
 def process_request(material_request, confirmed_by=None, comparison_name=None):
 	from client_akivision.utils.automatic_delivery import service_user
+	from client_akivision.utils.auto_draft_read import notify_follow_up
 
 	company = frappe.db.get_value("Material Request", material_request, "company")
 	if not supply_setup.enabled(company):
 		return []
-	try:
-		with service_user(company):
-			buyer = confirmed_by or frappe.db.get_value("Material Request", material_request, "modified_by")
-			creator_scope = _creator_scope()
-			if (
-				buyer
-				and buyer not in (frappe.session.user, "Guest")
-				and _active_user(buyer)
-				and frappe.has_permission("Purchase Order", "create", user=buyer)
-				and frappe.has_permission("Material Request", "read", doc=material_request, user=buyer)
-				and (not creator_scope or (
-					access_policy.can_view_costs(buyer) and frappe.has_permission("Purchase Order", "submit", user=buyer)
-				))
-			):
-				frappe.set_user(buyer)
-				return handle_request(material_request, comparison_name=comparison_name)
-			if creator_scope:
-				return handle_request(material_request, comparison_name=comparison_name, creator_confirmation=buyer or "")
+	with service_user(company):
+		# The notification is sent only when the worker commits the result.
+		notify_follow_up("Material Request", material_request)
+		buyer = confirmed_by or frappe.db.get_value("Material Request", material_request, "modified_by")
+		creator_scope = _creator_scope()
+		if (
+			buyer
+			and buyer not in (frappe.session.user, "Guest")
+			and _active_user(buyer)
+			and frappe.has_permission("Purchase Order", "create", user=buyer)
+			and frappe.has_permission("Material Request", "read", doc=material_request, user=buyer)
+			and (not creator_scope or (
+				access_policy.can_view_costs(buyer) and frappe.has_permission("Purchase Order", "submit", user=buyer)
+			))
+		):
+			frappe.set_user(buyer)
 			return handle_request(material_request, comparison_name=comparison_name)
-	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as exc:
-		frappe.db.rollback()
-		raise frappe.RetryBackgroundJobError from exc
+		if creator_scope:
+			return handle_request(material_request, comparison_name=comparison_name, creator_confirmation=buyer or "")
+		return handle_request(material_request, comparison_name=comparison_name)
 
 
 def _creator_scope():

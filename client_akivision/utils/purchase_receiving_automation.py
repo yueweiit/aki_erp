@@ -12,9 +12,10 @@ from frappe.utils import cint, flt
 from pypika import Criterion
 from pypika.terms import ExistsCriterion
 
-from client_akivision.utils import access_policy, automatic_delivery, quality_release as quality, supply_setup
+from client_akivision.utils import access_policy, automatic_delivery, fulfilment_queue, quality_release as quality, supply_setup
 from client_akivision.utils.auto_draft_origin import register_generated_draft
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
+from client_akivision.utils.submit_retry import retry_job
 
 
 AUTO_RECEIVING = "custom_aki_auto_purchase_receiving"
@@ -104,6 +105,15 @@ def ensure_schema():
 	# notice controller enforce the original requirements at confirmation.
 	make_property_setter(INSPECTION, "inspected_by", "reqd", 0, "Check")
 	make_property_setter(NOTICE, "posting_date", "reqd", 0, "Check")
+	for doctype, fields, index in (
+		(RECEIPT, ["custom_purchase_order", "docstatus"], "aki_receipt_order_status"),
+		(RECEIPT, ["custom_receiving_notice", "docstatus"], "aki_receipt_notice_status"),
+		(INSPECTION, ["reference_type", "reference_name", "docstatus", "custom_aki_source_row"], "aki_inspection_source_row"),
+		(TRANSFER, ["custom_quality_inspection", "docstatus"], "aki_release_inspection_status"),
+	):
+		# Some source fields arrive through the existing migration hooks on a new site.
+		if all(frappe.db.has_column(doctype, field) for field in fields):
+			frappe.db.add_index(doctype, fields, index)
 
 
 def schema_ready():
@@ -794,9 +804,8 @@ def validate_receipt_batch(doc, method=None):
 		frappe.throw(_("This supplier delivery note already has a submitted receipt for the same purchase order line."))
 
 
-def _enqueue(doctype, name, *, release=False):
-	options = {"at_front": True} if release else {}
-	frappe.enqueue(process, doctype=doctype, name=name, queue="short", enqueue_after_commit=True, **options)
+def _enqueue(doctype, name, *, release=False, queue="short"):
+	fulfilment_queue.enqueue(process, doctype=doctype, name=name, queue=queue, at_front=release)
 
 
 def enqueue_next(doc, method=None):
@@ -805,13 +814,15 @@ def enqueue_next(doc, method=None):
 	# Prioritize putaway after an inspection. Manual retries and balance checks
 	# keep their normal queue position, and all jobs still recheck under lock.
 	_enqueue(doc.doctype, doc.name, release=doc.doctype == INSPECTION)
+	# Refreshing an earlier document's remaining balance should not occupy the
+	# same queue as the next draft currently expected on the submitted source.
 	if doc.doctype == RECEIPT:
 		if notice := doc.get("custom_receiving_notice"):
-			_enqueue(NOTICE, notice)
+			_enqueue(NOTICE, notice, queue="default")
 		for order in sorted({row.purchase_order for row in doc.items if row.purchase_order}):
-			_enqueue("Purchase Order", order)
+			_enqueue(ORDER, order, queue="default")
 	elif doc.doctype == INSPECTION:
-		_enqueue(doc.reference_type, doc.reference_name)
+		_enqueue(doc.reference_type, doc.reference_name, queue="default")
 
 
 def enqueue_remaining_release(doc, method=None):
@@ -949,10 +960,8 @@ def _receipt_rows(receipt):
 	]
 
 
-def _prepare_inspection(receipt, row):
-	if _draft_names(receipt, row.name, lock=True):
-		return
-	draft = quality.build_inspection(receipt.doctype, receipt.name, row.name)
+def _prepare_inspection(receipt, row, returned, inspected):
+	draft = quality.build_inspection_for_row(receipt, row, returned=returned, inspected=inspected)
 	if draft:
 		# An empty string preserves this intentional blank when insert adds defaults.
 		draft.inspected_by = ""
@@ -964,8 +973,9 @@ def _prepare_release(inspection):
 		return
 	receipt, row, _warehouse, _quantity = quality.source_details(inspection, lock=True)
 	receipt.check_permission("read")
-	accepted = flt(inspection.custom_accepted_qty) - quality.used_release(inspection.name, "Accepted")
-	rejected = flt(inspection.custom_rejected_qty) - quality.used_release(inspection.name, "Rejected")
+	used = quality.released_quantities(inspection.name)
+	accepted = flt(inspection.custom_accepted_qty) - flt(used.get("Accepted"))
+	rejected = flt(inspection.custom_rejected_qty) - flt(used.get("Rejected"))
 	if max(accepted, rejected) <= quality.EPSILON:
 		return
 	if receipt.doctype == TRANSFER:
@@ -1056,9 +1066,21 @@ def _prepare(source):
 		]
 	else:
 		rows = _receipt_rows(source)
+	if not rows:
+		return
+	# The worker holds the source lock. Use a current read for drafts so a
+	# simultaneous worker or operator does not create another draft for a row.
+	target, filters = _draft_filters(source)
+	existing = set(frappe.db.get_values(target, filters, "custom_aki_source_row", pluck=True, for_update=True))
+	rows = [row for row in rows if row.name not in existing]
+	if not rows:
+		return
+	row_names = tuple(row.name for row in rows)
+	returned = quality.returned_quantities(source, row_names)
+	inspected = quality.inspected_quantities(source, row_names)
 	issues = []
 	for row in rows:
-		if issue := _attempt(_prepare_inspection, source, row):
+		if issue := _attempt(_prepare_inspection, source, row, returned.get(row.name), inspected.get(row.name)):
 			issues.append(_("Receipt line {0}: {1}").format(row.idx, issue))
 	return "\n".join(issues)
 
@@ -1078,15 +1100,14 @@ def _attempt(action, *args, savepoint="aki_receiving_step"):
 		return _("The next fulfilment draft could not be prepared. Review the error log and retry.")
 
 
+@retry_job
 def process(doctype, name):
-	try:
-		_process(doctype, name)
-	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError) as error:
-		frappe.db.rollback()
-		raise frappe.RetryBackgroundJobError from error
+	_process(doctype, name)
 
 
 def _process(doctype, name):
+	from client_akivision.utils.auto_draft_read import notify_follow_up
+
 	if doctype not in STAGES:
 		return
 	try:
@@ -1099,6 +1120,7 @@ def _process(doctype, name):
 	if issue != (source.get(ISSUE) or ""):
 		# The error message is workflow feedback, independent of the source version.
 		frappe.db.set_value(doctype, name, ISSUE, issue, update_modified=False)
+	notify_follow_up(doctype, name)
 
 
 def _prepare_as_service(source):
@@ -1148,10 +1170,11 @@ def _putaway(doc):
 		"Purchase Order Item", {"name": row.purchase_order_item, "parent": row.purchase_order}, "warehouse"
 	):
 		return None
-	accepted = flt(doc.custom_accepted_qty) - quality.used_release(doc.name, "Accepted", lock=False)
+	used = quality.released_quantities(doc.name, lock=False)
+	accepted = flt(doc.custom_accepted_qty) - flt(used.get("Accepted"))
 	if accepted <= quality.EPSILON:
 		return None
-	rejected = max(flt(doc.custom_rejected_qty) - quality.used_release(doc.name, "Rejected", lock=False), 0)
+	rejected = max(flt(doc.custom_rejected_qty) - flt(used.get("Rejected")), 0)
 	return dict(needs_destination=True, accepted_qty=accepted, rejected_qty=rejected, can_retry=False)
 
 
