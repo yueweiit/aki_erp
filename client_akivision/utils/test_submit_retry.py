@@ -15,6 +15,7 @@ class TestSubmitRetry(unittest.TestCase):
 		self.state.QueryTimeoutError = frappe.QueryTimeoutError
 		self.state.local.message_log = ["Existing message"]
 		self.state.local.cache = {}
+		self.state.local.request_cache = {}
 		self.state.local.aki_submit_retry_cleanup = None
 		self.state.flags.currently_saving = []
 
@@ -27,6 +28,7 @@ class TestSubmitRetry(unittest.TestCase):
 			if len(attempts) == 1:
 				self.state.local.message_log.append("Aborted message")
 				self.state.local.cache["discarded"] = True
+				self.state.local.request_cache["discarded"] = True
 				self.state.flags.currently_saving.append(("Purchase Order", "PO-1"))
 				raise frappe.QueryDeadlockError()
 			return "submitted"
@@ -38,6 +40,7 @@ class TestSubmitRetry(unittest.TestCase):
 		self.assertEqual(jobs, ["original"])
 		self.assertEqual(self.state.local.message_log, ["Existing message"])
 		self.assertEqual(self.state.local.cache, {})
+		self.assertEqual(self.state.local.request_cache, {})
 		self.assertEqual(self.state.flags.currently_saving, [])
 
 	def test_failure_after_commit_is_not_retried(self):
@@ -72,7 +75,7 @@ class TestSubmitRetry(unittest.TestCase):
 		lock = self.state.cache.lock.return_value
 		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
 		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
-			self.assertEqual(submit_retry._retry(operation, lock_key="purchase"), "submitted")
+			self.assertEqual(submit_retry._retry(operation, lock_keys=("purchase",)), "submitted")
 			self.state.cache.lock.assert_called_once_with(b"site|purchase", timeout=120, blocking_timeout=25)
 			lock.acquire.assert_called_once()
 			lock.release.assert_not_called()
@@ -97,7 +100,7 @@ class TestSubmitRetry(unittest.TestCase):
 				operation()
 				return submit()
 
-			self.assertEqual(submit_retry._retry(action, lock_key="purchase"), "submitted")
+			self.assertEqual(submit_retry._retry(action, lock_keys=("purchase",)), "submitted")
 			self.state.db.after_rollback.reset()
 			with self.assertRaises(ConnectionError):
 				self.callbacks.run()
@@ -109,9 +112,33 @@ class TestSubmitRetry(unittest.TestCase):
 		lock = self.state.cache.lock.return_value
 		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
 		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
-			submit_retry._retry(operation, lock_key="purchase")
+			submit_retry._retry(operation, lock_keys=("purchase",))
 			self.state.db.after_rollback.reset()
 			submit_retry.cleanup_request()
 			submit_retry.cleanup_request()
 		self.assertEqual(self.state.db.rollback.call_count, 2)
 		lock.release.assert_called_once()
+
+	def test_retry_keys_cover_shared_items_in_a_stable_order(self):
+		data = {"company": "Company A", "doctype": "Purchase Order", "items": [{"item_code": "B"}, {"item_code": "A"}]}
+		keys = submit_retry._retry_keys(data)
+		self.assertEqual(len(keys), 2)
+		self.assertEqual(keys, submit_retry._retry_keys({**data, "company": "Company B", "items": data["items"][::-1]}))
+		self.assertEqual(submit_retry._retry_keys({**data, "is_subcontracted": 1}), ("aki_fulfilment_submit:Company A",))
+
+	def test_sales_planning_retry_takes_company_lock_before_native_submission(self):
+		events = []
+
+		def submit():
+			events.append("submit")
+			if len(events) == 1:
+				raise frappe.QueryDeadlockError()
+
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"), patch(
+			"client_akivision.utils.supply_stock.lock_company", side_effect=events.append
+		):
+			before_retry = submit_retry._planning_lock({
+				"doctype": "Sales Order", "company": "Company A", "custom_aki_plan_supply": 1,
+			})
+			submit_retry._retry(submit, before_retry=before_retry)
+		self.assertEqual(events, ["submit", "Company A", "submit"])

@@ -286,6 +286,7 @@ class TestProjectWorkbench(unittest.TestCase):
 				"client_akivision.utils.project_business_progress.refresh_project",
 				project=self.project.name,
 				queue="default",
+				coalesce_company=self.project.company,
 			)
 
 	def test_legacy_completion_persists_native_status_on_recalculation(self):

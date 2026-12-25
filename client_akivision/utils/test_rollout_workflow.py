@@ -10,7 +10,7 @@ from client_akivision.utils import quality_release as quality
 from client_akivision.utils.stock_entry_types import OTHER_RECEIPT_REASON
 
 
-def capture_fulfilment_enqueue(method, *, queue, at_front=False, **kwargs):
+def capture_fulfilment_enqueue(method, *, queue, at_front=False, coalesce_company=None, **kwargs):
 	"""Keep the business suite's queue assertions independent of transaction commits."""
 	options = {"at_front": True} if at_front else {}
 	frappe.enqueue(method, queue=queue, enqueue_after_commit=True, **kwargs, **options)
@@ -423,11 +423,15 @@ class TestNativeRollout(unittest.TestCase):
 		with self.assertRaises(frappe.ValidationError): new.submit()
 
 	def test_full_delivery_and_cancellation_pause(self):
+		from erpnext.selling.doctype.sales_order import sales_order as native
+
 		receipt = self.receive(10, posting_time="00:00:01")
 		qi = self.inspect(receipt, 10, 10)
 		self.release(qi, 10, posting_time="00:00:02")
 		order = self.order(10)
-		result = auto.process(order.name)
+		with patch.object(native, "make_delivery_note", wraps=native.make_delivery_note) as mapper:
+			result = auto.process(order.name)
+		mapper.assert_called_once_with(order.name, kwargs={"for_reserved_stock": True})
 		self.assertIsNone(result["draft"], result)
 		delivery = frappe.get_doc("Delivery Note", result["delivery_note"])
 		delivery.cancel()

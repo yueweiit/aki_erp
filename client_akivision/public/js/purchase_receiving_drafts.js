@@ -205,6 +205,8 @@
 		const batch = doc.__onload?.aki_batch_progress;
 		const plan = batch || plans.includes(doc.doctype);
 		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
+		const poll = frm._akiPollGeneration;
+		if (plan && pending && sameSource(poll, doc) && !poll.retry && !poll.timedOut) args.waiting = true;
 		const token = frm._akiProgressToken = {};
 		const active = () => current(frm, doc) && panel === frm._akiProgress && token === frm._akiProgressToken;
 		let data;
@@ -226,7 +228,7 @@
 			return true;
 		}
 		const links = plan ? [...data.links] : data.drafts.map(name => ({doctype: data.doctype, name}));
-		if (batch) links.unshift(args);
+		if (batch) links.unshift({doctype: args.doctype, name: args.name});
 		const issues = plan ? data.issues : [data.issue].filter(Boolean);
 		const drafts = plan ? nextDocuments(data, args.doctype).map(link => `${link.doctype}/${link.name}`) : data.drafts;
 		const blocked = args.doctype === "Work Order" ? data.production_issue : issues.length;

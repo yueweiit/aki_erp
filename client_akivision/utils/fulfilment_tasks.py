@@ -655,7 +655,7 @@ def onload(doc, method=None):
 
 
 @frappe.whitelist(methods=["GET"])
-def get_progress(doctype: str, name: str):
+def get_progress(doctype: str, name: str, waiting: bool = False):
 	"""Compact form summary. Cross-document references require independent read access."""
 	from client_akivision.utils import supply_buying, supply_view
 
@@ -697,6 +697,8 @@ def get_progress(doctype: str, name: str):
 		if doc.get(production_drafts.ISSUE) and production_drafts.managed(doc):
 			result.production_issue = doc.get(production_drafts.ISSUE)
 			result.issues.append(result.production_issue)
+		if waiting and not entries and not result.issues:
+			return result
 		if production_drafts.managed(doc) and not entries and "production" in available_roles():
 			purpose, capacity = production_drafts.preview(doc)
 			result.retry_production = bool(capacity > quality_release.EPSILON and
@@ -715,6 +717,10 @@ def get_progress(doctype: str, name: str):
 			for work in frappe.get_all("Work Order", filters={"sales_order": name, "docstatus": ["<", 2]},
 				pluck="name", order_by="name", limit=10):
 				add_link("Work Order", work, next_document=True)
+			return result
+		if waiting and not result.links and not result.issues and not frappe.db.exists(DEMAND, {
+			"sales_order": name, "company": doc.company, "status": ["!=", "Released"],
+		}):
 			return result
 	for row in supply_view._get_plan(doc, filters):
 		if row.status == "Released":

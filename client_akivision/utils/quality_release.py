@@ -194,8 +194,6 @@ def validate_work_order_sources(doc, method=None):
 def source_details(qi, lock=False):
 	if qi.reference_type not in ("Purchase Receipt", "Stock Entry") or not qi.get("custom_aki_source_row"):
 		frappe.throw(_("Select the exact quarantine receipt item."))
-	if lock:
-		frappe.db.sql(f"SELECT name FROM `tab{qi.reference_type}` WHERE name=%s FOR UPDATE", qi.reference_name)
 	source = frappe.get_doc(qi.reference_type, qi.reference_name, for_update=lock)
 	row = next((r for r in source.items if r.name == qi.custom_aki_source_row), None)
 	warehouse, qty = _source_item_quantity(qi, source, row)
@@ -212,33 +210,53 @@ def _source_item_quantity(qi, source, row):
 	return warehouse, qty
 
 
-def returned_quantities(source, rows):
+def returned_quantities(source, rows, *, lock=False):
 	if source.doctype != "Purchase Receipt":
 		return {}
 	return dict(frappe.db.sql("""SELECT i.purchase_receipt_item, SUM(ABS(i.stock_qty))
 		FROM `tabPurchase Receipt Item` i JOIN `tabPurchase Receipt` p ON p.name=i.parent
 		WHERE p.docstatus=1 AND p.is_return=1 AND p.return_against=%s AND i.purchase_receipt_item IN %s
-		GROUP BY i.purchase_receipt_item""", (source.name, rows)))
+		GROUP BY i.purchase_receipt_item""" + (" FOR UPDATE" if lock else ""), (source.name, rows)))
 
 
-def inspected_quantities(source, rows):
+def inspected_quantities(source, rows, *, lock=False):
 	return dict(frappe.db.sql("""SELECT custom_aki_source_row, SUM(custom_inspection_qty)
 		FROM `tabQuality Inspection` WHERE reference_type=%s AND reference_name=%s AND docstatus=1
-		AND custom_aki_source_row IN %s GROUP BY custom_aki_source_row""", (source.doctype, source.name, rows)))
+		AND custom_aki_source_row IN %s GROUP BY custom_aki_source_row""" + (" FOR UPDATE" if lock else ""),
+		(source.doctype, source.name, rows)))
+
+
+_LOCKED_INSPECTION = object()
+
+
+def use_locked_inspection_source(draft, source, row, returned, inspected):
+	"""Reuse balances read under the receipt lock when inserting a new draft."""
+	draft.flags.aki_locked_inspection = (_LOCKED_INSPECTION, source, row, returned, inspected, frappe.session.user)
 
 
 def validate_inspection(doc, method=None):
 	if not doc.get("custom_aki_source_row"):
 		return
-	source, row, warehouse, qty = source_details(doc, lock=True)
+	balance = doc.flags.get("aki_locked_inspection")
+	if (
+		doc.is_new() and doc.docstatus == 0 and isinstance(balance, tuple) and len(balance) == 6
+		and balance[0] is _LOCKED_INSPECTION and balance[5] == frappe.session.user
+		and (doc.reference_type, doc.reference_name, doc.custom_aki_source_row)
+		== (balance[1].doctype, balance[1].name, balance[2].name)
+	):
+		source, row, returned, previous, _user = balance[1:]
+		warehouse, qty = _source_item_quantity(doc, source, row)
+		qty -= flt(returned)
+	else:
+		source, row, warehouse, qty = source_details(doc, lock=True)
+		previous = frappe.db.sql("""SELECT COALESCE(SUM(custom_inspection_qty),0) FROM `tabQuality Inspection`
+			WHERE docstatus=1 AND reference_type=%s AND reference_name=%s AND custom_aki_source_row=%s AND name!=%s FOR UPDATE""",
+			(doc.reference_type, doc.reference_name, row.name, doc.name or ""))[0][0]
 	source.check_permission("read")
 	warehouse_allowed(warehouse, source.company, "Quarantine")
 	inspected, accepted, rejected = (flt(doc.get(f)) for f in ("custom_inspection_qty", "custom_accepted_qty", "custom_rejected_qty"))
 	if inspected <= 0 or accepted < 0 or rejected < 0 or accepted + rejected > inspected + EPSILON:
 		frappe.throw(_("Inspection quantities must be positive and accepted plus rejected cannot exceed inspected quantity."))
-	previous = frappe.db.sql("""SELECT COALESCE(SUM(custom_inspection_qty),0) FROM `tabQuality Inspection`
-		WHERE docstatus=1 AND reference_type=%s AND reference_name=%s AND custom_aki_source_row=%s AND name!=%s FOR UPDATE""",
-		(doc.reference_type, doc.reference_name, row.name, doc.name or ""))[0][0]
 	if flt(previous) + inspected > qty + EPSILON:
 		frappe.throw(_("Inspection quantity exceeds the uninspected receipt balance."))
 	if doc.docstatus == 1 and abs(accepted + rejected - inspected) > EPSILON:

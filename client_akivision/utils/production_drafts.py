@@ -114,9 +114,10 @@ def filter_active_drafts(query):
 	return query.where((Coalesce(entry[GENERATED], 0) == 0) | ExistsCriterion(active))
 
 
-def _sales_share(work, *, lock):
+def _sales_share(work, *, lock, demand=None):
 	"""Use the same production priority as planning, capped by the live order line."""
-	demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=lock)
+	if demand is None:
+		demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=lock)
 	if demand.status == "Released":
 		return 0
 	row = frappe.db.get_value("Sales Order Item", {"name": demand.sales_order_item,
@@ -151,21 +152,22 @@ def _components(work, purpose):
 	return parts
 
 
-def _kit_capacity(work, purpose, maximum, *, lock):
+def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
 	from erpnext.stock.utils import get_stock_balance
 
-	source = work.sales_order_item
-	if work.get("custom_aki_supply_demand"):
-		source = frappe.db.get_value(DEMAND, work.custom_aki_supply_demand, "sales_order_item")
+	source = demand.sales_order_item if demand else work.sales_order_item
 	excluded = reserved_warehouses(work.company)
 	precision = 0 if frappe.get_cached_value("UOM", work.stock_uom, "must_be_whole_number") else work.precision("qty")
 	scale, step = 10 ** precision, 1
+	checked_warehouses = set()
 	for (code, warehouse), required in sorted(_components(work, purpose).items(), key=lambda part: str(part[0])):
 		if required <= 0:
 			continue
 		if not warehouse or warehouse in excluded:
 			frappe.throw(_("Select an available production material warehouse outside sample storage."))
-		quality_release.warehouse_allowed(warehouse, work.company, "Available")
+		if warehouse not in checked_warehouses:
+			quality_release.warehouse_allowed(warehouse, work.company, "Available")
+			checked_warehouses.add(warehouse)
 		demand = frappe._dict(name=demand_key(source, work.name, code, warehouse), company=work.company,
 			work_order=work.name, item_code=code, warehouse=warehouse, required_qty=required)
 		available, _soft = supply_stock.component_stock(demand, lock=lock)
@@ -181,18 +183,20 @@ def _kit_capacity(work, purpose, maximum, *, lock):
 	return max(0, (floor(maximum * scale + 1e-8) // step) * step / scale)
 
 
-def batch_step(work, *, lock=True, sales_share=None):
+def batch_step(work, *, lock=True, sales_share=None, source_checked=False):
 	finished = flt(work.produced_qty) + flt(work.process_loss_qty)
 	remaining = flt(work.qty) - finished
 	if work.docstatus != 1 or work.status not in ACTIVE_WORK or remaining <= EPSILON:
 		return None, 0
 	if work.track_semi_finished_goods or (work.operations and work.transfer_material_against == "Job Card"):
 		return None, 0
+	demand = None
 	if work.get("custom_aki_supply_demand"):
-		if not active_source(work, lock=lock):
+		if not source_checked and not active_source(work, lock=lock):
 			return None, 0
+		demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=lock)
 		if sales_share is None:
-			sales_share = _sales_share(work, lock=lock)
+			sales_share = _sales_share(work, lock=lock, demand=demand)
 		remaining = min(remaining, sales_share + supply_setup.remaining_stock_build(work))
 		if remaining <= EPSILON:
 			return None, 0
@@ -201,7 +205,7 @@ def batch_step(work, *, lock=True, sales_share=None):
 	purpose = MAKE if work.skip_transfer or ready > EPSILON else TRANSFER
 	maximum = min(remaining, ready) if purpose == MAKE and not work.skip_transfer else remaining
 	if work.required_items and supply_setup.enabled(work.company):
-		maximum = _kit_capacity(work, purpose, maximum, lock=lock)
+		maximum = _kit_capacity(work, purpose, maximum, lock=lock, demand=demand)
 	return purpose, maximum
 
 
@@ -346,7 +350,7 @@ def _prepare(work):
 		old = frappe.get_doc("Stock Entry", names[0], for_update=True) if names else None
 		if old and (len(names) > 1 or not old.get(GENERATED) or old.get(EDITED)):
 			return _("A manual or edited production draft exists. Review it before preparing another batch.")
-		purpose, qty = batch_step(work)
+		purpose, qty = batch_step(work, source_checked=True)
 		if old and not purpose:
 			return _("The source demand is inactive. Review its linked documents.")
 		if not purpose or qty <= EPSILON:
@@ -396,6 +400,7 @@ def process(work_order, source_entry=None):
 def enqueue(work, source_entry=None, *, queue="short"):
 	if managed(work):
 		fulfilment_queue.enqueue(process, queue=queue, work_order=work.name,
+			**({"coalesce_company": work.company} if queue == "default" and not source_entry else {}),
 			**({"source_entry": source_entry} if source_entry else {}))
 
 

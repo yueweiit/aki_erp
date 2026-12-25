@@ -39,9 +39,10 @@ def on_business_change(doc, method=None):
 	if not projects:
 		return
 	for progress in frappe.get_all("Project", filters={"name": ["in", projects], "custom_progress_mode": MODE},
-		fields=["name", "custom_check_progress_conditions"]):
+		fields=["name", "company", "custom_check_progress_conditions"]):
 		if checks_enabled(progress):
-			fulfilment_queue.enqueue(REFRESH_PROJECT, project=progress.name, queue="default")
+			fulfilment_queue.enqueue(REFRESH_PROJECT, project=progress.name, queue="default",
+				coalesce_company=progress.company)
 
 
 def after_project_update(doc, method=None):
@@ -51,7 +52,8 @@ def after_project_update(doc, method=None):
 	previous = doc.get_doc_before_save()
 	# A switch to manual completion still needs to clear the old evidence results.
 	if checks_enabled(doc) or (previous and checks_enabled(previous)):
-		fulfilment_queue.enqueue(REFRESH_PROJECT, project=doc.name, queue="default")
+		fulfilment_queue.enqueue(REFRESH_PROJECT, project=doc.name, queue="default",
+			coalesce_company=doc.company)
 
 
 def ensure_schema():

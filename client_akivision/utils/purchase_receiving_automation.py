@@ -804,25 +804,24 @@ def validate_receipt_batch(doc, method=None):
 		frappe.throw(_("This supplier delivery note already has a submitted receipt for the same purchase order line."))
 
 
-def _enqueue(doctype, name, *, release=False, queue="short"):
-	fulfilment_queue.enqueue(process, doctype=doctype, name=name, queue=queue, at_front=release)
+def _enqueue(doctype, name, *, queue="short", coalesce_company=None):
+	fulfilment_queue.enqueue(process, doctype=doctype, name=name, queue=queue,
+		coalesce_company=coalesce_company)
 
 
 def enqueue_next(doc, method=None):
 	if not _applies(doc):
 		return
-	# Prioritize putaway after an inspection. Manual retries and balance checks
-	# keep their normal queue position, and all jobs still recheck under lock.
-	_enqueue(doc.doctype, doc.name, release=doc.doctype == INSPECTION)
+	_enqueue(doc.doctype, doc.name)
 	# Refreshing an earlier document's remaining balance should not occupy the
 	# same queue as the next draft currently expected on the submitted source.
 	if doc.doctype == RECEIPT:
 		if notice := doc.get("custom_receiving_notice"):
-			_enqueue(NOTICE, notice, queue="default")
+			_enqueue(NOTICE, notice, queue="default", coalesce_company=doc.company)
 		for order in sorted({row.purchase_order for row in doc.items if row.purchase_order}):
-			_enqueue(ORDER, order, queue="default")
+			_enqueue(ORDER, order, queue="default", coalesce_company=doc.company)
 	elif doc.doctype == INSPECTION:
-		_enqueue(doc.reference_type, doc.reference_name, queue="default")
+		_enqueue(doc.reference_type, doc.reference_name, queue="default", coalesce_company=doc.company)
 
 
 def enqueue_remaining_release(doc, method=None):
@@ -965,6 +964,7 @@ def _prepare_inspection(receipt, row, returned, inspected):
 	if draft:
 		# An empty string preserves this intentional blank when insert adds defaults.
 		draft.inspected_by = ""
+		quality.use_locked_inspection_source(draft, receipt, row, returned, inspected)
 		_save_draft(draft)
 
 
@@ -1076,8 +1076,8 @@ def _prepare(source):
 	if not rows:
 		return
 	row_names = tuple(row.name for row in rows)
-	returned = quality.returned_quantities(source, row_names)
-	inspected = quality.inspected_quantities(source, row_names)
+	returned = quality.returned_quantities(source, row_names, lock=True)
+	inspected = quality.inspected_quantities(source, row_names, lock=True)
 	issues = []
 	for row in rows:
 		if issue := _attempt(_prepare_inspection, source, row, returned.get(row.name), inspected.get(row.name)):

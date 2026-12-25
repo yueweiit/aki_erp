@@ -136,14 +136,16 @@ def refresh_from_stock_entry(doc, method=None):
 	if doc.get("custom_sales_order"):
 		from client_akivision.utils import fulfilment_queue
 
-		fulfilment_queue.enqueue(_refresh_sales_order_cost, queue="default", sales_order=doc.custom_sales_order)
+		fulfilment_queue.enqueue(_refresh_sales_order_cost, queue="default", sales_order=doc.custom_sales_order,
+			coalesce_company=doc.company)
 
 
 def refresh_from_delivery_note(doc, method=None):
 	from client_akivision.utils import fulfilment_queue
 
-	for sales_order in {row.against_sales_order for row in doc.items if row.against_sales_order}:
-		fulfilment_queue.enqueue(_refresh_sales_order_cost, queue="default", sales_order=sales_order)
+	for sales_order in sorted({row.against_sales_order for row in doc.items if row.against_sales_order}):
+		fulfilment_queue.enqueue(_refresh_sales_order_cost, queue="default", sales_order=sales_order,
+			coalesce_company=doc.company)
 
 
 @frappe.whitelist()

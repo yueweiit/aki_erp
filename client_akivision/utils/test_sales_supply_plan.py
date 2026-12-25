@@ -1070,7 +1070,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 			company=self.company.name,
 			items=[self.item],
 			enqueue_after_commit=True,
-			queue="short",
+			queue="default",
 		)
 		self.assertTrue(auto.process(second.name)["delivery_note"])
 

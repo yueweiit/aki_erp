@@ -1,8 +1,9 @@
 """Retry transient conflicts before committing a native submit or fulfilment job."""
 
-from functools import wraps
+from functools import partial, wraps
+from hashlib import sha256
 from random import uniform
-from time import sleep
+from time import monotonic, sleep
 
 import frappe
 from frappe.client import submit as native_submit
@@ -35,10 +36,43 @@ def _submit(operation, doc, *args):
 	doctype = data.get("doctype")
 	if doctype not in FULFILMENT_DOCUMENTS:
 		return operation(doc, *args)
-	# Only requests already in conflict share the retry gate. The first
-	# attempt and submissions for other companies remain concurrent.
-	lock_key = f"aki_fulfilment_submit:{data['company']}" if data.get("company") else None
-	return _retry(operation, doc, *args, lock_key=lock_key)
+	return _retry(operation, doc, *args, lock_keys=_retry_keys(data), before_retry=_planning_lock(data))
+
+
+def _planning_lock(data):
+	if data["doctype"] != "Sales Order" or not isinstance(data.get("company"), str) or not data["company"]:
+		return None
+	from client_akivision.utils import supply_setup, supply_stock
+
+	if data.get("custom_aki_plan_supply") or supply_setup.enabled(data["company"]):
+		# A waiting request must acquire the planner's lock before its next
+		# consistent read fixes the snapshot used for native bin calculations.
+		return partial(supply_stock.lock_company, data["company"])
+	return None
+
+
+def _retry_keys(data):
+	company = data.get("company")
+	fallback = (f"aki_fulfilment_submit:{company}",) if isinstance(company, str) and company else ()
+	if (
+		data["doctype"] not in ("Sales Order", "Purchase Order", "Purchase Receipt")
+		or data.get("is_subcontracted") or data.get("is_return") or data.get("inter_company_order_reference")
+		or data.get("packed_items") or data.get("custom_source_allocations")
+	):
+		return fallback
+	rows = data.get("items")
+	if not isinstance(rows, list) or not rows or len(rows) > 100:
+		return fallback
+	items = set()
+	for row in rows:
+		code = row.get("item_code") if isinstance(row, dict) else None
+		if not isinstance(code, str) or not code or len(code) > 140:
+			return fallback
+		items.add(code)
+	if len(items) > 16:
+		return fallback
+	# Same-item submissions can contend on the Item master across companies.
+	return tuple(f"aki_fulfilment_submit_item:{sha256(code.encode()).hexdigest()}" for code in sorted(items))
 
 
 def retry_job(operation):
@@ -62,20 +96,19 @@ def run_job(operation, *args, before_retry=None, **kwargs):
 		raise frappe.RetryBackgroundJobError from error
 
 
-def _retry(operation, *args, retry_on=None, lock_key=None, before_retry=None, **kwargs):
+def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, **kwargs):
 	retry_on = retry_on or (frappe.QueryDeadlockError,)
 	committed = False
-	lock = None
+	locks = []
 	defer_release = False
 	message_count = len(frappe.local.message_log)
 	saving_count = len(frappe.flags.currently_saving)
 
 	def release():
-		nonlocal lock
-		if acquired := lock:
-			lock = None
+		if locks:
 			frappe.local.aki_submit_retry_cleanup = None
-			_release_gate(acquired)
+			while locks:
+				_release_gate(locks.pop())
 
 	def release_after_transaction():
 		if defer_release:
@@ -90,7 +123,7 @@ def _retry(operation, *args, retry_on=None, lock_key=None, before_retry=None, **
 		for attempt, delay in enumerate((*RETRY_DELAYS, None)):
 			# Register before the native handler adds any enqueue callbacks.
 			frappe.db.after_commit.add(mark_committed)
-			if lock:
+			if locks:
 				frappe.db.after_rollback.add(release_after_transaction)
 			try:
 				if attempt and before_retry:
@@ -103,16 +136,24 @@ def _retry(operation, *args, retry_on=None, lock_key=None, before_retry=None, **
 					raise
 				frappe.db.rollback()
 				frappe.local.cache.clear()
+				if request_cache := getattr(frappe.local, "request_cache", None):
+					request_cache.clear()
 				del frappe.local.message_log[message_count:]
 				del frappe.flags.currently_saving[saving_count:]
-				if lock_key and lock is None:
-					candidate = frappe.cache.lock(frappe.cache.make_key(lock_key), timeout=120, blocking_timeout=25)
-					if not candidate.acquire():
-						raise
-					lock = candidate
 				sleep(uniform(delay / 2, delay))
+				if not locks:
+					deadline = monotonic() + 25
+					for index, key in enumerate(lock_keys):
+						remaining = deadline - monotonic() if index else 25
+						if remaining <= 0:
+							raise
+						candidate = frappe.cache.lock(frappe.cache.make_key(key), timeout=120,
+							blocking_timeout=remaining)
+						if not candidate.acquire():
+							raise
+						locks.append(candidate)
 			else:
-				if lock and not committed:
+				if locks and not committed:
 					defer_release = True
 					frappe.local.aki_submit_retry_cleanup = release
 				return result

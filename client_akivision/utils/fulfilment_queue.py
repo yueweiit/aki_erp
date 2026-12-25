@@ -1,35 +1,70 @@
 """Persist fulfilment work with the source transaction and dispatch it after commit."""
 
 from functools import partial
+from hashlib import sha256
 
 import frappe
 from frappe.utils import add_to_date, now_datetime
-from frappe.utils.background_jobs import get_job_status
+from frappe.utils.background_jobs import get_job, get_job_status
 from redis.exceptions import LockError
 from rq.job import JobStatus
+
+from client_akivision.utils.submit_retry import _retry
 
 DOCTYPE = "AKI Fulfilment Job"
 QUEUES = ("short", "default")
 TERMINAL_STATES = {JobStatus.FINISHED, JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED}
+TRANSIENT_ERRORS = (frappe.QueryDeadlockError, frappe.QueryTimeoutError)
+PENDING_FIELDS = ("pending_key", "creation", "modified")
+VERSION_EVENT_PREFIX = "aki-fulfilment-version:"
 
 
-def enqueue(method, *, queue, at_front=False, **kwargs):
+class _RecordConflict(Exception):
+	"""The durable record needs a fresh transaction before business work can finish."""
+
+
+def enqueue(method, *, queue, at_front=False, coalesce_company=None, **kwargs):
 	"""This write rolls back with its source. Redis is touched only after commit."""
 	path = f"{method.__module__}.{method.__qualname__}" if callable(method) else method
-	record = frappe.get_doc({
-		"doctype": DOCTYPE,
-		"method": path,
-		"arguments": frappe.as_json(kwargs),
-		"queue": queue,
-		"at_front": at_front,
-		"retry_after": add_to_date(now_datetime(), minutes=1),
-	}).insert(ignore_permissions=True)
+	now = now_datetime()
+	arguments = frappe.as_json(kwargs, indent=None)
+	retry_after = add_to_date(now, minutes=1)
+	if queue == "default" and coalesce_company and _supports_coalescing():
+		user = frappe.session.user
+		identity = frappe.as_json([frappe.local.site, coalesce_company, user, path, kwargs], indent=None)
+		key = sha256(identity.encode()).hexdigest()
+		name = _upsert_pending(key, user, path, arguments, now, retry_after)
+	else:
+		name = frappe.get_doc({
+			"doctype": DOCTYPE,
+			"method": path,
+			"arguments": arguments,
+			"queue": queue,
+			"at_front": at_front,
+			"retry_after": retry_after,
+		}).insert(ignore_permissions=True).name
 	if getattr(frappe.local, "aki_fulfilment_jobs", None) is None:
-		frappe.local.aki_fulfilment_jobs = []
+		frappe.local.aki_fulfilment_jobs = {}
 		frappe.db.after_commit.add(_dispatch_committed)
 		frappe.db.after_rollback.add(_clear_pending)
-	frappe.local.aki_fulfilment_jobs.append(record.name)
-	return record.name
+	frappe.local.aki_fulfilment_jobs[name] = None
+	return name
+
+
+def _supports_coalescing():
+	return frappe.db.db_type == "mariadb" and frappe.db.has_column(DOCTYPE, "pending_key")
+
+
+def _upsert_pending(key, user, method, arguments, now, retry_after):
+	# Keep the unique pending slot locked until the source transaction commits.
+	# Its worker claims the slot in a short transaction before taking business locks.
+	frappe.db.sql("""INSERT INTO `tabAKI Fulfilment Job`
+		(name, owner, modified_by, creation, modified, docstatus, idx, method,
+		arguments, queue, at_front, retry_after, coalescing_key, pending_key)
+		VALUES (%s, %s, %s, %s, %s, 0, 0, %s, %s, 'default', 0, %s, %s, %s)
+		ON DUPLICATE KEY UPDATE modified=GREATEST(VALUES(modified), DATE_ADD(modified, INTERVAL 1 MICROSECOND))""",
+		(frappe.generate_hash(length=20), user, user, now, now, method, arguments, retry_after, key, key))
+	return frappe.db.get_value(DOCTYPE, {"pending_key": key}, "name", for_update=True)
 
 
 def _clear_pending():
@@ -37,7 +72,7 @@ def _clear_pending():
 
 
 def _dispatch_committed():
-	names = frappe.local.aki_fulfilment_jobs
+	names = list(frappe.local.aki_fulfilment_jobs)
 	_clear_pending()
 	request = getattr(frappe.local, "request", None)
 	if after_response := getattr(request, "after_response", None):
@@ -51,23 +86,50 @@ def _dispatch_saved_jobs(names):
 	try:
 		# Rollbacks to a savepoint do not remove Frappe's callbacks. Only dispatch
 		# records that actually survived the source transaction.
-		records = frappe.get_all(DOCTYPE, filters={"name": ["in", names]}, fields=["name", "queue", "at_front"],
+		records = frappe.get_all(DOCTYPE, filters={"name": ["in", names]}, fields=_dispatch_fields(),
 			order_by="creation, name")
 	except Exception:
 		frappe.logger("aki_fulfilment").warning("Fulfilment jobs are awaiting recovery.", exc_info=True)
 		return
-	for record in records:
-		_dispatch(record.name, record.queue, record.at_front)
+	for record in sorted(records, key=lambda job: job.queue != "short"):
+		if record.get("pending_key"):
+			_dispatch_coalesced(record)
+		else:
+			_dispatch(record.name, record.queue, record.at_front)
 
 
-def _dispatch(name, queue, at_front):
+def _dispatch_fields():
+	fields = ["name", "queue", "at_front"]
+	if _supports_coalescing():
+		fields.extend(PENDING_FIELDS)
+	return fields
+
+
+def _dispatch(name, queue, at_front, *, pending=None):
 	job_id = f"aki-fulfilment:{name}"
 	try:
 		# Recovery and the source request can both see the same committed intent.
 		with frappe.cache.lock(frappe.cache.make_key(job_id), timeout=30, blocking=False):
-			if status := get_job_status(job_id):
+			status = get_job_status(job_id)
+			options = {}
+			if pending:
+				# A terminal attempt can still own the pending slot if it never started
+				# running business code. A later committed request must rearm that slot.
+				# Store the version on the RQ event so deployed workers can still
+				# receive the same business arguments while they are being restarted.
+				event = f"{VERSION_EVENT_PREFIX}{pending.modified}"
+				options["event"] = event
+				if status in TERMINAL_STATES:
+					job = get_job(job_id)
+					if job is None:
+						status = None
+					elif (job.kwargs.get("event") or f"{VERSION_EVENT_PREFIX}{pending.creation}") < event:
+						status = None
+						options["deduplicate"] = True
+			if status:
 				return status
-			frappe.enqueue(execute, queue=queue, at_front=bool(at_front), job_id=job_id, name=name)
+			frappe.enqueue(execute, queue=queue, at_front=bool(at_front and queue != "short"), job_id=job_id,
+				name=name, **options)
 			return JobStatus.QUEUED
 	except LockError:
 		return None
@@ -77,8 +139,57 @@ def _dispatch(name, queue, at_front):
 		return None
 
 
+def _dispatch_coalesced(pending):
+	try:
+		key = pending.pending_key
+		lock = frappe.cache.make_key(f"aki-fulfilment-coalescing:{key}")
+		with frappe.cache.lock(lock, timeout=30, blocking_timeout=1):
+			claimed = frappe.get_all(DOCTYPE, filters={"coalescing_key": key,
+				"pending_key": ["is", "not set"], "retry_after": ["is", "set"]}, pluck="name")
+			for predecessor in claimed:
+				status = get_job_status(f"aki-fulfilment:{predecessor}")
+				if status and status not in TERMINAL_STATES:
+					return None
+			return _dispatch(pending.name, "default", False, pending=pending)
+	except LockError:
+		return None
+	except Exception:
+		frappe.logger("aki_fulfilment").warning("Coalesced fulfilment job %s is awaiting dispatch.", pending.name, exc_info=True)
+		return None
+
+
+def _dispatch_successor(key):
+	try:
+		pending = frappe.db.get_value(DOCTYPE, {"pending_key": key}, ["name", *PENDING_FIELDS], as_dict=True)
+		if pending:
+			_dispatch_coalesced(pending)
+	except Exception:
+		frappe.logger("aki_fulfilment").warning("Fulfilment successor is awaiting recovery.", exc_info=True)
+
+
 def execute(name):
-	record = frappe.db.get_value(DOCTYPE, name, ["owner", "method", "arguments"], as_dict=True, for_update=True)
+	"""Process the latest committed work."""
+	record = _retry(_claim, name, retry_on=TRANSIENT_ERRORS)
+	if not record:
+		return
+	# A coalesced claim committed the slot release. The business transaction
+	# must lock the record again, including when it retries after a rollback.
+	locked_record = None if record.get("pending_key") else record
+
+	def attempt():
+		nonlocal locked_record
+		current, locked_record = locked_record, None
+		_execute_claimed(name, current)
+
+	_retry(attempt, retry_on=(_RecordConflict,))
+
+
+def _execute_claimed(name, record):
+	if record is None:
+		try:
+			record = _read_record(name)
+		except TRANSIENT_ERRORS as error:
+			raise _RecordConflict from error
 	if not record:
 		return
 	user = frappe.session.user
@@ -86,24 +197,61 @@ def execute(name):
 		if user != record.owner:
 			frappe.set_user(record.owner)
 		frappe.get_attr(record.method)(**frappe.parse_json(record.arguments))
-		frappe.db.delete(DOCTYPE, {"name": name})
+		try:
+			frappe.db.delete(DOCTYPE, {"name": name})
+		except TRANSIENT_ERRORS as error:
+			# Retry in the same RQ context so the draft and task cleanup commit together.
+			raise _RecordConflict from error
+		if record.get("coalescing_key"):
+			frappe.db.after_commit.add(partial(_dispatch_successor, record.coalescing_key))
 	finally:
 		if frappe.session.user != user:
 			frappe.set_user(user)
 
 
+def _claim(name):
+	record = _read_record(name)
+	if record and record.get("pending_key"):
+		frappe.db.set_value(DOCTYPE, name, "pending_key", None, update_modified=False)
+		frappe.db.commit()
+	return record
+
+
+def _read_record(name):
+	fields = ["owner", "method", "arguments"]
+	if _supports_coalescing():
+		fields.extend(("coalescing_key", "pending_key"))
+	return frappe.db.get_value(DOCTYPE, name, fields, as_dict=True, for_update=True)
+
+
 def recover_pending():
-	"""Retry undispatched work. Execution failures stay visible in the native RQ Job."""
+	"""Retry each undispatched intent in its own scheduler transaction."""
 	now = now_datetime()
 	retry_after = add_to_date(now, minutes=1)
+	fields = _dispatch_fields()
 	for queue in QUEUES:
 		names = frappe.get_all(DOCTYPE, filters={"queue": queue, "retry_after": ["<=", now]},
 			order_by="retry_after, name", limit=50, pluck="name")
+		# End the enumeration snapshot before trying to take any row locks.
+		frappe.db.commit()
 		for name in names:
-			record = frappe.db.get_value(DOCTYPE, {"name": name, "retry_after": ["<=", now]},
-				["at_front"], as_dict=True, for_update=True, skip_locked=True)
-			if not record:
-				continue
-			status = _dispatch(name, queue, record.at_front)
-			frappe.db.set_value(DOCTYPE, name, "retry_after", None if status in TERMINAL_STATES else retry_after,
-				update_modified=False)
+			try:
+				_retry(_recover_one, name, now, retry_after, fields, retry_on=TRANSIENT_ERRORS)
+			except TRANSIENT_ERRORS:
+				frappe.db.rollback()
+				frappe.logger("aki_fulfilment").warning("Fulfilment job %s will be checked again by the scheduler.", name)
+
+
+def _recover_one(name, now, retry_after, fields):
+	record = frappe.db.get_value(DOCTYPE, {"name": name, "retry_after": ["<=", now]},
+		fields, as_dict=True, for_update=True, skip_locked=True)
+	if record:
+		status = _dispatch_coalesced(record) if record.get("pending_key") else _dispatch(name, record.queue, record.at_front)
+		values = {"retry_after": retry_after}
+		if status in TERMINAL_STATES:
+			values["retry_after"] = None
+			if record.get("pending_key"):
+				# No newer request arrived. Keep the failed job available for inspection.
+				values["pending_key"] = None
+		frappe.db.set_value(DOCTYPE, name, values, update_modified=False)
+	frappe.db.commit()

@@ -12,12 +12,11 @@ PRODUCTION_ROLES = ("Manufacturing User", "Manufacturing Manager")
 
 def enqueue_on_submit(doc, method=None):
 	"""Queue fulfilment planning only after the Sales Order transaction commits."""
-	frappe.enqueue(
-		"client_akivision.utils.sales_order_auto_fulfilment.create_draft_fulfilment_documents",
+	from client_akivision.utils import fulfilment_queue
+
+	fulfilment_queue.enqueue(
+		create_draft_fulfilment_documents,
 		queue="short",
-		enqueue_after_commit=True,
-		job_id=f"sales-order-auto-fulfilment::{doc.name}",
-		deduplicate=True,
 		sales_order=doc.name,
 		notify_user=frappe.session.user,
 	)

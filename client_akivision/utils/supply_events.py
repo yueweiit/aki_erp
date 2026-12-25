@@ -4,7 +4,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
-from client_akivision.utils import supply_setup
+from client_akivision.utils import fulfilment_queue, supply_setup
 from client_akivision.utils.supply_planning import DEMAND, release_unused
 from client_akivision.utils.purchase_destination import matches_demand
 from client_akivision.utils.supply_stock import ACTIVE_CLAIM, EPSILON, excess_supply, lock_company
@@ -73,23 +73,27 @@ def changed(doc, method=None):
 	if old:
 		items.update(r.item_code for r in (old.get("items") or []) if r.get("item_code"))
 	if items:
-		from client_akivision.utils import fulfilment_queue
-
 		fulfilment_queue.enqueue(
 			replan_affected,
 			company=doc.company,
 			items=sorted(items),
 			queue="default",
+			coalesce_company=doc.company,
 		)
 
 
-def enqueue_order(order, *, bulk=False):
-	frappe.enqueue(
+def enqueue_order(order, *, bulk=False, company=None):
+	if bulk:
+		company = company or frappe.db.get_value("Sales Order", order, "company")
+		if not company:
+			return
+		fulfilment_queue.enqueue("client_akivision.utils.automatic_delivery.process", sales_order=order,
+			background_queue="default", queue="default", coalesce_company=company)
+		return
+	fulfilment_queue.enqueue(
 		"client_akivision.utils.automatic_delivery.process",
 		sales_order=order,
-		enqueue_after_commit=True,
-		queue="default" if bulk else "short",
-		**({"background_queue": "default"} if bulk else {}),
+		queue="short",
 	)
 
 
@@ -126,19 +130,19 @@ def earlier_lines(order, after=None):
 def refresh_due_supply(after=""):
 	# In-transit eligibility changes with the date even when no one edits a document.
 	rows = frappe.db.sql(
-		"""SELECT DISTINCT d.sales_order FROM `tabAKI Supply Demand` d
+		"""SELECT DISTINCT d.sales_order,d.company FROM `tabAKI Supply Demand` d
 		JOIN tabCompany c ON c.name=d.company AND c.custom_aki_plan_supply=1
 		JOIN `tabSales Order` so ON so.name=d.sales_order
 		WHERE d.status!='Released' AND d.sales_order>%s AND (d.incoming_qty>0 OR d.shortage_qty>0
 			OR so.docstatus!=1 OR so.status IN ('Closed','On Hold','Cancelled') OR so.custom_aki_fulfilment_paused=1)
 		ORDER BY d.sales_order LIMIT 100""",
 		after,
-		pluck=True,
+		as_dict=True,
 	)
 	for order in rows:
-		enqueue_order(order, bulk=True)
+		enqueue_order(order.sales_order, bulk=True, company=order.company)
 	if len(rows) == 100:
-		frappe.enqueue(refresh_due_supply, after=rows[-1], enqueue_after_commit=True, queue="default")
+		fulfilment_queue.enqueue(refresh_due_supply, after=rows[-1].sales_order, queue="default")
 
 
 def replan_affected(company, items, after_date=None, after_name=""):
@@ -154,17 +158,17 @@ def replan_affected(company, items, after_date=None, after_name=""):
 		(company, tuple(items), after_date or "1000-01-01", after_name),
 		as_dict=True,
 	)
-	for r in orders:
-		enqueue_order(r.sales_order, bulk=True)
+	for r in sorted(orders, key=lambda row: row.sales_order):
+		enqueue_order(r.sales_order, bulk=True, company=company)
 	if len(orders) == 100:
-		frappe.enqueue(
+		fulfilment_queue.enqueue(
 			replan_affected,
 			company=company,
 			items=items,
 			after_date=orders[-1].need_date,
 			after_name=orders[-1].sales_order,
-			enqueue_after_commit=True,
 			queue="default",
+			coalesce_company=company,
 		)
 
 
@@ -267,12 +271,12 @@ def master_changed(doc, method=None):
 	for company in frappe.get_all("Company", filters={"custom_aki_plan_supply": 1}, pluck="name"):
 		if doc.get("company") and doc.company != company:
 			continue
-		frappe.enqueue(
-			replan_affected, company=company, items=sorted(items), enqueue_after_commit=True, queue="default",
+		fulfilment_queue.enqueue(
+			replan_affected, company=company, items=sorted(items), queue="default", coalesce_company=company,
 		)
 		if doc.doctype not in ("BOM", "Item"):
-			frappe.enqueue(retry_prices, company=company, items=sorted(items),
-				enqueue_after_commit=True, queue="default")
+			fulfilment_queue.enqueue(retry_prices, company=company, items=sorted(items),
+				queue="default", coalesce_company=company)
 
 
 def retry_prices(company, items):

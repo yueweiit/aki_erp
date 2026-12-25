@@ -6,8 +6,8 @@
 	desk.unreadDraftRevisionField = configuration.revision_field;
 	desk.unreadDraftRevisionDoctypes = new Set(configuration.revision_doctypes || []);
 	let unreadCounts = {};
-	let lastStartedRequest = 0;
-	let lastAppliedRequest = 0;
+	let refreshRequest;
+	let refreshAgain = false;
 	let timer;
 	let moduleNavContainer;
 
@@ -102,27 +102,37 @@
 
 	function refresh() {
 		if (!window.frappe?.session?.user) return;
-		const request = ++lastStartedRequest;
-		return frappe.call({
+		if (refreshRequest) {
+			refreshAgain = true;
+			return refreshRequest;
+		}
+		refreshRequest = Promise.resolve(frappe.call({
 			method: "client_akivision.utils.auto_draft_read.get_unread_auto_draft_counts",
-		}).then(
+		})).then(
 			(response) => {
-				if (!response?.message || request < lastAppliedRequest) return false;
-				lastAppliedRequest = request;
+				if (!response?.message) return false;
 				unreadCounts = response.message;
 				renderBadges();
 				return true;
 			},
 			() => false
-		);
+		).finally(() => {
+			refreshRequest = null;
+			if (refreshAgain) {
+				refreshAgain = false;
+				invalidate();
+			}
+		});
+		return refreshRequest;
 	}
 
 	function invalidate() {
-		clearTimeout(timer);
+		if (timer) return;
 		timer = setTimeout(() => {
+			timer = null;
 			refresh();
 			$(document).trigger("aki-unread-drafts-refresh");
-		}, 100);
+		}, 350 + Math.floor(Math.random() * 200));
 	}
 
 	const storageKey = () => "aki-unread-drafts:" + frappe.session.user;

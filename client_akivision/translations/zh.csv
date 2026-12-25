@@ -3175,3 +3175,5 @@ Arguments,参数
 Queue,队列
 Queue at Front,优先入队
 Next Dispatch Attempt,下次投递时间
+Coalescing Key,重算合并标识
+Pending Key,待执行任务标识

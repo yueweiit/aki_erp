@@ -9,7 +9,7 @@ from frappe import _
 from frappe.utils import cint, flt, now_datetime
 
 from client_akivision.utils import sales_order_auto_fulfilment as legacy
-from client_akivision.utils import supply_setup, supply_stock
+from client_akivision.utils import fulfilment_queue, supply_setup, supply_stock
 from client_akivision.utils.quality_release import state, warehouse_allowed
 from client_akivision.utils.sample_loan_settings import check_sales_warehouse, reserved_warehouses as sample_warehouses
 from client_akivision.utils.submit_retry import run_job
@@ -252,6 +252,25 @@ def finish(doc, result):
 	return result
 
 
+def waiting_delivery(doc, pending, existing, result, *, error=None, keep_reservations=False):
+	frappe.db.savepoint("aki_delivery_waiting")
+	try:
+		draft = delivery(doc, pending, existing)
+	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+		raise
+	except Exception as draft_error:
+		frappe.db.rollback(save_point="aki_delivery_waiting")
+		if keep_reservations:
+			frappe.db.rollback(save_point="aki_delivery_allocation")
+		baseline = frappe.get_doc("Delivery Note", existing) if existing else None
+		block_delivery(doc, baseline, result, draft_error)
+		return None
+	result["draft"] = draft.name
+	if error:
+		block_delivery(doc, draft, result, error)
+	return draft
+
+
 def process(sales_order, notify_user=None, priority_after=None, *, balance_retry=False, background_queue="short"):
 	# On retry, take this lock before the first regular read establishes the
 	# new snapshot. Otherwise waiting behind another planner can stale it again.
@@ -280,7 +299,7 @@ def process_earlier_lines(order, result, after, balance_retry, background_queue)
 
 	rows = earlier_lines(order, after)
 	if not rows:
-		return False
+		return None
 	page = rows[:20]
 
 	def priority(r):
@@ -320,9 +339,9 @@ def process_earlier_lines(order, result, after, balance_retry, background_queue)
 			result["delivery_note"] = partial.get("delivery_note") or result["delivery_note"]
 			result["draft"] = partial.get("draft")
 	if len(rows) > len(page):
-		frappe.enqueue(
+		fulfilment_queue.enqueue(
 			process, sales_order=order.name, priority_after=priority(page[-1]),
-			enqueue_after_commit=True, queue="default", background_queue="default",
+			queue="default", background_queue="default", coalesce_company=order.company,
 		)
 		result["queued"] = True
 		return True
@@ -330,7 +349,7 @@ def process_earlier_lines(order, result, after, balance_retry, background_queue)
 
 
 def queue_balance_retry(sales_order, after, background_queue):
-	frappe.enqueue(process, sales_order=sales_order, balance_retry=True, enqueue_after_commit=True,
+	fulfilment_queue.enqueue(process, sales_order=sales_order, balance_retry=True,
 		queue=background_queue, **({"background_queue": background_queue} if background_queue != "short" else {}),
 		**({"priority_after": after} if after else {}))
 
@@ -340,11 +359,12 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 	company = frappe.db.get_value("Sales Order", sales_order, "company")
 	if not enabled(company): return None
 	with service_user(company):
-		if supply_setup.enabled(company):
+		plan_enabled = supply_setup.enabled(company)
+		if plan_enabled:
 			supply_stock.lock_company(company)
-		frappe.db.sql("SELECT name FROM `tabSales Order` WHERE name=%s FOR UPDATE", sales_order)
-		doc = frappe.get_doc("Sales Order", sales_order, for_update=True); doc.check_permission("read")
-		managed = doc.get("custom_aki_plan_supply") and supply_setup.enabled(company)
+		doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
+		doc.check_permission("read")
+		managed = doc.get("custom_aki_plan_supply") and plan_enabled
 		if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled") or doc.get("custom_aki_fulfilment_paused"):
 			if managed:
 				from client_akivision.utils.supply_planning import release_unused
@@ -352,12 +372,14 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			return {"skipped": True}
 		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
 		if sales_rows is None and managed:
-			if process_earlier_lines(doc, result, priority_after, balance_retry, background_queue):
+			priority_pass = process_earlier_lines(doc, result, priority_after, balance_retry, background_queue)
+			if priority_pass:
 				return result
-			# The priority pass may have fulfilled some of this order's rows.
-			doc.reload()
-			if doc.get("custom_aki_fulfilment_paused"):
-				return result
+			if priority_pass is not None:
+				# The priority pass may have fulfilled some of this order's rows.
+				doc.reload()
+				if doc.get("custom_aki_fulfilment_paused"):
+					return result
 		if not frappe.db.get_single_value("Stock Settings", "enable_stock_reservation") or not frappe.db.get_single_value("Stock Settings", "allow_partial_reservation"):
 			frappe.throw(_("Enable stock reservation and partial reservation first."))
 		if frappe.db.get_single_value("Stock Settings", "allow_negative_stock") or not frappe.get_cached_value("Company", company, "custom_aki_quality_hold"):
@@ -386,25 +408,12 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 
 				plan_order(doc, {}, set(), result, {}, sales_rows)
 			return result
-		baseline = None
 		if delivery_blocked:
 			result["issues"].append(_("Review existing delivery drafts before automatic fulfilment."))
 			todo(doc, "Blocked")
 		else:
 			frappe.db.set_value("ToDo", {"reference_type": "Sales Order", "reference_name": doc.name,
 				"custom_aki_warehouse_task": 1}, "status", "Closed")
-			# Persist the complete demand before mapping/saving/submitting a batch.
-			frappe.db.savepoint("aki_delivery_draft")
-			try:
-				baseline = delivery(doc, pending, existing)
-				result["draft"] = baseline.name
-			except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
-				raise
-			except Exception as error:
-				frappe.db.rollback(save_point="aki_delivery_draft")
-				baseline = frappe.get_doc("Delivery Note", existing) if existing else None
-				block_delivery(doc, baseline, result, error)
-				return finish(doc, result)
 		frappe.db.savepoint("aki_delivery_allocation")
 		try:
 			planned = {}
@@ -427,6 +436,9 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			raise
 		except Exception as error:
 			frappe.db.rollback(save_point="aki_delivery_allocation")
+			baseline = waiting_delivery(doc, pending, existing, result) if not delivery_blocked else None
+			if not baseline and not delivery_blocked:
+				return finish(doc, result)
 			if isinstance(error, ReservationBalanceChanged):
 				if sales_rows is not None:
 					result["balance_changed"] = True
@@ -440,13 +452,14 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 		if allocations and not delivery_blocked:
 			frappe.db.savepoint("aki_delivery_submit")
 			try:
-				dn = delivery(doc, allocations, baseline.name, use_reserved=True)
+				dn = delivery(doc, allocations, existing, use_reserved=True)
 				dn.submit()
 			except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
 				raise
 			except Exception as error:
 				frappe.db.rollback(save_point="aki_delivery_submit")
-				block_delivery(doc, baseline, result, error)
+				if not waiting_delivery(doc, pending, existing, result, error=error, keep_reservations=True):
+					return finish(doc, result)
 			else:
 				result["delivery_note"] = dn.name
 				result["draft"] = None
@@ -454,18 +467,12 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 				doc.reload()
 				pending = {r.name: legacy._get_pending_stock_qty(r) for r in doc.items if r.name in pending and legacy._get_pending_stock_qty(r) > EPSILON}
 				if pending:
-					frappe.db.savepoint("aki_remaining_delivery")
-					try:
-						remaining = delivery(doc, pending)
-						result["draft"] = remaining.name
+					if remaining := waiting_delivery(doc, pending, None, result):
 						todo(remaining, "Awaiting Stock")
-					except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
-						raise
-					except Exception as error:
-						frappe.db.rollback(save_point="aki_remaining_delivery")
-						result["draft"] = None
-						block_delivery(doc, None, result, error)
 		elif not delivery_blocked:
+			baseline = waiting_delivery(doc, pending, existing, result)
+			if not baseline:
+				return finish(doc, result)
 			todo(baseline, "Awaiting Stock")
 		work = frappe.db.sql("""SELECT sales_order_item, production_item, SUM(GREATEST(qty-produced_qty-process_loss_qty,0)) qty
 			FROM `tabWork Order` WHERE sales_order=%s AND docstatus<2 AND status NOT IN ('Closed','Stopped','Completed','Cancelled')
@@ -519,10 +526,8 @@ def stock_changed(doc, method=None):
 		if warehouse and state(warehouse) == "Available" and warehouse not in excluded:
 			items.add(row.item_code)
 	if items:
-		from client_akivision.utils import fulfilment_queue
-
 		fulfilment_queue.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=doc.company,
-			items=sorted(items), queue="default")
+			items=sorted(items), queue="default", coalesce_company=doc.company)
 
 
 def replan_items(company, items, after=""):
@@ -534,12 +539,10 @@ def replan_items(company, items, after=""):
 		AND COALESCE(so.custom_aki_fulfilment_paused,0)=0 AND i.item_code IN %s AND i.qty>i.delivered_qty
 		AND so.name>%s ORDER BY so.name LIMIT 100""", (company, tuple(items), after), pluck=True)
 	for name in orders:
-		# Do not deduplicate against an already running job: it may have read
-		# stock before this receipt committed. The order lock makes repeats safe.
-		enqueue_order(name, bulk=True)
+		enqueue_order(name, bulk=True, company=company)
 	if len(orders) == 100:
-		frappe.enqueue("client_akivision.utils.automatic_delivery.replan_items", company=company, items=items,
-			after=orders[-1], enqueue_after_commit=True, queue="default")
+		fulfilment_queue.enqueue(replan_items, company=company, items=items,
+			after=orders[-1], queue="default", coalesce_company=company)
 
 
 def delivery_cancelled(doc, method=None):

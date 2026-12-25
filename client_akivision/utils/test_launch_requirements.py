@@ -177,10 +177,11 @@ class TestLaunchRequirements(unittest.TestCase):
 			1,
 		)
 
-	def test_only_the_automatic_inspection_release_gets_priority(self):
+	def test_automatic_inspection_release_joins_the_shared_short_queue(self):
 		inspection = frappe._dict(
 			doctype=receiving.INSPECTION,
 			name="QA-QI",
+			company=self.fixture.company.name,
 			reference_type=receiving.RECEIPT,
 			reference_name="QA-PR",
 		)
@@ -188,8 +189,9 @@ class TestLaunchRequirements(unittest.TestCase):
 			receiving.enqueue_next(inspection)
 			receiving._enqueue(receiving.INSPECTION, inspection.name)
 		self.assertEqual(
-			[call.kwargs.get("at_front", False) for call in enqueue.call_args_list], [True, False, False]
+			[call.kwargs["queue"] for call in enqueue.call_args_list], ["short", "default", "short"]
 		)
+		self.assertTrue(all(not call.kwargs.get("at_front", False) for call in enqueue.call_args_list))
 		self.assertTrue(all(call.kwargs["enqueue_after_commit"] for call in enqueue.call_args_list))
 
 	def test_multiple_items_must_balance_individually(self):

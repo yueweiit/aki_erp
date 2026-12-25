@@ -6,7 +6,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt, getdate, nowdate
 
-from client_akivision.utils import access_policy, supply_setup
+from client_akivision.utils import access_policy, fulfilment_queue, supply_setup
 from client_akivision.utils import purchase_comparison as comparison
 from client_akivision.utils.auto_draft_origin import register_generated_draft
 from client_akivision.utils.auto_draft_rules import DRAFT_REVISION
@@ -26,12 +26,11 @@ def queue_purchase(doc, method=None):
 	name = doc.name if doc.doctype == "Material Request" else doc.get("material_request")
 	if name and doc.docstatus != 2 and supply_setup.enabled(doc.company):
 		if frappe.db.get_value("Material Request", name, "custom_aki_supply_demand"):
-			frappe.enqueue(
+			fulfilment_queue.enqueue(
 				process_request,
 				material_request=name,
 				confirmed_by=frappe.session.user,
 				comparison_name=doc.name if doc.doctype == "Purchase Comparison" else None,
-				enqueue_after_commit=True,
 				queue="short",
 			)
 

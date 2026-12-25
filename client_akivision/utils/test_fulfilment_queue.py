@@ -8,7 +8,7 @@ import frappe
 from frappe.utils import CallbackManager, add_to_date, now_datetime
 from rq.job import JobStatus
 
-from client_akivision.utils import fulfilment_queue, purchase_receiving_automation as receiving
+from client_akivision.utils import fulfilment_queue, purchase_receiving_automation as receiving, supply_events
 
 
 class TestFulfilmentQueue(unittest.TestCase):
@@ -24,6 +24,7 @@ class TestFulfilmentQueue(unittest.TestCase):
 
 	def test_receipt_records_work_when_default_queue_is_full(self):
 		receipt = SimpleNamespace(doctype=receiving.RECEIPT, name="TEST-FULFILMENT-RECEIPT",
+			company="Test Company",
 			items=[SimpleNamespace(purchase_order="TEST-FULFILMENT-ORDER")])
 		receipt.get = vars(receipt).get
 		enqueued = []
@@ -52,7 +53,7 @@ class TestFulfilmentQueue(unittest.TestCase):
 			frappe.db.set_value(fulfilment_queue.DOCTYPE, name, "retry_after", add_to_date(now_datetime(), minutes=-1))
 			with patch.object(frappe, "get_all", side_effect=lambda _, filters, **kwargs: [name] if filters["queue"] == "short" else []), patch.object(
 				fulfilment_queue, "_dispatch", return_value=JobStatus.QUEUED
-			) as dispatch:
+			) as dispatch, patch.object(frappe.db, "commit"):
 				fulfilment_queue.recover_pending()
 				dispatch.assert_called_once_with(name, "short", 0)
 			frappe.set_user("Guest")
@@ -80,6 +81,26 @@ class TestFulfilmentQueue(unittest.TestCase):
 				self.callbacks.run()
 				dispatch.assert_called_once_with(first, "short", 0)
 
+	def test_record_conflicts_retry_in_the_same_worker_context(self):
+		record = frappe._dict(owner="Administrator", method="test.process", arguments="{}")
+		worker = frappe._dict()
+		observed = []
+		with (
+			patch.object(frappe.local, "job", worker, create=True),
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "rollback") as rollback,
+			patch("client_akivision.utils.submit_retry.sleep"),
+			patch.object(fulfilment_queue, "_claim", side_effect=[frappe.QueryDeadlockError(), record]) as claim,
+			patch.object(fulfilment_queue, "_read_record", return_value=record),
+			patch.object(frappe, "get_attr", return_value=lambda: observed.append(frappe.local.job)),
+			patch.object(frappe.db, "delete", side_effect=[frappe.QueryTimeoutError(), None]),
+		):
+			fulfilment_queue.execute("test-job")
+		self.assertEqual(claim.call_count, 2)
+		self.assertEqual(rollback.call_count, 2)
+		self.assertEqual(len(observed), 2)
+		self.assertTrue(all(context is worker for context in observed))
+
 	def test_web_request_dispatches_only_after_acknowledgement(self):
 		request = SimpleNamespace(after_response=CallbackManager())
 		with patch.object(frappe.db, "after_commit", self.callbacks), patch.object(
@@ -90,3 +111,182 @@ class TestFulfilmentQueue(unittest.TestCase):
 			dispatch.assert_not_called()
 			request.after_response.run()
 			dispatch.assert_called_once_with(name, "short", 0)
+
+	def test_coalesces_waiting_work_with_same_company_actor_and_arguments(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		kwargs = dict(queue="default", coalesce_company="Test Company", doctype="Work Order", name="TEST-WO")
+		with patch.object(frappe.db, "after_commit", self.callbacks), patch.object(
+			frappe.db, "after_rollback", CallbackManager()
+		):
+			first = fulfilment_queue.enqueue(receiving.process, **kwargs)
+			self.assertEqual(first, fulfilment_queue.enqueue(receiving.process, **kwargs))
+			self.assertNotEqual(first, fulfilment_queue.enqueue(receiving.process, **{**kwargs, "name": "OTHER"}))
+			self.assertNotEqual(first, fulfilment_queue.enqueue(receiving.process, **{**kwargs, "queue": "short"}))
+			frappe.set_user("Guest")
+			try:
+				self.assertNotEqual(first, fulfilment_queue.enqueue(receiving.process, **kwargs))
+			finally:
+				frappe.set_user("Administrator")
+
+	def test_running_job_leaves_one_successor_for_changes_committed_during_execution(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		kwargs = dict(queue="default", coalesce_company="Test Company", doctype="Purchase Order", name="TEST-KEEP")
+		with patch.object(frappe.db, "after_commit", self.callbacks), patch.object(
+			frappe.db, "after_rollback", CallbackManager()
+		), patch.object(frappe.db, "commit", side_effect=lambda: fulfilment_queue._clear_pending()):
+			first = fulfilment_queue.enqueue(receiving.process, **kwargs)
+			key = frappe.db.get_value(fulfilment_queue.DOCTYPE, first, "pending_key")
+
+			def record_more_changes(**arguments):
+				self.assertFalse(frappe.db.get_value(fulfilment_queue.DOCTYPE, first, "pending_key"))
+				next_name = fulfilment_queue.enqueue(receiving.process, **kwargs)
+				self.assertNotEqual(first, next_name)
+				self.assertEqual(next_name, fulfilment_queue.enqueue(receiving.process, **kwargs))
+				with patch.object(fulfilment_queue, "get_job_status", return_value=JobStatus.STARTED), patch.object(
+					fulfilment_queue, "_dispatch"
+				) as dispatch, patch.object(frappe.cache, "lock", return_value=MagicMock()):
+					pending = frappe.db.get_value(
+						fulfilment_queue.DOCTYPE, next_name, ["name", *fulfilment_queue.PENDING_FIELDS], as_dict=True
+					)
+					self.assertIsNone(fulfilment_queue._dispatch_coalesced(pending))
+					dispatch.assert_not_called()
+
+			get_attr = frappe.get_attr
+
+			def resolve(method):
+				return record_more_changes if method == f"{receiving.__name__}.process" else get_attr(method)
+
+			with patch.object(frappe, "get_attr", side_effect=resolve):
+				fulfilment_queue.execute(first)
+			self.assertFalse(frappe.db.exists(fulfilment_queue.DOCTYPE, first))
+			self.assertTrue(frappe.db.exists(fulfilment_queue.DOCTYPE, {"pending_key": key}))
+			with patch.object(fulfilment_queue, "_dispatch_coalesced") as dispatch:
+				fulfilment_queue._dispatch_successor(key)
+				dispatch.assert_called_once()
+				self.assertEqual(dispatch.call_args.args[0].pending_key, key)
+
+	def test_short_tasks_join_the_tail_even_for_a_legacy_priority_record(self):
+		with patch.object(fulfilment_queue, "get_job_status", return_value=None), patch.object(
+			frappe.cache, "lock", return_value=MagicMock()
+		), patch.object(frappe, "enqueue") as enqueue:
+			fulfilment_queue._dispatch("test-inspection", "short", True)
+			self.assertFalse(enqueue.call_args.kwargs["at_front"])
+
+	def test_attempt_failed_before_claim_does_not_block_later_source_changes(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		kwargs = dict(queue="default", coalesce_company="Test Company", doctype="Purchase Order", name="TEST-FAILED")
+		with patch.object(frappe.db, "after_commit", self.callbacks), patch.object(
+			frappe.db, "after_rollback", CallbackManager()
+		):
+			first = fulfilment_queue.enqueue(receiving.process, **kwargs)
+			frappe.db.set_value(fulfilment_queue.DOCTYPE, first, "retry_after", add_to_date(now_datetime(), minutes=-1))
+			with patch.object(fulfilment_queue, "_dispatch_coalesced", return_value=JobStatus.FAILED), patch.object(frappe.db, "commit"):
+				fulfilment_queue.recover_pending()
+			self.assertTrue(frappe.db.exists(fulfilment_queue.DOCTYPE, first))
+			self.assertFalse(frappe.db.get_value(fulfilment_queue.DOCTYPE, first, "pending_key"))
+			self.assertNotEqual(first, fulfilment_queue.enqueue(receiving.process, **kwargs))
+
+	def test_later_committed_request_rearms_a_failed_pending_record_during_recovery(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		kwargs = dict(queue="default", coalesce_company="Test Company", doctype="Purchase Order", name="TEST-REARM")
+		with (
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "after_rollback", CallbackManager()),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.cache, "lock", return_value=MagicMock()),
+			patch.object(fulfilment_queue, "get_job_status", side_effect=[None, JobStatus.FAILED]),
+			patch.object(fulfilment_queue, "get_job") as lookup,
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			first = fulfilment_queue.enqueue(receiving.process, **kwargs)
+			self.callbacks.run()
+			first_event = enqueue.call_args.kwargs["event"]
+			lookup.return_value = SimpleNamespace(kwargs={"event": first_event})
+			self.assertEqual(first, fulfilment_queue.enqueue(receiving.process, **kwargs))
+			frappe.db.set_value(fulfilment_queue.DOCTYPE, first, "retry_after",
+				add_to_date(now_datetime(), minutes=-1), update_modified=False)
+
+			# The second request committed, but its post-response dispatch did not run.
+			get_all = frappe.get_all
+
+			def only_this_job(doctype, filters, **options):
+				if doctype == fulfilment_queue.DOCTYPE and "queue" in filters:
+					return [first] if filters["queue"] == "default" else []
+				return get_all(doctype, filters=filters, **options)
+
+			with patch.object(frappe, "get_all", side_effect=only_this_job):
+				fulfilment_queue.recover_pending()
+			self.assertEqual(enqueue.call_count, 2)
+			self.assertEqual(enqueue.call_args.kwargs["name"], first)
+			self.assertTrue(enqueue.call_args.kwargs["deduplicate"])
+			self.assertGreater(enqueue.call_args.kwargs["event"], first_event)
+			self.assertTrue(frappe.db.get_value(fulfilment_queue.DOCTYPE, first, "pending_key"))
+
+	def test_delayed_dispatch_does_not_rearm_a_newer_failed_attempt(self):
+		created = now_datetime()
+		stale = frappe._dict(creation=created, modified=created)
+		newer = f"{fulfilment_queue.VERSION_EVENT_PREFIX}{add_to_date(created, seconds=1)}"
+		with (
+			patch.object(fulfilment_queue, "get_job_status", return_value=JobStatus.FAILED),
+			patch.object(fulfilment_queue, "get_job", return_value=SimpleNamespace(kwargs={"event": newer})),
+			patch.object(frappe.cache, "lock", return_value=MagicMock()),
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			self.assertEqual(fulfilment_queue._dispatch("test-stale", "default", False, pending=stale), JobStatus.FAILED)
+		enqueue.assert_not_called()
+
+	def test_recovery_continues_after_a_record_exhausts_conflict_retries(self):
+		recovered = []
+
+		def recover(name, *_args):
+			if name == "locked":
+				raise frappe.QueryDeadlockError()
+			recovered.append(name)
+
+		with (
+			patch.object(frappe, "get_all", side_effect=[["locked", "ready"], []]),
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "commit"),
+			patch.object(frappe.db, "rollback") as rollback,
+			patch("client_akivision.utils.submit_retry.sleep"),
+			patch.object(fulfilment_queue, "_recover_one", side_effect=recover),
+		):
+			fulfilment_queue.recover_pending()
+		self.assertEqual(recovered, ["ready"])
+		rollback.assert_called()
+
+	def test_full_default_queue_keeps_a_supply_scan_continuation(self):
+		rows = [
+			frappe._dict(sales_order=f"SO-{number:03d}", need_date="2026-12-29")
+			for number in range(100)
+		]
+		sql = frappe.db.sql
+
+		def select_orders(query, *args, **kwargs):
+			if isinstance(query, str) and "HAVING (MIN(d.need_date),d.sales_order)" in query:
+				return rows
+			return sql(query, *args, **kwargs)
+
+		with (
+			patch.object(supply_events.supply_setup, "enabled", return_value=True),
+			patch.object(frappe.db, "sql", side_effect=select_orders),
+			patch.object(supply_events, "enqueue_order") as enqueue_order,
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "after_rollback", CallbackManager()),
+			patch.object(frappe.cache, "lock", return_value=MagicMock()),
+			patch.object(fulfilment_queue, "get_job_status", return_value=None),
+			patch.object(frappe, "enqueue", side_effect=frappe.QueueOverloaded) as enqueue,
+		):
+			supply_events.replan_affected("Test Company", ["TEST-ITEM"])
+			enqueue.assert_not_called()
+			self.assertEqual(enqueue_order.call_count, 100)
+			name, = frappe.local.aki_fulfilment_jobs
+			self.callbacks.run()
+			enqueue.assert_called_once()
+			arguments, retry_after = frappe.db.get_value(fulfilment_queue.DOCTYPE, name, ["arguments", "retry_after"])
+			self.assertTrue(retry_after)
+			self.assertEqual(frappe.parse_json(arguments)["after_name"], "SO-099")

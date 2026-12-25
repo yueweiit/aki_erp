@@ -210,14 +210,15 @@ def release_unused(order, seen=(), sales_rows=None):
 			freed.add(d.item_code)
 		release(d, keep_waiting=_legacy_waiting(order, d))
 	if freed:
+		from client_akivision.utils import fulfilment_queue
 		from client_akivision.utils.supply_events import replan_affected
 
-		frappe.enqueue(
+		fulfilment_queue.enqueue(
 			replan_affected,
 			company=order.company,
 			items=sorted(freed),
-			enqueue_after_commit=True,
-			queue="short",
+			queue="default",
+			coalesce_company=order.company,
 		)
 
 
