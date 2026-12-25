@@ -1076,6 +1076,119 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual(sales_order_dashboard.get_data({**filters, "currency": "USD"})["summary"]["actual"],
 			{"count": 4, "amount": 10, "amount_pending": True})
 
+	def test_selling_product_ranking_uses_order_quantity_and_verified_archive_lines(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.utils.sales_product_ranking import get_sales_product_ranking
+
+		company = self.prefix + "-Ranking"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company,
+			"abbr": self.prefix[-5:], "default_currency": "CNY"}).db_insert()
+		fiscal_year = self.prefix + "-Fiscal"
+		frappe.get_doc({"doctype": "Fiscal Year", "name": fiscal_year, "year": fiscal_year,
+			"year_start_date": "2025-04-01", "year_end_date": "2026-03-31"}).db_insert()
+		item_a, item_b = (f"{self.prefix}-{code}" for code in ("A", "B"))
+		for item_code in (item_a, item_b):
+			frappe.get_doc({"doctype": "Item", "name": item_code, "item_code": item_code,
+				"item_name": item_code, "stock_uom": "Nos"}).db_insert()
+		frappe.get_doc({"doctype": "UOM Conversion Detail", "parent": item_a, "parenttype": "Item",
+			"parentfield": "uoms", "uom": "Box", "conversion_factor": 6}).db_insert()
+
+		def order(number, code, day, qty, *, status="To Bill", docstatus=1, company=company):
+			doc = frappe.get_doc({"doctype": "Sales Order", "name": self.prefix + number,
+				"company": company, "customer": "Ranking Customer", "transaction_date": day, "po_no": number,
+				"status": status, "docstatus": docstatus, "currency": "USD"})
+			doc.db_insert()
+			doc.append("items", {"item_code": code, "item_name": code, "qty": qty,
+				"uom": "Nos", "stock_qty": qty, "stock_uom": "Nos"}).db_insert()
+			return doc.name
+
+		link = order("LINKED", item_a, "2026-03-31", 4)
+		order("LAST-YEAR", item_b, "2025-02-03", 60)
+		order("CLOSED", item_b, "2026-01-03", 20, status="Closed")
+		order("DRAFT", item_b, "2026-03-03", 90, status="Draft", docstatus=0)
+		order("CANCELLED", item_b, "2026-03-03", 90, status="Cancelled", docstatus=2)
+		order("OTHER-CO", item_b, "2026-03-03", 90, company=self.company)
+		task = self.make_staging_task("Sales Order", self.workbook([
+			["公司", "客户", "客户订单号", "订单日期", "物料编码", "订单数量", "单位", "送货数量", "状态"],
+			[company, "Ranking Customer", "LINKED", "2026-03-31", item_a, 40, "Nos"],
+			[company, "Ranking Customer", "ARCHIVED", "2025-12-06", item_a, 2, "Box", 1],
+			[None, None, None, None, item_b, 16, "Nos"],
+			[None, None, None, None, item_a, 99, None],
+			[None, None, None, None, item_b, None, "Nos", 100],
+			[company, "Ranking Customer", "ARCHIVE-DRAFT", "2026-03-06", item_b, 99, "Nos", None, "草稿"],
+		]), "-selling-products")
+		frappe.get_doc({"doctype": "Data Import Log", "data_import": task, "success": 1,
+			"row_indexes": "[2]", "docname": link}).db_insert()
+		history.archive_source(task, history.get_history(task)["source_hash"])
+
+		filters = {"company": company, "fiscal_year": fiscal_year}
+		result = get_sales_product_ranking(filters)
+		self.assertEqual(result["fiscal_year"], fiscal_year)
+		self.assertTrue(result["history_included"])
+		self.assertTrue(result["history_incomplete"])
+		self.assertEqual([(row["item_code"], row["quantity"], row["uom"]) for row in result["rows"]],
+			[(item_a, 16, "Nos"), (item_b, 16, "Nos")])
+		closed = get_sales_product_ranking({**filters, "include_closed_orders": 1})
+		self.assertEqual((closed["rows"][0]["item_code"], closed["rows"][0]["quantity"]), (item_b, 36))
+		all_years = get_sales_product_ranking({**filters, "all_years": 1})
+		self.assertEqual((all_years["fiscal_year"], all_years["rows"][0]["quantity"]), (None, 76))
+		self.assertEqual(get_sales_product_ranking({**filters, "fiscal_year": "2024"})["rows"], [])
+
+	def test_selling_product_ranking_deduplicates_exported_ids_and_preserves_stock_quantities(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.utils import sales_product_ranking as ranking
+
+		company = self.prefix + "-Ranking"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company,
+			"abbr": self.prefix[-5:], "default_currency": "CNY"}).db_insert()
+		saved, factor, template, variant, variant_override, pack = (
+			f"{self.prefix}-{suffix}" for suffix in ("Saved", "Factor", "Template", "Variant", "Variant Override", "Pack")
+		)
+		frappe.get_doc({"doctype": "UOM", "name": pack, "uom_name": pack}).db_insert()
+		for code, base, has_variants, current_factor in (
+			(saved, None, 0, 12), (factor, None, 0, 15), (template, None, 1, 10),
+			(variant, template, 0, None), (variant_override, template, 0, 9),
+		):
+			item = frappe.get_doc({"doctype": "Item", "name": code, "item_code": code,
+				"item_name": code, "stock_uom": "Nos", "variant_of": base, "has_variants": has_variants})
+			item.db_insert()
+			if current_factor:
+				item.append("uoms", {"uom": pack, "conversion_factor": current_factor}).db_insert()
+
+		task = self.make_staging_task("Sales Order", self.workbook([
+			["ID", "公司", "客户", "客户订单号", "订单日期", "ID (Items)", "Item Code (Items)", "数量 (Items)",
+				"UOM (Items)", "库存单位 (明细)", "数量(库存单位) (明细)", "单位换算系数 (明细)"],
+			["ORDER-01", company, "QA Customer", "PO-01", "2026-03-05", "L-01", saved, 2, pack, "Nos", 12, 6],
+			[None, None, None, None, None, "L-01", saved, 2, pack, "Nos", 12, 6],
+			[None, None, None, None, None, "L-02", saved, 5, pack, "Nos", 30, 6],
+			[None, None, None, None, None, "L-02", saved, 6, pack, "Nos", 36, 6],
+			[None, None, None, None, None, None, saved, 1, "Nos"],
+			[None, None, None, None, None, None, saved, 1, "Nos"],
+			["ORDER-02", company, "QA Customer", "PO-02", "2026-03-05", "L-03", factor, 3, pack, "Nos", None, 7],
+			[None, None, None, None, None, "L-04", variant, 3, pack],
+			[None, None, None, None, None, "L-05", variant_override, 3, pack],
+		]), "-selling-product-snapshots")
+		history.archive_source(task, history.get_history(task)["source_hash"])
+
+		filters = {"company": company, "fiscal_year": "2026"}
+		result = ranking.get_sales_product_ranking(filters)
+		self.assertEqual({row["item_code"]: row["quantity"] for row in result["rows"]}, {
+			saved: 14, factor: 21, variant: 30, variant_override: 27,
+		})
+		self.assertTrue(result["history_incomplete"])
+
+		readable_fields = ranking._readable_child_fields
+
+		def without_order_factor(doctype, *args):
+			fields = readable_fields(doctype, *args)
+			return fields - {"conversion_factor"} if doctype == "Sales Order Item" else fields
+
+		with patch.object(ranking, "_readable_child_fields", side_effect=without_order_factor):
+			result = ranking.get_sales_product_ranking(filters)
+		self.assertEqual({row["item_code"]: row["quantity"] for row in result["rows"]}, {
+			saved: 14, variant: 30, variant_override: 27,
+		})
+
 	def test_sales_dashboard_counts_split_orders_and_drills_into_reconciled_deliveries(self):
 		from client_akivision.client_akivision.api import sales_import_history
 		from client_akivision.client_akivision.page.sales_order_dashboard import sales_order_dashboard

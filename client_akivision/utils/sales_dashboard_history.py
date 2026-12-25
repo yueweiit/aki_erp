@@ -274,10 +274,18 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 
 def sales_order_workbook_groups(book, companies, *, display_headers=None):
 	headers = book["columns"]
-	columns = archive.source_columns("Sales Order", headers, extra_headers=ORIGINAL_ORDER_HEADERS)
-	# The ID column in a child table identifies the line.
-	columns = [(index, key) for index, key in columns if key != "original_order_no"
-		or not archive.TABLE_SUFFIX.search(archive.FIELD_SUFFIX.sub("", headers[index]))]
+	columns = []
+	for index, key in archive.source_columns("Sales Order", headers, extra_headers=ORIGINAL_ORDER_HEADERS):
+		caption = archive.FIELD_SUFFIX.sub("", normalize("NFKC", headers[index]).strip())
+		if key != "original_order_no" or not (table := archive.TABLE_SUFFIX.search(caption)):
+			columns.append((index, key))
+		# Standard exports can label child IDs "ID (Items)" without a field identifier.
+		elif (
+			display_headers and "order_line" in display_headers
+			and table.group().strip().casefold() != "(yyyy-mm-dd)"
+			and archive._header(caption) in {"id", "编号", "name"}
+		):
+			columns.append((index, "order_line"))
 	if display_headers:
 		columns.extend((index, key) for index, key in archive.source_columns(
 			"Sales Order", headers, extra_headers=display_headers,
@@ -294,9 +302,9 @@ def _is_order_date_header(title):
 	return not archive.TABLE_SUFFIX.search(re.sub(r"\s*\(yyyy-mm-dd\)$", "", caption, flags=re.I))
 
 
-def _workbook_groups(doctype, book, companies):
+def _workbook_groups(doctype, book, companies, *, display_headers=None):
 	if doctype == "Sales Order":
-		return sales_order_workbook_groups(book, companies)
+		return sales_order_workbook_groups(book, companies, display_headers=display_headers)
 	rows = list(_source_rows(doctype, book))
 	return _group_rows(doctype, rows, companies, _customers(rows))
 
@@ -444,8 +452,77 @@ def _possible_overlaps(doctype, company, number_field, groups, traced):
 	return by_number, by_original
 
 
+def _product_quantity(fields, *, read_conversion_factor):
+	code, code_conflict = _collapse(fields["item_code"])
+	unit, unit_conflict = _collapse(fields["uom"])
+	stock_unit, stock_conflict = _collapse(fields["stock_uom"])
+	qty = _single_amount(fields["ordered_qty"])
+	stock_qty = _single_amount(fields["stock_qty"])
+	if code_conflict or unit_conflict or stock_conflict or any(
+		fields[key] and value is None
+		for key, value in (("ordered_qty", qty), ("stock_qty", stock_qty))
+	):
+		return "", "", None
+	if qty is not None and qty <= 0:
+		return "", "", None
+	if stock_qty and stock_qty > 0:
+		return code, stock_unit, stock_qty
+	if fields["conversion_factor"]:
+		factor = _single_amount(fields["conversion_factor"]) if read_conversion_factor else None
+		if not (factor and factor > 0 and qty and stock_unit):
+			return "", "", None
+		return code, stock_unit, qty * factor
+	return code, unit, qty
+
+
+def _product_lines(rows, *, read_conversion_factor):
+	"""Combine repeated explicit line IDs. Equal-looking lines without IDs remain separate."""
+	keys = ("item_code", "uom", "ordered_qty", "stock_uom", "stock_qty", "conversion_factor")
+	lines = defaultdict(lambda: defaultdict(list))
+	conflicting_ids = set()
+	for row_number, fields in rows:
+		if not any(fields[key] for key in (*keys, "detail", "order_line")):
+			continue
+		line_id, line_conflict = _collapse(fields["order_line"])
+		if line_conflict:
+			conflicting_ids.update(_identity(value) for value in fields["order_line"])
+			continue
+		line = lines[_identity(line_id) if line_id else row_number]
+		for key in keys:
+			line[key].extend(fields[key])
+	result = [
+		_product_quantity(line, read_conversion_factor=read_conversion_factor)
+		for key, line in lines.items() if key not in conflicting_ids
+	]
+	if conflicting_ids:
+		result.append(("", "", None))
+	return result
+
+
 def get_archive_orders(doctype, company, base_currency, *, include_closed=False, read_amounts=True,
-	with_customer_key=False, delivery_dates=None):
+	with_customer_key=False, delivery_dates=None, product_line_fields=None):
+	with_product_lines = product_line_fields is not None
+	display_headers = None
+	if with_product_lines:
+		from client_akivision.client_akivision.api.sales_delivery_history import (
+			ITEM_HEADERS,
+			ORDER_LINE_HEADERS,
+			document_state,
+		)
+
+		if doctype != "Sales Order" or (
+			frappe.session.user != "Administrator"
+			and not _archive_role_allows_company(doctype, company, frappe.session.user, include_children=True)
+		):
+			return [], False
+		display_headers = {
+			**ITEM_HEADERS,
+			**ORDER_LINE_HEADERS,
+			"ordered_qty": ("items.qty", "数量", "订单数量", "订购数量", "Qty", "Quantity", "Ordered Quantity"),
+			"stock_uom": ("items.stock_uom", "库存单位", "库存计量单位", "Stock UOM"),
+			"stock_qty": ("items.stock_qty", "数量(库存单位)", "库存单位数量", "按库存单位的数量", "Qty as per Stock UOM"),
+			"conversion_factor": ("items.conversion_factor", "单位换算系数", "换算系数", "UOM Conversion Factor"),
+		}
 	source = archive.get_list_history_source(doctype)
 	if not source or not source["archived"] or not _can_use_archive(doctype, company):
 		return [], False
@@ -465,7 +542,7 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		return [], True
 
 	companies = frappe.get_all("Company", pluck="name")
-	groups = _workbook_groups(doctype, book, companies)
+	groups = _workbook_groups(doctype, book, companies, display_headers=display_headers)
 	readable_customers = set()
 	if with_customer_key and frappe.has_permission("Customer", "select"):
 		customer_ids = {block.customer_id for members in groups for block in members if block.customer_id}
@@ -521,6 +598,10 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 			continue
 		if not include_closed and statuses & CLOSED:
 			continue
+		if with_product_lines and (
+			document_state(group_rows) or not group_in_company_scope(members, company, {company})
+		):
+			continue
 		dates = {_date(v) for _, row in group_rows for v in row[date_field]}
 		day = next(iter(dates)) if len(dates) == 1 else None
 		party = next((m.customer for m in members if m.customer), "")
@@ -560,6 +641,10 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		if with_customer_key:
 			customer_id = next((member.customer_id for member in members if member.customer_id in readable_customers), "")
 			order.customer_key = f"customer:{customer_id}" if customer_id else f"archive:{_identity(party or label)}"
+		if with_product_lines and order.counted:
+			order.product_lines = _product_lines(
+				group_rows, read_conversion_factor="conversion_factor" in product_line_fields,
+			)
 		result.append(order)
 
 	if doctype == "Sales Order" and delivery_dates:

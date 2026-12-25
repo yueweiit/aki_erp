@@ -280,13 +280,19 @@ def _sales_doctype(filters):
 	return doctype
 
 
-def _sales_data(doctype, scope, *, read_amounts):
-	if not frappe.has_permission(doctype, "read"):
-		frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
+def _sales_filters(doctype, scope):
 	date_field = DOCUMENT_FIELDS[doctype][0]
 	filters = [*get_order_filters(doctype, scope.include_closed_orders), [doctype, "company", "=", scope.company]]
 	if scope.start:
 		filters.append([doctype, date_field, "between", [scope.start, scope.end]])
+	return filters
+
+
+def _sales_data(doctype, scope, *, read_amounts):
+	if not frappe.has_permission(doctype, "read"):
+		frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
+	date_field = DOCUMENT_FIELDS[doctype][0]
+	filters = _sales_filters(doctype, scope)
 	fields = [date_field, {"COUNT": "name", "as": "count"}]
 	group = date_field
 	if read_amounts:

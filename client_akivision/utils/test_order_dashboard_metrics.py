@@ -1,16 +1,60 @@
 import json
 from collections import defaultdict
 from datetime import date, timedelta
+from decimal import Decimal
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
 import frappe
 
 from client_akivision.utils import order_dashboard_metrics as metrics
-from client_akivision.utils import sales_dashboard_history
+from client_akivision.utils import sales_dashboard_history, sales_product_ranking, selling_dashboard_metrics
 
 
 class TestOrderDashboardMetrics(TestCase):
+	def test_selling_workspace_replaces_average_card_once(self):
+		chart = {"type": "chart", "data": {"chart_name": "Sales Order Trends", "col": 12}}
+		summary = [{"type": "number_card", "data": {"number_card_name": name, "col": 4}}
+			for name in ("Sales Orders", "Total Sales Amount")]
+		average = {"type": "number_card", "data": {"number_card_name": "Average Order Value", "col": 4}}
+		links = {"type": "card", "data": {"card_name": "Selling", "col": 4}}
+		broken_card = {"type": "number_card", "data": "legacy value"}
+		broken_reference = {"type": "number_card", "data": {"number_card_name": []}}
+		content = selling_dashboard_metrics._selling_workspace_content(
+			[None, chart, *summary, average, broken_card, broken_reference, {}, links]
+		)
+		self.assertEqual([block["type"] for block in content], ["chart", "number_card", "number_card", "custom_block", "card"])
+		self.assertEqual([block["data"]["col"] for block in content], [12, 6, 6, 12, 4])
+		self.assertEqual(content[3]["data"]["custom_block_name"], sales_product_ranking.RANKING_BLOCK)
+		self.assertEqual(content[-1], links)
+		self.assertEqual(selling_dashboard_metrics._selling_workspace_content(content), content)
+
+	def test_product_ranking_limits_results_and_checks_order_access_before_querying(self):
+		ranking = sales_product_ranking
+		with (
+			patch.object(ranking, "_can_read", return_value=False),
+			patch.object(ranking, "_sales_scope") as scope_lookup,
+		):
+			with self.assertRaises(frappe.PermissionError):
+				ranking.get_sales_product_ranking()
+			scope_lookup.assert_not_called()
+			frappe.clear_messages()
+
+		codes = [f"PRODUCT-{index:02}" for index in range(12)]
+		scope = frappe._dict(company="QA Company", fiscal_year="2026")
+		with (
+			patch.object(ranking, "_can_read", return_value=True),
+			patch.object(ranking, "_readable_child_fields", return_value=set(ranking.QUANTITY_FIELDS)),
+			patch.object(ranking, "_sales_scope", return_value=scope),
+			patch.object(ranking, "_formal_quantities", return_value=(
+				{(code, "Nos"): Decimal(2) for code in reversed(codes)}, {}, {code: {"Nos"} for code in codes},
+			)),
+			patch.object(ranking, "_item_masters", return_value={}),
+			patch.object(ranking, "get_archive_orders", return_value=([], False)),
+		):
+			result = ranking.get_sales_product_ranking()
+		self.assertEqual([row["item_code"] for row in result["rows"]], codes[:10])
+
 	def test_period_labels_follow_the_language_and_actual_fiscal_boundaries(self):
 		start = date(2026, 4, 1)
 		end = date(2027, 3, 31)

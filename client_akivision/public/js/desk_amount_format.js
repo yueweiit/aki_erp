@@ -6,6 +6,10 @@
 	]);
 	const trend_source = "Order Amount by Fiscal Period";
 	const sales_details_method = "client_akivision.utils.order_dashboard_metrics.get_sales_dashboard_details";
+	const sales_ranking_block = "Top 10 Selling Products";
+	const sales_ranking_method = "client_akivision.utils.sales_product_ranking.get_sales_product_ranking";
+	const sales_scope_widgets = ".aki-sales-total-card, .aki-sales-ranking-widget";
+	const ranking_scope_key = "aki-sales-ranking-scope";
 	// Frappe's standard time-series response uses the English abbreviations in get_period().
 	const period_months = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split(" ");
 
@@ -35,14 +39,32 @@
 		});
 	}
 
-	function order_scope(filters = {}, card_name) {
+	function is_selling_workspace() {
+		return frappe.get_route?.()[0] === "Workspaces" && frappe.workspace?._page?.name === "Selling";
+	}
+
+	function sales_scope_for_widget(widget, in_workspace) {
+		const page = widget.closest(".page-container");
+		if (!in_workspace) return page.data("aki-sales-scope");
+		return page.find(".aki-sales-trend-scope").first().data("aki-sales-scope") ?? page.data(ranking_scope_key);
+	}
+
+	function sales_year_fields() {
+		return [
+			{fieldname: "fiscal_year", fieldtype: "Data", label: __("Fiscal year or calendar year"),
+				options: "", depends_on: "eval:!doc.all_years"},
+			{fieldname: "all_years", fieldtype: "Check", label: __("All years")},
+		];
+	}
+
+	function order_scope(filters = {}, card_name, in_workspace = false) {
 		const scope = {
 			company: filters.company || frappe.defaults.get_user_default("Company"),
 			fiscal_year: filters.fiscal_year || "",
 			all_years: cint(filters.all_years),
 			include_closed_orders: cint(filters.include_closed_orders),
 		};
-		if (card_name === "Total Sales Amount" || card_name === "总销售额") {
+		if (!in_workspace && (card_name === "Total Sales Amount" || card_name === "总销售额")) {
 			scope.fiscal_year = "";
 			scope.all_years = 1;
 		} else if (card_name === "Annual Sales" && scope.all_years) {
@@ -222,8 +244,9 @@
 			this.order_filters = [];
 			const name = this.card_doc.name;
 			const is_sales = this.card_doc.document_type === "Sales Order" && sales_card_names.has(name);
+			const in_workspace = this.options?.for_workspace && is_selling_workspace();
 			const scope = is_sales
-				? order_scope(this.widget.closest(".page-container").data("aki-sales-scope"), name)
+				? order_scope(sales_scope_for_widget(this.widget, in_workspace), name, in_workspace)
 				: order_scope();
 			if (is_sales) {
 				this.sales_card_pending = true;
@@ -337,6 +360,120 @@
 		}
 	};
 
+	if (widgets.custom_block) {
+		widgets.custom_block = class extends widgets.custom_block {
+			async make_custom_block() {
+				if (this.custom_block_name !== sales_ranking_block || !is_selling_workspace()) {
+					return super.make_custom_block();
+				}
+				this.widget.addClass("aki-sales-ranking-widget");
+				this.title_field.text(__(sales_ranking_block));
+				this.widget.off("akiSalesScopeChange.akiSalesRanking")
+					.on("akiSalesScopeChange.akiSalesRanking", () => {
+						this.update_ranking_filter_button();
+						this.load_ranking();
+					});
+				// EditorJS inserts the workspace block after constructing the widget.
+				const request = this.ranking_request;
+				await new Promise(resolve => requestAnimationFrame(resolve));
+				if (!this.widget[0].isConnected) return;
+				this.update_ranking_filter_button();
+				if (this.ranking_request === request) await this.load_ranking();
+			}
+
+			update_ranking_filter_button() {
+				const page = this.widget.closest(".page-container");
+				const has_trend = page.find('.aki-sales-trend-scope, [chart_name="Sales Order Trends"] .widget').length;
+				const show_filter = !has_trend && !this.in_customize_mode;
+				if (show_filter && !this.ranking_filter_button) {
+					const label = __("Sales statistics filters");
+					this.ranking_filter_button = $("<button>", {
+						type: "button", class: "btn btn-default btn-xs", text: __("Filter", null, "Sales dashboard"),
+						title: label, "aria-label": label,
+					}).appendTo(this.action_area).on("click", () => this.open_ranking_filters());
+				}
+				this.ranking_filter_button?.toggle(show_filter);
+			}
+
+			open_ranking_filters() {
+				const page = this.widget.closest(".page-container");
+				const dialog = new frappe.ui.Dialog({
+					title: __("Sales statistics filters"),
+					fields: [
+						{fieldname: "company", fieldtype: "Link", options: "Company", label: __("Company"), reqd: 1},
+						...sales_year_fields(),
+						{fieldname: "include_closed_orders", fieldtype: "Check", label: __("Include Closed Orders")},
+					],
+					primary_action_label: __("Set"),
+					primary_action: (values) => {
+						page.data(ranking_scope_key, order_scope(values));
+						dialog.hide();
+						page.find(sales_scope_widgets).trigger("akiSalesScopeChange");
+					},
+				});
+				dialog.show();
+				dialog.set_values(order_scope(sales_scope_for_widget(this.widget, true)));
+			}
+
+			async load_ranking() {
+				const scope = order_scope(sales_scope_for_widget(this.widget, true));
+				const request = this.ranking_request = {};
+				this.subtitle_field.text(__("Ranked by ordered quantity"));
+				this.body.empty().attr("aria-busy", "true");
+				$("<div>", {class: "text-muted", role: "status", text: __("Loading...")}).appendTo(this.body);
+				try {
+					const data = await frappe.xcall(sales_ranking_method, {filters: scope}, "GET", {silent: true});
+					if (request !== this.ranking_request || !this.widget[0].isConnected) return;
+					this.render_ranking(data);
+				} catch {
+					if (request !== this.ranking_request || !this.widget[0].isConnected) return;
+					this.body.empty();
+					$("<div>", {class: "text-muted", role: "status", text: __("Unable to load the product ranking.")})
+						.appendTo(this.body);
+					$("<button>", {type: "button", class: "btn btn-default btn-xs mt-2", text: __("Refresh")})
+						.appendTo(this.body).on("click", () => this.load_ranking());
+				} finally {
+					if (request === this.ranking_request) this.body.removeAttr("aria-busy");
+				}
+			}
+
+			render_ranking(data) {
+				this.body.empty();
+				if (data.company) {
+					this.subtitle_field.text([
+						__("Ranked by ordered quantity"), data.company, data.fiscal_year || __("All years"),
+					].join(" · "));
+				}
+				if (data.rows.length) {
+					const list = $("<ol>", {class: "aki-sales-ranking-list"}).appendTo(this.body);
+					list[0].style.setProperty("--aki-ranking-rows", Math.ceil(data.rows.length / 2));
+					data.rows.forEach(({item_code, item_name, quantity, uom}, index) => {
+						const row = $("<li>").appendTo(list);
+						$("<span>", {class: "text-muted", text: index + 1}).appendTo(row);
+						const product = $("<div>", {class: "aki-sales-ranking-product"}).appendTo(row);
+						$("<div>", {text: item_name || item_code}).appendTo(product);
+						if (item_name && item_name !== item_code) {
+							$("<div>", {class: "text-muted small", text: item_code}).appendTo(product);
+						}
+						const formatted = frappe.format(quantity, {fieldtype: "Float"}, {inline: true});
+						$("<span>", {class: "aki-sales-ranking-quantity", text: `${formatted} ${__(uom)}`}).appendTo(row);
+					});
+				} else {
+					$("<div>", {class: "text-muted", role: "status", text: __("No data matching the current filters.")})
+						.appendTo(this.body);
+				}
+				const notes = [
+					data.history_included && __("Verified archived order lines included."),
+					data.history_incomplete && __("Some archived order lines could not be verified."),
+					data.history_unavailable && __("Sales archive could not be read"),
+				].filter(Boolean);
+				if (notes.length) {
+					$("<div>", {class: "text-muted small mt-2", text: notes.join(" ")}).appendTo(this.body);
+				}
+			}
+		};
+	}
+
 	widgets.chart = class extends widgets.chart {
 		set_chart_title(source = this.title || this.label || this.name) {
 			const title = __(source) || "";
@@ -377,15 +514,14 @@
 
 		setup_filter_dialog(fields) {
 			if (!this.is_sales_trend()) return super.setup_filter_dialog(fields);
+			const [year, all_years] = sales_year_fields();
 			fields = fields.map(field => {
-				if (field.fieldname === "fiscal_year") {
-					return {...field, options: "", fieldtype: "Data", label: __("Fiscal year or calendar year"), depends_on: "eval:!doc.all_years"};
-				}
+				if (field.fieldname === "fiscal_year") return {...field, ...year};
 				if (field.fieldname === "period") return {...field, depends_on: "eval:!doc.all_years"};
 				return field;
 			});
 			fields.push(
-				{fieldname: "all_years", fieldtype: "Check", label: __("All years")},
+				all_years,
 				{fieldname: "sales_document", fieldtype: "Select", label: __("Sales measure"), options: [
 					{value: "Sales Order", label: __("Order Amount")},
 					{value: "Delivery Note", label: __("Delivery amount")},
@@ -400,8 +536,13 @@
 			const filters = {...this.filters};
 			const scope = order_scope(filters);
 			const page = this.widget.closest(".page-container");
-			if (JSON.stringify(scope) !== JSON.stringify(order_scope(page.data("aki-sales-scope")))) {
-				page.data("aki-sales-scope", scope).find(".aki-sales-total-card").trigger("akiSalesScopeChange");
+			const in_workspace = is_selling_workspace();
+			const previous_scope = order_scope(sales_scope_for_widget(this.widget, in_workspace));
+			const publisher = in_workspace ? this.widget.addClass("aki-sales-trend-scope") : page;
+			const first_publish = in_workspace && !publisher.data("aki-sales-scope");
+			publisher.data("aki-sales-scope", scope);
+			if (first_publish || JSON.stringify(scope) !== JSON.stringify(previous_scope)) {
+				page.find(sales_scope_widgets).trigger("akiSalesScopeChange");
 			}
 			const request = this.sales_trend_request = {};
 			return frappe.xcall(this.settings.method, {chart_name: this.chart_doc.name, filters}, undefined, {silent: true}).then(data => {

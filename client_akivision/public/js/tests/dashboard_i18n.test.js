@@ -103,3 +103,133 @@ test("localizes the native metric name in the tooltip and leaves category names 
 	assert.equal(result.datasets[0].values, values);
 	assert.equal(chart.response.datasets[0].name, "Produced Quantity");
 });
+
+function salesWidgets({getScope = () => undefined, xcall, workspace = "Selling", withTrend = true, Dialog}) {
+	const factory = {number_card: class {}, chart: class {}, custom_block: class {}};
+	const publisher = {data: () => withTrend ? getScope() : undefined};
+	const data = new Map();
+	const events = [];
+	const page = {
+		data(key, value) {
+			if (value !== undefined) data.set(key, value);
+			return data.get(key) ?? (key === "aki-sales-scope" ? getScope() : undefined);
+		},
+		find(selector) {
+			return {
+				length: withTrend && selector.includes(".aki-sales-trend-scope") ? 1 : 0,
+				first: () => publisher,
+				trigger: event => events.push(event),
+			};
+		},
+	};
+	vm.runInNewContext(script, {
+		frappe: {
+			widget: {widget_factory: factory}, Chart: class {}, utils: {}, workspace: {_page: {name: workspace}},
+			get_route: () => ["Workspaces", workspace],
+			defaults: {get_user_default: () => "QA Company"}, ui: {Dialog}, xcall,
+		},
+		cint: value => Number(value) || 0,
+		__: key => key,
+		$: () => ({
+			appendTo() { return this; },
+			on(_, handler) { this.click = handler; return this; },
+			toggle(visible) { this.visible = visible; return this; },
+		}),
+	});
+	const element = {0: {isConnected: true}, closest: () => page};
+	Object.assign(element, {addClass: () => element, off: () => element, on: () => element});
+	return {factory, element, events};
+}
+
+test("the Selling total uses the chosen fiscal year and the detail uses the same scope", async () => {
+	for (const workspace of ["Selling", "Other Workspace"]) {
+		const scope = {company: "QA Company", fiscal_year: "2025-26", include_closed_orders: 1};
+		const {factory, element} = salesWidgets({
+			getScope: () => scope, workspace,
+			xcall: async (_method, args) => ({
+				value: 12, filters: [], sales_summary: {
+					company: args.company, fiscal_year: args.fiscal_year, amounts: [{currency: "CNY", value: 12}],
+				},
+			}),
+		});
+		const card = new factory.number_card();
+		card.options = {for_workspace: true};
+		card.card_doc = {
+			type: "Document Type", name: "Total Sales Amount", document_type: "Sales Order",
+			method: "client_akivision.utils.order_dashboard_metrics.get_order_card",
+		};
+		card.widget = element;
+		await card.get_data();
+		assert.equal(card.sales_detail_scope.company, scope.company);
+		assert.equal(card.sales_detail_scope.include_closed_orders, 1);
+		assert.equal(card.sales_detail_scope.fiscal_year, workspace === "Selling" ? "2025-26" : "");
+		assert.equal(card.sales_detail_scope.all_years, workspace === "Selling" ? 0 : 1);
+	}
+});
+
+test("the ranking ignores results from a previous year after the filter changes", async () => {
+	let year = "2025";
+	const requests = [];
+	const {factory, element} = salesWidgets({
+		getScope: () => ({fiscal_year: year, company: "QA Company"}),
+		xcall: (_method, {filters}) => new Promise(resolve => requests.push({year: filters.fiscal_year, resolve})),
+	});
+	const rank = new factory.custom_block();
+	rank.widget = element;
+	rank.subtitle_field = {text() {}};
+	rank.body = {empty() { return this; }, attr() { return this; }, removeAttr() {}};
+	const rendered = [];
+	rank.render_ranking = result => rendered.push(result);
+	const old = rank.load_ranking();
+	year = "2026";
+	const current = rank.load_ranking();
+	assert.deepEqual(requests.map(request => request.year), ["2025", "2026"]);
+	requests[1].resolve("2026");
+	requests[0].resolve("2025");
+	await Promise.all([old, current]);
+	assert.deepEqual(rendered, ["2026"]);
+});
+
+test("the ranking filter supplies company and fiscal year to the order count when the amount chart is hidden", async () => {
+	let dialog;
+	class Dialog {
+		constructor(options) { this.options = options; dialog = this; }
+		show() {}
+		hide() { this.closed = true; }
+		set_values(values) { this.values = values; }
+	}
+	const requests = [];
+	const {factory, element, events} = salesWidgets({
+		withTrend: false,
+		Dialog,
+		xcall: async (_method, args) => {
+			requests.push({...(args.filters ?? args)});
+			return {value: null, filters: [], rows: []};
+		},
+	});
+	const rank = new factory.custom_block();
+	rank.widget = element;
+	rank.subtitle_field = {text() {}};
+	rank.body = {empty() { return this; }, attr() { return this; }, removeAttr() {}};
+	rank.render_ranking = () => {};
+	rank.update_ranking_filter_button();
+	assert.equal(rank.ranking_filter_button.visible, true);
+	rank.ranking_filter_button.click();
+	assert.equal(dialog.values.company, "QA Company");
+	dialog.options.primary_action({company: "Other Company", fiscal_year: "2025", include_closed_orders: 1});
+	assert.ok(dialog.closed);
+	assert.deepEqual(events, ["akiSalesScopeChange"]);
+	await rank.load_ranking();
+
+	const card = new factory.number_card();
+	card.widget = element;
+	card.options = {for_workspace: true};
+	card.card_doc = {
+		type: "Document Type", name: "Sales Orders Count", document_type: "Sales Order",
+		method: "client_akivision.utils.order_dashboard_metrics.get_order_card",
+	};
+	await card.get_data();
+
+	const scope = {company: "Other Company", fiscal_year: "2025", all_years: 0, include_closed_orders: 1};
+	assert.deepEqual(requests, [scope, {name: "Sales Orders Count", ...scope}]);
+});

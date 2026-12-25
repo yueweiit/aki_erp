@@ -74,7 +74,7 @@ app_include_js = [
 	"/assets/client_akivision/js/desk_data_export.js?v=2026122201",
 	"/assets/client_akivision/js/inline_data_import.js?v=2026121503",
 	"/assets/client_akivision/js/zh_ui_translations.js?v=2026121701",
-	"/assets/client_akivision/js/desk_amount_format.js?v=2026121102",
+	"/assets/client_akivision/js/desk_amount_format.js?v=2026122502",
 	"/assets/client_akivision/js/list_horizontal_scroll.js?v=2026112701",
 	"/assets/client_akivision/js/list_identifier_columns.js?v=2026121102",
 	"/assets/client_akivision/js/list_pagination.js?v=2026121501",
@@ -84,6 +84,7 @@ app_include_js = [
 app_include_css = [
 	"/assets/client_akivision/css/job_home.css?v=2026122204",
 	"/assets/client_akivision/css/desk_layout.css?v=2026122402",
+	"/assets/client_akivision/css/sales_product_ranking.css?v=2026122501",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
 	"/assets/client_akivision/css/company_login_logo.css?v=2026110202",
@@ -407,6 +408,7 @@ permission_query_conditions = {
 # }
 #
 has_permission = {
+	"Custom HTML Block": "client_akivision.utils.sales_product_ranking.has_ranking_block_permission",
 	"Dashboard Chart": "client_akivision.utils.order_dashboard_metrics.has_order_dashboard_permission",
 	"Number Card": "client_akivision.utils.order_dashboard_metrics.has_order_dashboard_permission",
 	"Product Cost Quotation": "client_akivision.utils.product_cost_permissions.has_permission",
