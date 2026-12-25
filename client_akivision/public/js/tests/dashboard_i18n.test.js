@@ -104,7 +104,10 @@ test("localizes the native metric name in the tooltip and leaves category names 
 	assert.equal(chart.response.datasets[0].name, "Produced Quantity");
 });
 
-function salesWidgets({getScope = () => undefined, xcall, workspace = "Selling", withTrend = true, Dialog}) {
+function salesWidgets({
+	getScope = () => undefined, xcall, workspace = "Selling", withTrend = true, Dialog, createElement,
+	floatPrecision = 3, numberFormat = "#,###.##",
+}) {
 	const factory = {number_card: class {}, chart: class {}, custom_block: class {}};
 	const publisher = {data: () => withTrend ? getScope() : undefined};
 	const data = new Map();
@@ -126,20 +129,74 @@ function salesWidgets({getScope = () => undefined, xcall, workspace = "Selling",
 		frappe: {
 			widget: {widget_factory: factory}, Chart: class {}, utils: {}, workspace: {_page: {name: workspace}},
 			get_route: () => ["Workspaces", workspace],
-			defaults: {get_user_default: () => "QA Company"}, ui: {Dialog}, xcall,
+			boot: {sysdefaults: {float_precision: floatPrecision}},
+			defaults: {get_user_default: () => "QA Company", get_default: () => null},
+			ui: {Dialog}, xcall, format: String,
 		},
 		cint: value => Number(value) || 0,
-		__: key => key,
-		$: () => ({
+		get_number_format: () => numberFormat,
+		get_number_format_info: format => ({decimal_str: format.includes(".") ? "." : ""}),
+		format_number: (value, _format, precision) => value.toFixed(precision),
+		__: (key, args) => args ? key.replace(/\{(\d+)\}/g, (_, index) => args[index]) : key,
+		$: createElement ?? (() => ({
 			appendTo() { return this; },
 			on(_, handler) { this.click = handler; return this; },
 			toggle(visible) { this.visible = visible; return this; },
-		}),
+		})),
 	});
 	const element = {0: {isConnected: true}, closest: () => page};
 	Object.assign(element, {addClass: () => element, off: () => element, on: () => element});
 	return {factory, element, events};
 }
+
+function createRankingElement(_tag, attrs = {}) {
+	return {
+		attrs, children: [],
+		empty() { this.children.length = 0; },
+		appendTo(parent) { parent.children.push(this); return this; },
+	};
+}
+
+test("sales columns show quantities above internal models and distinguish duplicate labels", () => {
+	const {factory} = salesWidgets({createElement: createRankingElement});
+	const rank = new factory.custom_block();
+	rank.body = createRankingElement("<div>");
+	rank.render_ranking({rows: [
+		{item_code: "SKU-A", item_name: "Product A", internal_model: " MD-512 ", quantity: 12, uom: "Pcs"},
+		{item_code: "SKU-B", item_name: "Product B", internal_model: "MD-512", quantity: 6, uom: "Pcs"},
+		{item_code: "SKU-C", item_name: "Product C", internal_model: null, quantity: 3, uom: "Box"},
+	]});
+	const chart = rank.body.children[0];
+	assert.equal(chart.attrs.style, "--aki-sales-ranking-columns: 3");
+	const rows = chart.children;
+	assert.deepEqual(rows.map(row => row.children[0].children.map(element => element.attrs.text)),
+		[["MD-512", "SKU-A"], ["MD-512", "SKU-B"], ["Item Code SKU-C"]]);
+	assert.deepEqual(rows.map(row => row.attrs.style),
+		["--aki-sales-ranking-share: 1", "--aki-sales-ranking-share: 0.5", "--aki-sales-ranking-share: 0.25"]);
+	const tracks = rows.map(row => row.children[1]);
+	assert.deepEqual(tracks.map(track => track.children[0].attrs.text), ["12 Pcs", "6 Pcs", "3 Box"]);
+	assert.ok(tracks.every(track => track.children[1].attrs["aria-hidden"] === "true"));
+});
+
+test("the ranking preserves small positive quantities or identifies the display threshold", () => {
+	const cases = [
+		{quantity: 9e-7, floatPrecision: 9, label: "0.000000900 Kg"},
+		{quantity: 1e-9, floatPrecision: 9, label: "0.000000001 Kg"},
+		{quantity: 0.0004, label: "Less than 0.001 Kg"},
+		{quantity: 0.4, numberFormat: "#,###", label: "Less than 1 Kg"},
+	];
+	for (const {quantity, floatPrecision, numberFormat, label} of cases) {
+		const {factory} = salesWidgets({createElement: createRankingElement, floatPrecision, numberFormat});
+		const rank = new factory.custom_block();
+		rank.body = createRankingElement("<div>");
+		rank.render_ranking({rows: [{item_code: "SKU", quantity, uom: "Kg"}]});
+		const [chart] = rank.body.children;
+		const [column] = chart.children;
+		const [, track] = column.children;
+		assert.equal(track.children[0].attrs.text, label);
+		assert.equal(column.attrs.style, "--aki-sales-ranking-share: 1");
+	}
+});
 
 test("the Selling total uses the chosen fiscal year and the detail uses the same scope", async () => {
 	for (const workspace of ["Selling", "Other Workspace"]) {

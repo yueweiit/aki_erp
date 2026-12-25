@@ -80,6 +80,22 @@
 		return currency ? currency + " " + amount : amount;
 	}
 
+	function format_ranked_quantity(quantity, uom) {
+		const unit = __(uom);
+		if (quantity >= 1 || quantity <= 0) {
+			return `${frappe.format(quantity, {fieldtype: "Float"}, {inline: true})} ${unit}`;
+		}
+
+		const number_format = get_number_format();
+		const precision = get_number_format_info(number_format).decimal_str
+			? cint(frappe.boot.sysdefaults?.float_precision) || cint(frappe.defaults.get_default("float_precision")) || 3
+			: 0;
+		const minimum = 1 / 10 ** precision;
+		const amount = format_number(Math.max(minimum, quantity), number_format, precision);
+		const label = `${amount} ${unit}`;
+		return quantity < minimum ? __("Less than {0}", [label]) : label;
+	}
+
 	function sales_notes(result) {
 		return [
 			result.history_unavailable && __("Sales archive could not be read"),
@@ -445,18 +461,29 @@
 					].join(" · "));
 				}
 				if (data.rows.length) {
-					const list = $("<ol>", {class: "aki-sales-ranking-list"}).appendTo(this.body);
-					list[0].style.setProperty("--aki-ranking-rows", Math.ceil(data.rows.length / 2));
-					data.rows.forEach(({item_code, item_name, quantity, uom}, index) => {
-						const row = $("<li>").appendTo(list);
-						$("<span>", {class: "text-muted", text: index + 1}).appendTo(row);
+					const labels = data.rows.map(({internal_model, item_code}) =>
+						String(internal_model ?? "").trim() || `${__("Item Code")} ${item_code}`
+					);
+					const max_quantity = Math.max(...data.rows.map(row => Number(row.quantity)));
+					const list = $("<ol>", {
+						class: "aki-sales-ranking-list", role: "list", "aria-label": __("Ranked by ordered quantity"),
+						style: `--aki-sales-ranking-columns: ${data.rows.length}`,
+					}).appendTo(this.body);
+					data.rows.forEach(({item_code, quantity, uom}, index) => {
+						const value = Number(quantity);
+						const row = $("<li>", {
+							style: `--aki-sales-ranking-share: ${value / max_quantity}`,
+						}).appendTo(list);
 						const product = $("<div>", {class: "aki-sales-ranking-product"}).appendTo(row);
-						$("<div>", {text: item_name || item_code}).appendTo(product);
-						if (item_name && item_name !== item_code) {
+						const label = labels[index];
+						$("<div>", {class: "aki-sales-ranking-model", text: label}).appendTo(product);
+						if (labels.indexOf(label) !== labels.lastIndexOf(label)) {
 							$("<div>", {class: "text-muted small", text: item_code}).appendTo(product);
 						}
-						const formatted = frappe.format(quantity, {fieldtype: "Float"}, {inline: true});
-						$("<span>", {class: "aki-sales-ranking-quantity", text: `${formatted} ${__(uom)}`}).appendTo(row);
+						const track = $("<div>", {class: "aki-sales-ranking-track"}).appendTo(row);
+						$("<span>", {class: "aki-sales-ranking-quantity", text: format_ranked_quantity(value, uom)})
+							.appendTo(track);
+						$("<span>", {class: "aki-sales-ranking-bar", "aria-hidden": "true"}).appendTo(track);
 					});
 				} else {
 					$("<div>", {class: "text-muted", role: "status", text: __("No data matching the current filters.")})

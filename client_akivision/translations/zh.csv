@@ -2026,6 +2026,7 @@ Sales statistics filters,销售统计筛选
 Filter,筛选,Sales dashboard
 Top 10 Selling Products,热销产品 TOP10
 Ranked by ordered quantity,按订购数量排名
+Less than {0},小于 {0}
 Verified archived order lines included.,已纳入可核实的历史订单明细。
 Some archived order lines could not be verified.,部分历史订单明细待核对，暂未计入。
 Unable to load the product ranking.,暂时无法读取热销产品榜单。

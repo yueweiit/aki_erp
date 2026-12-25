@@ -70,7 +70,8 @@ def _item_masters(codes):
 	permitted = get_permitted_fields("Item")
 	if "stock_uom" not in permitted:
 		return {}
-	fields = ["name", "stock_uom", *(field for field in ("item_name", "variant_of") if field in permitted)]
+	fields = ["name", "stock_uom"]
+	fields.extend(field for field in ("item_name", "custom_internal_model", "variant_of") if field in permitted)
 	return {
 		item.name: item
 		for batch in create_batch(sorted(codes), BATCH_SIZE)
@@ -171,6 +172,7 @@ def get_sales_product_ranking(filters=None):
 			{
 				"item_code": code,
 				"item_name": getattr(items.get(code), "item_name", None) or names.get(code),
+				"internal_model": getattr(items.get(code), "custom_internal_model", None) or None,
 				"quantity": totals[code],
 				"uom": units[code],
 			}

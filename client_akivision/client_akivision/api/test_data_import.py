@@ -1078,7 +1078,7 @@ class TestSalesDocumentImport(TestCase):
 
 	def test_selling_product_ranking_uses_order_quantity_and_verified_archive_lines(self):
 		from client_akivision.client_akivision.api import sales_import_history as history
-		from client_akivision.utils.sales_product_ranking import get_sales_product_ranking
+		from client_akivision.utils import sales_product_ranking as ranking
 
 		company = self.prefix + "-Ranking"
 		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company,
@@ -1087,9 +1087,11 @@ class TestSalesDocumentImport(TestCase):
 		frappe.get_doc({"doctype": "Fiscal Year", "name": fiscal_year, "year": fiscal_year,
 			"year_start_date": "2025-04-01", "year_end_date": "2026-03-31"}).db_insert()
 		item_a, item_b = (f"{self.prefix}-{code}" for code in ("A", "B"))
+		internal_model = f"{self.prefix}-MODEL"
 		for item_code in (item_a, item_b):
 			frappe.get_doc({"doctype": "Item", "name": item_code, "item_code": item_code,
-				"item_name": item_code, "stock_uom": "Nos"}).db_insert()
+				"item_name": item_code, "stock_uom": "Nos",
+				"custom_internal_model": internal_model if item_code == item_a else None}).db_insert()
 		frappe.get_doc({"doctype": "UOM Conversion Detail", "parent": item_a, "parenttype": "Item",
 			"parentfield": "uoms", "uom": "Box", "conversion_factor": 6}).db_insert()
 
@@ -1122,17 +1124,27 @@ class TestSalesDocumentImport(TestCase):
 		history.archive_source(task, history.get_history(task)["source_hash"])
 
 		filters = {"company": company, "fiscal_year": fiscal_year}
-		result = get_sales_product_ranking(filters)
+		result = ranking.get_sales_product_ranking(filters)
 		self.assertEqual(result["fiscal_year"], fiscal_year)
 		self.assertTrue(result["history_included"])
 		self.assertTrue(result["history_incomplete"])
 		self.assertEqual([(row["item_code"], row["quantity"], row["uom"]) for row in result["rows"]],
 			[(item_a, 16, "Nos"), (item_b, 16, "Nos")])
-		closed = get_sales_product_ranking({**filters, "include_closed_orders": 1})
+		self.assertEqual([row["internal_model"] for row in result["rows"]], [internal_model, None])
+		closed = ranking.get_sales_product_ranking({**filters, "include_closed_orders": 1})
 		self.assertEqual((closed["rows"][0]["item_code"], closed["rows"][0]["quantity"]), (item_b, 36))
-		all_years = get_sales_product_ranking({**filters, "all_years": 1})
+		all_years = ranking.get_sales_product_ranking({**filters, "all_years": 1})
 		self.assertEqual((all_years["fiscal_year"], all_years["rows"][0]["quantity"]), (None, 76))
-		self.assertEqual(get_sales_product_ranking({**filters, "fiscal_year": "2024"})["rows"], [])
+		self.assertEqual(ranking.get_sales_product_ranking({**filters, "fiscal_year": "2024"})["rows"], [])
+
+		permitted = ranking.get_permitted_fields("Item")
+		with patch.object(ranking, "get_permitted_fields", return_value=[
+			field for field in permitted if field != "custom_internal_model"
+		]):
+			masked = ranking.get_sales_product_ranking(filters)
+		self.assertEqual(
+			[(row["internal_model"], row["quantity"]) for row in masked["rows"]], [(None, 16), (None, 16)]
+		)
 
 	def test_selling_product_ranking_deduplicates_exported_ids_and_preserves_stock_quantities(self):
 		from client_akivision.client_akivision.api import sales_import_history as history
