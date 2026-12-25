@@ -115,7 +115,7 @@ def on_gl_source_cancel(doc, method=None):
 	try:
 		frappe.enqueue(
 			"china_finance.services.voucher.process_cancellation_snapshot",
-			queue="short",
+			queue="default",
 			enqueue_after_commit=True,
 			source_doctype=doc.doctype,
 			source_name=doc.name,

@@ -1,10 +1,13 @@
 import hashlib
 import json
+from functools import partial
 from pathlib import Path
 
 import frappe
 from frappe import _
-from frappe.utils import cint, flt, now_datetime
+from frappe.utils import add_to_date, cint, flt, now_datetime
+from frappe.utils.background_jobs import get_queues_timeout, is_job_enqueued
+from redis.exceptions import LockError
 
 from china_finance.services.archive import get_file_doc
 from china_finance.services.invoice_recognition_provider import get_provider
@@ -12,6 +15,7 @@ from china_finance.services.invoice_recognition_provider import get_provider
 
 ALLOWED_ROLES = ("System Manager", "Accounts Manager", "China Tax User")
 ALLOWED_EXTENSIONS = {".pdf", ".png", ".jpg", ".jpeg", ".ofd"}
+RECOGNITION = "China Tax Invoice Recognition"
 INVOICE_FIELDS = (
 	"invoice_type", "invoice_number", "invoice_code", "invoice_date", "seller_name", "seller_tax_id",
 	"buyer_name", "buyer_tax_id", "currency", "invoice_status",
@@ -84,8 +88,11 @@ def recognize_invoice_for_form(company, direction, source_file):
 @frappe.whitelist()
 def recognize_invoice(name):
 	_require_role()
-	doc = frappe.get_doc("China Tax Invoice Recognition", name)
+	doc = frappe.get_doc(RECOGNITION, name, for_update=True)
 	doc.check_permission("write")
+	if doc.status == "Queued":
+		_schedule_recognition(doc.name, doc.queued_by or doc.owner)
+		return {"name": doc.name, "status": "Queued"}
 	if doc.status not in ("Draft", "Failed", "Needs Review"):
 		frappe.throw(_("当前状态不允许发起识别"))
 	settings = _get_settings(doc.company)
@@ -99,21 +106,77 @@ def recognize_invoice(name):
 	)
 	if existing:
 		frappe.throw(_("该电子原件已有识别任务：{0}").format(existing))
-	doc.db_set("status", "Queued", update_modified=False)
-	doc.db_set("error_message", None, update_modified=False)
-	frappe.enqueue("china_finance.services.invoice_recognition.run_invoice_recognition", queue="short", job_name=f"invoice-recognition:{doc.name}", name=doc.name)
+	frappe.db.set_value(RECOGNITION, doc.name, {
+		"status": "Queued", "error_message": None, "queued_by": frappe.session.user,
+		"started_on": None, "completed_on": None,
+	}, update_modified=False)
+	_schedule_recognition(doc.name, frappe.session.user)
 	return {"name": doc.name, "status": "Queued"}
 
 
-def run_invoice_recognition(name):
-	"""Queue worker entry point. It always preserves the task and records failure."""
-	doc = frappe.get_doc("China Tax Invoice Recognition", name)
+def _schedule_recognition(name, user):
+	frappe.db.set_value(RECOGNITION, name, "next_queue_attempt", add_to_date(now_datetime(), minutes=1),
+		update_modified=False)
+	frappe.db.after_commit.add(partial(_dispatch_recognition, name, user))
+
+
+def _dispatch_recognition(name, user):
+	job_id = f"invoice-recognition:{name}"
+	try:
+		with frappe.cache.lock(frappe.cache.make_key(job_id), timeout=30, blocking=False):
+			if not is_job_enqueued(job_id):
+				frappe.enqueue(run_invoice_recognition, queue="long", job_id=job_id,
+					deduplicate=True, name=name, requested_by=user)
+	except LockError:
+		return
+	except Exception:
+		# Queued is the durable request. The next scheduler pass can redispatch it.
+		frappe.logger("china_finance").warning("Invoice recognition %s is awaiting dispatch.", name, exc_info=True)
+
+
+def recover_recognition_queue():
+	now = now_datetime()
+	queued = frappe.get_all(RECOGNITION, filters={"status": "Queued"},
+		or_filters=[["next_queue_attempt", "is", "not set"], ["next_queue_attempt", "<=", now]],
+		order_by="next_queue_attempt, name", limit=50, pluck="name")
+	for name in queued:
+		doc = frappe.db.get_value(RECOGNITION, {"name": name, "status": "Queued"},
+			["queued_by", "owner", "next_queue_attempt"], as_dict=True, for_update=True, skip_locked=True)
+		if doc and (not doc.next_queue_attempt or doc.next_queue_attempt <= now):
+			_schedule_recognition(name, doc.queued_by or doc.owner)
+
+	# A worker killed after claiming the task cannot safely retry an external call.
+	timeout = get_queues_timeout()["long"]
+	cutoff = add_to_date(now, seconds=-(timeout + 60))
+	stale = frappe.get_all(RECOGNITION, filters={"status": "Processing", "started_on": ["<=", cutoff]},
+		order_by="started_on, name", limit=50, pluck="name")
+	for name in stale:
+		if is_job_enqueued(f"invoice-recognition:{name}"):
+			continue
+		if frappe.db.get_value(RECOGNITION, {"name": name, "status": "Processing", "started_on": ["<=", cutoff]},
+			"name", for_update=True, skip_locked=True):
+			_record_recognition_failure(name, _("Invoice recognition stopped before returning a result. Start it again."))
+
+
+def run_invoice_recognition(name, requested_by=None):
+	"""Claim before calling the provider so only one worker can start recognition."""
+	doc = frappe.get_doc(RECOGNITION, name, for_update=True)
 	if doc.status != "Queued":
 		return
-	doc.db_set("status", "Processing", update_modified=False)
-	doc.db_set("started_on", now_datetime(), update_modified=False)
+	frappe.db.set_value(RECOGNITION, name, {
+		"status": "Processing", "started_on": now_datetime(), "next_queue_attempt": None,
+	}, update_modified=False)
+	frappe.db.commit()
+	worker_user = frappe.session.user
 	try:
+		recognition_user = doc.queued_by or requested_by or worker_user
+		if recognition_user != worker_user:
+			frappe.set_user(recognition_user)
+		_require_role()
+		doc.check_permission("write")
 		settings = _get_settings(doc.company)
+		if not cint(settings.invoice_recognition_enabled):
+			frappe.throw(_("当前公司未启用发票识别"))
 		file_doc = _validate_file(doc.company, doc.source_file, settings)
 		provider = get_provider(settings)
 		result = provider.recognize(file_doc, {"company": doc.company, "direction": doc.direction})
@@ -132,11 +195,17 @@ def run_invoice_recognition(name):
 		doc.db_set("completed_on", now_datetime(), update_modified=False)
 	except Exception as exc:
 		frappe.db.rollback()
-		frappe.db.set_value("China Tax Invoice Recognition", name, {
-			"status": "Failed", "completed_on": now_datetime(), "error_message": str(exc),
-		}, update_modified=False)
-		frappe.db.commit()
+		_record_recognition_failure(name, str(exc))
 		frappe.log_error(title=f"Invoice recognition failed: {name}", message=frappe.get_traceback())
+	finally:
+		if frappe.session.user != worker_user:
+			frappe.set_user(worker_user)
+
+
+def _record_recognition_failure(name, message):
+	frappe.db.set_value(RECOGNITION, name, {
+		"status": "Failed", "completed_on": now_datetime(), "error_message": message,
+	}, update_modified=False)
 
 
 @frappe.whitelist()

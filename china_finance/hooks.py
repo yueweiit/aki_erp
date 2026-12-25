@@ -319,6 +319,7 @@ permission_query_conditions = {
 # ---------------
 
 scheduler_events = {
+	"all": ["china_finance.services.invoice_recognition.recover_recognition_queue"],
 	"daily": ["china_finance.tasks.backfill_voucher_snapshots", "china_finance.services.voucher_recycle_bin.purge_expired_recycle_bin"],
 }
 

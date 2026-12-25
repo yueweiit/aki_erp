@@ -2,10 +2,12 @@ frappe.ui.form.on("China Tax Invoice Recognition", {
 	refresh(frm) {
 		setup_recognition_polling(frm);
 		if (frm.is_new()) return;
-		if (["Draft", "Failed", "Needs Review"].includes(frm.doc.status)) {
-			frm.add_custom_button(__("开始识别"), () => frappe.call({
+		if (["Draft", "Queued", "Failed", "Needs Review"].includes(frm.doc.status)) {
+			const label = frm.doc.status === "Queued" ? __("Retry Recognition Dispatch") : __("开始识别");
+			frm.add_custom_button(label, () => frappe.call({
 				method: "china_finance.services.invoice_recognition.recognize_invoice",
 				args: { name: frm.doc.name },
+				type: "POST",
 				freeze: true,
 				freeze_message: __("正在提交发票识别任务"),
 				callback: () => frm.reload_doc(),

@@ -215,3 +215,9 @@ Confirmed reconciliation line {0} differs from the posted delivery amount. Recon
 Enter a reason for the partial settlement of item {0}.,请填写物料 {0} 的部分结算原因。
 Delivery notes in one settlement invoice must have matching tax and charge rows.,同一张结算发票的送货单必须使用一致的税费明细。
 "The invoice net amount, taxes or total differ from the confirmed settlement.",发票的不含税金额、税额或合计与已确认的结算金额不一致。
+Recognition Requested By,识别申请人
+Next Dispatch Attempt,下次投递时间
+Retry Recognition Dispatch,重新投递识别
+Invoice recognition stopped before returning a result. Start it again.,发票识别已中断且未返回结果，请重新发起识别。
+Use the invoice recognition actions to change its status.,请通过发票识别操作更新任务状态。
+Wait for invoice recognition before changing the source.,请等待识别结束后再更换发票原件。
