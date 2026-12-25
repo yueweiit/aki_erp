@@ -1593,10 +1593,10 @@ class WorkOrder(Document):
 
 	def update_reserved_qty_for_production(self, items=None):
 		"""update reserved_qty_for_production in bins"""
-		for d in self.required_items:
-			if d.source_warehouse:
-				stock_bin = get_bin(d.item_code, d.source_warehouse)
-				stock_bin.update_reserved_qty_for_production()
+		item_warehouses = {(row.item_code, row.source_warehouse) for row in self.required_items if row.source_warehouse}
+		for item_code, warehouse in sorted(item_warehouses):
+			stock_bin = get_bin(item_code, warehouse)
+			stock_bin.update_reserved_qty_for_production()
 
 	@frappe.whitelist()
 	def get_items_and_operations_from_bom(self):

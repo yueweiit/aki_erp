@@ -627,16 +627,16 @@ class SalesOrder(SellingController):
 
 	def update_reserved_qty(self, so_item_rows=None):
 		"""update requested qty (before ordered_qty is updated)"""
-		item_wh_list = []
+		item_warehouses = set()
 
 		def _valid_for_reserve(item_code, warehouse):
 			if (
 				item_code
 				and warehouse
-				and [item_code, warehouse] not in item_wh_list
+				and (item_code, warehouse) not in item_warehouses
 				and frappe.get_cached_value("Item", item_code, "is_stock_item")
 			):
-				item_wh_list.append([item_code, warehouse])
+				item_warehouses.add((item_code, warehouse))
 
 		for d in self.get("items"):
 			if (not so_item_rows or d.name in so_item_rows) and not d.delivered_by_supplier:
@@ -647,7 +647,7 @@ class SalesOrder(SellingController):
 				else:
 					_valid_for_reserve(d.item_code, d.warehouse)
 
-		for item_code, warehouse in item_wh_list:
+		for item_code, warehouse in sorted(item_warehouses):
 			update_bin_qty(item_code, warehouse, {"reserved_qty": get_reserved_qty(item_code, warehouse)})
 
 	def on_update_after_submit(self):

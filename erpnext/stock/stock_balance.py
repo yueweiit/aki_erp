@@ -4,7 +4,7 @@
 
 import frappe
 from frappe.query_builder.functions import Coalesce, Sum
-from frappe.utils import cstr, flt, now, nowdate, nowtime
+from frappe.utils import cstr, flt, nowdate, nowtime
 
 from erpnext.controllers.stock_controller import create_repost_item_valuation_entry
 
@@ -263,17 +263,12 @@ def update_bin_qty(item_code, warehouse, qty_dict=None):
 	from erpnext.stock.utils import get_bin
 
 	bin = get_bin(item_code, warehouse)
-	mismatch = False
-	for field, value in qty_dict.items():
-		if flt(bin.get(field)) != flt(value):
-			bin.set(field, flt(value))
-			mismatch = True
-
-	bin.modified = now()
-	if mismatch:
+	changes = {field: flt(value) for field, value in qty_dict.items() if flt(bin.get(field)) != flt(value)}
+	if changes:
+		bin.update(changes)
 		bin.set_projected_qty()
-		bin.db_update()
-		bin.clear_cache()
+		changes["projected_qty"] = bin.projected_qty
+		frappe.db.set_value("Bin", bin.name, changes)
 
 
 def set_stock_balance_as_per_serial_no(

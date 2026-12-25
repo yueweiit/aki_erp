@@ -3,10 +3,12 @@
 
 
 import json
+from decimal import Decimal, ROUND_HALF_UP
 
 import frappe
 from frappe import _
-from frappe.utils import cint, cstr, flt, getdate
+from frappe.query_builder.functions import Cast_
+from frappe.utils import cint, cstr, flt, getdate, now
 
 from erpnext.stock.doctype.item.item import get_last_purchase_details, validate_end_of_life
 
@@ -19,8 +21,9 @@ def update_last_purchase_rate(doc, is_submit) -> None:
 
 	this_purchase_date = getdate(doc.get("posting_date") or doc.get("transaction_date"))
 
+	rates = {}
 	for d in doc.get("items"):
-		if d.get("is_free_item"):
+		if not d.item_code or d.get("is_free_item"):
 			continue
 
 		# get last purchase details
@@ -39,11 +42,39 @@ def update_last_purchase_rate(doc, is_submit) -> None:
 				last_purchase_rate = flt(d.base_net_rate) / flt(d.conversion_factor)
 			# Check if item code is present
 			# Conversion factor should not be mandatory for non itemized items
-			elif d.item_code:
+			else:
 				frappe.throw(_("UOM Conversion factor is required in row {0}").format(d.idx))
 
-		# update last purchsae rate
-		frappe.db.set_value("Item", d.item_code, "last_purchase_rate", flt(last_purchase_rate))
+		# Last line wins when a submitted voucher repeats an item.
+		rates[d.item_code] = flt(last_purchase_rate)
+
+	if not rates:
+		return
+
+	item = frappe.qb.DocType("Item")
+	# A conditional UPDATE can lock the Item even when the rate is equal.
+	# Read exact stored decimals in one non-locking query before attempting any writes.
+	stored_rates = dict(
+		frappe.qb.from_(item)
+		.select(item.name, Cast_(item.last_purchase_rate, "varchar"))
+		.where(item.name.isin(list(rates)))
+		.run()
+	)
+	for item_code, rate in sorted(rates.items()):
+		rate = Decimal(str(rate)).quantize(Decimal("0.000000001"), rounding=ROUND_HALF_UP)
+		stored_rate = stored_rates.get(item_code)
+		if stored_rate is not None and Decimal(stored_rate) == rate:
+			continue
+		# Recheck when writing because another purchase may already have changed it to this rate.
+		(
+			frappe.qb.update(item)
+			.set(item.last_purchase_rate, rate)
+			.set(item.modified, now())
+			.set(item.modified_by, frappe.session.user)
+			.where((item.name == item_code) & ((item.last_purchase_rate != rate) | item.last_purchase_rate.isnull()))
+		).run()
+		if frappe.db._cursor.rowcount:
+			frappe.clear_document_cache("Item", item_code)
 
 
 def defer_purchase_warehouse(doc, *, for_default=False) -> bool:

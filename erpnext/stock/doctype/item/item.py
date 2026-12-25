@@ -1255,10 +1255,10 @@ def get_last_purchase_details(item_code, doc_name=None, conversion_rate=1.0):
 	"""returns last purchase details in stock uom"""
 	# get last purchase order item details
 
-	last_purchase_order = get_purchase_voucher_details("Purchase Order", item_code, doc_name)
+	last_purchase_order = get_purchase_voucher_details("Purchase Order", item_code, doc_name, limit=1)
 
 	# get last purchase receipt item details
-	last_purchase_receipt = get_purchase_voucher_details("Purchase Receipt", item_code, doc_name)
+	last_purchase_receipt = get_purchase_voucher_details("Purchase Receipt", item_code, doc_name, limit=1)
 
 	purchase_order_date = getdate(
 		last_purchase_order and last_purchase_order[0].transaction_date or "1900-01-01"
@@ -1279,7 +1279,7 @@ def get_last_purchase_details(item_code, doc_name=None, conversion_rate=1.0):
 		purchase_date = purchase_receipt_date
 
 	else:
-		last_purchase_invoice = get_purchase_voucher_details("Purchase Invoice", item_code, doc_name)
+		last_purchase_invoice = get_purchase_voucher_details("Purchase Invoice", item_code, doc_name, limit=1)
 
 		if last_purchase_invoice:
 			last_purchase = last_purchase_invoice[0]
@@ -1311,7 +1311,7 @@ def get_last_purchase_details(item_code, doc_name=None, conversion_rate=1.0):
 	return out
 
 
-def get_purchase_voucher_details(doctype, item_code, document_name=None):
+def get_purchase_voucher_details(doctype, item_code, document_name=None, *, limit=None):
 	parent_doc = frappe.qb.DocType(doctype)
 	child_doc = frappe.qb.DocType(doctype + " Item")
 
@@ -1344,7 +1344,7 @@ def get_purchase_voucher_details(doctype, item_code, document_name=None):
 		query = query.select(parent_doc.transaction_date)
 		query = query.orderby(parent_doc.transaction_date, parent_doc.name, order=Order.desc)
 
-	return query.run(as_dict=1)
+	return (query.limit(limit) if limit is not None else query).run(as_dict=1)
 
 
 def check_stock_uom_with_bin(item, stock_uom):
