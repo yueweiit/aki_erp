@@ -9,6 +9,7 @@ from client_akivision.utils import access_policy as policy
 from client_akivision.utils import amount_protection, job_scope, sample_loan_access
 from client_akivision.utils import job_profiles as jobs
 from client_akivision.utils import kpi_page_permissions as kpi
+from client_akivision.utils import order_ledger
 from client_akivision.utils.operations_management import DASHBOARD_SIDEBAR_NAME
 from client_akivision.utils.workspace_sidebar import is_plain_link
 
@@ -20,11 +21,13 @@ READER_ROLES = {
 COMMON = {"All", "Guest", "Desk User", "Employee", "System User", policy.WAREHOUSE_SCOPE}
 HEADINGS = {"Section Break", "Card Break", "Sidebar Item Group"}
 JOB_PAGES = {"operations-kpi-dashboard", "project-progress-timeout", "business-form-overview",
-	"sales-products", "sales-order-entry", "project-workbench"}
+	"sales-products", "sales-order-entry", "project-workbench", *order_ledger.PAGES}
 
 
 def page_available(name):
 	"""Additional AKI constraints, shared with Page.is_permitted and the route guard."""
+	if name in order_ledger.PAGES:
+		return bool(order_ledger.companies(order_ledger.PAGES[name]))
 	if name == "sales-order-entry":
 		from client_akivision.utils.sales_order_entry import can_create_sales_order
 		return can_create_sales_order()
@@ -384,7 +387,7 @@ def configure(bootinfo):
 	if protected:
 		_protect_workspaces(bootinfo)
 	for target in JOB_PAGES:
-		standalone = target in {"project-progress-timeout", "business-form-overview"}
+		standalone = target in {"project-progress-timeout", "business-form-overview", *order_ledger.PAGES}
 		if target in pages and (not limited or standalone) and page_available(target):
 			allowed_targets.add(target)
 		else:
@@ -420,6 +423,7 @@ def configure(bootinfo):
 	if protected:
 		denied_pages.add("dashboard-view")
 	bootinfo["aki_permission_policy"]["denied_pages"] = sorted(denied_pages)
+	order_ledger.add_sidebar_entries(bootinfo)
 
 	def allowed(row, key):
 		target, kind = row.get("link_to"), row.get("link_type")

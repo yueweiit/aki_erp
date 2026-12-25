@@ -1,0 +1,15 @@
+{
+ "doctype": "Page",
+ "name": "order-receivables",
+ "page_name": "order-receivables",
+ "module": "Client Akivision",
+ "title": "Order Receivables",
+ "standard": "Yes",
+ "system_page": 0,
+ "roles": [
+  {
+   "role": "Desk User"
+  }
+ ],
+ "modified": "2026-12-25 16:35:00.000000"
+}

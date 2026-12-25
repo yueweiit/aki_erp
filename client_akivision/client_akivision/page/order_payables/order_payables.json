@@ -1,0 +1,15 @@
+{
+ "doctype": "Page",
+ "name": "order-payables",
+ "page_name": "order-payables",
+ "module": "Client Akivision",
+ "title": "Order Payables",
+ "standard": "Yes",
+ "system_page": 0,
+ "roles": [
+  {
+   "role": "Desk User"
+  }
+ ],
+ "modified": "2026-12-25 16:35:00.000000"
+}

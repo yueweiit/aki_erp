@@ -82,6 +82,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
+	"/assets/client_akivision/css/order_ledger.css?v=2026122501",
 	"/assets/client_akivision/css/job_home.css?v=2026122204",
 	"/assets/client_akivision/css/desk_layout.css?v=2026122402",
 	"/assets/client_akivision/css/sales_product_ranking.css?v=2026122504",
@@ -123,6 +124,8 @@ web_include_css = "/assets/client_akivision/css/company_login_logo.css?v=2026110
 # include js in page
 # page_js = {"page" : "public/js/file.js"}
 page_js = {
+	"order-receivables": "public/js/order_ledger.js",
+	"order-payables": "public/js/order_ledger.js",
 	"supplier-purchase-consolidation": "public/js/supplier_purchase_consolidation.js",
 	"project-workbench": "public/js/project_completion_time.js",
 }
@@ -183,6 +186,8 @@ doctype_js["Item"] = _item_scripts + ["public/js/item_purchase_average.js", "pub
 doctype_js["Sales Order"].append("public/js/sales_product_stock.js")
 doctype_js["Sales Order"].append("public/js/sales_order_pricing.js")
 doctype_js["Sales Order"].append("public/js/sales_order_export.js")
+for _dt in ("Sales Order", "Purchase Order"):
+	doctype_js[_dt].append("public/js/order_ledger_link.js")
 doctype_list_js = {
 	"Sample Loan Out": "public/js/sample_loan_list.js",
 	"Sample Loan In": "public/js/sample_loan_list.js",
@@ -929,6 +934,8 @@ after_migrate.append("client_akivision.utils.temporary_customer.ensure_schema")
 after_install.append("client_akivision.utils.temporary_customer.ensure_schema")
 after_migrate.append("client_akivision.utils.sales_order_entry.ensure_schema")
 after_install.append("client_akivision.utils.sales_order_entry.ensure_schema")
+after_install.append("client_akivision.utils.order_ledger.install")
+after_migrate.append("client_akivision.utils.order_ledger.install")
 doctype_js["Project"].append("public/js/project_purchasing.js")
 doc_events["Project"]["validate"].append("client_akivision.utils.project_purchasing.validate_links")
 
@@ -953,7 +960,12 @@ for _dt in ("Delivery Note", "Sales Invoice"):
 	_aki_add_event(_dt, "before_mapping", "client_akivision.utils.sales_order_fields.keep_target_pricing_policy")
 
 
+for _dt in ("Customer", "Supplier"):
+	_aki_add_event(_dt, "after_rename", "client_akivision.utils.order_ledger.rename_party")
+
 for _dt in ("Sales Order", "Purchase Order"):
+	for _event in ("on_trash", "before_rename", "after_rename", "after_insert"):
+		_aki_add_event(_dt, _event, "client_akivision.utils.order_ledger.guard_order_identity")
 	_aki_add_event(_dt, "autoname", "client_akivision.utils.order_numbering.assign_order_name")
 	_aki_add_event(_dt, "before_validate", "client_akivision.utils.order_numbering.observe_explicit_order_name")
 	_aki_add_event(_dt, "on_trash", "client_akivision.utils.order_numbering.use_issued_prefix_for_delete")

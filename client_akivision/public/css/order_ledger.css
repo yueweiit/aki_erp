@@ -1,0 +1,86 @@
+.aki-ledger {
+	padding: var(--padding-md);
+	--ledger-border: 1px solid var(--border-color);
+}
+.aki-ledger .ledger-nav, .aki-ledger .ledger-filters, .aki-ledger .ledger-tools, .aki-ledger .ledger-pager,
+.aki-ledger-dialog .ledger-inputs {
+	display: flex;
+	gap: 8px;
+	align-items: center;
+	flex-wrap: wrap;
+}
+.aki-ledger .ledger-nav, .aki-ledger .ledger-tools, .aki-ledger .ledger-pager { margin: 6px 0 12px; }
+.aki-ledger .ledger-filters, .aki-ledger-dialog .ledger-inputs { align-items: flex-end; }
+.aki-ledger .ledger-nav select { width: auto; max-width: 230px; margin-left: auto; }
+.aki-ledger .ledger-filters label, .aki-ledger-dialog label {
+	display: block;
+	flex: 1 1 130px;
+	margin: 0;
+	font-weight: 400;
+	font-size: var(--text-sm);
+}
+.aki-ledger .ledger-filters label:first-child { flex-grow: 2; }
+.aki-ledger .ledger-filters .form-control, .aki-ledger-dialog .form-control { margin-top: 4px; }
+.aki-ledger .ledger-summary {
+	display: grid;
+	grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr));
+	gap: 10px;
+	margin: 15px 0 10px;
+}
+.aki-ledger .ledger-card {
+	border: var(--ledger-border);
+	padding: 12px 16px;
+	background: var(--card-bg);
+	border-radius: var(--border-radius-lg);
+	font-size: var(--text-sm);
+	color: var(--text-muted);
+}
+.aki-ledger .ledger-card strong {
+	display: block;
+	font-size: var(--text-xl);
+	color: var(--text-color);
+	margin-top: 4px;
+	font-variant-numeric: tabular-nums;
+}
+.aki-ledger .ledger-card.overdue strong, .aki-ledger .ledger-late { color: var(--red-600); }
+.aki-ledger .ledger-scroll, .aki-ledger-dialog .ledger-scroll {
+	overflow: auto;
+	max-height: 58vh;
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius-md);
+}
+.aki-ledger table, .aki-ledger-dialog table {
+	width: 100%;
+	border-collapse: separate;
+	border-spacing: 0;
+	font-size: var(--text-sm);
+}
+.aki-ledger :is(th, td), .aki-ledger-dialog :is(th, td) {
+	white-space: nowrap;
+	padding: 9px 10px;
+	border-bottom: 1px solid var(--border-color);
+	background: var(--card-bg);
+}
+.aki-ledger th, .aki-ledger-dialog th {
+	position: sticky;
+	top: 0;
+	z-index: 2;
+	background: var(--subtle-fg);
+	font-weight: 500;
+}
+.aki-ledger tr:hover td { background: var(--subtle-fg); }
+.aki-ledger .ledger-number { text-align: right; font-variant-numeric: tabular-nums; }
+.aki-ledger .ledger-link { color: var(--primary); text-decoration: underline; padding: 0; border: none; background: none; }
+.aki-ledger .ledger-actions .btn + .btn { margin-left: 5px; }
+.aki-ledger .ledger-actions { position: sticky; right: 0; border-left: var(--ledger-border); }
+.aki-ledger-dialog .ledger-inputs { gap: 14px; margin: 14px 0; }
+.aki-ledger-dialog .ledger-scroll { margin: 12px 0; max-height: 35vh; }
+.aki-ledger-dialog td input { min-width: 125px; text-align: right; }
+.aki-ledger-dialog .ledger-notice { margin: 8px 0; }
+@media (max-width: 768px) {
+	.aki-ledger .ledger-actions { position: static; }
+	.aki-ledger .ledger-nav select { margin-left: 0; }
+	.aki-ledger { padding: 8px; }
+	.aki-ledger .ledger-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+	.aki-ledger .ledger-card { padding: 8px; overflow-wrap: anywhere; }
+}

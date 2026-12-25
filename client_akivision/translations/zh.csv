@@ -3178,3 +3178,158 @@ Queue at Front,优先入队
 Next Dispatch Attempt,下次投递时间
 Coalescing Key,重算合并标识
 Pending Key,待执行任务标识
+AKI Order Cashier,AKI 收付款登记员
+AKI Order Payment,订单收付款登记
+AKI Order Payment Allocation,订单收付款分摊
+Acceptance Bill,承兑汇票
+Active Bank Reference Key,有效银行流水标识
+Agreed Payment Date,约定收付日期
+Allocated Amount,分摊金额
+Bank Reference,银行流水号
+Bank Transfer,银行转账
+By Customer,按客户
+By Order,按订单
+By Supplier,按供应商
+Cash,现金
+Check the length and format of the payment details.,请检查收付款信息的长度和格式。
+Check the payment method and select a date between ledger activation and today.,请检查收付款方式，日期应在台账启用日至今天之间。
+"Choose a PDF, PNG or JPEG payment proof.",请选择 PDF、PNG 或 JPEG 格式的收付款凭证。
+Choose a non-empty file up to 3 MB.,请选择不超过 3 MB 的非空文件。
+Choose a valid date range.,请选择有效的日期范围。
+Choose a valid date.,请选择有效日期。
+Choose a valid order payment action.,请选择有效的订单收付款操作。
+Choose between 1 and 100 distinct orders.,请选择 1 至 100 张不同的订单。
+"Choose orders for the same company, counterparty and currency.",请选择同一公司、同一往来单位、同一币种的订单。
+Clear Selection,取消选择
+Confirm Opening,确认期初
+Confirm Registration,确认登记
+Confirm Reversal,确认冲销
+"Confirm the opening balance first, including a zero balance.",请先核对期初累计收付金额，金额为 0 也需要确认。
+Confirm {0} opening balances,确认导入 {0} 条期初记录
+Customer Order Number,客户订单号
+Days Overdue,逾期天数
+Each payment or refund must be greater than zero.,每笔收付或退款金额必须大于 0。
+Enter a non-negative amount using the order currency precision.,请输入非负金额，小数位数应符合订单币种精度。
+Enter a reason for reversing the entire entry.,请填写整笔冲销的原因。
+Enter the cumulative amount before activation on {0}. Confirm 0 only after checking.,请填写 {0} 启用台账前已收或已付的累计净额。核对后确认未收付的，请填 0。
+Entry Kind,记录类型
+Order Paid in Full,已付清
+Collection Complete,已收清
+Import Opening Balances,导入期初金额
+Invalid order ledger filters.,台账筛选条件无效。
+Invalid registration ID. Refresh and try again.,登记标识无效，请刷新后重试。
+Last Payment Date,最后收付日期
+Ledger Status,收付状态
+Net Paid,已付净额
+Net Received,已收净额
+Not Collected,未收款
+No payment proof was attached.,这笔记录没有上传凭证。
+No records match the filters.,没有符合筛选条件的记录。
+Only an active entry can be reversed.,只能冲销有效的登记记录。
+Opening Amount,期初累计金额
+Order Opening Balance,期初金额
+Opening Template,下载期初模板
+Opening balance is unavailable or exceeds the order total.,该订单无需确认期初、已确认期初或期初金额超过订单总额。
+Order Allocations,订单分摊明细
+Order Balance,订单余额
+Order From,订单起始日期
+Order Payables,订单应付台账
+Order Payment,订单付款
+Order Payments,付款金额
+Order Payment History,收付款记录
+Order Receipt,订单收款
+Order Receivables,订单应收台账
+Order Status,订单状态
+Order To,订单截止日期
+Order Total at Registration,登记时订单总额
+Order Type,订单类型
+Order closed or payment exceeds the remaining balance. Refresh the ledger.,订单已关闭或本次金额超过剩余金额，请刷新台账。
+Order data changed. Preview the workbook again.,订单数据已变化，请重新预览表格。
+Order ledger updated.,订单台账已更新。
+Order or supplier,订单号或供应商
+"Order, counterparty or currency does not match the workbook.",订单、往来单位或币种与导入表格不一致。
+"Order, customer order or customer",系统订单号、客户订单号或客户
+Order Count,订单数
+Other,其他
+Overdue,已逾期
+Order Partly Paid,部分付款
+Partly Collected,部分收款
+Party,往来单位
+Party Code,往来单位编码
+Party Name,往来单位名称
+Payment Activity,收付流水
+Payment From,收付起始日期
+Payment Method,收付款方式
+Payment Proof,收付款凭证
+Payment To,收付截止日期
+Pending Opening Review,期初待核对
+Private Payment Proof,私有收付款凭证
+Procurement Specialist,采购员
+Proof Type,凭证类型
+Receipt Progress (%),到货进度（%）
+Amount Collected,收款金额
+Record Payment,登记付款
+Record Receipt,登记收款
+Record Refund,登记退款
+Refund,退款
+Order Refund Amount,退款金额
+Registered By,登记人员
+Registration ID,登记单号
+Request Digest,请求摘要
+Request ID,请求标识
+Order Payment Reversal,冲销
+Reversal Reason,冲销原因
+Reverse Entry,冲销整笔
+Reverse the previous due date before setting a new one.,请先在收付流水中冲销原约定日期，再设置新日期。
+Reverse the subsequent payments and refunds first.,请先冲销后续相关的收付款或退款记录。
+Order Payment Reversed By,冲销单号
+Reverses Entry,原登记单号
+Ledger Exception,异常待核对
+Rows {0} to {1},第 {0} 至 {1} 条
+Select an opening balance workbook.,请选择期初金额表格。
+Select the orders to allocate.,请选择需要分摊的订单。
+Set Due Date,设置约定日期
+Some orders are unavailable. Refresh and check your permissions.,部分订单不可用，请刷新并核对访问权限。
+System Order Number,系统订单号
+The allocation total must equal the transaction amount.,各订单分摊金额合计必须等于本次收付总额。
+The counterparty or currency changed. Review the payment history.,往来单位或币种已变更，请核对历史收付款记录。
+"The entire entry will be reversed, including every allocation below.",本次将冲销整笔登记，包含下方所有分摊订单。
+The ledger request failed. Check access and refresh.,台账请求失败，请检查权限并刷新。
+The refund exceeds the net amount registered.,退款金额不能超过该订单已登记的收付净额。
+This bank reference has already been registered.,该银行流水号已登记，请勿重复录入。
+This registration ID has already been used.,此登记标识已被使用，请核对是否已登记。
+Too many rows. Narrow the filters before exporting.,记录过多，请缩小筛选范围后再导出。
+Transaction Amount,本次收付总额
+Transaction Date,交易日期
+Order Unpaid,未付款
+Use the current XLSX template with 1 to 100 complete rows and no formulas.,请使用最新的 XLSX 期初模板，每次填写 1 至 100 条完整记录，不能使用公式。
+Use the order ledger to record or reverse payments.,请在订单台账中登记或冲销收付款。
+View Orders,查看订单
+You cannot access these order payments.,您无权访问这些订单的收付款信息。
+You cannot export these orders.,您无权导出这些订单。
+{0} orders selected,已选择 {0} 张订单
+"{0} pending opening review, {1} exceptions. Both are excluded from balance and overdue totals.",{0} 张订单期初待核对，{1} 张订单存在异常。订单余额和逾期金额合计暂不包含这些订单。
+Order Ledger Verification Pending,待核对
+Up to 100 pending orders are filled in when export is allowed. Blank amounts are skipped.,有导出权限时，模板会带出最多 100 张待核对订单。金额留空将跳过该行。
+Acceptance,承兑汇票,AKI Order Payment
+Opening,期初金额,AKI Order Payment
+Payment,收付款,AKI Order Payment
+Reversal,冲销,AKI Order Payment
+Reversed By,冲销单号,AKI Order Payment
+Terms,约定收付日期,AKI Order Payment
+Reconcile,确认金额变更,AKI Order Payment
+"Order numbers with ledger history cannot be deleted, renamed or reused.",订单已有台账记录，不能删除、改号或复用该订单号。
+The order amount change is no longer available. Refresh the ledger.,当前订单没有可确认的金额变更，请刷新台账。
+Refund the excess before confirming the order amount change.,请先退回超收或超付的金额，再确认订单金额变更。
+Confirm the order amount change before registering another payment.,请先确认订单金额变更，再登记新的收付款。
+Select a single order for this action.,此操作一次只能选择一张订单。
+Order totals or payments changed. Refresh and review the amounts again.,订单总额或收付款金额已变化，请刷新台账并重新核对。
+Enter the reason for confirming the order amount change.,请填写确认订单金额变更的原因。
+Order amount confirmations are audit records and cannot be reversed.,订单金额确认记录用于核对留痕，不能冲销。
+Last Confirmed Order Total,最近确认的订单总额
+Previous Confirmed Order Total,变更前订单总额
+Confirm Order Amount Change,确认金额变更
+Refund required: {0},需退款 {0}
+Order amount changed,订单金额已变更
+Check the previous and current order totals. Confirmation keeps all payments and refunds unchanged.,请核对变更前后的订单总额。确认后，原有收付款和退款记录保持不变。
+Reason for Confirmation,确认原因

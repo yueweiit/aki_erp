@@ -1,0 +1,164 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Order Payment",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "istable": 0,
+ "autoname": "hash",
+ "permissions": [],
+ "field_order": [
+  "order_type",
+  "entry_kind",
+  "company",
+  "party",
+  "currency",
+  "posting_date",
+  "amount",
+  "payment_method",
+  "bank_reference",
+  "reference_key",
+  "request_id",
+  "request_digest",
+  "remarks",
+  "due_date",
+  "reverses",
+  "reversed_by",
+  "proof_type",
+  "proof_content",
+  "allocations"
+ ],
+ "fields": [
+  {
+   "fieldname": "order_type",
+   "label": "Order Type",
+   "fieldtype": "Select",
+   "reqd": 1,
+   "options": "Sales Order\nPurchase Order"
+  },
+  {
+   "fieldname": "entry_kind",
+   "label": "Entry Kind",
+   "fieldtype": "Select",
+   "reqd": 1,
+   "options": "Opening\nPayment\nRefund\nTerms\nReconcile\nReversal"
+  },
+  {
+   "fieldname": "company",
+   "label": "Company",
+   "fieldtype": "Link",
+   "reqd": 1,
+   "options": "Company",
+   "search_index": 1
+  },
+  {
+   "fieldname": "party",
+   "label": "Party",
+   "fieldtype": "Data",
+   "search_index": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "currency",
+   "label": "Currency",
+   "fieldtype": "Link",
+   "reqd": 1,
+   "options": "Currency"
+  },
+  {
+   "fieldname": "posting_date",
+   "label": "Posting Date",
+   "fieldtype": "Date",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "amount",
+   "label": "Amount",
+   "fieldtype": "Currency",
+   "reqd": 0,
+   "options": "currency"
+  },
+  {
+   "fieldname": "payment_method",
+   "label": "Payment Method",
+   "fieldtype": "Select",
+   "reqd": 0,
+   "options": "\nBank\nCash\nAcceptance\nOther"
+  },
+  {
+   "fieldname": "bank_reference",
+   "label": "Bank Reference",
+   "fieldtype": "Data",
+   "reqd": 0
+  },
+  {
+   "fieldname": "reference_key",
+   "label": "Active Bank Reference Key",
+   "fieldtype": "Data",
+   "reqd": 0,
+   "unique": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "request_id",
+   "label": "Request ID",
+   "fieldtype": "Data",
+   "reqd": 1,
+   "unique": 1
+  },
+  {
+   "fieldname": "request_digest",
+   "label": "Request Digest",
+   "fieldtype": "Data",
+   "reqd": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "remarks",
+   "label": "Remarks",
+   "fieldtype": "Small Text",
+   "reqd": 0
+  },
+  {
+   "fieldname": "due_date",
+   "label": "Agreed Payment Date",
+   "fieldtype": "Date",
+   "reqd": 0
+  },
+  {
+   "fieldname": "reverses",
+   "label": "Reverses Entry",
+   "fieldtype": "Data",
+   "reqd": 0,
+   "unique": 1
+  },
+  {
+   "fieldname": "reversed_by",
+   "label": "Reversed By",
+   "fieldtype": "Data",
+   "reqd": 0
+  },
+  {
+   "fieldname": "proof_type",
+   "label": "Proof Type",
+   "fieldtype": "Data",
+   "reqd": 0
+  },
+  {
+   "fieldname": "proof_content",
+   "label": "Private Payment Proof",
+   "fieldtype": "Long Text",
+   "reqd": 0,
+   "hidden": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "allocations",
+   "label": "Order Allocations",
+   "fieldtype": "Table",
+   "reqd": 1,
+   "options": "AKI Order Payment Allocation"
+  }
+ ],
+ "modified": "2026-12-25 17:35:00.000000"
+}

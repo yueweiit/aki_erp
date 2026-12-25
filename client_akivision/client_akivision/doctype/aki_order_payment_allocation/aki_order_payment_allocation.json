@@ -1,0 +1,53 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Order Payment Allocation",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "istable": 1,
+ "autoname": "hash",
+ "permissions": [],
+ "field_order": [
+  "order_no",
+  "currency",
+  "order_total",
+  "previous_total",
+  "amount"
+ ],
+ "fields": [
+  {
+   "fieldname": "order_no",
+   "label": "System Order Number",
+   "fieldtype": "Data",
+   "reqd": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "currency",
+   "label": "Currency",
+   "fieldtype": "Link",
+   "reqd": 1,
+   "options": "Currency"
+  },
+  {
+   "fieldname": "order_total",
+   "label": "Order Total at Registration",
+   "fieldtype": "Currency",
+   "reqd": 0,
+   "options": "currency"
+  },
+  {
+   "fieldname": "previous_total",
+   "label": "Previous Confirmed Order Total",
+   "fieldtype": "Currency",
+   "options": "currency"
+  },
+  {
+   "fieldname": "amount",
+   "label": "Allocated Amount",
+   "fieldtype": "Currency",
+   "reqd": 0,
+   "options": "currency"
+  }
+ ],
+ "modified": "2026-12-25 17:35:00.000000"
+}

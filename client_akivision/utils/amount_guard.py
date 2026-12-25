@@ -13,7 +13,7 @@ from frappe import _
 from client_akivision.utils import amount_fields as money
 from client_akivision.utils import amount_protection as policy
 from client_akivision.utils import kpi_page_permissions as kpi
-from client_akivision.utils import sample_loan_access
+from client_akivision.utils import order_ledger, sample_loan_access
 
 PRICE_DIALOG = "custom_filters.item_supplier_pricing.get_pricing_dialog_context"
 PRICE_SAVE = "custom_filters.item_supplier_pricing.save_item_supplier_pricing_rule"
@@ -388,7 +388,10 @@ def authorize():
 		name = form.get("name")
 		if not frappe.session.user or frappe.session.user == "Guest":
 			deny()
-		if name not in ("desktop", "sales-order-entry") and not (
+		if name in order_ledger.PAGES:
+			if not order_ledger.companies(order_ledger.PAGES[name]):
+				deny()
+		elif name not in ("desktop", "sales-order-entry") and not (
 			name == kpi.DASHBOARD_PAGE and kpi.can_open_dashboard()
 		):
 			deny()
@@ -408,6 +411,14 @@ def authorize():
 			or set(row) != {"route", "creation"}
 			or not all(isinstance(value, str) for value in row.values())
 			for row in routes
+		):
+			deny()
+	elif cmd in order_ledger.METHODS:
+		if (
+			request.method != ("GET" if cmd == order_ledger.API + "context" else "POST")
+			or request.path not in {f"/api/method/{cmd}", f"/api/v1/method/{cmd}", f"/api/v2/method/{cmd}"}
+			or frappe.override_whitelisted_method(cmd) != cmd
+			or frappe.session.user in (None, "", "Guest")
 		):
 			deny()
 	elif cmd == PROTECTED_KPI:
@@ -739,6 +750,11 @@ def _stock_quantities(report):
 
 def filter_payload(payload, cmd):
 	dt = frappe.flags.get("aki_amount_dt")
+	if cmd in order_ledger.METHODS:
+		if not frappe.flags.get("aki_ledger_response"):
+			deny()
+		key = "message" if "message" in payload else "data"
+		return {key: payload[key]}
 	if cmd in PRICE_METHODS:
 		if frappe.flags.get("aki_price_method") != cmd:
 			deny()
@@ -850,7 +866,7 @@ def after_request(response, request=None):
 		return
 	response.headers["Cache-Control"] = "private, no-store"
 	if (
-		cmd == OUTPUT + "download"
+		cmd in (OUTPUT + "download", order_ledger.API + "download")
 		and frappe.flags.get("aki_authorized_output")
 		and response.status_code == 200
 	):
