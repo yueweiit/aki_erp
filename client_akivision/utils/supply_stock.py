@@ -15,8 +15,13 @@ ACTIVE_CLAIM = """NOT EXISTS (SELECT 1 FROM `tabSales Order` so WHERE so.name=d.
 RESERVED_QTY = "GREATEST(reserved_qty-delivered_qty-transferred_qty-consumed_qty,0)"
 
 
-def lock_company(company):
-	frappe.db.sql("SELECT name FROM tabCompany WHERE name=%s FOR UPDATE", company)
+def lock_company(company, *, wait_seconds=None):
+	query = "SELECT name FROM tabCompany WHERE name=%s FOR UPDATE"
+	if wait_seconds is not None:
+		budget = int(wait_seconds)
+		# MariaDB can queue the row lock with a per-statement time limit.
+		query += f" WAIT {budget}" if frappe.db.db_type == "mariadb" and budget > 0 else " NOWAIT"
+	frappe.db.sql(query, company)
 
 
 class SupplyDemandLockMixin:

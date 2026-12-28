@@ -7,6 +7,7 @@ import frappe
 from frappe.utils import add_to_date, now_datetime
 from frappe.utils.background_jobs import create_job_id, get_job, get_job_status, get_redis_conn
 from redis.exceptions import LockError, RedisError
+from rq import Retry, get_current_job
 from rq.job import Job, JobStatus
 
 from client_akivision.utils.submit_retry import _retry
@@ -15,6 +16,7 @@ DOCTYPE = "AKI Fulfilment Job"
 QUEUES = ("short", "default")
 TERMINAL_STATES = {JobStatus.FINISHED, JobStatus.FAILED, JobStatus.STOPPED, JobStatus.CANCELED}
 TRANSIENT_ERRORS = (frappe.QueryDeadlockError, frappe.QueryTimeoutError)
+QUEUE_RETRY_LIMIT = 2
 PENDING_FIELDS = ("pending_key", "creation", "modified")
 VERSION_EVENT_PREFIX = "aki-fulfilment-version:"
 SUPPLY_SCAN = "client_akivision.utils.supply_events.replan_affected"
@@ -172,6 +174,19 @@ def _dispatch_successor(key):
 
 def execute(name):
 	"""Process the latest committed work."""
+	try:
+		_execute(name)
+	except (*TRANSIENT_ERRORS, _RecordConflict):
+		job = get_current_job()
+		if job is None or (job.number_of_retries or 0) >= QUEUE_RETRY_LIMIT:
+			raise
+		# The source was already committed. Roll back just this attempt and let
+		# RQ put the same job at the queue tail with its original site and actor.
+		frappe.db.rollback()
+		return Retry(max=QUEUE_RETRY_LIMIT)
+
+
+def _execute(name):
 	record = _retry(_claim, name, retry_on=TRANSIENT_ERRORS)
 	if not record:
 		return

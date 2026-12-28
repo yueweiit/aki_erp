@@ -5,6 +5,8 @@ from functools import partial
 import frappe
 from frappe.core.doctype.data_import.importer import create_import_log
 
+from client_akivision.utils import import_pacing
+
 
 def run_fixed(task, import_type, plan, save_row):
 	import_type = import_type or task.import_type
@@ -27,6 +29,7 @@ def run(task, units, save, *, retry_conflicts=False):
 	frappe.db.delete("Data Import Log", {"data_import": task.name, "success": 0})
 	task.db_set("payload_count", len(units))
 	frappe.db.commit()
+	pacing = import_pacing.for_job(sum(len(rows) for rows, _ in units))
 	successes = len(previous)
 	for index, (row_numbers, values) in enumerate(units):
 		if tuple(row_numbers) in previous:
@@ -55,6 +58,8 @@ def run(task, units, save, *, retry_conflicts=False):
 			frappe.db.commit()
 		else:
 			successes += 1
+		if pacing:
+			pacing.after_commit()
 
 	status = "Error"
 	if successes:

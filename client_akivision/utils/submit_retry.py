@@ -10,6 +10,8 @@ from frappe.client import submit as native_submit
 from frappe.desk.form.save import savedocs as native_savedocs
 from redis.exceptions import RedisError
 
+from client_akivision.utils.short_redis_connection import short_redis_connection
+
 FULFILMENT_DOCUMENTS = {
 	"Sales Order", "Delivery Note", "Purchase Order", "Purchase Receipt",
 	"Material Request", "Quality Inspection", "Work Order", "Stock Entry",
@@ -37,10 +39,10 @@ def _submit(operation, doc, *args):
 	doctype = data.get("doctype")
 	if doctype not in FULFILMENT_DOCUMENTS:
 		return operation(doc, *args)
-	return _retry(operation, doc, *args, lock_keys=_retry_keys(data), before_retry=_planning_lock(data))
+	return _retry(operation, doc, *args, lock_keys=_retry_keys(data), planning_company=_planning_company(data))
 
 
-def _planning_lock(data):
+def _planning_company(data):
 	doctype, name, company = data["doctype"], data.get("name"), data.get("company")
 	if doctype not in ("Sales Order", "Work Order", "Material Request") or not all(
 		isinstance(value, str) and value for value in (name, company)
@@ -48,11 +50,11 @@ def _planning_lock(data):
 		return None
 	if doctype != "Sales Order" and not data.get("custom_aki_supply_demand"):
 		return None
-	return partial(_lock_planning_company, doctype, name, company, data)
+	return partial(_authorized_planning_company, doctype, name, company, data)
 
 
-def _lock_planning_company(doctype, name, company, data):
-	from client_akivision.utils import supply_setup, supply_stock
+def _authorized_planning_company(doctype, name, company, data):
+	from client_akivision.utils import supply_setup
 
 	try:
 		source = frappe.get_doc(doctype, name)
@@ -66,30 +68,29 @@ def _lock_planning_company(doctype, name, company, data):
 	elif not source.get("custom_aki_supply_demand"):
 		return
 
-	# The eligibility check above ran after the failed transaction rolled
-	# back. Start the retry with the company lock ahead of its read snapshot.
-	frappe.db.rollback()
-	supply_stock.lock_company(company)
+	return company
 
 
 def _retry_keys(data):
 	company = data.get("company")
 	fallback = (f"aki_fulfilment_submit:{company}",) if isinstance(company, str) and company else ()
+	doctype = data["doctype"]
+	planning_document = doctype in ("Work Order", "Material Request") and data.get("custom_aki_supply_demand")
 	if (
-		data["doctype"] not in ("Sales Order", "Purchase Order", "Purchase Receipt")
+		(not planning_document and doctype not in ("Sales Order", "Purchase Order", "Purchase Receipt"))
 		or data.get("is_subcontracted") or data.get("is_return") or data.get("inter_company_order_reference")
 		or data.get("packed_items") or data.get("custom_source_allocations")
 	):
 		return fallback
-	rows = data.get("items")
+	rows = data.get("required_items" if doctype == "Work Order" else "items")
 	if not isinstance(rows, list) or not rows or len(rows) > 100:
 		return fallback
-	items = set()
+	codes = [data.get("production_item")] if doctype == "Work Order" else []
 	for row in rows:
-		code = row.get("item_code") if isinstance(row, dict) else None
-		if not isinstance(code, str) or not code or len(code) > 140:
-			return fallback
-		items.add(code)
+		codes.append(row.get("item_code") if isinstance(row, dict) else None)
+	if any(not isinstance(code, str) or not code or len(code) > 140 for code in codes):
+		return fallback
+	items = set(codes)
 	if len(items) > 16:
 		return fallback
 	# Same-item submissions can contend on the Item master across companies.
@@ -117,11 +118,13 @@ def run_job(operation, *args, before_retry=None, **kwargs):
 		raise frappe.RetryBackgroundJobError from error
 
 
-def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, **kwargs):
+def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, planning_company=None, **kwargs):
 	retry_on = retry_on or (frappe.QueryDeadlockError,)
 	committed = False
 	locks = []
-	gate_required = bool(lock_keys)
+	gates = None
+	gate_client = None
+	gate_deadline = None
 	defer_release = False
 	message_count = len(frappe.local.message_log)
 	saving_count = len(frappe.flags.currently_saving)
@@ -129,12 +132,20 @@ def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, **k
 	def release():
 		if locks:
 			frappe.local.aki_submit_retry_cleanup = None
-			while locks:
-				_release_gate(locks.pop())
+			_release_gates(locks)
+
+	def finish():
+		nonlocal gate_client
+		try:
+			release()
+		finally:
+			if gate_client is not None:
+				gate_client.close()
+				gate_client = None
 
 	def release_after_transaction():
 		if defer_release:
-			release()
+			finish()
 
 	def mark_committed():
 		nonlocal committed
@@ -157,60 +168,118 @@ def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, **k
 			except retry_on:
 				if delay is None or committed:
 					raise
-				frappe.db.rollback()
+				if lock_keys and gate_deadline is None:
+					gate_deadline = monotonic() + GATE_WAIT_SECONDS
+				try:
+					frappe.db.rollback()
+				finally:
+					release()
 				frappe.local.cache.clear()
 				if request_cache := getattr(frappe.local, "request_cache", None):
 					request_cache.clear()
 				del frappe.local.message_log[message_count:]
 				del frappe.flags.currently_saving[saving_count:]
-				sleep(uniform(delay / 2, delay))
-				if gate_required and not locks:
-					try:
-						acquired = _acquire_gates(lock_keys, locks)
-					except RedisError:
-						release()
-						gate_required = False
-						frappe.logger("aki_fulfilment").warning(
-							"Submit retry gate unavailable. Continuing with database retries."
-						)
-					else:
-						if not acquired:
-							raise
+				backoff = uniform(delay / 2, delay)
+				if gate_deadline is None:
+					sleep(backoff)
+					continue
+				remaining = gate_deadline - monotonic()
+				if remaining <= 0:
+					raise
+				sleep(min(backoff, remaining))
+				if monotonic() >= gate_deadline:
+					raise
+				company = None
+				if planning_company:
+					company = planning_company()
+					# End the eligibility check's snapshot before waiting for
+					# either the company row lock or the Redis gates.
+					frappe.db.rollback()
+				if gates is None:
+					gate_client, gates = _open_gates(lock_keys)
+				if not _acquire_gates(gates, locks, company, gate_deadline):
+					raise
 			else:
 				if locks and not committed:
 					defer_release = True
-					frappe.local.aki_submit_retry_cleanup = release
+					frappe.local.aki_submit_retry_cleanup = finish
 				return result
 	finally:
 		if not defer_release:
-			release()
+			try:
+				if locks and not committed:
+					frappe.db.rollback()
+			finally:
+				finish()
 
 
-def _acquire_gates(keys, locks):
-	deadline = monotonic() + GATE_WAIT_SECONDS
-	candidates = [
-		frappe.cache.lock(frappe.cache.make_key(key), timeout=120, blocking_timeout=GATE_WAIT_SECONDS)
-		for key in keys
-	]
-	if len(candidates) == 1:
-		if not candidates[0].acquire():
-			return False
-		locks.append(candidates[0])
-		return True
+def _open_gates(keys):
+	client = short_redis_connection(frappe.cache)
+	try:
+		# Resolve Redis and do its initial handshake before taking the company lock.
+		client.ping()
+	except RedisError:
+		client.close()
+		_warn_gate_unavailable()
+		return None, []
+	return client, [client.lock(frappe.cache.make_key(key), timeout=120) for key in keys]
 
+
+def _acquire_gates(gates, locks, company, deadline):
+	max_pause = 0.08
 	while monotonic() < deadline:
-		for candidate in candidates:
-			if monotonic() >= deadline or not candidate.acquire(blocking=False):
-				break
-			locks.append(candidate)
-		else:
-			return True
-		# Never wait for a busy item while holding a different item's gate.
-		while locks:
-			_release_gate(locks.pop())
+		acquired = False
+		using_redis = bool(gates)
+		try:
+			acquired = _try_gates(gates, locks, company, deadline)
+			if acquired:
+				return True
+		finally:
+			if not acquired:
+				try:
+					if company:
+						frappe.db.rollback()
+				finally:
+					_release_gates(locks)
+		if using_redis and not gates:
+			_warn_gate_unavailable()
+			continue  # Retry the company lock without Redis after rolling back this attempt.
 		if (remaining := deadline - monotonic()) > 0:
-			sleep(min(remaining, uniform(0.025, 0.075)))
+			sleep(min(remaining, uniform(max_pause / 2, max_pause)))
+			max_pause = min(max_pause * 2, 0.24)
 	return False
+
+
+def _try_gates(gates, locks, company, deadline):
+	if company:
+		from client_akivision.utils.supply_stock import lock_company
+
+		try:
+			# Join the company lock wait before acquiring any Redis gate.
+			# A nonblocking probe alone can starve behind native submissions
+			# that are already queued on this row.
+			remaining = max(0, min(deadline - monotonic(), GATE_WAIT_SECONDS))
+			lock_company(company, wait_seconds=remaining)
+		except (frappe.QueryTimeoutError, frappe.QueryDeadlockError):
+			return False
+	try:
+		for gate in gates:
+			if monotonic() >= deadline or not gate.acquire(blocking=False):
+				return False
+			locks.append(gate)
+	except RedisError:
+		gates.clear()
+		return False
+	return monotonic() < deadline
+
+
+def _warn_gate_unavailable():
+	frappe.logger("aki_fulfilment").warning("Submit retry gate unavailable. Continuing with database retries.")
+
+
+def _release_gates(locks):
+	while locks:
+		_release_gate(locks.pop())
 
 
 def cleanup_request(response=None, request=None):

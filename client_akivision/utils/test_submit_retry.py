@@ -19,6 +19,10 @@ class TestSubmitRetry(unittest.TestCase):
 		self.state.local.request_cache = {}
 		self.state.local.aki_submit_retry_cleanup = None
 		self.state.flags.currently_saving = []
+		self.gate_client = Mock()
+		connection = patch.object(submit_retry, "short_redis_connection", return_value=self.gate_client)
+		connection.start()
+		self.addCleanup(connection.stop)
 
 	def test_retry_clears_aborted_callbacks_and_reuses_original_payload(self):
 		attempts, jobs = [], []
@@ -73,35 +77,114 @@ class TestSubmitRetry(unittest.TestCase):
 	def test_purchase_retry_gate_is_released_only_with_the_transaction(self):
 		self.state.cache.make_key.return_value = b"site|purchase"
 		self.state.db.after_rollback = CallbackManager()
-		lock = self.state.cache.lock.return_value
+		lock = self.gate_client.lock.return_value
 		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
 		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
 			self.assertEqual(submit_retry._retry(operation, lock_keys=("purchase",)), "submitted")
-			self.state.cache.lock.assert_called_once_with(b"site|purchase", timeout=120, blocking_timeout=25)
-			lock.acquire.assert_called_once()
+			self.gate_client.lock.assert_called_once_with(b"site|purchase", timeout=120)
+			lock.acquire.assert_called_once_with(blocking=False)
 			lock.release.assert_not_called()
+			self.gate_client.close.assert_not_called()
 			self.callbacks.run()
 		lock.release.assert_called_once()
+		self.gate_client.close.assert_called_once()
 
-	def test_busy_item_does_not_keep_the_preceding_item_locked(self):
+	def test_busy_item_releases_company_and_preceding_item_before_waiting(self):
 		events = []
 		first = Mock()
 		first.release.side_effect = lambda: events.append("release first")
 		second = Mock()
 		second.acquire.side_effect = [False, True]
-		self.state.cache.lock.side_effect = (first, second)
+		self.state.db.rollback.side_effect = lambda: events.append("release company")
 		locks = []
-		with patch.object(submit_retry, "frappe", self.state), patch.object(
-			submit_retry, "sleep", side_effect=lambda _: events.append("wait")
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep", side_effect=lambda _: events.append("wait")),
+			patch("client_akivision.utils.supply_stock.lock_company", side_effect=lambda *_a, **_kw: events.append("lock company")),
 		):
-			self.assertTrue(submit_retry._acquire_gates(("a", "b"), locks))
-		self.assertEqual(events, ["release first", "wait"])
+			self.assertTrue(submit_retry._acquire_gates([first, second], locks, "Company A", float("inf")))
+		self.assertEqual(events, ["lock company", "release company", "release first", "wait", "lock company"])
 		self.assertEqual(locks, [first, second])
 		self.assertEqual(first.acquire.call_count, 2)
 		second.acquire.assert_called_with(blocking=False)
 
+	def test_busy_company_does_not_take_an_item_gate(self):
+		gate = Mock()
+		locks = []
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep") as wait,
+			patch("client_akivision.utils.supply_stock.lock_company",
+				side_effect=[frappe.QueryTimeoutError(), None]) as lock_company,
+		):
+			wait.side_effect = lambda _: gate.acquire.assert_not_called()
+			self.assertTrue(submit_retry._acquire_gates([gate], locks, "Company A", float("inf")))
+		self.assertEqual(lock_company.call_count, 2)
+		lock_company.assert_called_with("Company A", wait_seconds=submit_retry.GATE_WAIT_SECONDS)
+		self.state.db.rollback.assert_called_once()
+		gate.acquire.assert_called_once_with(blocking=False)
+
+	def test_redis_timeout_rolls_back_company_before_cleanup_and_fallback(self):
+		events = []
+		first, second = Mock(), Mock()
+		first.release.side_effect = lambda: events.append("release first")
+		second.acquire.side_effect = RedisError("read timed out")
+		self.state.db.rollback.side_effect = lambda: events.append("release company")
+		gates, locks = [first, second], []
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch("client_akivision.utils.supply_stock.lock_company", side_effect=lambda *_a, **_kw: events.append("lock company")),
+		):
+			self.assertTrue(submit_retry._acquire_gates(gates, locks, "Company A", float("inf")))
+		self.assertEqual(events, ["lock company", "release company", "release first", "lock company"])
+		self.assertEqual((gates, locks), ([], []))
+		second.acquire.assert_called_once()
+
+	def test_failed_redis_handshake_falls_back_without_attempting_a_gate(self):
+		self.gate_client.ping.side_effect = RedisError("connection timed out")
+		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
+			self.assertEqual(submit_retry._retry(operation, lock_keys=("purchase",)), "submitted")
+		self.gate_client.lock.assert_not_called()
+		self.gate_client.close.assert_called_once()
+
+	def test_ineligible_planning_company_ends_snapshot_before_item_gate(self):
+		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
+		gate = self.gate_client.lock.return_value
+		gate.acquire.side_effect = lambda **_kw: self.assertEqual(self.state.db.rollback.call_count, 2) or True
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
+			submit_retry._retry(operation, lock_keys=("item",), planning_company=lambda: None)
+			self.callbacks.run()
+		self.assertEqual(operation.call_count, 2)
+
+	def test_lock_budget_is_shared_by_later_native_attempts(self):
+		now = 0.0
+		gate = self.gate_client.lock.return_value
+		calls = []
+
+		def wait(seconds):
+			nonlocal now
+			now += seconds
+
+		def operation():
+			calls.append(now)
+			if len(calls) == 2:
+				wait(submit_retry.GATE_WAIT_SECONDS)
+			raise frappe.QueryDeadlockError()
+
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "monotonic", side_effect=lambda: now),
+			patch.object(submit_retry, "sleep", side_effect=wait),
+		):
+			with self.assertRaises(frappe.QueryDeadlockError):
+				submit_retry._retry(operation, lock_keys=("shared",))
+		self.assertEqual(len(calls), 2)
+		gate.acquire.assert_called_once_with(blocking=False)
+		gate.release.assert_called_once()
+
 	def test_redis_unavailability_keeps_database_retries(self):
-		lock = self.state.cache.lock.return_value
+		lock = self.gate_client.lock.return_value
 		lock.acquire.side_effect = RedisError("unavailable")
 		operation = Mock(side_effect=[frappe.QueryDeadlockError(), frappe.QueryDeadlockError(), "submitted"])
 		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
@@ -111,7 +194,7 @@ class TestSubmitRetry(unittest.TestCase):
 
 	def test_purchase_retry_gate_releases_before_failing_enqueue_callback(self):
 		self.state.db.after_rollback = CallbackManager()
-		lock = self.state.cache.lock.return_value
+		lock = self.gate_client.lock.return_value
 
 		def failed_enqueue():
 			lock.release.assert_called_once()
@@ -136,7 +219,7 @@ class TestSubmitRetry(unittest.TestCase):
 
 	def test_request_cleanup_releases_gate_when_commit_callbacks_do_not_run(self):
 		self.state.db.after_rollback = CallbackManager()
-		lock = self.state.cache.lock.return_value
+		lock = self.gate_client.lock.return_value
 		operation = Mock(side_effect=[frappe.QueryDeadlockError(), "submitted"])
 		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"):
 			submit_retry._retry(operation, lock_keys=("purchase",))
@@ -152,6 +235,10 @@ class TestSubmitRetry(unittest.TestCase):
 		self.assertEqual(len(keys), 2)
 		self.assertEqual(keys, submit_retry._retry_keys({**data, "company": "Company B", "items": data["items"][::-1]}))
 		self.assertEqual(submit_retry._retry_keys({**data, "is_subcontracted": 1}), ("aki_fulfilment_submit:Company A",))
+		work = {"doctype": "Work Order", "company": "Company A", "custom_aki_supply_demand": "Demand",
+			"production_item": "B", "required_items": [{"item_code": "A"}]}
+		self.assertEqual(submit_retry._retry_keys(work), keys)
+		self.assertEqual(submit_retry._retry_keys({**work, "production_item": None}), ("aki_fulfilment_submit:Company A",))
 
 	def test_planning_retry_takes_company_lock_before_native_submission(self):
 		events = []
@@ -164,30 +251,33 @@ class TestSubmitRetry(unittest.TestCase):
 			if events == ["submit"]:
 				raise frappe.QueryDeadlockError()
 
-		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "sleep"), patch(
-			"client_akivision.utils.supply_stock.lock_company", side_effect=events.append
+		gate = self.gate_client.lock.return_value
+		self.gate_client.ping.side_effect = lambda: events.append("connect Redis")
+		gate.acquire.side_effect = lambda **_kw: events.append("item gate") or True
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch("client_akivision.utils.supply_stock.lock_company", side_effect=lambda name, **_kw: events.append(name)),
 		):
 			for doctype in ("Sales Order", "Work Order", "Material Request"):
 				with self.subTest(doctype=doctype):
 					events.clear()
-					before_retry = submit_retry._planning_lock({
+					company_lookup = submit_retry._planning_company({
 						"doctype": doctype, "name": "Source", "company": "Company A",
 						"custom_aki_plan_supply": 1, "custom_aki_supply_demand": "demand",
 					})
-					submit_retry._retry(submit, before_retry=before_retry)
-					self.assertEqual(events, ["submit", "rollback", "rollback", "Company A", "submit"])
+					submit_retry._retry(submit, lock_keys=("shared",), planning_company=company_lookup)
+					self.callbacks.run()
+					self.assertEqual(events, ["submit", "rollback", "rollback", "connect Redis", "Company A", "item gate", "submit"])
 
 	def test_planning_retry_does_not_lock_an_unverified_company(self):
 		source = Mock(company="Company B", docstatus=0)
 		self.state.get_doc.return_value = source
-		with patch.object(submit_retry, "frappe", self.state), patch(
-			"client_akivision.utils.supply_stock.lock_company"
-		) as company_lock:
-			before_retry = submit_retry._planning_lock({
+		with patch.object(submit_retry, "frappe", self.state):
+			company_lookup = submit_retry._planning_company({
 				"doctype": "Work Order", "name": "WO-1", "company": "Company A", "custom_aki_supply_demand": "demand",
 			})
-			before_retry()
+			self.assertIsNone(company_lookup())
 			source.company = "Company A"
 			source.has_permission.return_value = False
-			before_retry()
-		company_lock.assert_not_called()
+			self.assertIsNone(company_lookup())

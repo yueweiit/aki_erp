@@ -18,6 +18,7 @@ from pymysql.constants import ER
 
 from client_akivision.client_akivision.api import data_import as api
 from client_akivision.client_akivision.api import sales_import_checks as checks
+from client_akivision.utils import import_pacing
 
 BATCH = "sales_document_batch_v1"
 DECISIONS = "sales_document_review_decisions"
@@ -1065,6 +1066,7 @@ def run(doc, revision):
 	staged = bool(api.staging.state_of(doc))
 	initial = api.staging.approval_snapshot(doc) if staged else doc.template_options
 	previously_completed = set(options[BATCH].get("completed_before_run", ())) if staged else set()
+	pacing = import_pacing.for_job(sum(len(group["rows"]) for group, _, _ in groups))
 	for index, (group, payload, errors) in enumerate(groups):
 		rows = group["rows"]
 		# Release master-data locks after each document. Re-lock this task before
@@ -1114,6 +1116,8 @@ def run(doc, revision):
 				]
 				_lock_same_task(doc, initial)
 			else:
+				if pacing:
+					pacing.after_commit()
 				if staged:
 					# The native log can be MyISAM. Publish it only after the draft is durable.
 					_lock_same_task(doc, initial)
@@ -1135,6 +1139,8 @@ def run(doc, revision):
 		)
 		frappe.clear_messages()
 		frappe.db.commit()
+		if pacing:
+			pacing.after_commit()
 	locked = _lock_same_task(doc, initial)
 	done = successes(locked)
 	status = "Success" if len(done) == len(groups) else ("Partial Success" if done else "Error")

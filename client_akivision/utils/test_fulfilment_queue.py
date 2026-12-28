@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import frappe
 from frappe.utils import CallbackManager, add_to_date, now_datetime
+from rq import Retry
 from rq.job import JobStatus
 
 from client_akivision.utils import fulfilment_queue, purchase_receiving_automation as receiving, supply_events
@@ -100,6 +101,39 @@ class TestFulfilmentQueue(unittest.TestCase):
 		self.assertEqual(rollback.call_count, 2)
 		self.assertEqual(len(observed), 2)
 		self.assertTrue(all(context is worker for context in observed))
+
+	def test_exhausted_transient_attempt_requeues_the_original_job_at_the_tail(self):
+		for error_type in (*fulfilment_queue.TRANSIENT_ERRORS, fulfilment_queue._RecordConflict):
+			with (
+				self.subTest(error=error_type),
+				patch.object(fulfilment_queue, "_execute", side_effect=error_type) as execute,
+				patch.object(fulfilment_queue, "get_current_job", return_value=SimpleNamespace(number_of_retries=1)),
+				patch.object(frappe.db, "rollback") as rollback,
+			):
+				retry = fulfilment_queue.execute("test-job")
+				self.assertIsInstance(retry, Retry)
+				self.assertEqual((retry.max, retry.intervals), (2, [0]))
+				execute.assert_called_once_with("test-job")
+				rollback.assert_called_once()
+
+	def test_fulfilment_requeue_limit_preserves_the_original_failure(self):
+		error = frappe.QueryDeadlockError("test conflict")
+		with (
+			patch.object(fulfilment_queue, "_execute", side_effect=error),
+			patch.object(fulfilment_queue, "get_current_job", return_value=SimpleNamespace(number_of_retries=2)),
+			self.assertRaises(frappe.QueryDeadlockError) as failure,
+		):
+			fulfilment_queue.execute("test-job")
+		self.assertIs(failure.exception, error)
+
+	def test_fulfilment_does_not_requeue_a_business_validation_failure(self):
+		with (
+			patch.object(fulfilment_queue, "_execute", side_effect=frappe.ValidationError),
+			patch.object(fulfilment_queue, "get_current_job") as worker,
+			self.assertRaises(frappe.ValidationError),
+		):
+			fulfilment_queue.execute("test-job")
+		worker.assert_not_called()
 
 	def test_web_request_dispatches_only_after_acknowledgement(self):
 		request = SimpleNamespace(after_response=CallbackManager())

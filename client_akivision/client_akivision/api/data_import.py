@@ -44,7 +44,7 @@ from client_akivision.client_akivision.api import sales_import_staging as stagin
 from client_akivision.utils import excel_reference_resolver
 from client_akivision.utils import excel_record_presentation
 from client_akivision.utils import customer_excel_import, item_excel_import, supplier_excel_import
-from client_akivision.utils import import_rows, legacy_ledger, sample_loan_excel
+from client_akivision.utils import import_pacing, import_rows, legacy_ledger, sample_loan_excel
 from client_akivision.utils import access_policy, temporary_customer
 from client_akivision.utils.customer_numbering import CODE_FIELD as CUSTOMER_CODE
 from client_akivision.utils.data_import_template import (
@@ -669,12 +669,12 @@ class AKIDataImportMixin:
 		if sales_batch.applies(self) or _has_inline_sales_plan(self):
 			return _SalesDocumentImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
 		if self.reference_doctype == "Customer" and self.import_type == _frappe_importer.UPDATE:
-			return _with_customer_alias_updates(super().get_importer())
+			return import_pacing.pace_native_rows(_with_customer_alias_updates(super().get_importer()))
 		if self.reference_doctype in FLAT_LEDGER_DOCTYPES:
 			importer = _DocumentTemplateImporter(self.reference_doctype, data_import=self, use_sniffer=self.use_csv_sniffer)
 			importer.import_file.apply_payment_template = self.reference_doctype == "Payment Entry"
-			return importer
-		return super().get_importer()
+			return import_pacing.pace_native_rows(importer)
+		return import_pacing.pace_native_rows(super().get_importer())
 
 
 def _is_calendar_date_format(date_format):
@@ -3698,7 +3698,7 @@ def run_inline_import(data_import, sales_preview_revision=None):
 	if _completed_receipt_source(doc):
 		return _run_row_based_import(doc)
 	if importer := _document_importer(doc):
-		importer.import_data()
+		import_pacing.pace_native_rows(importer, inline=True).import_data()
 		return {"name": doc.name, "status": doc.status}
 	if doc.reference_doctype in ("Sample Loan In", "Sample Loan Out") and doc.import_file and doc.import_type == "Insert New Records":
 		matrix = _raw_excel_matrix(doc.import_file, use_sniffer=doc.use_csv_sniffer)
@@ -3759,6 +3759,7 @@ def run_inline_import(data_import, sales_preview_revision=None):
 		doc.reference_doctype, raw_payloads, doc.import_file or "", import_type=doc.import_type,
 	)
 	doc.db_set("payload_count", len(payloads))
+	pacing = import_pacing.for_job(sum(len(payload.rows) for payload in payloads))
 	logs = []
 	for index, payload in enumerate(payloads):
 		row_indexes = [row.row_number for row in payload.rows]
@@ -3805,6 +3806,9 @@ def run_inline_import(data_import, sales_preview_revision=None):
 			})
 			frappe.clear_messages()
 			logs.append(False)
+		else:
+			if pacing:
+				pacing.after_commit()
 	status = "Success" if logs and all(logs) else ("Partial Success" if any(logs) else "Error")
 	doc.db_set({"status": status, "payload_count": len(payloads)})
 	_publish_inline_delivery_note_result(doc)
