@@ -12,6 +12,26 @@
 		return select;
 	};
 	const money = (value, currency) => value == null ? "—" : format_currency(value, currency);
+	function previewMoney(value, currency) {
+		// The API sends decimal strings. Keep the fractional digits exact and
+		// format only the whole number with Frappe's numeric formatter.
+		const raw = String(value);
+		// Decimal can return scientific notation for amounts below 0.000001.
+		const decimal = /e/i.test(raw) ? Number(raw).toFixed(9) : raw;
+		if (!/^\d+(?:\.\d+)?$/.test(decimal)) {
+			throw new Error(__("The ledger request failed. Check access and refresh."));
+		}
+		const [whole, fraction = ""] = decimal.split(".");
+		const format = get_number_format(currency);
+		const {decimal_str, precision} = get_number_format_info(format);
+		const decimals = frappe.boot.sysdefaults.currency_precision || precision;
+		const minor = fraction.replace(/0+$/, "").padEnd(decimals, "0");
+		const amount = format_number(Number(whole), format, 0) + (minor ? (decimal_str || ".") + minor : "");
+		const symbol = get_currency_symbol(currency);
+		if (!symbol) return amount;
+		const symbolOnRight = frappe.model.get_value(":Currency", currency, "symbol_on_right");
+		return symbolOnRight ? amount + " " + __(symbol) : __(symbol) + " " + amount;
+	}
 	const date = value => value ? frappe.datetime.str_to_user(value) : "—";
 	const id = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
 	const methods = {Bank: __("Bank Transfer"), Cash: __("Cash"), Acceptance: __("Acceptance Bill"), Other: __("Other")};
@@ -33,13 +53,13 @@
 	};
 	const td = (tr, text, css = "") => $("<td>").text(text === "" || text == null ? "—" : text).addClass(css).appendTo(tr);
 
-	async function call(method, args, file) {
+	async function call(method, args, file, signal) {
 		const data = new FormData();
 		for (const [key, value] of Object.entries(args)) data.append(key, value);
 		if (file) data.append("file", file);
 		const get = method === "context";
 		const res = await fetch(api + method + (get ? "?" + new URLSearchParams(args) : ""), {
-			method: get ? "GET" : "POST", body: get ? null : data, cache: "no-store",
+			method: get ? "GET" : "POST", body: get ? null : data, cache: "no-store", signal,
 			headers: {"X-Frappe-CSRF-Token": frappe.csrf_token, "X-Requested-With": "XMLHttpRequest"},
 		});
 		if (method === "download" && res.ok && res.headers.get("Content-Disposition")?.includes("attachment")) {
@@ -57,7 +77,7 @@
 				const last = JSON.parse(json._server_messages).pop();
 				message = JSON.parse(last).message || message;
 			}
-			throw new Error(message);
+			throw Object.assign(new Error(message), {status: res.status});
 		}
 		return json.message;
 	}
@@ -359,9 +379,9 @@
 					}
 				},
 			});
+			dialog.fields_dict.content.$wrapper.addClass("aki-ledger-dialog");
 			dialog.show();
-			const root = dialog.fields_dict.content.$wrapper.addClass("aki-ledger-dialog");
-			return root;
+			return dialog;
 		}
 
 		register(kind, rows) {
@@ -373,7 +393,7 @@
 			const title = kind === "Payment" ? this.action : kinds[kind];
 			const payment = ["Payment", "Refund"].includes(kind);
 			const reconciling = kind === "Reconcile";
-			const root = this.dialog(title, reconciling ? kinds.Reconcile : __("Confirm Registration"), async () => {
+			const dialog = this.dialog(title, reconciling ? kinds.Reconcile : __("Confirm Registration"), async () => {
 				const lines = rows.map((row, i) => ({order_no: row.order_no, amount: inputs[i]?.val()}));
 				if (reconciling) {
 					if (!remarks.val().trim()) throw new Error(__("Enter the reason for confirming the order amount change."));
@@ -386,6 +406,7 @@
 				await call("register", {...args, request_id, payload: JSON.stringify(payload)}, proof?.[0].files[0]);
 				return true;
 			});
+			const root = dialog.fields_dict.content.$wrapper;
 			$("<strong>").text([args.company, rows[0].party_name || party, currency].join(" · ")).appendTo(root);
 			if (kind === "Opening") $("<p class='ledger-notice text-muted'>")
 				.text(__("Enter the cumulative amount before activation on {0}. Confirm 0 only after checking.", [date(this.ctx.started)])).appendTo(root);
@@ -421,10 +442,11 @@
 			const request_id = id(), args = {...this.args(), entry_id: row.entry_id};
 			try {
 				const data = await call("review", args);
-				const root = this.dialog(__("Reverse Entry"), __("Confirm Reversal"), async () => {
+				const dialog = this.dialog(__("Reverse Entry"), __("Confirm Reversal"), async () => {
 					await call("reverse", {...args, reason: reason.val(), request_id});
 					return true;
 				});
+				const root = dialog.fields_dict.content.$wrapper;
 				$("<p>").text(__("The entire entry will be reversed, including every allocation below.")).appendTo(root);
 				$("<strong>").text([row.entry_id, row.party_name || row.party, kinds[row.entry_kind]].join(" · ")).appendTo(root);
 				const body = table(root, [__("System Order Number"), __("Allocated Amount")]);
@@ -438,27 +460,147 @@
 		}
 
 		importDialog() {
-			const args = this.args(), request_id = id();
+			const args = this.args();
+			let requestId = id();
 			let token = "";
-			const root = this.dialog(__("Import Opening Balances"), __("Preview"), async dialog => {
-				if (!file[0].files.length) throw new Error(__("Select an opening balance workbook."));
-				const data = await call("openings", {...args, request_id, confirm: token}, file[0].files[0]);
-				if (data.count) return true;
-				token = data.token;
-				file.prop("disabled", true);
-				const body = table(root, [__("System Order Number"), __("Party Code"), __("Order Amount"), __("Opening Amount")]);
-				for (const row of data.preview) {
-					const tr = $("<tr>").appendTo(body);
-					td(tr, row.order_no);
-					td(tr, row.party);
-					td(tr, money(row.total, row.currency));
-					td(tr, money(row.amount, row.currency));
-				}
-				dialog.get_primary_btn().text(__("Confirm {0} opening balances", [data.preview.length]));
+			let busy = false, closed = false, previewRequest;
+			const dialog = new frappe.ui.Dialog({
+				title: __("Import Opening Balances"),
+				size: "large",
+				fields: [{fieldtype: "HTML", fieldname: "content"}],
+				primary_action_label: __("Preview"),
+				primary_action: () => submit(),
+				secondary_action_label: __("Return to edit"),
+				secondary_action: () => {
+					if (!busy && !closed) {
+						resetPreview();
+						choose.trigger("focus");
+					}
+				},
 			});
-			const file = field(root, __("Opening Template"), "file").attr("accept", ".xlsx");
-			$("<p class='ledger-notice text-muted'>").text(__("Up to 100 pending orders are filled in when export is allowed. Blank amounts are skipped.")).appendTo(root);
-			$("<p class='ledger-notice text-muted'>").text(__("Use the current XLSX template with 1 to 100 complete rows and no formulas.")).appendTo(root);
+			dialog.$wrapper.addClass("aki-ledger-opening-dialog");
+			const root = dialog.fields_dict.content.$wrapper.addClass("aki-ledger-dialog");
+			const primary = dialog.get_primary_btn().prop("disabled", true);
+			const back = dialog.get_secondary_btn().hide();
+			const template = $("<div class='ledger-opening-template'>");
+			if (this.output) {
+				const guide = $("<div>").appendTo(template);
+				$("<div>").text(__("Enter the opening amounts in the template.")).appendTo(guide);
+				if (this.ctx.can_export) {
+					$("<p class='small text-muted'>").text(__("The template can include up to 100 orders pending opening review.")).appendTo(guide);
+				}
+				const download = button(__("Opening Template"), () => call("download", {...args, kind: "template"}).catch(showError)).appendTo(template);
+				$(frappe.utils.icon("download", "sm")).attr("aria-hidden", "true").prependTo(download);
+				template.appendTo(root);
+			}
+
+			$("<div class='ledger-opening-label'>").text(__("Import File")).appendTo(root);
+			const picker = $("<div class='ledger-opening-picker'>").appendTo(root);
+			const file = $("<input type='file' accept='.xlsx' hidden>").appendTo(picker);
+			const helpId = "ledger-opening-help-" + requestId;
+			const choose = button(__("Choose File"), () => file[0].click()).attr("aria-describedby", helpId).appendTo(picker);
+			const filename = $("<span class='ledger-opening-filename text-muted' role='status'>")
+				.text(__("No file selected")).appendTo(picker);
+			const help = $("<p class='ledger-opening-help small text-muted'>")
+				.attr("id", helpId)
+				.text(__("XLSX only, up to 100 rows. Leave the amount blank to skip a row. Enter amounts without formulas.")).appendTo(root);
+			const actions = primary.add(back).add(choose);
+			const notice = $("<p class='ledger-opening-help text-danger small' role='alert' hidden>").appendTo(root);
+			const preview = $("<div>").appendTo(root);
+			file.on("change", () => {
+				const name = file[0].files[0]?.name;
+				filename.text(name || __("No file selected")).attr("title", name || null).toggleClass("text-muted", !name);
+				primary.prop("disabled", !name);
+				notice.prop("hidden", true);
+			});
+
+			function showError(err) {
+				if (!closed) notice.text(err.message).prop("hidden", false);
+			}
+
+			function resetPreview() {
+				token = "";
+				requestId = id();
+				preview.empty();
+				notice.prop("hidden", true);
+				choose.show();
+				help.show();
+				template.show();
+				back.hide();
+				file.prop("disabled", false);
+				primary.text(__("Preview Again"));
+			}
+
+			const submit = async () => {
+				const workbook = file[0].files[0];
+				if (busy || closed || !workbook) return;
+				const confirm = token;
+				// A confirmation may already have reached the server. Allow it to
+				// finish, and cancel only the read-only preview when closing.
+				previewRequest = confirm ? null : new AbortController();
+				busy = true;
+				actions.prop("disabled", true);
+				notice.prop("hidden", true);
+				try {
+					const data = await call("openings", {...args, request_id: requestId, confirm}, workbook, previewRequest?.signal);
+					if (confirm && data.count) {
+						if (!closed) dialog.hide();
+						frappe.show_alert({message: __("Order ledger updated."), indicator: "green"});
+						if (this.root.is(":visible")) this.refresh();
+						return;
+					}
+					if (closed) return;
+					if (confirm || !data.token || !data.preview?.length) {
+						throw new Error(__("The ledger request failed. Check access and refresh."));
+					}
+					const contents = $("<div>");
+					const labels = [__("System Order Number"), __("Party Code"), __("Order Amount"), __("Opening Amount")];
+					const body = table(contents, labels);
+					body.closest("table").addClass("ledger-opening-preview").attr("role", "table");
+					body.prev("thead").attr("role", "rowgroup").find("tr").attr("role", "row")
+						.find("th").attr({role: "columnheader", scope: "col"});
+					body.attr("role", "rowgroup");
+					for (const row of data.preview) {
+						const tr = $("<tr role='row'>").appendTo(body);
+						const values = [row.order_no, row.party, previewMoney(row.total, row.currency), previewMoney(row.amount, row.currency)];
+						values.forEach((value, index) => {
+							const cell = $("<td role='cell'>").toggleClass("ledger-number", index >= 2).appendTo(tr);
+							$("<span class='ledger-opening-cell-label' aria-hidden='true'>").text(labels[index]).appendTo(cell);
+							$("<span class='ledger-opening-cell-value'>").text(value ?? "—").appendTo(cell);
+						});
+					}
+					const scroll = body.closest(".ledger-scroll").attr({tabindex: 0, role: "region", "aria-label": __("Opening Balance Preview")});
+					preview.empty().append(scroll);
+					token = data.token;
+					file.prop("disabled", true);
+					choose.hide();
+					help.hide();
+					template.hide();
+					back.show();
+					primary.text(__("Confirm {0} opening balances", [data.preview.length]));
+					scroll.trigger("focus");
+				} catch (err) {
+					if (!closed) {
+						// A Frappe validation rejection leaves nothing registered.
+						// For a transport failure, retain the token and request ID for a safe retry.
+						if (confirm && err.status === 417) resetPreview();
+						showError(err);
+					}
+				} finally {
+					previewRequest = null;
+					busy = false;
+					if (!closed) {
+						actions.prop("disabled", false);
+						primary.prop("disabled", !file[0].files.length);
+					}
+				}
+			};
+			dialog.$wrapper.one("hide.bs.modal", () => {
+				closed = true;
+				previewRequest?.abort();
+				file.val("");
+			}).one("hidden.bs.modal", () => dialog.$wrapper.remove());
+			dialog.show();
 		}
 	}
 

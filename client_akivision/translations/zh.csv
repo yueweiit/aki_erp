@@ -3333,3 +3333,9 @@ Refund required: {0},需退款 {0}
 Order amount changed,订单金额已变更
 Check the previous and current order totals. Confirmation keeps all payments and refunds unchanged.,请核对变更前后的订单总额。确认后，原有收付款和退款记录保持不变。
 Reason for Confirmation,确认原因
+Enter the opening amounts in the template.,在模板中填写各订单的期初累计收付款净额。
+The template can include up to 100 orders pending opening review.,模板可带出当前筛选范围内最多 100 张待核对订单。
+Choose File,选择文件
+No file selected,尚未选择文件
+"XLSX only, up to 100 rows. Leave the amount blank to skip a row. Enter amounts without formulas.",支持 XLSX 格式，每批最多 100 行。金额留空的行会跳过，请勿使用公式。
+Opening Balance Preview,期初金额预览

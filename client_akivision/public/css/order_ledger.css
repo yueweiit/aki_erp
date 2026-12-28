@@ -77,6 +77,112 @@
 .aki-ledger-dialog .ledger-scroll { margin: 12px 0; max-height: 35vh; }
 .aki-ledger-dialog td input { min-width: 125px; text-align: right; }
 .aki-ledger-dialog .ledger-notice { margin: 8px 0; }
+
+.aki-ledger-opening-dialog .modal-dialog {
+	width: min(600px, calc(100% - 24px));
+	max-width: none;
+	margin-inline: auto;
+}
+.ledger-opening-template,
+.ledger-opening-picker {
+	display: flex;
+	align-items: center;
+	gap: 8px 12px;
+	border-radius: var(--border-radius-md);
+}
+.ledger-opening-template {
+	flex-wrap: wrap;
+	padding: 12px;
+	margin-bottom: 16px;
+	background: var(--subtle-fg);
+}
+.ledger-opening-template > div {
+	flex: 1 1 240px;
+	min-width: 0;
+}
+.ledger-opening-template p {
+	margin: 2px 0 0;
+}
+.ledger-opening-template button {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	border: 1px solid var(--border-color);
+	background: var(--card-bg);
+}
+.ledger-opening-template button:hover {
+	background: var(--control-bg);
+}
+.ledger-opening-label {
+	font-size: var(--text-sm);
+	font-weight: 500;
+	margin-bottom: 6px;
+}
+.ledger-opening-picker {
+	padding: 6px 10px;
+	border: 1px solid var(--border-color);
+}
+.ledger-opening-template button,
+.ledger-opening-picker button {
+	flex-shrink: 0;
+	min-height: 30px;
+}
+.ledger-opening-filename {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.ledger-opening-help { margin: 8px 0 0; }
+.aki-ledger-opening-dialog .ledger-scroll {
+	margin: 12px 0 0;
+	max-height: min(44vh, 340px);
+}
+.aki-ledger-opening-dialog .ledger-number,
+.aki-ledger-opening-dialog th:nth-last-child(-n + 2) {
+	text-align: end;
+	font-variant-numeric: tabular-nums;
+}
+.ledger-opening-cell-label { display: none; }
+
+@media (max-width: 575px) {
+	.ledger-opening-preview, .ledger-opening-preview tbody, .ledger-opening-preview tbody tr {
+		display: block;
+	}
+	.ledger-opening-preview thead {
+		position: absolute;
+		width: 1px;
+		height: 1px;
+		overflow: hidden;
+		clip-path: inset(50%);
+	}
+	.ledger-opening-preview tbody tr {
+		padding: 8px 10px;
+		border-bottom: 1px solid var(--border-color);
+	}
+	.ledger-opening-preview tbody tr:last-child { border-bottom: 0; }
+	.ledger-opening-preview tbody td {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		justify-content: space-between;
+		gap: 2px 8px;
+		padding: 2px 0;
+		border-bottom: 0;
+		white-space: normal;
+	}
+	.ledger-opening-cell-label {
+		display: block;
+		color: var(--text-muted);
+	}
+	.ledger-opening-cell-value {
+		min-width: 0;
+		margin-inline-start: auto;
+		overflow-wrap: anywhere;
+	}
+	.ledger-opening-preview tbody td:last-child .ledger-opening-cell-value { font-weight: 600; }
+}
+
 @media (max-width: 768px) {
 	.aki-ledger .ledger-actions { position: static; }
 	.aki-ledger .ledger-nav select { margin-left: 0; }
