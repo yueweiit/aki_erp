@@ -97,17 +97,93 @@ def component_stock(demand, required=None, *, lock=True):
 	return stock, max(stock - own, 0)
 
 
+AVAILABLE_BIN_FILTERS = """w.company=%s AND w.is_group=0 AND w.disabled=0
+	AND COALESCE(NULLIF(w.custom_aki_stock_state,''),'Available')='Available'
+	AND b.actual_qty>0 AND b.warehouse NOT IN %s"""
+
+
 def available_bins(company, item):
 	from client_akivision.utils.sample_loan_settings import reserved_warehouses
+
 	excluded = tuple(reserved_warehouses(company)) or ("",)
 	return frappe.db.sql(
-		"""SELECT b.warehouse FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
-		WHERE b.item_code=%s AND w.company=%s AND w.is_group=0 AND w.disabled=0
-		AND COALESCE(NULLIF(w.custom_aki_stock_state,''),'Available')='Available' AND b.actual_qty>0 AND b.warehouse NOT IN %s
-		ORDER BY b.warehouse FOR UPDATE""",
+		f"""SELECT b.warehouse FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
+		WHERE b.item_code=%s AND {AVAILABLE_BIN_FILTERS} ORDER BY b.warehouse FOR UPDATE""",
 		(item, company, excluded),
 		pluck=True,
 	)
+
+
+def _available_bin_rows(company, items):
+	from client_akivision.utils.sample_loan_settings import reserved_warehouses
+
+	excluded = tuple(reserved_warehouses(company)) or ("",)
+	return frappe.db.sql(
+		f"""SELECT b.item_code,b.warehouse,b.actual_qty FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
+		WHERE b.item_code IN %s AND {AVAILABLE_BIN_FILTERS} ORDER BY b.item_code,b.warehouse FOR UPDATE""",
+		(tuple(items), company, excluded),
+		as_dict=True,
+	)
+
+
+class SalesAllocationStock:
+	"""Locked stock pools for one sales priority slice, before any delivery posting."""
+
+	def __init__(self, company, items, sales_rows):
+		self.company = company
+		self.warehouses = defaultdict(list)
+		self.free = {}
+		self.transfers = {}
+		for row in _available_bin_rows(company, sorted(items)):
+			self.warehouses[row.item_code].append(row.warehouse)
+			self.free[row.item_code, row.warehouse] = flt(row.actual_qty)
+		if not self.free:
+			return
+		pairs = tuple(self.free)
+		# Limit the locking read to the relevant item ranges. MariaDB can choose
+		# a full scan for a tuple IN, acquiring locks on unrelated reservations.
+		items = tuple(self.warehouses)
+		item_index = " FORCE INDEX (item_code)" if frappe.db.db_type == "mariadb" else ""
+		for row in frappe.db.sql(
+			f"""SELECT item_code,warehouse,SUM({RESERVED_QTY}) qty FROM `tabStock Reservation Entry`{item_index}
+			WHERE docstatus=1 AND item_code IN %s AND (item_code,warehouse) IN %s
+			GROUP BY item_code,warehouse FOR UPDATE""",
+			(items, pairs),
+			as_dict=True,
+		):
+			self.free[row.item_code, row.warehouse] -= flt(row.qty)
+		self._read_transfers(items)
+		for row in frappe.db.sql(
+			f"""SELECT item_code,warehouse,SUM(soft_qty) qty FROM `tabAKI Supply Demand` d
+			WHERE company=%s AND item_code IN %s AND (item_code,warehouse) IN %s AND status!='Released'
+			AND NOT (sales_order_item IN %s AND COALESCE(work_order,'')='') AND {ACTIVE_CLAIM}
+			GROUP BY item_code,warehouse FOR UPDATE""",
+			(company, items, pairs, tuple(sales_rows)),
+			as_dict=True,
+		):
+			self.free[row.item_code, row.warehouse] -= flt(row.qty)
+
+	def _read_transfers(self, items):
+		from client_akivision.utils.supply_transfer import transferable
+
+		for item in items:
+			self.transfers[item] = {}
+		for row in transferable(self.company, items, lock=True):
+			reserved = self.transfers[row.item_code]
+			wh = row.source_warehouse
+			reserved[wh] = reserved.get(wh, 0) + row.available_qty
+
+	def available(self, item, warehouse):
+		if self.transfers[item] is None:
+			self._read_transfers([item])
+		return max(self.free[item, warehouse] - self.transfers[item].get(warehouse, 0), 0)
+
+	def consume(self, item, warehouse, qty):
+		self.free[item, warehouse] -= qty
+		# Transfers may share the source or use this warehouse as a target.
+		# Re-evaluate their limits after a native reservation changes the pool.
+		if self.transfers[item]:
+			self.transfers[item] = None
 
 
 def component_source(work, row):
@@ -148,7 +224,7 @@ def live_required_qty(demand, row, work, *, lock=True, for_choice=False):
 	"""Check the root line before approving a supply document or using a child work order."""
 	from client_akivision.utils.sales_order_auto_fulfilment import _get_pending_stock_qty
 	from client_akivision.utils.supply_planning import OPEN_WORK
-	from client_akivision.utils.supply_setup import PLAN_QUANTITY_BASIS, remaining_stock_build
+	from client_akivision.utils.supply_setup import plan_quantity_changed_at, remaining_stock_build
 
 	pending = _get_pending_stock_qty(row)
 	# Approval and transfers cap to the planned quantity. A decision must also catch an increase
@@ -166,11 +242,11 @@ def live_required_qty(demand, row, work, *, lock=True, for_choice=False):
 			and remaining_stock_build(root) > EPSILON
 		)
 		# A child work order can still supply an approved stock build after sales delivery ends.
-		basis = frappe.parse_json(root.get(PLAN_QUANTITY_BASIS)) if same_sales_line else None
+		changed_at = plan_quantity_changed_at(root) if same_sales_line else None
 		recalculate = _(
 			"Recalculate supply after the sales or work order quantity change before approving this document."
 		)
-		if basis and get_datetime(demand.modified) < get_datetime(basis["changed_at"]):
+		if changed_at and get_datetime(demand.modified) < changed_at:
 			frappe.throw(recalculate)
 		if pending > EPSILON or stock_build:
 			root_required = frappe.db.get_value(
@@ -350,11 +426,48 @@ def delivery_lots(row, plans, held):
 		yield date, key, open_qty, posted - done
 
 
-def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None):
+class PurchaseCoverageInputs:
+	"""Reuse locked PO inputs within a planning pass. Claims are read live for each demand."""
+
+	def __init__(self):
+		self.loaded = set()
+		self.held = {}
+		self.shares = defaultdict(dict)
+		self.plans = defaultdict(list)
+
+	def read_quarantine(self, rows):
+		names = tuple(row.name for row in rows if row.name not in self.loaded)
+		self.held.update(quarantine_quantities("Purchase Order", names))
+		return names
+
+	def read_order_links(self, names):
+		if not names:
+			return
+		for row in frappe.db.sql(
+			"""SELECT purchase_order_item, material_request_item, SUM(qty) qty
+			FROM `tabPurchase Order Source Allocation` WHERE purchase_order_item IN %s
+			GROUP BY purchase_order_item,material_request_item FOR UPDATE""",
+			(names,),
+			as_dict=True,
+		):
+			self.shares[row.purchase_order_item][row.material_request_item] = flt(row.qty)
+		for row in frappe.db.sql(
+			"""SELECT name,purchase_order_item,planned_date,planned_qty
+			FROM `tabPurchase Order Delivery Plan` WHERE purchase_order_item IN %s FOR UPDATE""",
+			(names,),
+			as_dict=True,
+		):
+			self.plans[row.purchase_order_item].append(row)
+		self.loaded.update(names)
+
+
+def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None, inputs=None):
 	"""Dedicated requests and their POs form one chain. Only unbound, submitted PO lots are shared."""
 	po_rows = purchase_rows(demand)
 	po_names = tuple(p.name for p in po_rows) or ("",)
-	held_by_po = quarantine_quantities("Purchase Order", [p.name for p in po_rows])
+	if inputs is None:
+		inputs = PurchaseCoverageInputs()
+	unread_orders = inputs.read_quarantine(po_rows)
 	requests = frappe.db.sql(
 		"""SELECT i.name, i.parent, i.stock_qty, i.sales_order, i.sales_order_item,
 		mr.work_order, mr.custom_shortage_source_work_order AS source_work, mr.custom_layered_work_order AS layered_work,
@@ -430,30 +543,13 @@ def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None):
 		or r.sales_order_item
 		or r.reorder_source
 	}
-	shares = defaultdict(dict)
-	plans = defaultdict(list)
-	if po_rows:
-		for r in frappe.db.sql(
-			"""SELECT purchase_order_item, material_request_item, SUM(qty) qty
-			FROM `tabPurchase Order Source Allocation` WHERE purchase_order_item IN %s
-		GROUP BY purchase_order_item,material_request_item FOR UPDATE""",
-			(po_names,),
-			as_dict=True,
-		):
-			shares[r.purchase_order_item][r.material_request_item] = flt(r.qty)
-		for r in frappe.db.sql(
-			"""SELECT name,purchase_order_item,planned_date,planned_qty
-			FROM `tabPurchase Order Delivery Plan` WHERE purchase_order_item IN %s FOR UPDATE""",
-			(po_names,),
-			as_dict=True,
-		):
-			plans[r.purchase_order_item].append(r)
+	inputs.read_order_links(unread_orders)
 	ordered = defaultdict(float)
 	from client_akivision.utils.supply_transfer import coverage
 
 	refs, lots = coverage(demand, net_need), []
 	for p in po_rows:
-		sources = shares[p.name]
+		sources = inputs.shares[p.name]
 		if p.material_request_item and not (set(sources) - {p.material_request_item}):
 			sources = {p.material_request_item: p.qty}
 		if p.material_request and not sources:
@@ -476,7 +572,7 @@ def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None):
 				ordered[key] += flt(amount) * factor
 			else:
 				ordered[key] += min(flt(p.received_qty) / p.qty, 1) * flt(amount) * factor if p.qty else 0
-		held = held_by_po.get(p.name, 0)
+		held = inputs.held.get(p.name, 0)
 		if fraction:
 			open_qty = max(flt(p.stock_qty) - flt(p.received_qty) * factor, 0) if p.status != "Closed" else 0
 			refs.append(
@@ -488,7 +584,7 @@ def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None):
 			p.sales_order or p.sales_order_item or p.project or p.header_project or bound.intersection(sources)
 			or (set(sources) - {r.name for r in requests})
 		):
-			for date, batch, qty, quarantined in delivery_lots(p, plans[p.name], held):
+			for date, batch, qty, quarantined in delivery_lots(p, inputs.plans[p.name], held):
 				if qty > EPSILON or quarantined > EPSILON:
 					lots.append((date, p.name, batch, p.parent, qty, quarantined))
 	for key, r in own.items():

@@ -8,6 +8,7 @@ from frappe.utils import add_days, flt, getdate, today
 
 from client_akivision.utils import (
 	auto_draft_read,
+	fulfilment_tasks,
 	supply_buying,
 	supply_events,
 	supply_routing,
@@ -125,6 +126,30 @@ class TestSalesSupplyPlan(unittest.TestCase):
 
 	def demand(self, order, code=None):
 		return frappe.get_doc("AKI Supply Demand", dict(sales_order=order.name, item_code=code or self.item))
+
+	def test_ordered_qty_keeps_pending_legacy_item_spelling_on_cancellation(self):
+		from erpnext.stock.stock_balance import get_ordered_qty_by_bin
+
+		legacy_code = self.item.lower()
+		if self.item == legacy_code or frappe.db.get_value("Item", legacy_code, "name") != self.item:
+			self.skipTest("Requires a case-insensitive item code collation")
+		legacy = self.purchase(self.item, 5)
+		frappe.db.set_value("Purchase Order Item", legacy.items[0].name, "item_code", legacy_code)
+		current = self.purchase(self.item, 2)
+		other = self.component()
+		self.purchase(other.name, 3)
+		current.cancel()
+
+		canonical_bin = (self.item, self.wh)
+		legacy_bin = (legacy_code, self.wh)
+		other_bin = (other.name, self.wh)
+		self.assertEqual(
+			get_ordered_qty_by_bin([canonical_bin, legacy_bin, other_bin]),
+			{canonical_bin: 5, legacy_bin: 5, other_bin: 3},
+		)
+		self.assertEqual(
+			frappe.db.get_value("Bin", {"item_code": self.item, "warehouse": self.wh}, "ordered_qty"), 5
+		)
 
 	def sales_line(self, item, qty, days):
 		return dict(
@@ -828,6 +853,38 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		request.submit()
 		self.assertEqual(request.docstatus, 1)
 
+	def test_unchanged_replan_refreshes_demand_after_work_quantity_round_trip(self):
+		from client_akivision.utils.work_order_plan_quantity import adjust
+
+		raw = self.component()
+		self.make_bom(self.item, raw.name, 2)
+		self.set_mode(self.item, "自制")
+		self.set_mode(raw.name, "外购")
+		order, work = self.submit_sales_work(30)
+		auto.process(order.name)
+		original = self.demand(order, raw.name)
+		request = frappe.get_doc("Material Request", original.supplies[0].reference_name)
+
+		adjust(work.name, 33, str(work.modified))
+		adjust(work.name, 30, str(work.reload().modified))
+		request.custom_preferred_supplier = self.supplier
+		with self.assertRaisesRegex(frappe.ValidationError, "Recalculate supply"):
+			request.submit()
+
+		auto.process(order.name)
+		replanned = self.demand(order, raw.name)
+		self.assertGreater(replanned.modified, original.modified)
+		self.assertEqual(replanned.required_qty, original.required_qty)
+		self.assertEqual([ref.name for ref in replanned.supplies], [ref.name for ref in original.supplies])
+		revision = replanned.modified
+		auto.process(order.name)
+		self.assertEqual(replanned.reload().modified, revision)
+
+		request.reload()
+		request.custom_preferred_supplier = self.supplier
+		request.submit()
+		self.assertEqual(request.docstatus, 1)
+
 	def test_stock_build_child_components_remain_approvable_after_sales_delivery(self):
 		from client_akivision.utils.work_order_plan_quantity import adjust
 
@@ -1390,6 +1447,17 @@ class TestSalesSupplyPlan(unittest.TestCase):
 			self.assertEqual(frappe.db.count("Material Request", {"custom_aki_supply_demand": d.name}), 1)
 			self.assertFalse(frappe.db.exists("Material Request", {"custom_aki_supply_demand": self.demand(urgent).name}))
 
+	def test_repeating_the_same_plan_keeps_allocation_ids_and_revision(self):
+		self.purchase(self.item, 5, warehouse="")
+		order = self._order_due_in(9, self.wh)
+		auto.process(order.name)
+		demand = self.demand(order)
+		self.assertEqual(demand.incoming_qty, 5)
+		previous = (demand.modified, [row.name for row in demand.supplies])
+		auto.process(order.name)
+		demand.reload()
+		self.assertEqual((demand.modified, [row.name for row in demand.supplies]), previous)
+
 	def test_urgent_order_preserves_already_received_units_through_quality_release(self):
 		self._verify_receipt_priority(5, expected_incoming=0)
 
@@ -1769,13 +1837,29 @@ class TestSalesSupplyPlan(unittest.TestCase):
 	def test_full_stock_shows_shipped_sales_line_without_a_planning_record(self):
 		self.stock(self.item, 2)
 		order = self.fixture.order(2)
+		self.assertTrue(order.custom_aki_plan_supply)
+		pending = fulfilment_tasks.get_progress(order.doctype, order.name, waiting=True)
+		self.assertEqual((pending.next_documents, pending.issues), ([], []))
 		result = auto.process(order.name)
 		self.assertEqual(frappe.db.count("AKI Supply Demand", {"sales_order": order.name}), 0, result)
+		delivery = {"doctype": "Delivery Note", "name": result["delivery_note"]}
+		progress = fulfilment_tasks.get_progress(order.doctype, order.name, waiting=True)
+		self.assertEqual(progress.next_documents, [delivery])
 		(view,) = supply_view.get_plan("Sales Order", order.name)
 		self.assertEqual(
 			(view.status, view.ordered_qty, view.delivered_qty, view.required_qty), ("Delivered", 2, 2, 0)
 		)
-		self.assertIn({"doctype": "Delivery Note", "name": result["delivery_note"]}, view.references)
+		self.assertIn(delivery, view.references)
+
+	def test_multiple_sales_lines_consume_the_same_locked_stock_pool_once(self):
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+		self.stock(self.item, 5)
+		order = self.fixture.order(8, items=[self.sales_line(self.item, 4, 5), self.sales_line(self.item, 4, 8)])
+		result = auto.process(order.name)
+		self.assertTrue(result["delivery_note"], result)
+		self.assertEqual([row.delivered_qty for row in order.reload().items], [4, 1])
+		demand = self.demand(order)
+		self.assertEqual((demand.sales_order_item, demand.required_qty), (order.items[1].name, 3))
 
 	def test_reduction_before_worker_prevents_obsolete_purchase(self):
 		from erpnext.controllers.accounts_controller import update_child_qty_rate

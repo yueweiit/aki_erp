@@ -801,6 +801,7 @@ class TestPurchaseReceivingAutomation(unittest.TestCase):
 		self.assertTrue(step["needs_destination"])
 		self.assertFalse(step["can_retry"])
 		self.assertEqual((step["accepted_qty"], step["rejected_qty"]), (8, 2))
+		self.assertEqual(receiving.get_next_step(qi.doctype, qi.name, waiting=True), step)
 		with self.assertRaises(frappe.ValidationError):
 			receiving.prepare_putaway(qi.name, self.available, 9)
 		with self.assertRaises(frappe.ValidationError):

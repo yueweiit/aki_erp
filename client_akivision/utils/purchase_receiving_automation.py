@@ -1196,7 +1196,7 @@ def prepare_putaway(inspection: str, warehouse: str, qty: float):
 
 
 @frappe.whitelist(methods=["GET"])
-def get_next_step(doctype: str, name: str):
+def get_next_step(doctype: str, name: str, waiting: bool = False):
 	doc = _read_source(doctype, name)
 	if not _applies(doc):
 		return None
@@ -1213,6 +1213,9 @@ def get_next_step(doctype: str, name: str):
 		"doctype": target, "drafts": drafts, "issue": doc.get(ISSUE) if can_read or can_retry else None,
 		"can_retry": can_retry and (not names or bool(direct_order(doc) and doc.get(ISSUE))),
 	}
+	# An inspection may already be waiting for a warehouse operator to select a destination.
+	if waiting and doctype != INSPECTION and not names and not result["issue"]:
+		return result
 	if not names and can_retry and (putaway := _putaway(doc)):
 		result.update(putaway)
 	return result

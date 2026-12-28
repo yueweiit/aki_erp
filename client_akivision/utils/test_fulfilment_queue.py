@@ -226,6 +226,32 @@ class TestFulfilmentQueue(unittest.TestCase):
 			self.assertGreater(enqueue.call_args.kwargs["event"], first_event)
 			self.assertTrue(frappe.db.get_value(fulfilment_queue.DOCTYPE, first, "pending_key"))
 
+	def test_recovery_leaves_a_newer_pending_version_for_dispatch(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		kwargs = dict(queue="default", coalesce_company="Test Company", doctype="Purchase Order", name="TEST-RECOVERY")
+		now = now_datetime()
+		due = add_to_date(now, minutes=-1)
+		fields = [*fulfilment_queue._dispatch_fields(), "retry_after"]
+		with (
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "after_rollback", CallbackManager()),
+			patch.object(frappe.db, "commit"),
+		):
+			name = fulfilment_queue.enqueue(receiving.process, **kwargs)
+			frappe.db.set_value(fulfilment_queue.DOCTYPE, name, "retry_after", due, update_modified=False)
+			with patch.object(frappe.db, "get_value", wraps=frappe.db.get_value) as read:
+
+				def dispatch(record):
+					self.assertFalse(any(call.kwargs.get("for_update") for call in read.call_args_list))
+					self.assertEqual(fulfilment_queue.enqueue(receiving.process, **kwargs), record.name)
+					return JobStatus.FAILED
+
+				with patch.object(fulfilment_queue, "_dispatch_coalesced", side_effect=dispatch):
+					fulfilment_queue._recover_one(name, now, add_to_date(now, minutes=1), fields)
+			self.assertEqual(frappe.db.get_value(fulfilment_queue.DOCTYPE, name, "retry_after"), due)
+			self.assertTrue(frappe.db.get_value(fulfilment_queue.DOCTYPE, name, "pending_key"))
+
 	def test_delayed_dispatch_does_not_rearm_a_newer_failed_attempt(self):
 		created = now_datetime()
 		stale = frappe._dict(creation=created, modified=created)
@@ -267,7 +293,7 @@ class TestFulfilmentQueue(unittest.TestCase):
 		sql = frappe.db.sql
 
 		def select_orders(query, *args, **kwargs):
-			if isinstance(query, str) and "HAVING (MIN(d.need_date),d.sales_order)" in query:
+			if isinstance(query, str) and "GROUP BY d.sales_order" in query:
 				return rows
 			return sql(query, *args, **kwargs)
 
@@ -290,3 +316,83 @@ class TestFulfilmentQueue(unittest.TestCase):
 			arguments, retry_after = frappe.db.get_value(fulfilment_queue.DOCTYPE, name, ["arguments", "retry_after"])
 			self.assertTrue(retry_after)
 			self.assertEqual(frappe.parse_json(arguments)["after_name"], "SO-099")
+
+	def test_batched_scan_merges_only_eligible_committed_intents(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		company = f"Test Batch {frappe.generate_hash(length=10)}"
+		sql = frappe.db.sql
+		scans = []
+
+		def queue(item, *, target=company, queue="default", **args):
+			return fulfilment_queue.enqueue(supply_events.replan_affected, queue=queue, coalesce_company=target,
+				company=target, items=[item], **args)
+
+		def read(query, *args, **kwargs):
+			if isinstance(query, str) and "GROUP BY d.sales_order" in query:
+				scans.append(args[0][1])
+				return [frappe._dict(sales_order=f"SO-{idx:03d}", need_date="2026-12-29") for idx in range(100)]
+			return sql(query, *args, **kwargs)
+
+		with (
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "after_rollback", CallbackManager()),
+			patch.object(frappe.db, "commit", side_effect=fulfilment_queue._clear_pending),
+			patch.object(frappe.db, "sql", side_effect=read),
+			patch.object(supply_events.supply_setup, "enabled", return_value=True),
+			patch.object(supply_events, "enqueue_order") as enqueue_order,
+			patch.object(fulfilment_queue, "get_redis_conn") as redis,
+		):
+			first = queue("ITEM-A")
+			second = queue("ITEM-B")
+			failed = queue("ITEM-FAILED")
+			other = queue("ITEM-C", target=f"{company} Other")
+			continuation = queue("ITEM-D", after_name="OTHER")
+			short = queue("ITEM-E", queue="short")
+			frappe.set_user("Guest")
+			another_actor = queue("ITEM-F")
+			frappe.set_user("Administrator")
+			keys = {
+				name: fulfilment_queue.Job.key_for(fulfilment_queue.create_job_id(f"aki-fulfilment:{name}"))
+				for name in (second, failed)
+			}
+			pipe = redis.return_value.pipeline.return_value.__enter__.return_value
+			pipe.execute.side_effect = lambda: [
+				b"failed" if call.args[0] == keys[failed] else b"queued" for call in pipe.hget.call_args_list
+			]
+			fulfilment_queue.execute(first)
+			self.assertEqual(scans, [("ITEM-A", "ITEM-B")])
+			self.assertEqual(enqueue_order.call_count, 100)
+			self.assertFalse(frappe.db.exists(fulfilment_queue.DOCTYPE, first))
+			self.assertFalse(frappe.db.exists(fulfilment_queue.DOCTYPE, second))
+			for name in (failed, other, continuation, short, another_actor):
+				self.assertTrue(frappe.db.exists(fulfilment_queue.DOCTYPE, name))
+			paged, = frappe.local.aki_fulfilment_jobs
+			args = frappe.parse_json(frappe.db.get_value(fulfilment_queue.DOCTYPE, paged, "arguments"))
+			self.assertEqual(args["items"], ["ITEM-A", "ITEM-B"])
+			self.assertEqual(args["after_name"], "SO-099")
+			self.assertIsNone(args["after_date"])
+
+	def test_supply_scan_checks_rq_before_locking_and_skips_newer_requests(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		company = f"Test Batch Version {frappe.generate_hash(length=8)}"
+		source = dict(company=company, items=["ITEM-B"])
+		options = dict(queue="default", coalesce_company=company, **source)
+		with (
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "after_rollback", CallbackManager()),
+			patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql,
+			patch.object(fulfilment_queue, "get_redis_conn") as redis,
+		):
+			pending = fulfilment_queue.enqueue(supply_events.replan_affected, **options)
+
+			def read_queue():
+				self.assertFalse(any("FOR UPDATE SKIP LOCKED" in str(call.args[0]) for call in sql.call_args_list))
+				self.assertEqual(fulfilment_queue.enqueue(supply_events.replan_affected, **options), pending)
+				return [b"queued"]
+
+			redis.return_value.pipeline.return_value.__enter__.return_value.execute.side_effect = read_queue
+			args = dict(company=company, items=["ITEM-A"])
+			self.assertEqual(fulfilment_queue._merge_supply_scans("first", "Administrator", args), [])
+			self.assertEqual(args["items"], ["ITEM-A"])

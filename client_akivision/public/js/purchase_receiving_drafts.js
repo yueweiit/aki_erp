@@ -163,7 +163,7 @@
 		if (inFlight?.panel === frm._akiProgress) await inFlight.promise;
 		if (!current(frm, doc)) return;
 		const generation = frm._akiPollGeneration;
-		if (await update(frm, generation && __("Checking follow-up drafts…"))
+		if (await update(frm, generation && __("Checking follow-up drafts…"), true)
 			&& generation === frm._akiPollGeneration) stopPolling(frm);
 	}
 
@@ -188,25 +188,25 @@
 		return data.links.filter(link => types[doctype].includes(link.doctype));
 	}
 
-	function update(frm, pending) {
+	function update(frm, pending, full = false) {
 		const panel = frm._akiProgress;
 		const doc = frm.doc;
 		if (!panel || !applicable(doc)) return;
 		if (frm._akiProgressRequest?.panel === panel) return frm._akiProgressRequest.promise;
 		const request = {panel};
 		frm._akiProgressRequest = request;
-		request.promise = readProgress(frm, doc, panel, pending).finally(() => {
+		request.promise = readProgress(frm, doc, panel, pending, full).finally(() => {
 			if (frm._akiProgressRequest === request) frm._akiProgressRequest = null;
 		});
 		return request.promise;
 	}
 
-	async function readProgress(frm, doc, panel, pending) {
+	async function readProgress(frm, doc, panel, pending, full) {
 		const batch = doc.__onload?.aki_batch_progress;
 		const plan = batch || plans.includes(doc.doctype);
 		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
 		const poll = frm._akiPollGeneration;
-		if (plan && pending && sameSource(poll, doc) && !poll.retry && !poll.timedOut) args.waiting = true;
+		if (!full && pending && sameSource(poll, doc) && !poll.retry && !poll.timedOut) args.waiting = true;
 		const token = frm._akiProgressToken = {};
 		const active = () => current(frm, doc) && panel === frm._akiProgress && token === frm._akiProgressToken;
 		let data;
@@ -239,7 +239,7 @@
 		const waiting = retry && !data.needs_destination
 			&& issues.every(issue => retry.issues.includes(issue))
 			&& drafts.every(name => retry.drafts.includes(name));
-		if (retry && !waiting) stopPolling(frm);
+		if (data.needs_destination || (retry && !waiting)) stopPolling(frm);
 		const button = (label, method, values) => {
 			$("<button>", {type: "button", class: "btn btn-xs btn-default", text: label}).appendTo(panel)
 				.on("click", async function () {

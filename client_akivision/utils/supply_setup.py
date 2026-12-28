@@ -3,7 +3,7 @@
 import frappe
 from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
-from frappe.utils import flt
+from frappe.utils import flt, get_datetime
 
 SERVICE_CREATE_DOCTYPES = ("Work Order", "Material Request", "Purchase Order", "Purchase Comparison")
 PLAN_SUPPLY_FIELD = "custom_aki_plan_supply"
@@ -114,6 +114,11 @@ def has_stock_build_field():
 
 def sales_production_qty(work):
 	return flt(work.qty) - flt(work.get(STOCK_BUILD_QTY))
+
+
+def plan_quantity_changed_at(work):
+	basis = frappe.parse_json(work.get(PLAN_QUANTITY_BASIS))
+	return get_datetime(basis["changed_at"]) if basis else None
 
 
 def remaining_stock_build(work):

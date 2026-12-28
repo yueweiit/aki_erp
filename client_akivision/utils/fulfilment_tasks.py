@@ -718,9 +718,7 @@ def get_progress(doctype: str, name: str, waiting: bool = False):
 				pluck="name", order_by="name", limit=10):
 				add_link("Work Order", work, next_document=True)
 			return result
-		if waiting and not result.links and not result.issues and not frappe.db.exists(DEMAND, {
-			"sales_order": name, "company": doc.company, "status": ["!=", "Released"],
-		}):
+		if waiting and not result.links and not result.issues and not _has_sales_progress(doc):
 			return result
 	for row in supply_view._get_plan(doc, filters):
 		if row.status == "Released":
@@ -740,3 +738,18 @@ def get_progress(doctype: str, name: str, waiting: bool = False):
 		if not result.steps and not result.retry_production:
 			result.steps.append("Awaiting Materials")
 	return result
+
+
+def _has_sales_progress(doc):
+	"""Check for candidates before building the full, permission-filtered plan."""
+	return bool(frappe.db.sql(
+		"""SELECT 1 FROM `tabAKI Supply Demand` d
+		WHERE d.sales_order=%s AND d.company=%s AND d.status!='Released' AND (
+			COALESCE(d.reason,'')!='' OR COALESCE(d.buying_note,'')!='' OR EXISTS (
+				SELECT 1 FROM `tabAKI Supply Allocation` a WHERE a.parent=d.name
+				AND a.reference_type IN ('Work Order','Material Request')
+				AND COALESCE(a.reference_name,'')!=''
+			)
+		) LIMIT 1""",
+		(doc.name, doc.company),
+	))

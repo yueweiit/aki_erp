@@ -148,14 +148,21 @@ def refresh_due_supply(after=""):
 def replan_affected(company, items, after_date=None, after_name=""):
 	if not supply_setup.enabled(company) or not items:
 		return
+	# Earlier deployments persisted a date-based cursor. New scans page by the
+	# stable order name so a changed need date cannot make an order repeat.
+	if after_date:
+		cursor = "GROUP BY d.sales_order HAVING (MIN(d.need_date),d.sales_order)>(%s,%s) ORDER BY need_date,d.sales_order"
+		values = (company, tuple(items), after_date, after_name)
+	else:
+		cursor = "AND d.sales_order>%s GROUP BY d.sales_order ORDER BY d.sales_order"
+		values = (company, tuple(items), after_name)
 	orders = frappe.db.sql(
-		"""SELECT d.sales_order,MIN(d.need_date) need_date FROM `tabAKI Supply Demand` d
+		f"""SELECT d.sales_order,MIN(d.need_date) need_date FROM `tabAKI Supply Demand` d
 		JOIN `tabSales Order` so ON so.name=d.sales_order
 		WHERE d.company=%s AND d.item_code IN %s AND d.status!='Released' AND so.docstatus=1
 		AND so.status NOT IN ('Closed','On Hold','Cancelled') AND COALESCE(so.custom_aki_fulfilment_paused,0)=0
-		GROUP BY d.sales_order HAVING (MIN(d.need_date),d.sales_order)>(%s,%s)
-		ORDER BY need_date,d.sales_order LIMIT 100""",
-		(company, tuple(items), after_date or "1000-01-01", after_name),
+		{cursor} LIMIT 100""",
+		values,
 		as_dict=True,
 	)
 	for r in sorted(orders, key=lambda row: row.sales_order):
@@ -165,7 +172,7 @@ def replan_affected(company, items, after_date=None, after_name=""):
 			replan_affected,
 			company=company,
 			items=items,
-			after_date=orders[-1].need_date,
+			after_date=orders[-1].need_date if after_date else None,
 			after_name=orders[-1].sales_order,
 			queue="default",
 			coalesce_company=company,

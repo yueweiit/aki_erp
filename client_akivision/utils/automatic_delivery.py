@@ -31,10 +31,13 @@ def service_user(company):
 	previous_flag = frappe.flags.aki_fulfilment_running
 	try:
 		frappe.flags.aki_fulfilment_running = True
-		frappe.set_user(user)
+		# Earlier demand can re-enter the planner as the same service user.
+		if user != previous:
+			frappe.set_user(user)
 		yield
 	finally:
-		frappe.set_user(previous)
+		if frappe.session.user != previous:
+			frappe.set_user(previous)
 		frappe.flags.aki_fulfilment_running = previous_flag
 
 
@@ -98,37 +101,54 @@ def validate_order(doc, method=None):
 
 
 def reserved(doc, row):
-	return frappe.db.sql("""SELECT name,warehouse,reserved_qty-delivered_qty-transferred_qty-consumed_qty AS qty
+	return reservations_by_row(doc, [row.name])[row.name]
+
+
+def reservations_by_row(doc, names):
+	detail = "voucher_detail_no=%s" if len(names) == 1 else "voucher_detail_no IN %s"
+	match = names[0] if len(names) == 1 else tuple(names)
+	reservations = defaultdict(list)
+	for row in frappe.db.sql(f"""SELECT name,warehouse,voucher_detail_no,
+		reserved_qty-delivered_qty-transferred_qty-consumed_qty AS qty
 		FROM `tabStock Reservation Entry` WHERE docstatus=1 AND voucher_type='Sales Order'
-		AND voucher_no=%s AND voucher_detail_no=%s
-		AND reserved_qty-delivered_qty-transferred_qty-consumed_qty>0 ORDER BY warehouse,name FOR UPDATE""",
-		(doc.name, row.name), as_dict=True)
+		AND voucher_no=%s AND {detail}
+		AND reserved_qty-delivered_qty-transferred_qty-consumed_qty>0
+		ORDER BY voucher_detail_no,warehouse,name FOR UPDATE""",
+		(doc.name, match), as_dict=True):
+		reservations[row.voucher_detail_no].append(row)
+	return reservations
 
 
 class ReservationBalanceChanged(frappe.ValidationError):
 	"""Bin includes quantities the stock ledger cannot yet reserve."""
 
 
-def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=()):
+def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, existing=None, stock=None):
 	from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import get_available_qty_to_reserve
 	planned = {} if planned is None else planned
 	allocations = defaultdict(float)
-	for sre in reserved(doc, row):
+	for sre in (reserved(doc, row) if existing is None else existing):
 		check_sales_warehouse(doc.company, sre.warehouse)
 		warehouse_allowed(sre.warehouse, doc.company, "Available")
 		allocations[sre.warehouse] += flt(sre.qty)
 	if sum(allocations.values()) > needed + EPSILON:
 		frappe.throw(_("Existing reservations exceed outstanding demand. Review them before retrying."))
 	left = max(needed - sum(allocations.values()), 0)
-	for warehouse in supply_stock.available_bins(doc.company, row.item_code):
+	if left <= EPSILON:
+		return allocations
+	warehouses = stock.warehouses[row.item_code] if stock else supply_stock.available_bins(doc.company, row.item_code)
+	for warehouse in warehouses:
 		if left <= EPSILON: break
 		if not reserve and doc.get("custom_aki_plan_supply") and warehouse != (row.warehouse or doc.set_warehouse):
 			continue
 		warehouse_allowed(warehouse, doc.company, "Available")
-		if supply_setup.enabled(doc.company):
-			free, _own_reserved = supply_stock.available_stock(row.item_code, warehouse)
-			other = supply_stock.soft_claims(doc.company, row.item_code, warehouse, sales_rows=sales_rows or (row.name,))
-			available = max(free - other, 0)
+		if stock or supply_setup.enabled(doc.company):
+			if stock:
+				available = stock.available(row.item_code, warehouse)
+			else:
+				free, _own_reserved = supply_stock.available_stock(row.item_code, warehouse)
+				other = supply_stock.soft_claims(doc.company, row.item_code, warehouse, sales_rows=sales_rows or (row.name,))
+				available = max(free - other, 0)
 			# Never plan replacement production from a temporary ledger discrepancy.
 			if reserve and available > EPSILON and flt(get_available_qty_to_reserve(
 				row.item_code, warehouse
@@ -154,7 +174,11 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=()):
 			"voucher_detail_no": row.name, "available_qty": available, "voucher_qty": row.stock_qty,
 			"reserved_qty": qty, "stock_uom": row.stock_uom, "company": doc.company, "project": doc.project,
 			"has_serial_no": props.has_serial_no, "has_batch_no": props.has_batch_no})
-		sre.insert(); sre.submit()
+		sre.insert()
+		sre.submit()
+		qty = flt(sre.reserved_qty)
+		if stock:
+			stock.consume(row.item_code, warehouse, qty)
 		allocations[warehouse] += qty
 		left -= qty
 	return allocations
@@ -421,14 +445,23 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 				(r for r in doc.items if r.name in recalculating),
 				key=lambda r: (r.item_code, (r.delivery_date or doc.delivery_date) if managed else "", r.idx),
 			)
+			existing_reservations = reservations_by_row(doc, sorted(recalculating))
+			items = {
+				row.item_code for row in rows
+				if pending[row.name] - sum(flt(sre.qty) for sre in existing_reservations[row.name]) > EPSILON
+			}
+			stock = None
+			if plan_enabled and len(rows) > 1 and items:
+				stock = supply_stock.SalesAllocationStock(doc.company, items, recalculating)
 			for row in rows:
+				existing_for_row = existing_reservations[row.name]
 				allocation = allocate(
 					doc, row, pending[row.name], reserve=not delivery_blocked,
-					planned=planned, sales_rows=recalculating,
+					planned=planned, sales_rows=recalculating, existing=existing_for_row, stock=stock,
 				)
 				if delivery_blocked and doc.get("custom_aki_plan_supply"):
 					warehouse = row.warehouse or doc.set_warehouse
-					already_reserved = sum(flt(r.qty) for r in reserved(doc, row) if r.warehouse == warehouse)
+					already_reserved = sum(flt(r.qty) for r in existing_for_row if r.warehouse == warehouse)
 					unreserved[row.name] = max(allocation.get(warehouse, 0) - already_reserved, 0)
 				for wh, qty in allocation.items(): allocations[(row.name, wh)] = qty
 				shortages[row.name] = max(pending[row.name] - sum(allocation.values()), 0)

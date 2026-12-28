@@ -6,7 +6,8 @@ from contextlib import contextmanager
 
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate, nowdate
+from frappe.model import child_table_fields, default_fields, optional_fields
+from frappe.utils import flt, get_datetime, getdate, now_datetime, nowdate
 
 from client_akivision.utils import sales_order_auto_fulfilment as fulfilment
 from client_akivision.utils import supply_routing, supply_setup
@@ -16,6 +17,7 @@ from client_akivision.utils.quality_release import warehouse_allowed
 DEMAND = "AKI Supply Demand"
 EPSILON = stock.EPSILON
 OPEN_WORK = ("Closed", "Stopped", "Completed", "Cancelled")
+PLAN_METADATA = set(default_fields + child_table_fields + optional_fields) - {"docstatus"}
 
 
 @contextmanager
@@ -75,11 +77,33 @@ def clear_resolved_note(d):
 		d.buying_note = ""
 
 
-def save_demand(d):
+def plan_state(d):
+	def values(doc):
+		fields = doc.get_valid_dict(convert_dates_to_str=True, ignore_virtual=True)
+		return {
+			key: flt(value, 9, rounding_method="Commercial Rounding") if isinstance(value, float) else value
+			for key, value in fields.items()
+			if key not in PLAN_METADATA and value not in (None, "")
+		}
+
+	# Order matters for claims with equal priority. Child names and audit fields
+	# are regenerated on a save and do not describe the allocation.
+	return values(d), [values(ref) for ref in d.supplies]
+
+
+def save_demand(d, previous, *, quantity_changed_at=None):
 	clear_resolved_note(d)
-	# Only internal planning metadata is maintained with elevated access. Business documents use native permissions.
-	d.save(ignore_permissions=True)
+	current = plan_state(d)
+	if current != previous:
+		# Only internal planning metadata is maintained with elevated access.
+		d.save(ignore_permissions=True)
+	elif quantity_changed_at and get_datetime(d.modified) < quantity_changed_at:
+		# Approvals require a replan after the root work order changes, even
+		# when that pass leaves the allocation and child rows identical.
+		d.modified = now_datetime()
+		frappe.db.set_value(DEMAND, d.name, {}, modified=d.modified)
 	sync_review(d)
+	return current
 
 
 def sync_review(d):
@@ -89,11 +113,15 @@ def sync_review(d):
 		or bool(d.buying_note)
 	)
 	task = frappe.db.get_value(
-		"ToDo", {"custom_aki_supply_demand": d.name, "status": "Open"}, "name", for_update=True
+		"ToDo",
+		{"custom_aki_supply_demand": d.name, "status": "Open"},
+		["name", "reference_type", "reference_name", "allocated_to", "description"],
+		as_dict=True,
+		for_update=True,
 	)
 	if not needed:
 		if task:
-			frappe.db.set_value("ToDo", task, "status", "Closed")
+			frappe.db.set_value("ToDo", task.name, "status", "Closed")
 		return
 	target_type, target = ("Work Order", d.work_order) if d.work_order else ("Sales Order", d.sales_order)
 	if d.buying_note or d.status == "Released" or (d.status == "Review" and d.arranged_qty > d.required_qty):
@@ -136,7 +164,8 @@ def sync_review(d):
 		description=frappe.utils.escape_html(_(d.buying_note or d.reason or "Review the supply plan.")),
 	)
 	if task:
-		frappe.db.set_value("ToDo", task, values)
+		if any(task.get(key) != value for key, value in values.items()):
+			frappe.db.set_value("ToDo", task.name, values)
 	else:
 		frappe.get_doc(dict(doctype="ToDo", custom_aki_supply_demand=d.name, **values)).insert(
 			ignore_permissions=True
@@ -153,6 +182,7 @@ def _legacy_waiting(order, d):
 
 
 def release(d, reason=None, *, keep_waiting=False):
+	previous = plan_state(d)
 	# A receipt, material issue or finished work order can end demand before the queued refresh runs.
 	# Retain only linked documents that still have an open commitment at the time of release.
 	refs = (
@@ -194,7 +224,7 @@ def release(d, reason=None, *, keep_waiting=False):
 	)
 	if executed:
 		d.reason = reason or _("Demand ended. Review the linked production or purchasing documents.")
-	save_demand(d)
+	save_demand(d, previous)
 
 
 def release_unused(order, seen=(), sales_rows=None):
@@ -431,8 +461,11 @@ def plan_line(
 	root_soft=0,
 	ambiguous=False,
 	sales_production=None,
+	coverage_inputs=None,
+	quantity_changed_at=None,
 ):
 	d = get_demand(order, row, work, item, wh)
+	previous = plan_state(d)
 	seen.add(d.name)
 	waiting = _legacy_waiting(order, d)
 	previous_basis = d.get("route_basis")
@@ -455,7 +488,7 @@ def plan_line(
 	d.set("supplies", [])
 	if not wh:
 		mark_review(d, _("Set the source warehouse on the demand before planning."))
-		save_demand(d)
+		save_demand(d, previous)
 		return
 	displaced = []
 	try:
@@ -467,7 +500,9 @@ def plan_line(
 			d.soft_qty = min(d.stock_qty, root_soft)
 		production = work_references(order, row, work, d, ambiguous)
 		net = required - d.stock_qty - sum(r.qty + r.held_qty for r in production)
-		refs = production + stock.purchase_coverage(d, net, sales_idx=row.idx, displaced=displaced)
+		refs = production + stock.purchase_coverage(
+			d, net, sales_idx=row.idx, displaced=displaced, inputs=coverage_inputs
+		)
 		for ref in refs:
 			d.append("supplies", ref)
 			d.held_qty += ref.held_qty
@@ -502,7 +537,7 @@ def plan_line(
 		mark_review(d, frappe.utils.strip_html(str(exc)))
 	if waiting:
 		d.route_basis = "Legacy"
-	save_demand(d)
+	previous = save_demand(d, previous, quantity_changed_at=quantity_changed_at)
 	if displaced:
 		_reassign_incoming(displaced)
 	for ref, needed_work in production_shares(d.required_qty, d.stock_qty, d.supplies):
@@ -518,12 +553,23 @@ def plan_line(
 			or not child.get("custom_direct_component_supply")
 		):
 			mark_review(d, _("Review the first-level BOM and supply mode of the linked work order."))
-			save_demand(d)
+			previous = save_demand(d, previous)
 			continue
-		plan_components(order, row, child, date, seen, result, ancestors, ref.qty - needed_work)
+		plan_components(
+			order, row, child, date, seen, result, ancestors, ref.qty - needed_work,
+			coverage_inputs=coverage_inputs,
+			quantity_changed_at=quantity_changed_at,
+		)
 
 
-def plan_components(order, row, work, date, seen, result, ancestors=(), unused_output=0):
+def plan_components(
+	order, row, work, date, seen, result, ancestors=(), unused_output=0, *,
+	coverage_inputs=None, quantity_changed_at=None,
+):
+	if coverage_inputs is None:
+		coverage_inputs = stock.PurchaseCoverageInputs()
+	if not work.get("custom_root_work_order"):
+		quantity_changed_at = supply_setup.plan_quantity_changed_at(work)
 	material_date = (
 		getdate(work.planned_start_date)
 		if work.planned_start_date
@@ -546,6 +592,8 @@ def plan_components(order, row, work, date, seen, result, ancestors=(), unused_o
 		if qty > EPSILON:
 			plan_line(
 				order, row, work, code, warehouse, qty, material_date, seen, result, (*ancestors, work.bom_no),
+				coverage_inputs=coverage_inputs,
+				quantity_changed_at=quantity_changed_at,
 			)
 
 	# Re-evaluate only after the complete allocation transaction commits.
@@ -557,6 +605,7 @@ def plan_components(order, row, work, date, seen, result, ancestors=(), unused_o
 def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None):
 	seen = set()
 	sales_production = {}
+	coverage_inputs = stock.PurchaseCoverageInputs()
 	for row in sorted(order.items, key=lambda r: (getdate(r.delivery_date or order.delivery_date), r.idx)):
 		if sales_rows is not None and row.name not in sales_rows:
 			continue
@@ -579,6 +628,7 @@ def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None)
 			root_soft=unreserved.get(row.name, 0),
 			ambiguous=row.item_code in ambiguous,
 			sales_production=sales_production,
+			coverage_inputs=coverage_inputs,
 		)
 	if supply_setup.has_stock_build_field():
 		rows = {row.name: row for row in order.items if sales_rows is None or row.name in sales_rows}
@@ -593,5 +643,6 @@ def plan_order(order, shortages, ambiguous, result, unreserved, sales_rows=None)
 				plan_components(
 					order, row, work, row.delivery_date or order.delivery_date, seen, result,
 					unused_output=max(unused_output, 0),
+					coverage_inputs=coverage_inputs,
 				)
 	release_unused(order, seen, sales_rows)

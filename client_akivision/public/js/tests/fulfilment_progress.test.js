@@ -107,14 +107,43 @@ test("submission polling stops once the next putaway draft is available", async 
 	await flow.respond(0, {doctype: "Stock Entry", drafts: []});
 	flow.submit();
 	const pending = flow.timers[0]();
+	assert.equal(flow.calls[1].request.args.waiting, true);
 	await flow.respond(1, {doctype: "Stock Entry", drafts: [], can_retry: true});
 	await pending;
 	assert.ok(flow.frm._akiProgress.content.some(node => node.attrs.text === "Checking follow-up drafts…"));
+	assert.ok(flow.frm._akiProgress.content.every(node => node.tag !== "<button>"));
 	const done = flow.timers[1]();
 	await flow.respond(2, {doctype: "Stock Entry", drafts: ["RELEASE-1"]});
 	await done;
 	assert.equal(flow.timers.length, 2);
 	assert.deepEqual(flow.frm._akiProgress.content.map(link => link.attrs.href), ["Stock Entry/RELEASE-1"]);
+});
+
+test("finding a manual putaway action on form refresh stops the submit poll", async () => {
+	const flow = setup("Quality Inspection", {docstatus: 1, __onload: {aki_auto_receiving: true}});
+	flow.submit();
+	await flow.respond(0, {doctype: "Stock Entry", drafts: [], needs_destination: true, accepted_qty: 8});
+
+	const pending = flow.timers[0]();
+	assert.equal(flow.calls.length, 1);
+	await pending;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.text, "Choose Putaway Location");
+});
+
+test("a fulfilment notification reads the full details after a lightweight check", async () => {
+	const flow = setup("Quality Inspection", {docstatus: 1, __onload: {aki_auto_receiving: true}});
+	await flow.respond(0, {doctype: "Stock Entry", drafts: []});
+	flow.submit();
+	const pending = flow.timers[0]();
+	assert.equal(flow.calls[1].request.args.waiting, true);
+	await flow.respond(1, {doctype: "Stock Entry", drafts: []});
+	await pending;
+
+	const notified = flow.refreshSource();
+	assert.equal(flow.calls[2].request.args.waiting, undefined);
+	await flow.respond(2, {doctype: "Stock Entry", drafts: ["RELEASE-1"]});
+	await notified;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Stock Entry/RELEASE-1");
 });
 
 test("purchase submit keeps checking after Desk reloads the same order", async () => {

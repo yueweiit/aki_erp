@@ -5,9 +5,9 @@ from hashlib import sha256
 
 import frappe
 from frappe.utils import add_to_date, now_datetime
-from frappe.utils.background_jobs import get_job, get_job_status
-from redis.exceptions import LockError
-from rq.job import JobStatus
+from frappe.utils.background_jobs import create_job_id, get_job, get_job_status, get_redis_conn
+from redis.exceptions import LockError, RedisError
+from rq.job import Job, JobStatus
 
 from client_akivision.utils.submit_retry import _retry
 
@@ -17,6 +17,9 @@ TERMINAL_STATES = {JobStatus.FINISHED, JobStatus.FAILED, JobStatus.STOPPED, JobS
 TRANSIENT_ERRORS = (frappe.QueryDeadlockError, frappe.QueryTimeoutError)
 PENDING_FIELDS = ("pending_key", "creation", "modified")
 VERSION_EVENT_PREFIX = "aki-fulfilment-version:"
+SUPPLY_SCAN = "client_akivision.utils.supply_events.replan_affected"
+SUPPLY_SCAN_BATCH_SIZE = 32
+SUPPLY_SCAN_ITEM_LIMIT = 100
 
 
 class _RecordConflict(Exception):
@@ -175,16 +178,21 @@ def execute(name):
 	# A coalesced claim committed the slot release. The business transaction
 	# must lock the record again, including when it retries after a rollback.
 	locked_record = None if record.get("pending_key") else record
+	batch_scans = bool(record.get("pending_key"))
 
 	def attempt():
-		nonlocal locked_record
+		nonlocal locked_record, batch_scans
 		current, locked_record = locked_record, None
-		_execute_claimed(name, current)
+		try:
+			_execute_claimed(name, current, batch_scans=batch_scans)
+		finally:
+			# If an optional batch races another writer, retry the source scan alone.
+			batch_scans = False
 
 	_retry(attempt, retry_on=(_RecordConflict,))
 
 
-def _execute_claimed(name, record):
+def _execute_claimed(name, record, *, batch_scans=False):
 	if record is None:
 		try:
 			record = _read_record(name)
@@ -192,13 +200,24 @@ def _execute_claimed(name, record):
 			raise _RecordConflict from error
 	if not record:
 		return
+	arguments = frappe.parse_json(record.arguments)
+	completed = [name]
 	user = frappe.session.user
 	try:
 		if user != record.owner:
 			frappe.set_user(record.owner)
-		frappe.get_attr(record.method)(**frappe.parse_json(record.arguments))
+		if record.method == SUPPLY_SCAN:
+			try:
+				if batch_scans and not (arguments.get("after_date") or arguments.get("after_name")):
+					completed.extend(_merge_supply_scans(name, record.owner, arguments))
+				frappe.get_attr(record.method)(**arguments)
+			except TRANSIENT_ERRORS as error:
+				raise _RecordConflict from error
+		else:
+			frappe.get_attr(record.method)(**arguments)
 		try:
-			frappe.db.delete(DOCTYPE, {"name": name})
+			filters = {"name": name} if len(completed) == 1 else {"name": ["in", completed]}
+			frappe.db.delete(DOCTYPE, filters)
 		except TRANSIENT_ERRORS as error:
 			# Retry in the same RQ context so the draft and task cleanup commit together.
 			raise _RecordConflict from error
@@ -207,6 +226,66 @@ def _execute_claimed(name, record):
 	finally:
 		if frappe.session.user != user:
 			frappe.set_user(user)
+
+
+def _merge_supply_scans(name, owner, arguments):
+	"""Combine committed first-page scans for the same company and actor."""
+	items = set(arguments["items"])
+	if len(items) >= SUPPLY_SCAN_ITEM_LIMIT:
+		return []
+	candidates = frappe.db.sql(
+		"""SELECT j.name, j.modified FROM `tabAKI Fulfilment Job` j
+		WHERE j.owner=%s AND j.method=%s AND j.queue='default' AND j.name!=%s
+		AND j.pending_key IS NOT NULL AND j.retry_after IS NOT NULL
+		AND JSON_VALUE(j.arguments, '$.company')=%s
+		AND COALESCE(JSON_VALUE(j.arguments, '$.after_date'), '')=''
+		AND COALESCE(JSON_VALUE(j.arguments, '$.after_name'), '')=''
+		AND NOT EXISTS (
+			SELECT 1 FROM `tabAKI Fulfilment Job` active
+			WHERE active.coalescing_key=j.coalescing_key AND active.pending_key IS NULL
+			AND active.retry_after IS NOT NULL
+		)
+		ORDER BY j.creation,j.name LIMIT %s""",
+		(owner, SUPPLY_SCAN, name, arguments["company"], SUPPLY_SCAN_BATCH_SIZE - 1),
+		as_dict=True,
+	)
+	if not candidates:
+		return []
+	# Read RQ before locking the pending slots used by source submissions.
+	try:
+		with get_redis_conn().pipeline(transaction=False) as pipe:
+			for row in candidates:
+				pipe.hget(Job.key_for(create_job_id(f"aki-fulfilment:{row.name}")), "status")
+			statuses = pipe.execute()
+	except RedisError:
+		return []
+	# Leave prior failures visible to the scheduler and to operators.
+	versions = {
+		row.name: row.modified for row, status in zip(candidates, statuses, strict=True)
+		if status in (None, b"queued", JobStatus.QUEUED)
+	}
+	if not versions:
+		return []
+	# Skip claimed or busy slots and requests committed after the Redis check began.
+	rows = frappe.db.sql(
+		"""SELECT name, arguments FROM `tabAKI Fulfilment Job` FORCE INDEX (PRIMARY)
+		WHERE name IN %s AND (name, modified) IN %s
+		AND pending_key IS NOT NULL AND retry_after IS NOT NULL
+		ORDER BY name FOR UPDATE SKIP LOCKED""",
+		(tuple(versions), tuple(versions.items())),
+		as_dict=True,
+	)
+	completed = []
+	for row in rows:
+		more = frappe.parse_json(row.arguments)["items"]
+		combined = items.union(more)
+		if len(combined) > SUPPLY_SCAN_ITEM_LIMIT:
+			continue
+		items = combined
+		completed.append(row.name)
+	if completed:
+		arguments["items"] = sorted(items)
+	return completed
 
 
 def _claim(name):
@@ -228,7 +307,7 @@ def recover_pending():
 	"""Retry each undispatched intent in its own scheduler transaction."""
 	now = now_datetime()
 	retry_after = add_to_date(now, minutes=1)
-	fields = _dispatch_fields()
+	fields = list(dict.fromkeys([*_dispatch_fields(), "modified", "retry_after"]))
 	for queue in QUEUES:
 		names = frappe.get_all(DOCTYPE, filters={"queue": queue, "retry_after": ["<=", now]},
 			order_by="retry_after, name", limit=50, pluck="name")
@@ -243,10 +322,16 @@ def recover_pending():
 
 
 def _recover_one(name, now, retry_after, fields):
-	record = frappe.db.get_value(DOCTYPE, {"name": name, "retry_after": ["<=", now]},
-		fields, as_dict=True, for_update=True, skip_locked=True)
-	if record:
-		status = _dispatch_coalesced(record) if record.get("pending_key") else _dispatch(name, record.queue, record.at_front)
+	due = {"name": name, "retry_after": ["<=", now]}
+	record = frappe.db.get_value(DOCTYPE, due, fields, as_dict=True)
+	if not record:
+		frappe.db.commit()
+		return
+	status = _dispatch_coalesced(record) if record.get("pending_key") else _dispatch(name, record.queue, record.at_front)
+	# End the Redis dispatch's read snapshot before checking the current slot.
+	frappe.db.commit()
+	current = frappe.db.get_value(DOCTYPE, due, fields, as_dict=True, for_update=True, skip_locked=True)
+	if current == record:
 		values = {"retry_after": retry_after}
 		if status in TERMINAL_STATES:
 			values["retry_after"] = None
