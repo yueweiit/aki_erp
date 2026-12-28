@@ -42,7 +42,7 @@ from erpnext.stock.get_item_details import (
 	get_default_bom,
 	get_price_list_rate,
 )
-from erpnext.stock.stock_balance import get_reserved_qty, update_bin_qty
+from erpnext.stock.stock_balance import get_reserved_qty_by_bin, update_bin_qty
 
 form_grid_templates = {"items": "templates/form_grid/item_grid.html"}
 
@@ -647,8 +647,10 @@ class SalesOrder(SellingController):
 				else:
 					_valid_for_reserve(d.item_code, d.warehouse)
 
-		for item_code, warehouse in sorted(item_warehouses):
-			update_bin_qty(item_code, warehouse, {"reserved_qty": get_reserved_qty(item_code, warehouse)})
+		pairs = sorted(item_warehouses)
+		quantities = get_reserved_qty_by_bin(pairs)
+		for item_code, warehouse in pairs:
+			update_bin_qty(item_code, warehouse, {"reserved_qty": quantities.get((item_code, warehouse), 0)})
 
 	def on_update_after_submit(self):
 		self.calculate_commission()

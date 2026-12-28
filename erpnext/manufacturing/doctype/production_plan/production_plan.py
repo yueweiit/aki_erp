@@ -26,12 +26,13 @@ from frappe.utils import (
 	parse_json,
 )
 from frappe.utils.csvutils import build_csv_response
-from pypika.terms import ExistsCriterion
+from pypika.terms import ExistsCriterion, Tuple
 
 from erpnext.manufacturing.doctype.bom.bom import get_children as get_bom_children
 from erpnext.manufacturing.doctype.bom.bom import validate_bom_no
 from erpnext.manufacturing.doctype.work_order.work_order import get_item_details
 from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
+from erpnext.stock.stock_balance import get_bin_quantities
 from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import StockReservation
 from erpnext.stock.get_item_details import get_conversion_factor
 from erpnext.stock.utils import get_or_make_bin
@@ -1992,10 +1993,22 @@ def set_default_warehouses(row, default_warehouses):
 
 
 def get_reserved_qty_for_production_plan(item_code, warehouse):
-	from erpnext.manufacturing.doctype.work_order.work_order import get_reserved_qty_for_production
+	quantities = get_reserved_qty_for_production_plan_by_bin([(item_code, warehouse)])
+	return next(iter(quantities.values()), None)
 
+
+def get_reserved_qty_for_production_plan_by_bin(pairs):
+	from erpnext.manufacturing.doctype.work_order.work_order import get_reserved_qty_for_production_by_bin
+
+	if not pairs:
+		return {}
 	table = frappe.qb.DocType("Production Plan")
 	child = frappe.qb.DocType("Material Request Plan Item")
+	if len(pairs) == 1:
+		item, warehouse = pairs[0]
+		match = (child.item_code == item) & (child.warehouse == warehouse)
+	else:
+		match = Tuple(child.item_code, child.warehouse).isin(pairs)
 
 	non_completed_production_plans = get_non_completed_production_plans()
 
@@ -2004,39 +2017,29 @@ def get_reserved_qty_for_production_plan(item_code, warehouse):
 		.inner_join(child)
 		.on(table.name == child.parent)
 		.select(
+			child.item_code,
+			child.warehouse,
 			Sum(
 				Case().when(child.quantity == 0, child.required_bom_qty).else_(child.quantity)
 				* child.conversion_factor
-			)
+			).as_("qty"),
 		)
 		.where(
 			(table.docstatus == 1)
-			& (child.item_code == item_code)
-			& (child.warehouse == warehouse)
+			& match
 			& (table.status.notin(["Completed", "Closed"]))
 		)
+		.groupby(child.item_code, child.warehouse)
 	)
 
 	if non_completed_production_plans:
 		query = query.where(table.name.isin(non_completed_production_plans))
 
-	query = query.run()
-
-	if not query or query[0][0] is None:
-		return None
-
-	reserved_qty_for_production_plan = flt(query[0][0])
-
-	reserved_qty_for_production = flt(
-		get_reserved_qty_for_production(
-			item_code, warehouse, non_completed_production_plans, check_production_plan=True
-		)
+	requested = {key: qty for key, qty in get_bin_quantities(pairs, *query.walk()).items() if qty is not None}
+	reserved = get_reserved_qty_for_production_by_bin(
+		list(requested), non_completed_production_plans, check_production_plan=True
 	)
-
-	if reserved_qty_for_production > reserved_qty_for_production_plan:
-		return 0.0
-
-	return reserved_qty_for_production_plan - reserved_qty_for_production
+	return {key: max(flt(qty) - flt(reserved.get(key)), 0.0) for key, qty in requested.items()}
 
 
 def get_non_completed_production_plans():

@@ -23,7 +23,7 @@ from erpnext.manufacturing.doctype.blanket_order.blanket_order import (
 )
 from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
 from erpnext.stock.doctype.item.item import get_item_defaults, get_last_purchase_details
-from erpnext.stock.stock_balance import get_ordered_qty, update_bin_qty
+from erpnext.stock.stock_balance import get_ordered_qty_by_bin, update_bin_qty
 from erpnext.stock.utils import get_bin
 from erpnext.subcontracting.doctype.subcontracting_bom.subcontracting_bom import (
 	get_subcontracting_boms_for_finished_goods,
@@ -413,8 +413,10 @@ class PurchaseOrder(BuyingController):
 				and not d.delivered_by_supplier
 			):
 				item_warehouses.add((d.item_code, d.warehouse))
-		for item_code, warehouse in sorted(item_warehouses):
-			update_bin_qty(item_code, warehouse, {"ordered_qty": get_ordered_qty(item_code, warehouse)})
+		pairs = sorted(item_warehouses)
+		quantities = get_ordered_qty_by_bin(pairs)
+		for item_code, warehouse in pairs:
+			update_bin_qty(item_code, warehouse, {"ordered_qty": quantities[item_code, warehouse]})
 
 	def check_modified_date(self):
 		mod_db = frappe.db.sql("select modified from `tabPurchase Order` where name = %s", self.name)

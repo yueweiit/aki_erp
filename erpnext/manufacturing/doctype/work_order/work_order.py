@@ -24,6 +24,7 @@ from frappe.utils import (
 	time_diff_in_hours,
 )
 from pypika import functions as fn
+from pypika.terms import Tuple
 
 from erpnext.buying.utils import check_on_hold_or_closed_status
 from erpnext.manufacturing.doctype.bom.bom import (
@@ -38,8 +39,8 @@ from erpnext.stock.doctype.batch.batch import make_batch
 from erpnext.stock.doctype.item.item import get_item_defaults, validate_end_of_life
 from erpnext.stock.doctype.serial_no.serial_no import get_available_serial_nos, get_serial_nos
 from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import StockReservation
-from erpnext.stock.stock_balance import get_planned_qty, update_bin_qty
-from erpnext.stock.utils import get_bin, get_latest_stock_qty, validate_warehouse_company
+from erpnext.stock.stock_balance import get_bin_quantities, get_planned_qty, update_bin_qty
+from erpnext.stock.utils import get_latest_stock_qty, validate_warehouse_company
 from erpnext.utilities.transaction_base import validate_uom_is_integer
 
 
@@ -1593,10 +1594,23 @@ class WorkOrder(Document):
 
 	def update_reserved_qty_for_production(self, items=None):
 		"""update reserved_qty_for_production in bins"""
-		item_warehouses = {(row.item_code, row.source_warehouse) for row in self.required_items if row.source_warehouse}
-		for item_code, warehouse in sorted(item_warehouses):
-			stock_bin = get_bin(item_code, warehouse)
-			stock_bin.update_reserved_qty_for_production()
+		from erpnext.manufacturing.doctype.production_plan.production_plan import (
+			get_reserved_qty_for_production_plan_by_bin,
+		)
+
+		pairs = sorted({(row.item_code, row.source_warehouse) for row in self.required_items if row.source_warehouse})
+		reserved = get_reserved_qty_for_production_by_bin(pairs)
+		planned = get_reserved_qty_for_production_plan_by_bin(pairs)
+		for item_code, warehouse in pairs:
+			key = item_code, warehouse
+			update_bin_qty(
+				item_code,
+				warehouse,
+				{
+					"reserved_qty_for_production": reserved.get(key, 0),
+					"reserved_qty_for_production_plan": planned.get(key, 0),
+				},
+			)
 
 	@frappe.whitelist()
 	def get_items_and_operations_from_bom(self):
@@ -2925,8 +2939,22 @@ def get_reserved_qty_for_production(
 	check_production_plan: bool = False,
 ) -> float:
 	"""Get total reserved quantity for any item in specified warehouse"""
+	quantities = get_reserved_qty_for_production_by_bin(
+		[(item_code, warehouse)], non_completed_production_plans, check_production_plan
+	)
+	return next(iter(quantities.values()), 0.0)
+
+
+def get_reserved_qty_for_production_by_bin(pairs, non_completed_production_plans=None, check_production_plan=False):
+	if not pairs:
+		return {}
 	wo = frappe.qb.DocType("Work Order")
 	wo_item = frappe.qb.DocType("Work Order Item")
+	if len(pairs) == 1:
+		item, warehouse = pairs[0]
+		match = (wo_item.item_code == item) & (wo_item.source_warehouse == warehouse)
+	else:
+		match = Tuple(wo_item.item_code, wo_item.source_warehouse).isin(pairs)
 
 	if check_production_plan:
 		qty_field = wo_item.required_qty
@@ -2941,13 +2969,13 @@ def get_reserved_qty_for_production(
 	query = (
 		frappe.qb.from_(wo)
 		.from_(wo_item)
-		.select(Sum(qty_field))
+		.select(wo_item.item_code, wo_item.source_warehouse.as_("warehouse"), Sum(qty_field).as_("qty"))
 		.where(
-			(wo_item.item_code == item_code)
-			& (wo_item.parent == wo.name)
+			(wo_item.parent == wo.name)
 			& (wo.docstatus == 1)
-			& (wo_item.source_warehouse == warehouse)
+			& match
 		)
+		.groupby(wo_item.item_code, wo_item.source_warehouse)
 	)
 
 	if check_production_plan:
@@ -2964,7 +2992,7 @@ def get_reserved_qty_for_production(
 	if non_completed_production_plans:
 		query = query.where(wo.production_plan.isin(non_completed_production_plans))
 
-	return query.run()[0][0] or 0.0
+	return {pair: qty or 0.0 for pair, qty in get_bin_quantities(pairs, *query.walk()).items()}
 
 
 @frappe.whitelist()

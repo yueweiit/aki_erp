@@ -4,7 +4,8 @@
 
 import frappe
 from frappe.query_builder.functions import Coalesce, Sum
-from frappe.utils import cstr, flt, nowdate, nowtime
+from frappe.utils import cint, cstr, flt, nowdate, nowtime
+from pypika.terms import Tuple
 
 from erpnext.controllers.stock_controller import create_repost_item_valuation_entry
 
@@ -91,63 +92,74 @@ def get_balance_qty_from_sle(item_code, warehouse):
 
 
 def get_reserved_qty(item_code, warehouse):
-	dont_reserve_on_return = frappe.get_cached_value(
-		"Selling Settings", "Selling Settings", "dont_reserve_sales_order_qty_on_sales_return"
-	)
-	reserved_qty = frappe.db.sql(
-		f"""
-		select
-			sum(dnpi_qty * ((so_item_qty - so_item_delivered_qty - if(dont_reserve_qty_on_return, so_item_returned_qty, 0)) / so_item_qty))
-		from
-			(
-				(select
-					qty as dnpi_qty,
-					(
-						select qty from `tabSales Order Item`
-						where name = dnpi.parent_detail_docname
-						and (delivered_by_supplier is null or delivered_by_supplier = 0)
-					) as so_item_qty,
-					(
-						select delivered_qty from `tabSales Order Item`
-						where name = dnpi.parent_detail_docname
-						and delivered_by_supplier = 0
-					) as so_item_delivered_qty,
-					(
-						select returned_qty from `tabSales Order Item`
-						where name = dnpi.parent_detail_docname
-						and delivered_by_supplier = 0
-					) as so_item_returned_qty,
-					{dont_reserve_on_return} as dont_reserve_qty_on_return,
-					parent, name
-				from
-				(
-					select qty, parent_detail_docname, parent, name
-					from `tabPacked Item` dnpi_in
-					where item_code = %s and warehouse = %s
-					and parenttype='Sales Order'
-					and item_code != parent_item
-					and exists (select * from `tabSales Order` so
-					where name = dnpi_in.parent and docstatus = 1 and status not in ('On Hold', 'Closed'))
-				) dnpi)
-			union
-				(select stock_qty as dnpi_qty, qty as so_item_qty,
-					delivered_qty as so_item_delivered_qty,
-					returned_qty as so_item_returned_qty,
-					{dont_reserve_on_return}, parent, name
-				from `tabSales Order Item` so_item
-				where item_code = %s and warehouse = %s
-				and (so_item.delivered_by_supplier is null or so_item.delivered_by_supplier = 0)
-				and exists(select * from `tabSales Order` so
-					where so.name = so_item.parent and so.docstatus = 1
-					and so.status not in ('On Hold', 'Closed')))
-			) tab
-		where
-			so_item_qty >= so_item_delivered_qty
-	""",
-		(item_code, warehouse, item_code, warehouse),
-	)
+	quantities = get_reserved_qty_by_bin([(item_code, warehouse)])
+	return next(iter(quantities.values()), 0.0)
 
-	return flt(reserved_qty[0][0]) if reserved_qty else 0
+
+def get_reserved_qty_by_bin(item_warehouses):
+	pairs = tuple(item_warehouses)
+	if not pairs:
+		return {}
+	dont_reserve_on_return = cint(
+		frappe.get_cached_value("Selling Settings", "Selling Settings", "dont_reserve_sales_order_qty_on_sales_return")
+	)
+	values = {"dont_reserve_on_return": dont_reserve_on_return}
+	if len(pairs) == 1:
+		condition = "{line}.item_code=%(item)s AND {line}.warehouse=%(warehouse)s"
+		values["item"], values["warehouse"] = pairs[0]
+	else:
+		condition = "{line}.item_code IN %(items)s AND ({line}.item_code,{line}.warehouse) IN %(pairs)s"
+		values["items"] = tuple(dict.fromkeys(item for item, _warehouse in pairs))
+		values["pairs"] = pairs
+	totals = get_bin_quantities(
+		pairs,
+		f"""SELECT item_code, warehouse,
+			SUM(stock_qty * ((qty - delivered_qty
+				- CASE WHEN %(dont_reserve_on_return)s!=0 THEN returned_qty ELSE 0 END) / qty)) AS qty
+		FROM (
+			SELECT p.item_code, p.warehouse, p.qty AS stock_qty, i.qty, i.delivered_qty,
+				i.returned_qty, p.parent, p.name
+			FROM `tabPacked Item` p
+			JOIN `tabSales Order` so ON so.name=p.parent
+			JOIN `tabSales Order Item` i ON i.name=p.parent_detail_docname AND i.delivered_by_supplier=0
+			WHERE {condition.format(line="p")} AND p.parenttype='Sales Order'
+			AND p.item_code!=p.parent_item AND so.docstatus=1 AND so.status NOT IN ('On Hold','Closed')
+			UNION
+			SELECT i.item_code, i.warehouse, i.stock_qty, i.qty, i.delivered_qty,
+				i.returned_qty, i.parent, i.name
+			FROM `tabSales Order Item` i JOIN `tabSales Order` so ON so.name=i.parent
+			WHERE {condition.format(line="i")} AND COALESCE(i.delivered_by_supplier,0)=0
+			AND so.docstatus=1 AND so.status NOT IN ('On Hold','Closed')
+		) rows_to_reserve WHERE qty>=delivered_qty GROUP BY item_code,warehouse""",
+		values,
+	)
+	return {pair: flt(qty) for pair, qty in totals.items()}
+
+
+def get_bin_quantities(pairs, query, values):
+	"""Map grouped item_code, warehouse and qty results to the requested bin keys."""
+	if len(pairs) == 1:
+		return {pairs[0]: qty for _, _, qty in frappe.db.sql(query, values)}
+
+	# Match in SQL so historical link spellings follow the database collation.
+	# The ordinal preserves each input key even when several spellings match one bin.
+	parameters = dict(values)
+	keys = []
+	for index, (item, warehouse) in enumerate(pairs):
+		item_param = f"bin_item_{index}"
+		warehouse_param = f"bin_warehouse_{index}"
+		parameters[item_param] = item
+		parameters[warehouse_param] = warehouse
+		keys.append(
+			f"SELECT {index} AS bin_index, %({item_param})s AS item_code, %({warehouse_param})s AS warehouse"
+		)
+	bins = " UNION ALL ".join(keys)
+	rows = frappe.db.sql(
+		f"""SELECT bins.bin_index, totals.qty FROM ({query}) totals
+		JOIN ({bins}) bins ON totals.item_code=bins.item_code AND totals.warehouse=bins.warehouse""",
+		parameters,
+	)
+	return {pairs[index]: qty for index, qty in rows}
 
 
 def get_indented_qty(item_code, warehouse):
@@ -184,67 +196,58 @@ def get_indented_qty(item_code, warehouse):
 
 
 def get_ordered_qty(item_code, warehouse):
-	"""Return total pending ordered quantity for an item in a warehouse.
-	Includes outstanding quantities from Purchase Orders and Subcontracting Orders"""
+	"""Return the pending Purchase Order and Subcontracting Order quantity for one bin."""
+	return flt(get_purchase_order_qty(item_code, warehouse)) + flt(get_subcontracting_order_qty(item_code, warehouse))
 
-	purchase_order_qty = get_purchase_order_qty(item_code, warehouse)
-	subcontracting_order_qty = get_subcontracting_order_qty(item_code, warehouse)
 
-	return flt(purchase_order_qty) + flt(subcontracting_order_qty)
+def get_ordered_qty_by_bin(item_warehouses):
+	pairs = list(item_warehouses)
+	if not pairs:
+		return {}
+	purchased = _pending_order_qty(pairs, "Purchase Order", "Delivered")
+	subcontracted = _pending_order_qty(pairs, "Subcontracting Order", "Completed")
+	return {key: flt(purchased.get(key)) + flt(subcontracted.get(key)) for key in pairs}
 
 
 def get_purchase_order_qty(item_code, warehouse):
-	PurchaseOrder = frappe.qb.DocType("Purchase Order")
-	PurchaseOrderItem = frappe.qb.DocType("Purchase Order Item")
-
-	purchase_order_qty = (
-		frappe.qb.from_(PurchaseOrderItem)
-		.join(PurchaseOrder)
-		.on(PurchaseOrderItem.parent == PurchaseOrder.name)
-		.select(
-			Sum(
-				(PurchaseOrderItem.qty - PurchaseOrderItem.received_qty) * PurchaseOrderItem.conversion_factor
-			)
-		)
-		.where(
-			(PurchaseOrderItem.item_code == item_code)
-			& (PurchaseOrderItem.warehouse == warehouse)
-			& (PurchaseOrderItem.qty > PurchaseOrderItem.received_qty)
-			& (PurchaseOrder.status.notin(["Closed", "Delivered"]))
-			& (PurchaseOrder.docstatus == 1)
-			& (Coalesce(PurchaseOrderItem.delivered_by_supplier, 0) == 0)
-		)
-		.run()
-	)
-
-	return purchase_order_qty[0][0] if purchase_order_qty else 0
+	quantities = _pending_order_qty([(item_code, warehouse)], "Purchase Order", "Delivered")
+	return next(iter(quantities.values()), None)
 
 
 def get_subcontracting_order_qty(item_code, warehouse):
-	SubcontractingOrder = frappe.qb.DocType("Subcontracting Order")
-	SubcontractingOrderItem = frappe.qb.DocType("Subcontracting Order Item")
+	quantities = _pending_order_qty([(item_code, warehouse)], "Subcontracting Order", "Completed")
+	return next(iter(quantities.values()), None)
 
-	subcontracting_order_qty = (
-		frappe.qb.from_(SubcontractingOrderItem)
-		.join(SubcontractingOrder)
-		.on(SubcontractingOrderItem.parent == SubcontractingOrder.name)
+
+def _pending_order_qty(pairs, doctype, completed_status):
+	order = frappe.qb.DocType(doctype)
+	line = frappe.qb.DocType(f"{doctype} Item")
+	if len(pairs) == 1:
+		item, warehouse = pairs[0]
+		match = (line.item_code == item) & (line.warehouse == warehouse)
+	else:
+		items = list(dict.fromkeys(item for item, _warehouse in pairs))
+		match = line.item_code.isin(items) & Tuple(line.item_code, line.warehouse).isin(pairs)
+	query = (
+		frappe.qb.from_(line)
+		.join(order)
+		.on(line.parent == order.name)
 		.select(
-			Sum(
-				(SubcontractingOrderItem.qty - SubcontractingOrderItem.received_qty)
-				* SubcontractingOrderItem.conversion_factor
-			)
+			line.item_code,
+			line.warehouse,
+			Sum((line.qty - line.received_qty) * line.conversion_factor).as_("qty"),
 		)
 		.where(
-			(SubcontractingOrderItem.item_code == item_code)
-			& (SubcontractingOrderItem.warehouse == warehouse)
-			& (SubcontractingOrderItem.qty > SubcontractingOrderItem.received_qty)
-			& (SubcontractingOrder.status.notin(["Closed", "Completed"]))
-			& (SubcontractingOrder.docstatus == 1)
+			match
+			& (line.qty > line.received_qty)
+			& (order.status.notin(["Closed", completed_status]))
+			& (order.docstatus == 1)
 		)
-		.run()
+		.groupby(line.item_code, line.warehouse)
 	)
-
-	return subcontracting_order_qty[0][0] if subcontracting_order_qty else 0
+	if doctype == "Purchase Order":
+		query = query.where(Coalesce(line.delivered_by_supplier, 0) == 0)
+	return get_bin_quantities(pairs, *query.walk())
 
 
 def get_planned_qty(item_code, warehouse):
