@@ -616,12 +616,13 @@ doc_events = {
 			"client_akivision.utils.sales_order_fields.sync_sales_order_period",
 			"client_akivision.utils.sales_order_fields.set_source_amount_status",
 			"client_akivision.utils.sales_order_fields.sync_customer_code",
-			"client_akivision.utils.sales_order_fields.sync_customer_sales_person",
-			"client_akivision.utils.sales_order_fields.enforce_current_user_sales_person",
+			"client_akivision.utils.sales_order_fields.set_and_validate_sales_person",
 		],
-		"before_submit": "client_akivision.utils.sales_order_fields.validate_customer_sales_person",
 		"validate": "client_akivision.utils.sales_order_product_cost.validate_quote_snapshots",
-		"on_update": "client_akivision.utils.sales_order_product_cost.save_quote_snapshots",
+		"on_update": [
+			"client_akivision.utils.sales_order_fields.validate_sales_order_handoff",
+			"client_akivision.utils.sales_order_product_cost.save_quote_snapshots",
+		],
 		"on_submit": "client_akivision.utils.sales_order_auto_fulfilment.enqueue_on_submit",
 	},
 	"Supplier": {

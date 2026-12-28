@@ -276,10 +276,21 @@ class SalesOrderEntry {
 			const saved = name && desk.get_doc("Sales Order", name);
 			if (!saved || saved.docstatus !== 0 || saved.__islocal) return;
 			globalThis.client_akivision?.unreadDraftsChanged?.();
-			this.show_saved_order(name);
+			const check_permission = async perm_type => {
+				try {
+					const result = await desk.xcall("frappe.client.has_permission", {
+						doctype: "Sales Order", docname: name, perm_type,
+					});
+					return result?.has_permission == null ? null : Boolean(result.has_permission);
+				} catch {
+					return null;
+				}
+			};
+			const [read, write] = await Promise.all([check_permission("read"), check_permission("write")]);
+			this.show_saved_order(name, { can_open: read === true, handed_off: read === false || write === false });
 			this.$attachment_retry?.remove();
-			this.attachment_order = attach ? name : null;
-			if (attach) this.upload_contract(name);
+			this.attachment_order = attach && read && write ? name : null;
+			if (this.attachment_order) this.upload_contract(name);
 			await this.new_draft(saved.company);
 		} catch (error) {
 			if (!this.ready) this.fail();
@@ -349,20 +360,22 @@ class SalesOrderEntry {
 			.text(__("Dismiss")).on("click", () => $notice.remove()).appendTo($notice);
 	}
 
-	show_saved_order(name) {
-		const message = frappe.utils.escape_html(__("Order {0} saved as a draft.", [name]));
+	show_saved_order(name, { can_open = true, handed_off = false } = {}) {
+		const message = frappe.utils.escape_html(handed_off
+			? __("Order {0} saved and handed off to the selected Business Person.", [name])
+			: __("Order {0} saved as a draft.", [name]));
 		const label = frappe.utils.escape_html(__("Open Saved Order"));
 		let opening_order = false;
 		const $alert = frappe.show_alert({
 			message,
 			indicator: "green",
-			body: `<div class="next-action-container">
+			body: can_open ? `<div class="next-action-container">
 				<button type="button" class="next-action" data-action="open_order">${label}</button>
-			</div>`,
-		}, 3, { open_order: () => {
+			</div>` : "",
+		}, 3, can_open ? { open_order: () => {
 			opening_order = true;
 			frappe.set_route("Form", "Sales Order", name);
-		} });
+		} } : {});
 		const alert = $alert?.[0];
 		if (!alert?.parentNode) return;
 

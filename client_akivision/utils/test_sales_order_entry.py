@@ -5,9 +5,12 @@ from unittest.mock import patch
 import frappe
 from frappe.desk.form.save import savedocs
 from frappe.desk.search import search_widget
+from frappe.handler import check_write_permission, execute_cmd
+from frappe.utils import add_days, nowdate
+from werkzeug.wrappers import Request, Response
 
 from client_akivision.client_akivision.page.sales_order_entry.sales_order_entry import get_context
-from client_akivision.utils import item_excel_import
+from client_akivision.utils import access_policy, amount_guard, item_excel_import, sales_order_fields
 from client_akivision.utils.sales_order_entry import PAGE, configure_boot_entry
 
 
@@ -106,6 +109,231 @@ class TestSalesOrderEntry(unittest.TestCase):
 		self.assertEqual(frappe.db.count("Sales Order"), before["Sales Order"] + 2)
 		for doctype in before.keys() - {"Sales Order"}:
 			self.assertEqual(frappe.db.count(doctype), before[doctype])
+
+	def test_default_attribution_and_handoff_through_native_sales_order_save(self):
+		source, customer, (user_a, person_a), (user_b, person_b) = self._handoff_fixture()
+
+		with patch.object(access_policy, "enabled", return_value=False), patch("frappe.enqueue"):
+			frappe.set_user(user_a)
+			self.assertEqual(sales_order_fields.get_customer_default_sales_person(customer.name, 1), person_b)
+			automatic = self._save_order(self._handoff_order(source, customer, "CUSTOMER"))
+			self.assertEqual(automatic.custom_sales_person, person_b)
+			self.assertFalse(frappe.has_permission("Sales Order", "read", doc=automatic.name))
+			self.assertEqual(self._protected_rpc(
+				"client_akivision.utils.sales_order_fields.get_customer_default_sales_person",
+				customer=customer.name, fallback_to_current_user=1,
+			), person_b)
+			self.assertFalse(self._protected_rpc(
+				"frappe.client.has_permission", doctype="Sales Order", docname=automatic.name, perm_type="write",
+			)["has_permission"])
+
+			manual = self._save_order(self._handoff_order(source, customer, "MANUAL", person_a))
+			self.assertEqual(manual.custom_sales_person, person_a)
+			manual.customer = source.customer
+			manual.customer_name = source.customer_name
+			manual.set("sales_team", [{"sales_person": person_b, "allocated_percentage": 100}])
+			manual = self._save_order(manual)
+			self.assertEqual([row.sales_person for row in manual.sales_team], [person_a])
+			manual.custom_sales_person = person_b
+			handoff = self._save_order(manual)
+			self.assertEqual(handoff.owner, user_a)
+			self.assertEqual([row.sales_person for row in handoff.sales_team], [person_b])
+			with self.assertRaises(frappe.PermissionError):
+				check_write_permission("Sales Order", handoff.name)
+
+			frappe.set_user(user_b)
+			check_write_permission("Sales Order", handoff.name)
+			handoff.po_no = customer.customer_name + "-REVIEWED"
+			self.assertEqual(self._save_order(handoff, "Submit").docstatus, 1)
+
+			frappe.set_user("Administrator")
+			frappe.db.set_value("Customer", customer.name, "custom_responsible_sales_person", None)
+			frappe.set_user(user_a)
+			self.assertEqual(sales_order_fields.get_customer_default_sales_person(customer.name, 1), person_a)
+			fallback = self._save_order(self._handoff_order(source, customer, "ACCOUNT"))
+			self.assertEqual(fallback.custom_sales_person, person_a)
+
+			frappe.db.savepoint("recipient_company")
+			employee = frappe.db.get_value("Employee", {"user_id": user_b}, "name")
+			other_company = frappe.db.get_value("Company", {"name": ["!=", source.company]}, "name")
+			frappe.db.set_value("Employee", employee, "company", other_company)
+			frappe.flags.get("aki_job_companies", {}).pop(user_b, None)
+			fallback.custom_sales_person = person_b
+			with self.assertRaises(frappe.PermissionError):
+				self._save_order(fallback)
+			frappe.db.rollback(save_point="recipient_company")
+			frappe.flags.get("aki_job_companies", {}).pop(user_b, None)
+			self.assertEqual(fallback.reload().custom_sales_person, person_a)
+
+		frappe.db.set_value("Customer", customer.name, "custom_responsible_sales_person", person_a)
+		with patch.object(access_policy, "enabled", return_value=True):
+			frappe.db.savepoint("legacy_recipient")
+			fallback.custom_sales_person = person_b
+			with self.assertRaises(frappe.PermissionError):
+				self._save_order(fallback)
+			frappe.db.rollback(save_point="legacy_recipient")
+			self.assertEqual(fallback.reload().custom_sales_person, person_a)
+
+		frappe.set_user("Administrator")
+		frappe.db.set_value("Customer", customer.name, "custom_responsible_sales_person", person_b)
+		frappe.db.set_value("Sales Person", person_b, "enabled", 0)
+		with patch.object(access_policy, "enabled", return_value=False):
+			frappe.set_user(user_a)
+			self.assertEqual(sales_order_fields.get_customer_default_sales_person(customer.name, 1), person_a)
+			with self.assertRaises(frappe.ValidationError):
+				self._save_order(self._handoff_order(source, customer, "DISABLED", person_b))
+
+	def test_project_order_handoff_checks_the_recipient_before_changing_attribution(self):
+		source, customer, (user_a, person_a), (user_b, person_b) = self._handoff_fixture()
+		project = frappe.get_doc({
+			"doctype": "Project", "name": customer.customer_name + "-P",
+			"project_name": customer.customer_name + "-P", "company": source.company,
+			"customer": customer.name, "owner": user_a, "custom_project_leader": user_a, "status": "Open",
+		})
+		project.db_insert()
+
+		with patch.object(access_policy, "enabled", return_value=False), patch("frappe.enqueue"):
+			frappe.set_user(user_a)
+			order = self._handoff_order(source, customer, "PROJECT", person_a)
+			order.project = project.name
+			draft = self._save_order(order)
+			draft.custom_sales_person = person_b
+			with self.assertRaisesRegex(
+				frappe.PermissionError, frappe._("The selected Business Person cannot access the linked Project.")
+			):
+				self._save_order(draft)
+			self.assertEqual(draft.reload().custom_sales_person, person_a)
+
+			frappe.set_user("Administrator")
+			project.append("users", {"user": user_b}).db_insert()
+			frappe.set_user(user_a)
+			draft.custom_sales_person = person_b
+			handoff = self._save_order(draft)
+			self.assertEqual(handoff.custom_sales_person, person_b)
+
+			frappe.set_user(user_b)
+			handoff.po_no = customer.customer_name + "-PROJECT-REVIEWED"
+			self.assertEqual(self._save_order(handoff, "Submit").docstatus, 1)
+
+	def test_saved_automatic_person_follows_customer_switch_and_manual_person_stays(self):
+		source, customer, (user_a, person_a), (_, person_b) = self._handoff_fixture()
+		first = self._handoff_customer(customer.customer_name + "-FIRST", person_a)
+
+		with patch.object(access_policy, "enabled", return_value=False), patch("frappe.enqueue"):
+			frappe.set_user(user_a)
+			automatic = self._save_order(self._handoff_order(source, first, "AUTO"))
+			self.assertEqual(automatic.custom_sales_person, person_a)
+			self.assertEqual(automatic.custom_aki_default_sales_person, person_a)
+			automatic.customer = customer.name
+			automatic.customer_name = customer.customer_name
+			automatic = self._save_order(automatic)
+			self.assertEqual(automatic.custom_sales_person, person_b)
+			self.assertEqual(automatic.custom_aki_default_sales_person, person_b)
+
+			manual = self._save_order(self._handoff_order(source, first, "MANUAL", person_a))
+			self.assertFalse(manual.custom_aki_default_sales_person)
+			manual.customer = customer.name
+			manual.customer_name = customer.customer_name
+			manual = self._save_order(manual)
+			self.assertEqual(manual.custom_sales_person, person_a)
+			self.assertFalse(manual.custom_aki_default_sales_person)
+
+	def test_changing_customer_keeps_explicit_allocations_for_existing_team(self):
+		source, customer, (user_a, person_a), (_, person_b) = self._handoff_fixture()
+		second = self._handoff_customer(customer.customer_name + "-SPLIT", person_a)
+
+		with patch.object(access_policy, "enabled", return_value=False), patch("frappe.enqueue"):
+			order = self._handoff_order(source, customer, "SPLIT", person_a)
+			order.append("sales_team", {"sales_person": person_a, "allocated_percentage": 55})
+			order.append("sales_team", {"sales_person": person_b, "allocated_percentage": 45})
+			draft = self._save_order(order)
+
+			frappe.set_user(user_a)
+			draft.customer = second.name
+			draft.customer_name = second.customer_name
+			draft.sales_team[0].allocated_percentage = 20
+			draft.sales_team[1].allocated_percentage = 80
+			saved = self._save_order(draft)
+			self.assertEqual(saved.customer, second.name)
+			self.assertEqual(
+				[(row.sales_person, row.allocated_percentage) for row in saved.sales_team],
+				[(person_a, 20), (person_b, 80)],
+			)
+
+	def _handoff_fixture(self):
+		source = frappe.get_doc("Sales Order", frappe.db.get_value("Sales Order", {}, "name"))
+		prefix = "ENTRY-HANDOFF-" + frappe.generate_hash(length=8)
+		first = self._linked_sales_user(prefix + "-A", source.company)
+		second = self._linked_sales_user(prefix + "-B", source.company)
+		return source, self._handoff_customer(prefix, second[1]), first, second
+
+	def _handoff_customer(self, name, sales_person):
+		return frappe.get_doc({
+			"doctype": "Customer",
+			"customer_name": name,
+			"customer_type": "Company",
+			"customer_group": frappe.db.get_value("Customer Group", {"is_group": 0}),
+			"territory": frappe.db.get_value("Territory", {"is_group": 0}),
+			"custom_responsible_sales_person": sales_person,
+		}).insert()
+
+	def _handoff_order(self, source, customer, reference, sales_person=None):
+		doc = frappe.copy_doc(source)
+		doc.name = "new-sales-order-" + frappe.generate_hash(length=10)
+		doc.docstatus = 0
+		doc.status = "Draft"
+		doc.customer = customer.name
+		doc.customer_name = customer.customer_name
+		doc.customer_address = doc.shipping_address_name = doc.contact_person = doc.project = None
+		doc.po_no = f"{customer.customer_name}-{reference}"
+		doc.transaction_date = nowdate()
+		doc.delivery_date = add_days(nowdate(), 5)
+		doc.payment_terms_template = None
+		doc.custom_sales_person = sales_person
+		doc.set("payment_schedule", [])
+		doc.set("sales_team", [])
+		for row in doc.items:
+			row.project = row.prevdoc_docname = row.quotation_item = None
+			row.delivery_date = doc.delivery_date
+		return doc
+
+	def _save_order(self, doc, action="Save"):
+		frappe.local.response = frappe._dict(docs=[])
+		savedocs(frappe.as_json(doc.as_dict()), action)
+		return frappe.get_doc("Sales Order", frappe.local.response.docs[0].name)
+
+	def _protected_rpc(self, method, **args):
+		request = Request.from_values(path="/api/method/" + method, method="POST")
+		with (
+			patch.object(amount_guard.policy, "enabled", return_value=True),
+			patch.object(frappe.local, "request", request, create=True),
+			patch.object(frappe.local, "form_dict", frappe._dict(args)),
+			patch.dict(frappe.flags),
+		):
+			amount_guard.authorize()
+			result = execute_cmd(method)
+			response = Response(frappe.as_json({"message": result}), mimetype="application/json")
+			amount_guard.after_request(response)
+			self.assertEqual(response.status_code, 200)
+			return response.get_json()["message"]
+
+	def _linked_sales_user(self, prefix, company):
+		user = frappe.get_doc({
+			"doctype": "User", "email": prefix.lower() + "@example.test", "first_name": prefix,
+			"user_type": "System User", "enabled": 1, "send_welcome_email": 0,
+			"role_profiles": [{"role_profile": "AKI Sales"}],
+		}).insert()
+		employee = frappe.get_doc({
+			"doctype": "Employee", "name": prefix + "-EMP", "first_name": prefix,
+			"company": company, "user_id": user.name, "status": "Active",
+		})
+		employee.db_insert()
+		person = frappe.get_doc({
+			"doctype": "Sales Person", "name": prefix + "-SP", "sales_person_name": prefix,
+			"employee": employee.name, "enabled": 1, "is_group": 0,
+		})
+		person.db_insert()
+		return user.name, person.name
 
 	def test_manual_order_prices_survive_native_save_and_never_update_the_price_list(self):
 		from erpnext.stock import get_item_details as native

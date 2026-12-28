@@ -190,6 +190,7 @@
       {"fieldname":"custom_excel_customer_code","label":"客户代码","fieldtype":"Data","insert_after":"customer","fetch_from":"customer.custom_customer_code","fetch_if_empty":1,"hidden":0,"read_only":1,"in_list_view":1,"in_standard_filter":1},
       {"fieldname":"custom_excel_import_status","label":"导入状态","fieldtype":"Data","insert_after":"custom_excel_customer_code","default":"导入","hidden":1,"in_list_view":1},
       {"fieldname":"custom_sales_person","label":"业务人员","fieldtype":"Link","options":"Sales Person","insert_after":"custom_excel_import_status","link_filters":"[[\"Sales Person\",\"enabled\",\"=\",1],[\"Sales Person\",\"is_group\",\"=\",0]]","in_list_view":1,"in_standard_filter":1},
+      {"fieldname":"custom_aki_default_sales_person","label":"Automatically Assigned Business Person","fieldtype":"Link","options":"Sales Person","insert_after":"custom_sales_person","hidden":1,"read_only":1,"no_copy":1,"ignore_user_permissions":1},
       {"fieldname":"custom_excel_year","label":"年份","fieldtype":"Int","insert_after":"transaction_date","read_only":1,"in_list_view":1},
       {"fieldname":"custom_excel_month","label":"月份","fieldtype":"Int","insert_after":"custom_excel_year","read_only":1,"in_list_view":1},
       {"fieldname":"custom_excel_order_status","label":"订单完成状态","fieldtype":"Data","insert_after":"po_no","in_list_view":1},

@@ -4,7 +4,9 @@ import json
 
 import frappe
 from frappe import _
-from frappe.utils import flt, getdate
+from frappe.utils import cint, flt, getdate
+
+from client_akivision.utils.amount_protection import reject
 
 
 def keep_target_pricing_policy(doc, method, source, table_maps):
@@ -55,44 +57,49 @@ def sync_customer_code(doc, method=None):
 
 def _get_customer_sales_person(customer):
 	"""Return the enabled leaf Sales Person configured on a customer."""
-	if not customer or not frappe.db.exists("Customer", customer):
-		return None
+	if customer:
+		sales_person = frappe.db.get_value("Customer", customer, "custom_responsible_sales_person")
+		if _enabled_sales_person(sales_person):
+			return sales_person
 
-	sales_person = frappe.db.get_value("Customer", customer, "custom_responsible_sales_person")
-	if not sales_person:
-		return None
 
-	status = frappe.db.get_value("Sales Person", sales_person, ["enabled", "is_group"], as_dict=True)
-	if not status or not status.enabled or status.is_group:
+def _enabled_sales_person(name):
+	if not name:
 		return None
+	sales_person = frappe.db.get_value("Sales Person", name, ["enabled", "is_group", "employee"], as_dict=True)
+	if sales_person and sales_person.enabled and not sales_person.is_group:
+		return sales_person
+
+
+def _default_sales_person(customer):
+	from client_akivision.utils.order_record_permissions import get_current_sales_person
+
+	return _get_customer_sales_person(customer) or get_current_sales_person()
+
+
+def _resolve_sales_order_person(doc, previous):
+	sales_person = doc.get("custom_sales_person")
+	if sales_person and sales_person != doc.get("custom_aki_default_sales_person"):
+		# A different explicit value also covers older API clients and orders with no stored default.
+		doc.custom_aki_default_sales_person = None
+		return sales_person
+
+	if not sales_person or (previous and doc.customer != previous.customer):
+		sales_person = _default_sales_person(doc.get("customer"))
+	doc.custom_aki_default_sales_person = sales_person
 	return sales_person
 
 
 @frappe.whitelist()
-def get_customer_default_sales_person(customer):
-	"""Expose the customer default to the order form after permission checks."""
+def get_customer_default_sales_person(customer=None, fallback_to_current_user=0):
+	"""Expose defaults for an order form and preserve the customer-only lookup."""
 	if customer and not frappe.has_permission("Customer", "read", doc=customer):
-		frappe.throw(_("Not permitted to read this customer."), frappe.PermissionError)
+		reject(_("Not permitted to read this customer."), frappe.PermissionError)
+	if cint(fallback_to_current_user):
+		if not (frappe.has_permission("Sales Order", "create") or frappe.has_permission("Sales Order", "write")):
+			reject(_("Not permitted to enter Sales Orders."), frappe.PermissionError)
+		return _default_sales_person(customer)
 	return _get_customer_sales_person(customer)
-
-
-def sync_customer_sales_person(doc, method=None):
-	"""Default the native sales team from the order business person.
-
-	The order field is the authoritative value at save time.  A customer
-	default is only a fallback for import/API-created drafts that did not send
-	the order field.  Existing native team rows are never overwritten so
-	multi-person allocation remains user-controlled.
-	"""
-	if doc.doctype != "Sales Order" or doc.docstatus != 0:
-		return
-
-	sales_person = doc.get("custom_sales_person") or _get_customer_sales_person(doc.customer)
-	if not doc.get("custom_sales_person"):
-		doc.custom_sales_person = sales_person
-	# Keep the native team contract intact; only add a default when it is empty.
-	if sales_person and not doc.get("sales_team"):
-		doc.append("sales_team", {"sales_person": sales_person, "allocated_percentage": 100})
 
 
 @frappe.whitelist()
@@ -108,58 +115,90 @@ def get_current_user_sales_person():
 	return sales_person
 
 
-def enforce_current_user_sales_person(doc, method=None):
-	"""Keep individual Sales User orders assigned to the current account."""
+def set_and_validate_sales_person(doc, method=None):
+	"""Apply the order's attribution and validate transfers within its existing scope."""
 	from client_akivision.utils import access_policy as policy
-	if policy.enabled():
-		policy.validate(doc, method)
-		if not policy.is_admin():
-			doc.custom_sales_person = _get_customer_sales_person(doc.customer)
-		return
 	from client_akivision.utils.order_record_permissions import get_current_sales_person, is_scoped_user
 
-	if doc.doctype != "Sales Order" or not is_scoped_user("Sales Order"):
+	doc.flags.aki_sales_order_handoff_user = None
+	legacy = policy.enabled()
+	if legacy:
+		policy.validate(doc, method)
+
+	scoped = is_scoped_user("Sales Order")
+	previous = doc.get_doc_before_save()
+	stored_person = previous.custom_sales_person if previous else None
+	doc.custom_sales_person = _resolve_sales_order_person(doc, previous)
+	if not doc.custom_sales_person:
+		if scoped:
+			reject(_("Select a Business Person for this Sales Order."))
 		return
-
-	sales_person = get_current_sales_person()
+	sales_person = _enabled_sales_person(doc.custom_sales_person)
 	if not sales_person:
-		frappe.throw(_("当前账号没有唯一有效的业务人员关联，请联系管理员维护 Employee 和 Sales Person。"))
+		reject(_("Select an enabled, non-group Business Person for this Sales Order."))
 
-	if doc.is_new():
-		doc.custom_sales_person = sales_person
+	current_person = get_current_sales_person() if scoped else None
+	if scoped and not legacy and previous:
+		stored_team = {row.sales_person for row in previous.sales_team}
+		if current_person not in (stored_team | {stored_person}) or not current_person:
+			frappe.throw(_("您只能修改归属自己的销售订单。"), frappe.PermissionError)
+		if {row.sales_person for row in doc.sales_team} != stored_team:
+			if doc.customer == previous.customer:
+				frappe.throw(_("普通业务人员不能变更销售订单销售团队成员。"), frappe.PermissionError)
+			# Native party details can replace the members when the customer changes.
+			doc.set("sales_team", [row.as_dict() for row in previous.sales_team])
+
+	changed = stored_person != doc.custom_sales_person
+	handoff = scoped and doc.custom_sales_person != current_person
+	reassigning = bool(previous and stored_person)
+	if changed and (handoff or reassigning):
+		if doc.docstatus == 1:
+			reject(_("Save the draft with the new Business Person before submitting."))
+		recipient = _handoff_recipient(sales_person.employee)
+		if not recipient:
+			reject(_("Select a Business Person with an active user account to hand off this Sales Order."))
+		project = doc.get("project")
+		if project and (
+			not frappe.has_permission("Project", "read", doc=project, user=recipient)
+			or (not legacy and not policy.matches("Project", project, recipient))
+		):
+			reject(_("The selected Business Person cannot access the linked Project."), frappe.PermissionError)
+		doc.flags.aki_sales_order_handoff_user = recipient
+
+	if (scoped and not legacy and not previous) or (changed and _has_unchanged_default_team(doc, previous)):
 		doc.set("sales_team", [])
-		doc.append("sales_team", {"sales_person": sales_person, "allocated_percentage": 100})
-		return
+	if not doc.sales_team:
+		doc.append("sales_team", {"sales_person": doc.custom_sales_person, "allocated_percentage": 100})
 
-	stored_sales_person = frappe.db.get_value("Sales Order", doc.name, "custom_sales_person")
-	stored_team = frappe.get_all(
-		"Sales Team",
-		filters={"parent": doc.name, "parenttype": "Sales Order"},
-		pluck="sales_person",
-		limit_page_length=0,
+
+def _has_unchanged_default_team(doc, previous):
+	if not previous or len(previous.sales_team) != 1 or len(doc.sales_team) != 1:
+		return False
+	return all(
+		row.sales_person == previous.custom_sales_person
+		and flt(row.allocated_percentage) == 100 and not flt(row.commission_rate)
+		for row in (previous.sales_team[0], doc.sales_team[0])
 	)
-	if sales_person not in set([stored_sales_person, *stored_team]):
-		frappe.throw(_("您只能修改归属自己的销售订单。"), frappe.PermissionError)
-	if doc.get("custom_sales_person") != stored_sales_person:
-		frappe.throw(_("普通业务人员不能变更销售订单负责人。"), frappe.PermissionError)
-	if set(row.sales_person for row in doc.get("sales_team") or []) != set(stored_team):
-		frappe.throw(_("普通业务人员不能变更销售订单销售团队成员。"), frappe.PermissionError)
 
 
-def validate_customer_sales_person(doc, method=None):
-	"""Do not submit an order without the configured customer owner."""
-	if doc.doctype != "Sales Order" or doc.docstatus != 0:
+def _handoff_recipient(employee):
+	if employee:
+		user = frappe.db.get_value("Employee", {"name": employee, "status": "Active"}, "user_id")
+		if user and frappe.db.get_value("User", user, "enabled"):
+			return user
+
+
+def validate_sales_order_handoff(doc, method=None):
+	"""Check the saved targets inside the transaction using the recipient's real permissions."""
+	user = doc.flags.get("aki_sales_order_handoff_user")
+	if not user:
 		return
-
-	sales_person = doc.get("custom_sales_person") or _get_customer_sales_person(doc.customer)
-	if not sales_person:
-		frappe.throw(
-			_("Customer {0} has no valid Business Person. Maintain it in Customer Details before submitting.").format(
-				frappe.bold(doc.customer or "")
-			)
+	order = frappe.get_doc(doc.doctype, doc.name)
+	if not all(frappe.has_permission(doc.doctype, ptype, doc=order, user=user) for ptype in ("read", "write")):
+		reject(
+			_("The selected Business Person cannot handle this order under the company or customer permissions."),
+			frappe.PermissionError,
 		)
-	if doc.get("sales_team") and not any(row.sales_person == sales_person for row in doc.get("sales_team", [])):
-		return
 
 
 def backfill_sales_order_period_fields():

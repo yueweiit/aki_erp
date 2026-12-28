@@ -15,8 +15,8 @@ from client_akivision.utils.purchase_order_fields import (
 	set_and_validate_procurement_specialist,
 )
 from client_akivision.utils.sales_order_fields import (
-	enforce_current_user_sales_person,
 	get_current_user_sales_person,
+	set_and_validate_sales_person,
 )
 from client_akivision.utils.user_form import get_module_options
 
@@ -171,7 +171,7 @@ class TestUserStaff(unittest.TestCase):
 		frappe.set_user(user.name)
 		order = frappe.new_doc("Sales Order")
 		order.customer = customer.name
-		enforce_current_user_sales_person(order)
+		set_and_validate_sales_person(order)
 		self.assertEqual(order.custom_sales_person, sales.name)
 		purchase = frappe.new_doc("Purchase Order")
 		purchase.supplier = supplier.name

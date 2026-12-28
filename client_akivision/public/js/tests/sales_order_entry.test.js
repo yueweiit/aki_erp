@@ -41,7 +41,10 @@ function setup() {
 	vm.runInNewContext(source + "\nglobalThis.Entry = SalesOrderEntry;", context);
 	const entry = Object.create(context.Entry.prototype);
 	let route = ["Form", "Sales Order", "new-order"];
-	const calls = { requests: [], validations: 0, before_save: async () => {}, write: () => {} };
+	const calls = {
+		requests: [], permissions: { read: true, write: true },
+		validations: 0, before_save: async () => {}, write: () => {},
+	};
 	const doc = { name: "new-order", company: "QA", po_no: "KEEP", __islocal: 1 };
 	const forms = {
 		is_saving: false,
@@ -70,6 +73,11 @@ function setup() {
 		set_route: async (...next) => { route = next; },
 		route_flags: {},
 		after_ajax: async () => {},
+		xcall: async (method, args) => {
+			assert.equal(method, "frappe.client.has_permission");
+			assert.equal(args.doctype, "Sales Order");
+			return { has_permission: calls.permissions[args.perm_type] };
+		},
 		model: { new_names: {} },
 		get_doc: (_doctype, name) => ({ name, docstatus: 0, company: doc.company }),
 	};
@@ -360,6 +368,26 @@ test("contract attachments use the persisted order even after resetting the entr
 	assert.equal(gui.resets.length, 1);
 });
 
+test("a handed-off order only offers actions the entry user can still use", async () => {
+	for (const read of [false, true]) {
+		const { entry, calls, desk, context, gui } = setup();
+		calls.permissions = { read, write: false };
+		calls.write = (frm, action, callback) => {
+			desk.model.new_names[frm.doc.name] = "SO-HANDOFF";
+			callback({});
+		};
+		delete entry.show_saved_order;
+		let alert;
+		context.frappe.show_alert = content => { alert = content; };
+		entry.upload_contract = () => assert.fail("Cannot attach another business person's contract");
+		await entry.save(true);
+		assert.equal(entry.attachment_order, null);
+		assert.match(alert.message, /SO-HANDOFF saved and handed off/);
+		assert.equal(alert.body.includes("Open Saved Order"), read);
+		assert.deepEqual(gui.resets, ["QA"]);
+	}
+});
+
 test("cancelled and partial uploads retry against the saved order without saving twice", async () => {
 	const { entry, calls, desk, context, gui } = setup();
 	const uploads = [];
@@ -560,6 +588,103 @@ test("only a confirmed native save opens the next draft and retains the company"
 	assert.deepEqual(gui.saved, ["SO-001"]);
 	assert.equal(gui.unreadUpdates, 1);
 	assert.deepEqual(gui.resets, ["QA"]);
+});
+
+function salesperson_form(customer = "") {
+	const handlers = {};
+	const requests = [];
+	const source = fs.readFileSync(path.join(__dirname, "../sales_order_delivery.js"), "utf8");
+	vm.runInNewContext(source, {
+		window: {},
+		frappe: {
+			realtime: { on() {} },
+			ui: { form: { on: (_type, events) => Object.assign(handlers, events) } },
+			db: { get_value: async () => ({ message: {} }) },
+			call: call => {
+				assert.match(call.method, /get_customer_default_sales_person$/);
+				assert.equal(call.args.fallback_to_current_user, 1);
+				const request = deferred();
+				requests.push({ ...request, customer: call.args.customer });
+				return request.promise;
+			},
+		},
+	});
+	const frm = {
+		doc: { name: "new-order", docstatus: 0, __islocal: 1, customer, custom_sales_person: "" },
+		is_new() { return Boolean(this.doc.__islocal); },
+		has_perm: () => true,
+		dirty() { this.doc.__unsaved = 1; },
+		toggle_display() {},
+		async set_value(field, value) {
+			if (this.doc[field] === value) return;
+			this.doc[field] = value;
+			await handlers[field]?.(this);
+		},
+	};
+	return { frm, handlers, requests };
+}
+
+test("a customer switch clears the previous automatic value and ignores late defaults", async () => {
+	const { frm, requests } = salesperson_form("PRIOR");
+	const prior = frm.set_value("customer", "FIRST");
+	await Promise.resolve();
+	frm.doc.custom_sales_person = "CURRENT";
+	frm.doc.custom_aki_default_sales_person = "CURRENT";
+	const latest = frm.set_value("customer", "SECOND");
+	assert.equal(frm.doc.custom_sales_person, "");
+	await new Promise(resolve => setImmediate(resolve));
+	assert.deepEqual(requests.map(request => request.customer), ["FIRST", "SECOND"]);
+	requests[1].release({ message: "SECOND-OWNER" });
+	await latest;
+	requests[0].release({ message: "FIRST-OWNER" });
+	await prior;
+	assert.equal(frm.doc.custom_sales_person, "SECOND-OWNER");
+});
+
+test("a reopened draft updates the stored automatic salesperson and keeps a later manual choice", async () => {
+	const { frm, handlers, requests } = salesperson_form("FIRST");
+	const first = handlers.onload(frm);
+	await Promise.resolve();
+	requests[0].release({ message: "FIRST-OWNER" });
+	await first;
+	assert.equal(frm.doc.custom_aki_default_sales_person, "FIRST-OWNER");
+
+	frm.doc = { ...frm.doc, name: "SO-SAVED", __islocal: 0 };
+	await handlers.onload(frm);
+	const second = frm.set_value("customer", "SECOND");
+	assert.equal(frm.doc.custom_sales_person, "");
+	assert.equal(frm.doc.custom_aki_default_sales_person, "");
+	await new Promise(resolve => setImmediate(resolve));
+	requests[1].release({ message: "SECOND-OWNER" });
+	await second;
+	assert.equal(frm.doc.custom_sales_person, "SECOND-OWNER");
+	assert.equal(frm.doc.custom_aki_default_sales_person, "SECOND-OWNER");
+
+	await frm.set_value("custom_sales_person", "CHOSEN");
+	assert.equal(frm.doc.custom_aki_default_sales_person, "");
+	frm.doc = { ...frm.doc };
+	await handlers.onload(frm);
+	await frm.set_value("customer", "THIRD");
+	assert.equal(requests.length, 2);
+	assert.equal(frm.doc.custom_sales_person, "CHOSEN");
+});
+
+test("manual business personnel survive pending lookups and customer changes until cleared", async () => {
+	const { frm, requests } = salesperson_form();
+	const pending = frm.set_value("customer", "FIRST");
+	await Promise.resolve();
+	await frm.set_value("custom_sales_person", "CHOSEN");
+	requests[0].release({ message: "FIRST-OWNER" });
+	await pending;
+	await frm.set_value("customer", "SECOND");
+	assert.equal(requests.length, 1);
+	assert.equal(frm.doc.custom_sales_person, "CHOSEN");
+	const cleared = frm.set_value("custom_sales_person", "");
+	await Promise.resolve();
+	assert.equal(requests[1].customer, "SECOND");
+	requests[1].release({ message: "ACCOUNT-OWNER" });
+	await cleared;
+	assert.equal(frm.doc.custom_sales_person, "ACCOUNT-OWNER");
 });
 
 test("the Sales Order grid adds model matching to each native item query", () => {

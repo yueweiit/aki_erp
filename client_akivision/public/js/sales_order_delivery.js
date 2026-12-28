@@ -1,3 +1,5 @@
+const salesOrderPersonDefaults = new WeakMap();
+
 frappe.ui.form.on("Sales Order", {
 	setup(frm) {
 		frm.set_query("custom_sales_person", () => ({
@@ -27,25 +29,31 @@ frappe.ui.form.on("Sales Order", {
 		(frm.doc.items || []).forEach(set_new_source_amount_status);
 		set_sales_order_period(frm);
 		hide_sales_order_import_status(frm);
-		if (frm.is_new()) await set_current_sales_person(frm);
+		if (!frm.doc.custom_sales_person) await set_customer_sales_person(frm);
 	},
 	transaction_date(frm) {
 		set_sales_order_period(frm);
 	},
 
 	async customer(frm) {
-		await set_customer_code(frm);
-		await set_customer_sales_person(frm);
+		await Promise.all([set_customer_code(frm), set_customer_sales_person(frm)]);
+	},
+
+	custom_sales_person(frm) {
+		const doc = frm.doc;
+		const state = sales_order_person_state(doc);
+		if (state.writing?.value === (doc.custom_sales_person || "")) return;
+		state.request++;
+		if (doc.custom_aki_default_sales_person) {
+			doc.custom_aki_default_sales_person = "";
+			frm.dirty();
+		}
+		if (!doc.custom_sales_person) return set_customer_sales_person(frm);
 	},
 
 	refresh(frm) {
 		apply_sales_order_header_layout(frm);
 		label_sales_order_item_import(frm);
-		if (frappe.user_roles.includes("Sales User")
-			&& !frappe.user_roles.includes("Sales Manager")
-			&& !frappe.user_roles.includes("System Manager")) {
-			frm.set_df_property("custom_sales_person", "read_only", 1);
-		}
 		balance_sales_order_cost_layout(frm);
 		apply_tax_inclusive_sales_pricing(frm);
 		hide_sales_order_import_status(frm);
@@ -350,48 +358,55 @@ function set_sales_order_period(frm) {
 	frm.set_value("custom_excel_month", date.getMonth() + 1);
 }
 
-async function set_customer_sales_person(frm) {
-	if (!frm.doc.customer || frm.doc.docstatus !== 0) return;
-
-	const currentResponse = await frappe.call({
-		method: "client_akivision.utils.sales_order_fields.get_current_user_sales_person",
-	});
-	const currentSalesPerson = currentResponse.message;
-	const response = await frappe.call({
-		method: "client_akivision.utils.sales_order_fields.get_customer_default_sales_person",
-		args: { customer: frm.doc.customer },
-	});
-	const salesPerson = currentSalesPerson || response.message;
-	frm.set_value("custom_sales_person", salesPerson || "");
-	if (salesPerson) {
-		if (!(frm.doc.sales_team || []).length) {
-			const row = frm.add_child("sales_team");
-			row.sales_person = salesPerson;
-			row.allocated_percentage = 100;
-		}
-	} else {
-		frappe.show_alert({
-			message: __("该客户未维护有效业务人员，订单暂不能提交。"),
-			indicator: "orange",
-		});
+function sales_order_person_state(doc) {
+	if (!salesOrderPersonDefaults.has(doc)) {
+		salesOrderPersonDefaults.set(doc, { request: 0 });
 	}
-	frm.refresh_field("custom_sales_person");
-	frm.refresh_field("sales_team");
+	return salesOrderPersonDefaults.get(doc);
 }
 
-async function set_current_sales_person(frm) {
-	const response = await frappe.call({
-		method: "client_akivision.utils.sales_order_fields.get_current_user_sales_person",
-	});
-	if (!response.message) return;
-	frm.set_df_property("custom_sales_person", "read_only", 1);
-	await frm.set_value("custom_sales_person", response.message);
-	if (!(frm.doc.sales_team || []).length) {
-		const row = frm.add_child("sales_team");
-		row.sales_person = response.message;
-		row.allocated_percentage = 100;
+function has_manual_sales_order_person(doc) {
+	return Boolean(doc.custom_sales_person && doc.custom_sales_person !== doc.custom_aki_default_sales_person);
+}
+
+async function write_sales_order_person_default(frm, state, value) {
+	const doc = frm.doc;
+	if ((doc.custom_sales_person || "") === value && (doc.custom_aki_default_sales_person || "") === value) return;
+	const write = { value };
+	state.writing = write;
+	try {
+		// Keep the hidden default in sync before the visible field triggers its change handler.
+		doc.custom_aki_default_sales_person = value;
+		await frm.set_value("custom_sales_person", value);
+	} finally {
+		if (state.writing === write) delete state.writing;
 	}
-	frm.refresh_field("sales_team");
+}
+
+async function set_customer_sales_person(frm) {
+	const doc = frm.doc;
+	if (doc.docstatus !== 0 || (!frm.is_new() && !frm.has_perm("write"))) return;
+	if (has_manual_sales_order_person(doc)) return;
+	const state = sales_order_person_state(doc);
+	const customer = doc.customer || "";
+	const request = ++state.request;
+	const current = () => frm.doc === doc && doc.docstatus === 0
+		&& (doc.customer || "") === customer && state.request === request && !has_manual_sales_order_person(doc);
+
+	// An immediate save must resolve the current customer on the server, even
+	// if the browser has not received the replacement for an earlier default.
+	await write_sales_order_person_default(frm, state, "");
+	if (!current()) return;
+	const response = await frappe.call({
+		method: "client_akivision.utils.sales_order_fields.get_customer_default_sales_person",
+		args: { customer, fallback_to_current_user: 1 },
+	}).catch(() => null);
+	if (!response || !current()) return;
+	if (response.message) {
+		await write_sales_order_person_default(frm, state, response.message);
+	} else if (customer) {
+		frappe.show_alert({ message: __("Select a Business Person for this Sales Order."), indicator: "orange" });
+	}
 }
 
 function can_use_simple_delivery(frm) {

@@ -11,7 +11,7 @@ from client_akivision.utils.order_record_permissions import (
 	sales_order_has_permission,
 )
 from client_akivision.utils.purchase_order_fields import set_and_validate_procurement_specialist
-from client_akivision.utils.sales_order_fields import enforce_current_user_sales_person
+from client_akivision.utils.sales_order_fields import set_and_validate_sales_person
 
 
 class TestOrderRecordPermissions(FrappeTestCase):
@@ -77,20 +77,30 @@ class TestOrderRecordPermissions(FrappeTestCase):
 	def test_unscoped_user_hook_explicitly_allows_standard_permission_check(self, _scoped):
 		self.assertTrue(purchase_order_has_permission("PO-1", "manager@example.test", "read"))
 
-	@patch("client_akivision.utils.order_record_permissions.is_scoped_user", return_value=True)
-	@patch("client_akivision.utils.order_record_permissions.get_current_sales_person", return_value="SP-A")
-	def test_new_sales_order_is_assigned_to_logged_in_sales_person(self, _sales_person, _scoped):
-		doc = frappe._dict(doctype="Sales Order", custom_sales_person="SP-CUSTOMER")
-		doc.is_new = lambda: True
-		rows = []
-		doc.set = lambda fieldname, value: setattr(doc, fieldname, value)
-		doc.append = lambda fieldname, row: rows.append(frappe._dict(row))
-		doc.get = lambda fieldname: rows if fieldname == "sales_team" else dict.get(doc, fieldname)
-
-		enforce_current_user_sales_person(doc)
-
-		self.assertEqual(doc.custom_sales_person, "SP-A")
-		self.assertEqual(rows, [frappe._dict(sales_person="SP-A", allocated_percentage=100)])
+	def test_new_order_uses_manual_choice_then_customer_then_current_person(self):
+		module = "client_akivision.utils.sales_order_fields"
+		with (
+			patch("client_akivision.utils.access_policy.enabled", return_value=False),
+			patch("client_akivision.utils.order_record_permissions.is_scoped_user", return_value=True),
+			patch("client_akivision.utils.order_record_permissions.get_current_sales_person", return_value="SP-A"),
+			patch(f"{module}._get_customer_sales_person") as customer_default,
+			patch(f"{module}._enabled_sales_person", return_value=frappe._dict(employee="EMP-B")),
+			patch(f"{module}._handoff_recipient", return_value="receiver@example.test"),
+		):
+			for manual, customer, expected in (
+				("SP-MANUAL", "SP-CUSTOMER", "SP-MANUAL"),
+				(None, "SP-CUSTOMER", "SP-CUSTOMER"),
+				(None, None, "SP-A"),
+			):
+				customer_default.return_value = customer
+				doc = frappe.new_doc("Sales Order")
+				doc.custom_sales_person = manual
+				set_and_validate_sales_person(doc)
+				self.assertEqual(doc.custom_sales_person, expected)
+				self.assertEqual([(row.sales_person, row.allocated_percentage) for row in doc.sales_team], [(expected, 100)])
+				self.assertEqual(
+					doc.flags.aki_sales_order_handoff_user, None if expected == "SP-A" else "receiver@example.test",
+				)
 
 	@patch("client_akivision.utils.purchase_order_fields.is_scoped_user", return_value=True)
 	@patch("client_akivision.utils.purchase_order_fields.get_current_employee", return_value="EMP-A")
