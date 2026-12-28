@@ -698,6 +698,7 @@ def get_progress(doctype: str, name: str, waiting: bool = False):
 			result.production_issue = doc.get(production_drafts.ISSUE)
 			result.issues.append(result.production_issue)
 		if waiting and not entries and not result.issues:
+			result.details_deferred = True
 			return result
 		if production_drafts.managed(doc) and not entries and "production" in available_roles():
 			purpose, capacity = production_drafts.preview(doc)

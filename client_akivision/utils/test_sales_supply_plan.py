@@ -127,6 +127,35 @@ class TestSalesSupplyPlan(unittest.TestCase):
 	def demand(self, order, code=None):
 		return frappe.get_doc("AKI Supply Demand", dict(sales_order=order.name, item_code=code or self.item))
 
+	def test_component_batch_matches_current_stock_with_reservations_and_historical_keys(self):
+		other = self.component()
+		self.stock(self.item, 12)
+		self.stock(other.name, 6)
+		work = "CAPACITY-" + frappe.generate_hash(length=8)
+		order = self.fixture.order(4)
+		# Seed reservations explicitly to compare the stock read, independently of
+		# the stock reservation policies and eligible Work Order states.
+		for doctype, voucher, qty in (("Work Order", work, 2), ("Sales Order", order.name, 3)):
+			frappe.get_doc(dict(doctype="Stock Reservation Entry", name=frappe.generate_hash(),
+				docstatus=1, item_code=self.item, warehouse=self.wh, voucher_type=doctype, voucher_no=voucher,
+				reserved_qty=qty, delivered_qty=0, transferred_qty=0, consumed_qty=0)).db_insert()
+		claim = frappe.get_doc(dict(doctype="AKI Supply Demand", name=frappe.generate_hash(),
+			company=self.company.name, item_code=self.item, warehouse=self.wh, status="Covered",
+			sales_order=order.name, sales_order_item=order.items[0].name, soft_qty=1))
+		claim.db_insert()
+		demands = [
+			frappe._dict(name="CAPACITY-TEST-" + str(index), company=self.company.name,
+				item_code=item, warehouse=self.wh, work_order=work, required_qty=10)
+			for index, item in enumerate((self.item, other.name, self.item.lower(), "CAPACITY-ABSENT"))
+		]
+		for lock in (False, True):
+			expected = [supply_stock.component_stock(demand, lock=lock)[0] for demand in demands]
+			self.assertEqual((expected[0], expected[1], expected[-1]), (8, 6, 0))
+			with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+				self.assertEqual(supply_stock.component_quantities(demands, lock=lock), expected)
+				if frappe.db.db_type == "mariadb":
+					self.assertLess(sql.call_count, len(demands))
+
 	def test_ordered_qty_keeps_pending_legacy_item_spelling_on_cancellation(self):
 		from erpnext.stock.stock_balance import get_ordered_qty_by_bin
 
@@ -308,6 +337,9 @@ class TestSalesSupplyPlan(unittest.TestCase):
 
 		raw, other, order, d, release, key = self._cross_warehouse_putaway()
 		company = self.company.name
+		demands = [frappe._dict(name="CAPACITY-TRANSFER", company=company, work_order="CAPACITY-WORK",
+			item_code=raw.name, warehouse=warehouse, required_qty=4) for warehouse in (other, self.wh)]
+		self.assertEqual(supply_stock.component_quantities(demands), [0, 0])
 		for remaining in (2, 0):
 			issue = make_stock_entry(
 				item_code=raw.name, qty=2, from_warehouse=other, company=company, do_not_save=True

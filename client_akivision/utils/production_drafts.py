@@ -160,6 +160,7 @@ def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
 	precision = 0 if frappe.get_cached_value("UOM", work.stock_uom, "must_be_whole_number") else work.precision("qty")
 	scale, step = 10 ** precision, 1
 	checked_warehouses = set()
+	components = []
 	for (code, warehouse), required in sorted(_components(work, purpose).items(), key=lambda part: str(part[0])):
 		if required <= 0:
 			continue
@@ -168,9 +169,10 @@ def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
 		if warehouse not in checked_warehouses:
 			quality_release.warehouse_allowed(warehouse, work.company, "Available")
 			checked_warehouses.add(warehouse)
-		demand = frappe._dict(name=demand_key(source, work.name, code, warehouse), company=work.company,
-			work_order=work.name, item_code=code, warehouse=warehouse, required_qty=required)
-		available, _soft = supply_stock.component_stock(demand, lock=lock)
+		components.append(frappe._dict(name=demand_key(source, work.name, code, warehouse), company=work.company,
+			work_order=work.name, item_code=code, warehouse=warehouse, required_qty=required))
+	for component, available in zip(components, supply_stock.component_quantities(components, lock=lock), strict=True):
+		code, warehouse, required = component.item_code, component.warehouse, component.required_qty
 		if lock and available > EPSILON and flt(get_stock_balance(code, warehouse)) + EPSILON < available:
 			frappe.throw(_("Available stock and the stock ledger disagree. Check the posting time and retry."))
 		maximum = min(maximum, available * flt(work.qty) / required)

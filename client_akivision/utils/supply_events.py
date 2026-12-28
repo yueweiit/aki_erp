@@ -99,6 +99,12 @@ def enqueue_order(order, *, bulk=False, company=None):
 
 def earlier_lines(order, after=None):
 	"""Unassigned purchase lots are shared across warehouses of the same company."""
+	items = sorted({
+		row.item_code for row in order.items
+		if row.item_code and not row.delivered_by_supplier and flt(row.qty) > flt(row.delivered_qty)
+	})
+	if not items:
+		return []
 	return frappe.db.sql(
 		"""SELECT si.name, so.name sales_order, si.idx, si.item_code,
 			COALESCE(NULLIF(si.warehouse,''),so.set_warehouse) warehouse,
@@ -106,7 +112,7 @@ def earlier_lines(order, after=None):
 		FROM `tabSales Order Item` si JOIN `tabSales Order` so ON si.parent=so.name
 		WHERE so.company=%(company)s AND so.name!=%(order)s AND so.docstatus=1 AND so.custom_aki_plan_supply=1
 		AND COALESCE(so.custom_aki_fulfilment_paused,0)=0 AND so.status NOT IN ('Closed','On Hold','Cancelled')
-		AND si.qty>si.delivered_qty AND si.delivered_by_supplier=0
+		AND si.item_code IN %(items)s AND si.qty>si.delivered_qty AND si.delivered_by_supplier=0
 		AND EXISTS (SELECT 1 FROM tabItem it WHERE it.name=si.item_code AND it.is_stock_item=1)
 		AND NOT EXISTS (SELECT 1 FROM `tabProduct Bundle` pb WHERE pb.name=si.item_code AND pb.disabled=0)
 		AND EXISTS (SELECT 1 FROM `tabSales Order Item` t WHERE t.parent=%(order)s
@@ -118,6 +124,7 @@ def earlier_lines(order, after=None):
 		dict(
 			company=order.company,
 			order=order.name,
+			items=tuple(items),
 			date=order.delivery_date,
 			after_date=after[0] if after else "1000-01-01",
 			after_order=after[1] if after else "",

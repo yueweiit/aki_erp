@@ -162,27 +162,38 @@ def refresh_sales_order_cost(sales_order):
 def _refresh_sales_order_cost(sales_order):
 	if not frappe.db.exists("Sales Order", sales_order):
 		return
-	work_orders = frappe.get_all("Work Order", {"sales_order": sales_order, "docstatus": ["<", 2]}, pluck="name")
-	material = finished = scrap = additional = 0
-	if work_orders:
-		rows = frappe.db.sql("""select sed.s_warehouse, sed.t_warehouse, sed.is_finished_item,
-			sed.is_legacy_scrap_item, sed.basic_amount, se.total_additional_costs
-			from `tabStock Entry Detail` sed join `tabStock Entry` se on se.name=sed.parent
-			where se.docstatus=1 and se.purpose='Manufacture' and se.work_order in %(work_orders)s""",
-			{"work_orders": tuple(work_orders)}, as_dict=True)
-		for row in rows:
-			amount = flt(row.basic_amount)
-			if row.s_warehouse: material += amount
-			elif row.is_finished_item: finished += amount
-			elif row.t_warehouse and row.is_legacy_scrap_item: scrap += amount
-		additional = sum(flt(x.total_additional_costs) for x in frappe.get_all("Stock Entry", {"docstatus": 1, "purpose": "Manufacture", "work_order": ["in", work_orders]}, ["total_additional_costs"]))
-	labor = sum(flt(x.custom_actual_labor_cost) for x in frappe.get_all("Work Order", {"name": ["in", work_orders]}, ["custom_actual_labor_cost"])) if work_orders else 0
+	work = frappe.db.sql("""SELECT COALESCE(SUM(custom_actual_labor_cost),0) AS labor,
+		COALESCE(SUM(custom_normal_loss_qty),0) AS normal_loss,
+		COALESCE(SUM(custom_abnormal_loss_qty),0) AS abnormal_loss
+		FROM `tabWork Order` WHERE sales_order=%s AND docstatus<2""", sales_order, as_dict=True)[0]
+	labor = flt(work.labor)
+	posted = frappe.db.sql("""SELECT SUM(entry.material) AS material, SUM(entry.finished) AS finished,
+		SUM(entry.scrap) AS scrap, SUM(entry.extra_cost) AS additional,
+		SUM(entry.layered_value) AS layered_value, SUM(entry.layered_basic) AS layered_basic
+		FROM (
+			SELECT se.name, MAX(se.total_additional_costs) AS extra_cost,
+				SUM(CASE WHEN COALESCE(sed.s_warehouse,'')!='' THEN sed.basic_amount ELSE 0 END) AS material,
+				SUM(CASE WHEN COALESCE(sed.s_warehouse,'')='' AND sed.is_finished_item!=0
+					THEN sed.basic_amount ELSE 0 END) AS finished,
+				SUM(CASE WHEN COALESCE(sed.s_warehouse,'')='' AND COALESCE(sed.is_finished_item,0)=0
+					AND COALESCE(sed.t_warehouse,'')!='' AND sed.is_legacy_scrap_item!=0
+					THEN sed.basic_amount ELSE 0 END) AS scrap,
+				SUM(CASE WHEN wo.custom_layered_mode=1 AND sed.is_finished_item=1
+					THEN sed.amount ELSE 0 END) AS layered_value,
+				SUM(CASE WHEN wo.custom_layered_mode=1 AND sed.is_finished_item=1
+					THEN sed.basic_amount ELSE 0 END) AS layered_basic
+			FROM `tabWork Order` wo JOIN `tabStock Entry` se ON se.work_order=wo.name
+			LEFT JOIN `tabStock Entry Detail` sed ON sed.parent=se.name
+			WHERE wo.sales_order=%s AND wo.docstatus<2 AND se.docstatus=1 AND se.purpose='Manufacture'
+			GROUP BY se.name
+		) entry""", sales_order, as_dict=True)[0]
+	material, finished, scrap, additional = (
+		flt(posted.material), flt(posted.finished), flt(posted.scrap), flt(posted.additional),
+	)
 	overhead = max(additional - labor, 0)
-	loss = frappe.db.sql("""select coalesce(sum(custom_normal_loss_qty),0), coalesce(sum(custom_abnormal_loss_qty),0)
-		from `tabWork Order` where sales_order=%s and docstatus<2""", sales_order)[0]
-	total_loss_qty = flt(loss[0]) + flt(loss[1])
-	normal_loss_cost = material * flt(loss[0]) / total_loss_qty if total_loss_qty else 0
-	abnormal_loss_cost = material * flt(loss[1]) / total_loss_qty if total_loss_qty else 0
+	total_loss_qty = flt(work.normal_loss) + flt(work.abnormal_loss)
+	normal_loss_cost = material * flt(work.normal_loss) / total_loss_qty if total_loss_qty else 0
+	abnormal_loss_cost = material * flt(work.abnormal_loss) / total_loss_qty if total_loss_qty else 0
 	delivery = frappe.db.sql("""select coalesce(sum(dni.base_net_amount),0) revenue,
 		coalesce(sum(-sle.stock_value_difference),0) delivered_cost
 		from `tabDelivery Note Item` dni join `tabDelivery Note` dn on dn.name=dni.parent
@@ -191,17 +202,8 @@ def _refresh_sales_order_cost(sales_order):
 	production_cost = finished or max(material + additional - scrap, 0)
 	# Preserve historical costing. Layered roots use posted finished-item value;
 	# child costs are already embedded in the semi-finished material consumed.
-	if work_orders:
-		layered_roots = frappe.get_all("Work Order", {"name": ["in", work_orders], "custom_layered_mode": 1}, pluck="name")
-		if layered_roots:
-			posted = frappe.db.sql("""select coalesce(sum(sed.amount),0) from `tabStock Entry Detail` sed
-				join `tabStock Entry` se on se.name=sed.parent where se.docstatus=1 and se.purpose='Manufacture'
-				and se.work_order in %(names)s and sed.is_finished_item=1""", {"names": tuple(layered_roots)})[0][0]
-			old_basic = frappe.db.sql("""select coalesce(sum(sed.basic_amount),0) from `tabStock Entry Detail` sed
-				join `tabStock Entry` se on se.name=sed.parent where se.docstatus=1 and se.purpose='Manufacture'
-				and se.work_order in %(names)s and sed.is_finished_item=1""", {"names": tuple(layered_roots)})[0][0]
-			if finished:
-				production_cost = finished - flt(old_basic) + flt(posted)
+	if finished:
+		production_cost = finished - flt(posted.layered_basic) + flt(posted.layered_value)
 	values = {"custom_material_cost": material, "custom_auxiliary_material_cost": 0, "custom_labor_cost": labor,
 		"custom_manufacturing_overhead": overhead, "custom_normal_loss_cost": normal_loss_cost,
 		"custom_abnormal_loss_cost": abnormal_loss_cost, "custom_scrap_recovery": scrap,

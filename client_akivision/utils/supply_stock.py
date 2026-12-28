@@ -7,6 +7,7 @@ from frappe import _
 from frappe.utils import flt, get_datetime, getdate, today
 
 EPSILON = 0.000001
+COMPONENT_BATCH_SIZE = 48
 
 # Ignore obsolete claims immediately, including records paused before the release hook existed.
 ACTIVE_CLAIM = """NOT EXISTS (SELECT 1 FROM `tabSales Order` so WHERE so.name=d.sales_order
@@ -95,6 +96,74 @@ def component_stock(demand, required=None, *, lock=True):
 	other = soft_claims(demand.company, demand.item_code, demand.warehouse, demand=demand.name, lock=lock)
 	stock = min(demand.required_qty if required is None else required, own + max(free - other, 0))
 	return stock, max(stock - own, 0)
+
+
+def component_quantities(demands, *, lock=True):
+	"""Read a work order's component capacity in stock units, in the input order."""
+	if len(demands) < 2 or frappe.db.db_type != "mariadb":
+		return [component_stock(demand, lock=lock)[0] for demand in demands]
+
+	quantities = []
+	for start in range(0, len(demands), COMPONENT_BATCH_SIZE):
+		quantities.extend(_component_batch(demands[start:start + COMPONENT_BATCH_SIZE], lock))
+	return quantities
+
+
+def _component_batch(demands, lock):
+	from client_akivision.utils.supply_transfer import transferable
+
+	company = demands[0].company
+	work_order = demands[0].work_order
+	suffix = "FOR UPDATE" if lock else ""
+	parts = " UNION ALL ".join(
+		"SELECT %s AS part_index, %s AS demand_name, %s AS item_code, %s AS warehouse"
+		for _ in demands
+	)
+	parameters = tuple(
+		value for index, demand in enumerate(demands)
+		for value in (index, demand.name, demand.item_code, demand.warehouse)
+	)
+	# Keep an indexed equality lookup for each pair. The ordinals map historical
+	# spellings using the database's collation, including pairs without a Bin.
+	balances = frappe.db.sql(
+		f"""SELECT p.part_index,
+			(SELECT b.actual_qty FROM tabBin b
+			 WHERE b.item_code=p.item_code AND b.warehouse=p.warehouse LIMIT 1 {suffix}) AS actual,
+			(SELECT SUM({RESERVED_QTY}) FROM `tabStock Reservation Entry` s
+			 WHERE s.item_code=p.item_code AND s.warehouse=p.warehouse AND s.docstatus=1 {suffix}) AS reserved,
+			(SELECT SUM({RESERVED_QTY}) FROM `tabStock Reservation Entry` s
+			 WHERE s.item_code=p.item_code AND s.warehouse=p.warehouse AND s.docstatus=1
+			 AND BINARY s.voucher_type='Work Order' AND BINARY s.voucher_no=BINARY %s {suffix}) AS own,
+			(SELECT SUM(d.soft_qty) FROM `tabAKI Supply Demand` d
+			 WHERE d.company=%s AND d.item_code=p.item_code AND d.warehouse=p.warehouse
+			 AND d.status!='Released' AND d.name!=p.demand_name
+			 AND NOT (d.sales_order_item='' AND COALESCE(d.work_order,'')='')
+			 AND {ACTIVE_CLAIM} {suffix}) AS soft
+		FROM ({parts}) p ORDER BY p.part_index""",
+		(work_order, company, *parameters),
+		as_dict=True,
+	)
+	transfers = {
+		row.name: row for row in transferable(company, sorted({d.item_code for d in demands}), lock=lock)
+		if row.available_qty > 0
+	}
+	outstanding = defaultdict(float)
+	if transfers:
+		for index, name in frappe.db.sql(
+			f"""SELECT p.part_index, t.name FROM ({parts}) p
+			JOIN `tabAKI Supply Transfer` t ON t.item_code=p.item_code AND t.source_warehouse=p.warehouse
+			WHERE t.name IN %s {suffix}""",
+			(*parameters, tuple(transfers)),
+		):
+			row = transfers[name]
+			if row.source_warehouse == demands[index].warehouse:
+				outstanding[index] += row.available_qty
+	return [
+		min(demands[b.part_index].required_qty, flt(b.own) + max(
+			flt(b.actual) - flt(b.reserved) - flt(b.soft) - outstanding[b.part_index], 0
+		))
+		for b in balances
+	]
 
 
 AVAILABLE_BIN_FILTERS = """w.company=%s AND w.is_group=0 AND w.disabled=0

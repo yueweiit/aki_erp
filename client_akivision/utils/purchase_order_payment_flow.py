@@ -83,15 +83,22 @@ def _reconciliation_status(name):
 
 
 def _recalculate(name):
-	po = frappe.db.get_value("Purchase Order", name, ["docstatus", "per_received", "per_billed"], as_dict=True)
+	po = frappe.db.get_value("Purchase Order", name, [
+		"docstatus", "per_received", "per_billed", "custom_reconciliation_status",
+		"custom_invoice_status", "custom_payment_status", "custom_procurement_flow_status",
+	], as_dict=True)
 	if not po or po.docstatus != 1:
 		return
 	received = flt(po.per_received)
 	recon_status = _reconciliation_status(name)
-	invoices = frappe.db.sql("""select distinct p.name, p.grand_total, p.outstanding_amount
-		from `tabPurchase Invoice` p join `tabPurchase Invoice Item` i on i.parent=p.name
-		left join `tabPurchase Receipt Item` ri on ri.name=i.pr_detail
-		where p.docstatus=1 and p.is_return=0 and (i.purchase_order=%s or ri.purchase_order=%s)
+	invoices = frappe.db.sql("""select p.name, p.grand_total, p.outstanding_amount
+		from `tabPurchase Invoice` p join (
+			select parent from `tabPurchase Invoice Item` where purchase_order=%s
+			union
+			select i.parent from `tabPurchase Receipt Item` ri
+			join `tabPurchase Invoice Item` i on i.pr_detail=ri.name where ri.purchase_order=%s
+		) links on links.parent=p.name
+		where p.docstatus=1 and p.is_return=0
 	""", (name, name), as_dict=True)
 	# ERPNext per_billed is calculated from this order's own rows, including credits.
 	invoice_status = "已开票" if flt(po.per_billed) >= 99.999 else ("部分开票" if flt(po.per_billed) > 0 else "未开票")
@@ -104,7 +111,8 @@ def _recalculate(name):
 		"custom_payment_status": payment_status,
 		"custom_procurement_flow_status": flow,
 	}
-	frappe.db.set_value("Purchase Order", name, values, update_modified=False)
+	if any(po.get(field) != value for field, value in values.items()):
+		frappe.db.set_value("Purchase Order", name, values, update_modified=False)
 	return values
 
 

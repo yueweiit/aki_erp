@@ -1,6 +1,7 @@
 """Exercise the Desk handoffs with scoped users and native stock documents."""
 
 import unittest
+from unittest.mock import patch
 
 import frappe
 from erpnext.stock.utils import get_stock_balance
@@ -466,7 +467,12 @@ class TestFulfilmentTasks(unittest.TestCase):
 		make = fulfilment_tasks.prepare_production_entry(work.name, fulfilment_tasks.MAKE, 1, task["version"])
 		receipt = frappe.get_doc("Stock Entry", make).submit()
 		frappe.enqueue.assert_any_call(receiving.process, doctype="Stock Entry", name=make, queue="short", enqueue_after_commit=True)
-		inspection = self.next_document(receipt)
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+			inspection = self.next_document(receipt)
+		company_queries = [call.args[0] for call in sql.call_args_list
+			if str(call.args[0]).startswith("SELECT name FROM tabCompany WHERE name=%s ")]
+		self.assertTrue(company_queries)
+		self.assertTrue(company_queries[0].endswith("FOR UPDATE"), company_queries)
 		self.task("quality", inspection, "inspect")
 		receipt.cancel()
 		receiving.process(receipt.doctype, receipt.name)
@@ -779,7 +785,13 @@ class TestFulfilmentTasks(unittest.TestCase):
 		work.submit()
 		production_drafts.process(work.name)
 		self.assertFalse(production_drafts._drafts(work))
-		self.assertFalse(fulfilment_tasks.get_progress("Work Order", work.name).retry_production)
+		progress = fulfilment_tasks.get_progress("Work Order", work.name)
+		self.assertFalse(progress.retry_production)
+		self.assertTrue(progress.steps)
+		self.assertFalse(progress.get("details_deferred"))
+		waiting = fulfilment_tasks.get_progress("Work Order", work.name, waiting=True)
+		self.assertTrue(waiting.details_deferred)
+		self.assertFalse(waiting.steps)
 		move = frappe.new_doc("Stock Entry")
 		move.update(dict(company=self.company, stock_entry_type="Material Transfer", purpose="Material Transfer"))
 		move.append("items", dict(item_code=raw.name, qty=2, s_warehouse=self.plan.wh, t_warehouse=self.wip))

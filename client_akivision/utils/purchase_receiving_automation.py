@@ -25,6 +25,7 @@ GENERATED = "custom_aki_purchase_receiving_draft"
 ISSUE = "custom_aki_purchase_receiving_issue"
 PENDING_QTY = "custom_aki_pending_receipt_qty"
 ORDERED_QTY = "custom_aki_ordered_qty"
+_LOCKED_ORDER = object()
 ORDER = "Purchase Order"
 NOTICE = "Purchase Receiving Notice"
 RECEIPT = "Purchase Receipt"
@@ -105,6 +106,10 @@ def ensure_schema():
 	# notice controller enforce the original requirements at confirmation.
 	make_property_setter(INSPECTION, "inspected_by", "reqd", 0, "Check")
 	make_property_setter(NOTICE, "posting_date", "reqd", 0, "Check")
+	ensure_indexes()
+
+
+def ensure_indexes():
 	for doctype, fields, index in (
 		(RECEIPT, ["custom_purchase_order", "docstatus"], "aki_receipt_order_status"),
 		(RECEIPT, ["custom_receiving_notice", "docstatus"], "aki_receipt_notice_status"),
@@ -562,9 +567,11 @@ def lock_before_document_save(doc):
 		previous = frappe.db.get_value(NOTICE, doc.name, "purchase_order") if not doc.is_new() else None
 		lock_purchase_orders((doc.purchase_order, previous))
 	elif doc.doctype == RECEIPT:
+		if _locked_receipt_order(doc):
+			return
 		previous = _receipt_orders(doc.name) if not doc.is_new() else []
 		lock_purchase_orders([*(row.purchase_order for row in doc.items), *previous])
-	elif doc.doctype == INSPECTION and (source := _inspection_source(doc)) and (
+	elif doc.doctype == INSPECTION and not quality.locked_inspection_source(doc) and (source := _inspection_source(doc)) and (
 		doc.get(GENERATED) or _enabled_inspection(doc)
 	):
 		_lock_inspection_receipt(source, doc.reference_name)
@@ -587,6 +594,7 @@ def _lock_production_company(name):
 
 	company = frappe.db.get_value(TRANSFER, name, "company")
 	if supply_setup.enabled(company):
+		# First-time inspections for separate entries can lock the same empty index range.
 		lock_company(company)
 
 
@@ -710,6 +718,22 @@ def receipt_address_issue(doc):
 		return _("You need read access to the supplier address to confirm this receipt. Ask an administrator to check your permissions.")
 
 
+def use_locked_receipt_order(doc, order):
+	"""Keep the worker's current purchase order available during its draft insert."""
+	doc.flags.aki_locked_receipt_order = (_LOCKED_ORDER, order, frappe.session.user)
+
+
+def _locked_receipt_order(doc):
+	locked = doc.flags.get("aki_locked_receipt_order")
+	if (
+		doc.is_new() and doc.docstatus == 0 and isinstance(locked, tuple) and len(locked) == 3
+		and locked[0] is _LOCKED_ORDER
+		and locked[2] == frappe.session.user and doc.items
+		and all(row.purchase_order == locked[1].name for row in doc.items)
+	):
+		return locked[1]
+
+
 def _validate_direct_receipt(doc, generated):
 	"""Recheck item identity, quantity and commercial terms under the source order lock."""
 	orders = {r.purchase_order for r in doc.items if r.purchase_order}
@@ -723,7 +747,7 @@ def _validate_direct_receipt(doc, generated):
 		frappe.throw(_("The source of an automatically prepared draft cannot be changed."))
 	if generated and not doc.is_new() and not _warehouse_role():
 		frappe.throw(_("Only warehouse staff can confirm direct receipts."), frappe.PermissionError)
-	order = _lock_source(ORDER, next(iter(orders)))
+	order = _locked_receipt_order(doc) or _lock_source(ORDER, next(iter(orders)))
 	order.check_permission("read")
 	if not direct_order(order) or order.company != doc.company or order.supplier != doc.supplier:
 		frappe.throw(_("Receipt items must belong to an accessible purchase order."))
@@ -934,7 +958,7 @@ def _save_draft(doc):
 def _prepare_receipt(notice):
 	if _draft_names(notice, lock=True):
 		return
-	draft = quality.build_quarantine_receipt(receiving_notice=notice.name)
+	draft = quality.build_quarantine_receipt(locked_source=notice)
 	if draft.items:
 		source_items = tuple(row.purchase_order_item for row in draft.items)
 		if frappe.db.sql(
@@ -959,12 +983,14 @@ def _receipt_rows(receipt):
 	]
 
 
-def _prepare_inspection(receipt, row, returned, inspected):
-	draft = quality.build_inspection_for_row(receipt, row, returned=returned, inspected=inspected)
+def _prepare_inspection(receipt, row, returned, inspected, checked_warehouses):
+	draft = quality.build_inspection_for_row(
+		receipt, row, returned=returned, inspected=inspected, checked_warehouses=checked_warehouses,
+	)
 	if draft:
 		# An empty string preserves this intentional blank when insert adds defaults.
 		draft.inspected_by = ""
-		quality.use_locked_inspection_source(draft, receipt, row, returned, inspected)
+		quality.use_locked_inspection_source(draft, receipt, row, returned, inspected, checked_warehouses)
 		_save_draft(draft)
 
 
@@ -1030,7 +1056,7 @@ def _refresh_direct_receipt(order, draft):
 	add = remap | {key for key, source in pending.items() if not draft.items or draft.creation == draft.modified
 		or source.creation > draft.modified}
 	if add:
-		mapped = quality.build_quarantine_receipt(purchase_order=order.name)
+		mapped = quality.build_quarantine_receipt(locked_source=order)
 		for line in mapped.items:
 			if line.purchase_order_item in add:
 				draft.append("items", line)
@@ -1049,9 +1075,10 @@ def _prepare(source):
 			frappe.throw(_("Review the existing drafts linked to this document."))
 		if names:
 			return _refresh_direct_receipt(source, frappe.get_doc(RECEIPT, names[0], for_update=True))
-		draft = quality.build_quarantine_receipt(purchase_order=source.name)
+		draft = quality.build_quarantine_receipt(locked_source=source)
 		if draft.items:
 			draft.set_posting_time = 0
+			use_locked_receipt_order(draft, source)
 			_save_draft(draft)
 		return
 	if source.doctype == NOTICE:
@@ -1079,8 +1106,11 @@ def _prepare(source):
 	returned = quality.returned_quantities(source, row_names, lock=True)
 	inspected = quality.inspected_quantities(source, row_names, lock=True)
 	issues = []
+	checked_warehouses = set()
 	for row in rows:
-		if issue := _attempt(_prepare_inspection, source, row, returned.get(row.name), inspected.get(row.name)):
+		if issue := _attempt(
+			_prepare_inspection, source, row, returned.get(row.name), inspected.get(row.name), checked_warehouses,
+		):
 			issues.append(_("Receipt line {0}: {1}").format(row.idx, issue))
 	return "\n".join(issues)
 

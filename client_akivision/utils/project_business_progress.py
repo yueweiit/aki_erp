@@ -191,9 +191,12 @@ def _refresh_locked_project(doc, *, auto_complete=True):
 
 
 def refresh_active_projects(after=""):
+	from client_akivision.utils import fulfilment_queue
+
 	projects = frappe.get_all("Project", filters={"custom_progress_mode": MODE, "is_active": "Yes",
-		"name": [">", after]}, pluck="name", order_by="name", limit=50)
+		"name": [">", after]}, fields=["name", "company"], order_by="name", limit=50)
 	for project in projects:
-		frappe.enqueue(refresh_project, project=project, queue="default", enqueue_after_commit=True)
+		fulfilment_queue.enqueue(refresh_project, project=project.name, queue="default",
+			coalesce_company=project.company)
 	if len(projects) == 50:
-		frappe.enqueue(refresh_active_projects, after=projects[-1], queue="default", enqueue_after_commit=True)
+		frappe.enqueue(refresh_active_projects, after=projects[-1].name, queue="default", enqueue_after_commit=True)

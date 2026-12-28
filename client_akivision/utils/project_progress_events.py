@@ -1,5 +1,8 @@
 """Propagate downstream stock, inspection and invoicing changes after commit."""
+from collections import defaultdict
+
 import frappe
+from pypika import Criterion
 
 from client_akivision.utils import fulfilment_queue
 from client_akivision.utils.project_business_progress import MODE
@@ -27,15 +30,7 @@ def on_business_change(doc, method=None):
 		targets.update(("Purchase Order", name) for name in frappe.get_all(
 			"Purchase Order Item", filters={"name": ["in", order_items]}, pluck="parent", distinct=True,
 		) if name)
-	filters = {"reference_doctype": ["in", {dt for dt, _ in targets}],
-		"reference_name": ["in", {name for _, name in targets}]}
-	projects = set()
-	for child, field, scope in (
-		("Project Progress Reference", "project", filters),
-		("Project Progress Item", "parent", {**filters, "parenttype": "Project"}),
-	):
-		links = frappe.get_all(child, filters=scope, fields=[field, "reference_doctype", "reference_name"])
-		projects.update(link[field] for link in links if (link.reference_doctype, link.reference_name) in targets)
+	projects = _linked_projects(targets)
 	if not projects:
 		return
 	for progress in frappe.get_all("Project", filters={"name": ["in", projects], "custom_progress_mode": MODE},
@@ -43,6 +38,27 @@ def on_business_change(doc, method=None):
 		if checks_enabled(progress):
 			fulfilment_queue.enqueue(REFRESH_PROJECT, project=progress.name, queue="default",
 				coalesce_company=progress.company)
+
+
+def _linked_projects(targets):
+	names_by_type = defaultdict(set)
+	for doctype, name in targets:
+		names_by_type[doctype].add(name)
+
+	def sources(table):
+		return Criterion.any([
+			(table.reference_doctype == doctype) & table.reference_name.isin(sorted(names))
+			for doctype, names in sorted(names_by_type.items())
+		])
+
+	reference = frappe.qb.DocType("Project Progress Reference")
+	item = frappe.qb.DocType("Project Progress Item")
+	links = frappe.qb.from_(reference).select(reference.project, reference.reference_doctype,
+		reference.reference_name).where(sources(reference))
+	legacy = frappe.qb.from_(item).select(item.parent, item.reference_doctype,
+		item.reference_name).where((item.parenttype == "Project") & sources(item))
+	return {project for project, doctype, name in links.union_all(legacy).run()
+		if project and (doctype, name) in targets}
 
 
 def after_project_update(doc, method=None):

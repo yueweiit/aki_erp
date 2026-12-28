@@ -99,7 +99,9 @@
 				if (doctype === "Material Request") frm.remove_custom_button(__("Purchase Order"), __("Create"));
 				frm._akiProgress = $("<div>", {class: "aki-step-info", "aria-live": "polite"})
 					.prependTo(frm.layout.wrapper).hide();
-				update(frm);
+				const polling = sameSource(frm._akiPollGeneration, doc);
+				const workProgress = doctype === "Work Order" || Boolean(doc.__onload?.aki_batch_progress);
+				update(frm, polling && __("Checking follow-up drafts…"), workProgress);
 			},
 			on_submit(frm) {
 				const doc = frm.doc;
@@ -129,7 +131,10 @@
 		stopPolling(frm);
 		// A progress request started before the retry was queued cannot report its result.
 		if (retry) frm._akiProgressToken = null;
-		const delays = [250, 750, 1500, 3500, 8000];
+		// A healthy socket normally announces the commit. Keep bounded checks
+		// for missed events and give a disconnected form an earlier first check.
+		const delays = frappe.realtime.socket?.connected ? [1400, 2000, 3200, 8000] : [350, 850, 1300, 1700, 8000];
+		delays[0] += Math.floor(Math.random() * 200);
 		const generation = frm._akiPollGeneration = {doctype: doc.doctype, name: doc.name, retry};
 		const poll = async () => {
 			if (generation !== frm._akiPollGeneration) return;
@@ -160,7 +165,14 @@
 		// A request started before the commit may have returned the old state.
 		// Coalesce concurrent invalidations into the next read for this panel.
 		const inFlight = frm._akiProgressRequest;
-		if (inFlight?.panel === frm._akiProgress) await inFlight.promise;
+		if (inFlight?.panel === frm._akiProgress) {
+			inFlight.refreshAfter ||= inFlight.promise.then(() => refreshProgress(frm, doc));
+			return inFlight.refreshAfter;
+		}
+		return refreshProgress(frm, doc);
+	}
+
+	async function refreshProgress(frm, doc) {
 		if (!current(frm, doc)) return;
 		const generation = frm._akiPollGeneration;
 		if (await update(frm, generation && __("Checking follow-up drafts…"), true)
@@ -207,7 +219,8 @@
 		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
 		const poll = frm._akiPollGeneration;
 		if (!full && pending && sameSource(poll, doc) && !poll.retry && !poll.timedOut) args.waiting = true;
-		const token = frm._akiProgressToken = {};
+		const previous = frm._akiProgressToken;
+		const token = frm._akiProgressToken = {panel, workDetails: previous?.panel === panel ? previous.workDetails : null};
 		const active = () => current(frm, doc) && panel === frm._akiProgress && token === frm._akiProgressToken;
 		let data;
 		try {
@@ -217,6 +230,7 @@
 			data = result.message;
 		} catch {
 			if (!active()) return;
+			token.workDetails = null;
 			stopPolling(frm);
 			panel.empty().text(__("Could not check draft progress. Refresh the form before retrying.")).show();
 			return true;
@@ -224,14 +238,24 @@
 		if (!active()) return;
 		panel.empty().hide();
 		if (!data) {
+			token.workDetails = null;
 			stopPolling(frm);
 			return true;
+		}
+		if (data.details_deferred) {
+			// A lightweight read omits kit checks and actions shown by the full read.
+			data = {...data, ...token.workDetails};
 		}
 		const links = plan ? [...data.links] : data.drafts.map(name => ({doctype: data.doctype, name}));
 		if (batch) links.unshift({doctype: args.doctype, name: args.name});
 		const issues = plan ? data.issues : [data.issue].filter(Boolean);
 		const drafts = plan ? nextDocuments(data, args.doctype).map(link => `${link.doctype}/${link.name}`) : data.drafts;
 		const blocked = args.doctype === "Work Order" ? data.production_issue : issues.length;
+		if (args.doctype === "Work Order" && !data.details_deferred) {
+			token.workDetails = drafts.length || issues.length ? null : {
+				steps: data.steps, retry_production: data.retry_production,
+			};
+		}
 		// Retrying queues a job without clearing the prior error or existing partial drafts.
 		// Realtime refreshes and timed polls must use the same pre-retry snapshot.
 		const generation = frm._akiPollGeneration;

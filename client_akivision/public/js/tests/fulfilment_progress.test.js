@@ -28,7 +28,7 @@ test("order list offers historical arrivals only with notice read permission", (
 
 function setup(doctype, values) {
 	const handlers = {}, calls = [], routes = [], actions = {}, realtime = {}, subscriptions = [];
-	const timers = [];
+	const timers = [], delays = [];
 	function element(tag, attrs = {}) {
 		const content = [];
 		return {
@@ -50,7 +50,7 @@ function setup(doctype, values) {
 	};
 	const frappe = {
 		provide() {}, show_alert() {}, ui: {form: {on: (type, opts) => { handlers[type] = opts; }}},
-		realtime: {on: (event, callback) => { realtime[event] = callback; },
+		realtime: {socket: {connected: false}, on: (event, callback) => { realtime[event] = callback; },
 			emit: (...args) => subscriptions.push(args)},
 		model: {can_read: dt => dt === "Purchase Receipt", can_create: dt => dt === "Purchase Receipt",
 			open_mapped_doc: request => routes.push(request)},
@@ -63,13 +63,13 @@ function setup(doctype, values) {
 	vm.runInNewContext(source, {
 		aki: {}, window: {cur_frm: frm}, frappe, $: element,
 		__: (key, values) => values ? key.replace("{0}", values[0]) : key,
-		setTimeout: cb => timers.push(cb), clearTimeout() {},
+		setTimeout: (cb, delay) => { delays.push(delay); return timers.push(cb); }, clearTimeout() {},
 	});
 	handlers[doctype].setup(frm);
 	const refresh = () => handlers[doctype].refresh(frm);
 	refresh();
 	return {
-		frappe, frm, calls, routes, actions, timers, refresh, subscriptions, reconnect: () => realtime.connect(),
+		frappe, frm, calls, routes, actions, timers, delays, refresh, subscriptions, reconnect: () => realtime.connect(),
 		submit: () => handlers[doctype].on_submit(frm),
 		refreshSource: (type = doctype, name = frm.doc.name) =>
 			realtime.aki_follow_up_changed({doctype: type, name}),
@@ -119,6 +119,26 @@ test("submission polling stops once the next putaway draft is available", async 
 	assert.deepEqual(flow.frm._akiProgress.content.map(link => link.attrs.href), ["Stock Entry/RELEASE-1"]);
 });
 
+test("connected forms wait longer for an event and collapse events received during a check", async () => {
+	const form = {docstatus: 1, __onload: {aki_auto_receiving: true}};
+	const online = setup("Purchase Order", form);
+	const offline = setup("Purchase Order", form);
+	online.frappe.realtime.socket.connected = true;
+	online.submit();
+	offline.submit();
+	assert.ok(online.delays[0] > offline.delays[0]);
+	const events = [online.refreshSource(), online.refreshSource(), online.refreshSource()];
+	assert.equal(online.calls.length, 1);
+	await online.respond(0, {doctype: "Purchase Receipt", drafts: []});
+	assert.equal(online.calls.length, 2);
+	await online.respond(1, {doctype: "Purchase Receipt", drafts: ["PR-NOW"]});
+	await Promise.all(events);
+	await online.timers[0]();
+	assert.equal(online.calls.length, 2);
+	assert.equal(online.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR-NOW");
+	await offline.respond(0, {doctype: "Purchase Receipt", drafts: []});
+});
+
 test("finding a manual putaway action on form refresh stops the submit poll", async () => {
 	const flow = setup("Quality Inspection", {docstatus: 1, __onload: {aki_auto_receiving: true}});
 	flow.submit();
@@ -160,6 +180,58 @@ test("purchase submit keeps checking after Desk reloads the same order", async (
 	await pending;
 	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR-1");
 	assert.equal(flow.timers.length, 2);
+});
+
+test("work order refresh shows missing materials even if the submit notification arrived before the panel", async () => {
+	const flow = setup("Work Order", {docstatus: 0});
+	flow.frappe.realtime.socket.connected = true;
+	flow.frm.doc = {...flow.frm.doc, docstatus: 1, __onload: {aki_has_supply_plan: true}};
+	flow.submit();
+	await flow.refreshSource();
+	assert.equal(flow.calls.length, 0);
+
+	const warning = "No complete kit available. Check inspection, putaway and the material source warehouse.";
+	flow.refresh();
+	assert.equal(flow.calls[0].request.args.waiting, undefined);
+	await flow.respond(0, {links: [], next_documents: [], issues: [], steps: [warning]});
+	assert.ok(flow.frm._akiProgress.content.some(node => node.label === warning));
+
+	const poll = flow.timers[0]();
+	assert.equal(flow.calls[1].request.args.waiting, true);
+	await flow.respond(1, {details_deferred: true, links: [], next_documents: [], issues: [], steps: []});
+	await poll;
+	assert.ok(flow.frm._akiProgress.content.some(node => node.label === warning));
+
+	const next = {doctype: "Stock Entry", name: "MAKE-READY"};
+	const ready = flow.timers[1]();
+	await flow.respond(2, {links: [next], next_documents: [next], issues: [], steps: []});
+	await ready;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Stock Entry/MAKE-READY");
+	assert.ok(flow.frm._akiProgress.content.every(node => node.label !== warning));
+});
+
+test("a light check preserves the production retry action on the source stock entry", async () => {
+	const flow = setup("Stock Entry", {docstatus: 0, work_order: "WO-1"});
+	flow.frm.doc = {...flow.frm.doc, docstatus: 1, __onload: {aki_batch_progress: true}};
+	flow.submit();
+	flow.refresh();
+	assert.equal(flow.calls[0].request.args.doctype, "Work Order");
+	assert.equal(flow.calls[0].request.args.waiting, undefined);
+	const base = {links: [], next_documents: [], issues: [], steps: []};
+	await flow.respond(0, {...base, retry_production: true});
+
+	const poll = flow.timers[0]();
+	assert.equal(flow.calls[1].request.args.waiting, true);
+	await flow.respond(1, {...base, details_deferred: true});
+	await poll;
+
+	const retry = flow.frm._akiProgress.content.find(node => node.attrs.text === "Prepare Next Draft Again");
+	assert.ok(retry);
+	const clicked = retry.click();
+	assert.equal(flow.calls[2].request.type, "POST");
+	assert.equal(flow.calls[2].request.args.work_order, "WO-1");
+	await flow.respond(2, {});
+	await clicked;
 });
 
 test("a related purchase order does not end polling for a manufacture draft", async () => {

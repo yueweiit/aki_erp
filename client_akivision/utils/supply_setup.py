@@ -98,6 +98,10 @@ def ensure_work_order_plan_schema():
 			no_copy=1,
 		),
 	]}, update=True)
+	ensure_work_order_indexes()
+
+
+def ensure_work_order_indexes():
 	# Keep locking reads confined to records for the selected work order.
 	frappe.db.add_index("Pick List", ["work_order"], "aki_plan_pick_work_order")
 	frappe.db.add_index("Batch", ["reference_name"], "aki_plan_batch_work_order")

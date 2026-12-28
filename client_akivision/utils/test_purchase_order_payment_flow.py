@@ -30,6 +30,18 @@ class TestPurchaseOrderPaymentFlow(unittest.TestCase):
 				_recalculate("PO")
 				self.assertEqual(mock.db.set_value.call_args.args[2]["custom_procurement_flow_status"], expected)
 
+	def test_same_payment_status_does_not_rewrite_the_purchase_order(self):
+		module = "client_akivision.utils.purchase_order_payment_flow"
+		with patch(module + ".frappe") as mock, patch(module + "._reconciliation_status", return_value="已对账"):
+			mock.db.get_value.return_value = frappe._dict(
+				docstatus=1, per_received=100, per_billed=100,
+				custom_reconciliation_status="已对账", custom_invoice_status="已开票",
+				custom_payment_status="已付款", custom_procurement_flow_status="已完成",
+			)
+			mock.db.sql.return_value = [frappe._dict(grand_total=100, outstanding_amount=0)]
+			self.assertEqual(_recalculate("PO")["custom_procurement_flow_status"], "已完成")
+			mock.db.set_value.assert_not_called()
+
 	def test_without_finance_orders_remain_unreconciled_and_invoices_require_reconciliation(self):
 		with patch("client_akivision.utils.purchase_order_payment_flow.frappe") as mock:
 			mock.db.exists.return_value = None
