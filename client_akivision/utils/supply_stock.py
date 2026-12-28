@@ -4,7 +4,7 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
-from frappe.utils import flt, get_datetime, getdate, today
+from frappe.utils import flt, get_datetime, getdate, now_datetime, today
 
 EPSILON = 0.000001
 COMPONENT_BATCH_SIZE = 48
@@ -107,6 +107,33 @@ def component_quantities(demands, *, lock=True):
 	for start in range(0, len(demands), COMPONENT_BATCH_SIZE):
 		quantities.extend(_component_batch(demands[start:start + COMPONENT_BATCH_SIZE], lock))
 	return quantities
+
+
+def posted_component_balances(pairs):
+	"""Read the stock ledger as of one posting time for the requested item and warehouse pairs."""
+	from erpnext.stock.utils import get_stock_balance
+
+	pairs = list(dict.fromkeys(pairs))
+	if len(pairs) < 2 or frappe.db.db_type != "mariadb":
+		return {pair: flt(get_stock_balance(*pair)) for pair in pairs}
+
+	frappe.has_permission("Item", "read", throw=True)
+	cutoff = now_datetime()
+	# Bind each pair and cutoff directly so MariaDB can use all three in the ledger index range.
+	lookup = """SELECT %s AS part_index, (
+		SELECT qty_after_transaction FROM `tabStock Ledger Entry`
+		WHERE item_code=%s AND warehouse=%s AND is_cancelled=0 AND posting_datetime<=%s
+		ORDER BY posting_datetime DESC, creation DESC LIMIT 1
+	) AS qty"""
+	balances = {}
+	for start in range(0, len(pairs), COMPONENT_BATCH_SIZE):
+		batch = pairs[start:start + COMPONENT_BATCH_SIZE]
+		values = tuple(
+			value for index, (item_code, warehouse) in enumerate(batch) for value in (index, item_code, warehouse, cutoff)
+		)
+		rows = frappe.db.sql(" UNION ALL ".join([lookup] * len(batch)), values)
+		balances.update((batch[index], flt(qty)) for index, qty in rows)
+	return balances
 
 
 def _component_batch(demands, lock):

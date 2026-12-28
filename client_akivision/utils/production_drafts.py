@@ -153,8 +153,6 @@ def _components(work, purpose):
 
 
 def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
-	from erpnext.stock.utils import get_stock_balance
-
 	source = demand.sales_order_item if demand else work.sales_order_item
 	excluded = reserved_warehouses(work.company)
 	precision = 0 if frappe.get_cached_value("UOM", work.stock_uom, "must_be_whole_number") else work.precision("qty")
@@ -171,9 +169,16 @@ def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
 			checked_warehouses.add(warehouse)
 		components.append(frappe._dict(name=demand_key(source, work.name, code, warehouse), company=work.company,
 			work_order=work.name, item_code=code, warehouse=warehouse, required_qty=required))
-	for component, available in zip(components, supply_stock.component_quantities(components, lock=lock), strict=True):
+	available_components = list(zip(
+		components, supply_stock.component_quantities(components, lock=lock), strict=True,
+	))
+	posted = supply_stock.posted_component_balances(
+		(component.item_code, component.warehouse)
+		for component, available in available_components if available > EPSILON
+	) if lock else {}
+	for component, available in available_components:
 		code, warehouse, required = component.item_code, component.warehouse, component.required_qty
-		if lock and available > EPSILON and flt(get_stock_balance(code, warehouse)) + EPSILON < available:
+		if lock and available > EPSILON and posted[code, warehouse] + EPSILON < available:
 			frappe.throw(_("Available stock and the stock ledger disagree. Check the posting time and retry."))
 		maximum = min(maximum, available * flt(work.qty) / required)
 		uom = frappe.get_cached_value("Item", code, "stock_uom")
@@ -296,7 +301,9 @@ def validate_entry(doc, method=None):
 	if not doc.meta.has_field(GENERATED):
 		return
 	previous = doc.get_doc_before_save()
-	system = doc.flags.aki_production_save is _SYSTEM_SAVE
+	save_context = doc.flags.get("aki_production_save")
+	system = (isinstance(save_context, tuple) and len(save_context) == 3
+		and save_context[0] is _SYSTEM_SAVE and save_context[1] == frappe.session.user)
 	generated = bool(system or (previous and previous.get(GENERATED)))
 	doc.set(GENERATED, int(generated))
 	doc.set(EDITED, int(generated and not system and (doc.docstatus == 0 or previous.get(EDITED))))
@@ -305,7 +312,9 @@ def validate_entry(doc, method=None):
 		frappe.throw(_("The source of a generated production draft cannot be changed."))
 	if not doc.work_order or doc.purpose not in PRODUCTION_PURPOSES or not (generated or enabled(doc.company)):
 		return
-	work = frappe.get_doc("Work Order", doc.work_order, for_update=True)
+	work = save_context[2] if system and doc.docstatus == 0 else None
+	if not work or (work.name, work.company) != (doc.work_order, doc.company):
+		work = frappe.get_doc("Work Order", doc.work_order, for_update=True)
 	if not generated and not managed(work):
 		return
 	# ERPNext also uses the transfer purpose for reversing issued materials and
@@ -375,8 +384,11 @@ def _prepare(work):
 				old.set(key, entry.get(key))
 			entry = old
 			register_generated_draft(entry)
-		entry.flags.aki_production_save = _SYSTEM_SAVE
-		entry.save()
+		entry.flags.aki_production_save = (_SYSTEM_SAVE, frappe.session.user, work)
+		try:
+			entry.save()
+		finally:
+			entry.flags.pop("aki_production_save", None)
 		return ""
 
 

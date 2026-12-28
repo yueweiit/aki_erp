@@ -328,6 +328,8 @@ def _inspection_source(doc):
 def _release_inspection(doc):
 	if doc.get("purpose") != "Material Transfer" or not doc.get("custom_quality_inspection"):
 		return None
+	if locked := quality.locked_release_source(doc):
+		return locked[0]
 	inspection = frappe.db.get_value(INSPECTION, doc.custom_quality_inspection, (
 		"name", "company", "reference_type", "reference_name", "custom_aki_source_row",
 	), as_dict=True)
@@ -560,7 +562,7 @@ def _receipt_orders(name):
 def lock_before_document_save(doc):
 	"""Take locks before Frappe locks the previous version of a document."""
 	if doc.doctype == TRANSFER and (inspection := _release_inspection(doc)):
-		if doc.get(GENERATED) or _enabled_inspection(inspection):
+		if not quality.locked_release_source(doc) and (doc.get(GENERATED) or _enabled_inspection(inspection)):
 			_lock_source(INSPECTION, inspection.name)
 		return
 	if doc.doctype == NOTICE:
@@ -672,7 +674,8 @@ def validate_confirmation(doc, method=None):
 		validate_receipt_batch(doc)
 	if origin := _origin(doc):
 		source_type, name, row = origin
-		source = _lock_source(source_type, name)
+		locked = quality.locked_release_source(doc) if source_type == INSPECTION else None
+		source = locked[0] if locked else _lock_source(source_type, name)
 		if _reuse_draft(source) and _draft_names(source, row, lock=True):
 			frappe.throw(_("A draft already exists for this step. Open the draft from the source document."))
 
@@ -997,7 +1000,8 @@ def _prepare_inspection(receipt, row, returned, inspected, checked_warehouses):
 def _prepare_release(inspection):
 	if _draft_names(inspection, lock=True):
 		return
-	receipt, row, _warehouse, _quantity = quality.source_details(inspection, lock=True)
+	details = quality.source_details(inspection, lock=True)
+	receipt, row, _warehouse, _quantity = details
 	receipt.check_permission("read")
 	used = quality.released_quantities(inspection.name)
 	accepted = flt(inspection.custom_accepted_qty) - flt(used.get("Accepted"))
@@ -1018,11 +1022,14 @@ def _prepare_release(inspection):
 	if accepted > quality.EPSILON and (not target or quality.state(target) != "Available"):
 		frappe.throw(_("Select an available destination warehouse from the inspection to prepare the release."))
 	reject_warehouse = frappe.get_cached_value("Company", receipt.company, "custom_aki_rejected_warehouse")
-	entry = quality.build_release(
-		inspection.name, max(accepted, 0), max(rejected, 0),
-		accepted_warehouse=target, rejected_warehouse=reject_warehouse,
+	entry = quality._build_release(
+		inspection, max(accepted, 0), max(rejected, 0),
+		accepted_warehouse=target, rejected_warehouse=reject_warehouse, locked=(details, used),
 	)
-	_save_draft(entry)
+	try:
+		_save_draft(entry)
+	finally:
+		entry.flags.pop("aki_locked_release", None)
 
 
 def _refresh_direct_receipt(order, draft):

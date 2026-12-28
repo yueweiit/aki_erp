@@ -7,8 +7,9 @@
 	desk.unreadDraftRevisionDoctypes = new Set(configuration.revision_doctypes || []);
 	let unreadCounts = {};
 	let refreshRequest;
-	let refreshAgain = false;
-	let timer;
+	let queuedRefresh;
+	let refreshLists = false;
+	let timer = null;
 	let moduleNavContainer;
 
 	function hasBusinessFilters(query) {
@@ -100,39 +101,63 @@
 		renderModuleBadges();
 	}
 
-	function refresh() {
-		if (!window.frappe?.session?.user) return;
+	function cancelTimer() {
+		if (timer !== null) clearTimeout(timer);
+		timer = null;
+	}
+
+	function flushQueuedRefresh() {
+		queuedRefresh = null;
+		return flush();
+	}
+
+	function flush() {
+		cancelTimer();
+		if (document.hidden || !window.frappe?.session?.user) return;
 		if (refreshRequest) {
-			refreshAgain = true;
-			return refreshRequest;
+			// Let the current result render and combine all changes into one follow-up.
+			queuedRefresh ||= refreshRequest.then(flushQueuedRefresh, flushQueuedRefresh);
+			return queuedRefresh;
 		}
+
 		refreshRequest = Promise.resolve(frappe.call({
 			method: "client_akivision.utils.auto_draft_read.get_unread_auto_draft_counts",
+			quiet: true,
 		})).then(
 			(response) => {
 				if (!response?.message) return false;
 				unreadCounts = response.message;
-				renderBadges();
+				if (!document.hidden) renderBadges();
 				return true;
 			},
 			() => false
 		).finally(() => {
 			refreshRequest = null;
-			if (refreshAgain) {
-				refreshAgain = false;
-				invalidate();
-			}
 		});
+		if (refreshLists) {
+			refreshLists = false;
+			$(document).trigger("aki-unread-drafts-refresh");
+		}
 		return refreshRequest;
 	}
 
+	function scheduleRefresh() {
+		if (document.hidden || timer !== null || queuedRefresh) return;
+		// Bound the wait from the first event and spread count requests from
+		// different browsers across the end of that window.
+		timer = setTimeout(flush, 2500 + Math.floor(Math.random() * 501));
+	}
+
 	function invalidate() {
-		if (timer) return;
-		timer = setTimeout(() => {
-			timer = null;
-			refresh();
-			$(document).trigger("aki-unread-drafts-refresh");
-		}, 350 + Math.floor(Math.random() * 200));
+		refreshLists = true;
+		scheduleRefresh();
+	}
+
+	function refreshOnActivity() {
+		cancelTimer();
+		if (document.hidden) return;
+		refreshLists = true;
+		timer = setTimeout(flush, 0);
 	}
 
 	const storageKey = () => "aki-unread-drafts:" + frappe.session.user;
@@ -145,8 +170,8 @@
 		}
 	};
 	window.addEventListener("storage", (event) => { if (event.key === storageKey()) invalidate(); });
-	window.addEventListener("focus", invalidate);
-	document.addEventListener("visibilitychange", () => { if (!document.hidden) invalidate(); });
+	window.addEventListener("focus", refreshOnActivity);
+	document.addEventListener("visibilitychange", refreshOnActivity);
 	const menuObserver = new MutationObserver(renderBadges);
 	function observeMenu(sidebar) {
 		menuObserver.disconnect();
@@ -170,19 +195,22 @@
 	new MutationObserver(observeModuleNav).observe(document.body, { childList: true });
 	observeModuleNav();
 
-	window.clientAkivisionRefreshAutoFulfilmentBadges = refresh;
+	window.clientAkivisionRefreshAutoFulfilmentBadges = () => {
+		refreshLists = true;
+		return flush();
+	};
+	timer = window.setTimeout(flush, 1000);
 	function bindRealtime() {
 		frappe.realtime.on("aki_unread_drafts_changed", invalidate);
 		frappe.realtime.on("sales_order_auto_fulfilment_complete", invalidate);
-		frappe.realtime.on("connect", invalidate);
+		frappe.realtime.on("connect", refreshOnActivity);
 	}
 	if (frappe.realtime?.socket) bindRealtime();
 	else $(document).one("app_ready.akiAutoDraftBadges", bindRealtime);
 	if (!window.frameElement) {
 		window.setInterval(() => {
-			if (!document.hidden && !frappe.realtime?.socket?.connected) invalidate();
+			if (!document.hidden && !frappe.realtime?.socket?.connected) refreshOnActivity();
 		}, 60_000);
 	}
-	frappe.router?.on("change", refresh);
-	window.setTimeout(refresh, 1000);
+	frappe.router?.on("change", scheduleRefresh);
 })();

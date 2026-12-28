@@ -123,13 +123,21 @@ class ReservationBalanceChanged(frappe.ValidationError):
 	"""Bin includes quantities the stock ledger cannot yet reserve."""
 
 
-def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, existing=None, stock=None):
+def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, existing=None, stock=None,
+	checked_warehouses=None):
 	from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import get_available_qty_to_reserve
 	planned = {} if planned is None else planned
+	checked = set() if checked_warehouses is None else checked_warehouses
+
+	def check_available(warehouse):
+		if warehouse not in checked:
+			warehouse_allowed(warehouse, doc.company, "Available")
+			checked.add(warehouse)
+
 	allocations = defaultdict(float)
 	for sre in (reserved(doc, row) if existing is None else existing):
 		check_sales_warehouse(doc.company, sre.warehouse)
-		warehouse_allowed(sre.warehouse, doc.company, "Available")
+		check_available(sre.warehouse)
 		allocations[sre.warehouse] += flt(sre.qty)
 	if sum(allocations.values()) > needed + EPSILON:
 		frappe.throw(_("Existing reservations exceed outstanding demand. Review them before retrying."))
@@ -141,7 +149,7 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, exi
 		if left <= EPSILON: break
 		if not reserve and doc.get("custom_aki_plan_supply") and warehouse != (row.warehouse or doc.set_warehouse):
 			continue
-		warehouse_allowed(warehouse, doc.company, "Available")
+		check_available(warehouse)
 		if stock or supply_setup.enabled(doc.company):
 			if stock:
 				available = stock.available(row.item_code, warehouse)
@@ -441,6 +449,7 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 		frappe.db.savepoint("aki_delivery_allocation")
 		try:
 			planned = {}
+			checked_warehouses = set()
 			rows = sorted(
 				(r for r in doc.items if r.name in recalculating),
 				key=lambda r: (r.item_code, (r.delivery_date or doc.delivery_date) if managed else "", r.idx),
@@ -458,6 +467,7 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 				allocation = allocate(
 					doc, row, pending[row.name], reserve=not delivery_blocked,
 					planned=planned, sales_rows=recalculating, existing=existing_for_row, stock=stock,
+					checked_warehouses=checked_warehouses,
 				)
 				if delivery_blocked and doc.get("custom_aki_plan_supply"):
 					warehouse = row.warehouse or doc.set_warehouse

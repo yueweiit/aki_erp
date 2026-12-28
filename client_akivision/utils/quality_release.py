@@ -10,6 +10,7 @@ from client_akivision.utils.stock_movement import set_classification
 
 EPSILON = 0.000001
 AVAILABLE_STOCK_STATE = "Available"
+_LOCKED_RELEASE = object()
 
 
 def requires_available_sales_stock(doctype, is_return):
@@ -297,11 +298,25 @@ def used_release(qi, kind, exclude="", *, lock=True):
 		AND i.custom_aki_release_kind=%s AND s.name!=%s {"FOR UPDATE" if lock else ""}""", (qi, kind, exclude))[0][0])
 
 
-def released_quantities(inspection, *, lock=True):
-	return dict(frappe.db.sql(f"""SELECT i.custom_aki_release_kind, SUM(i.transfer_qty)
+def released_quantities(inspection, *, lock=True, exclude=""):
+	accepted, rejected = frappe.db.sql(f"""SELECT
+		SUM(CASE WHEN i.custom_aki_release_kind='Accepted' THEN i.transfer_qty END),
+		SUM(CASE WHEN i.custom_aki_release_kind='Rejected' THEN i.transfer_qty END)
 		FROM `tabStock Entry Detail` i JOIN `tabStock Entry` s ON s.name=i.parent
-		WHERE s.docstatus=1 AND s.custom_quality_inspection=%s
-		GROUP BY i.custom_aki_release_kind {"FOR UPDATE" if lock else ""}""", inspection))
+		WHERE s.docstatus=1 AND s.custom_quality_inspection=%s AND s.name!=%s
+		{"FOR UPDATE" if lock else ""}""", (inspection, exclude or ""))[0]
+	return {kind: qty for kind, qty in (("Accepted", accepted), ("Rejected", rejected)) if qty is not None}
+
+
+def locked_release_source(doc):
+	context = doc.flags.get("aki_locked_release")
+	if (
+		isinstance(context, tuple) and len(context) == 5 and context[0] is _LOCKED_RELEASE
+		and doc.is_new() and doc.docstatus == 0 and context[1] == frappe.session.user
+		and doc.get("purpose") == "Material Transfer" and doc.company == context[2].company
+		and doc.get("custom_quality_inspection") == context[2].name
+	):
+		return context[2:]
 
 
 def validate_transfer(doc, method=None):
@@ -321,16 +336,21 @@ def validate_transfer(doc, method=None):
 			if state(row.s_warehouse) != "Quarantine" or doc.purpose != "Material Transfer" or not doc.get("custom_quality_inspection"):
 				frappe.throw(_("Held stock can only leave quarantine through an inspected quality release."))
 			if qi is None:
-				qi = frappe.get_doc("Quality Inspection", doc.custom_quality_inspection)
-				qi.check_permission("read")
-				source, source_row, warehouse, source_qty = source_details(qi, lock=True)
-				qi = frappe.get_doc("Quality Inspection", qi.name, for_update=True)
+				if locked := locked_release_source(doc):
+					qi, (source, source_row, warehouse, _source_qty), released = locked
+					qi.check_permission("read")
+				else:
+					qi = frappe.get_doc("Quality Inspection", doc.custom_quality_inspection)
+					qi.check_permission("read")
+					source, source_row, warehouse, _source_qty = source_details(qi, lock=True)
+					qi = frappe.get_doc("Quality Inspection", qi.name, for_update=True)
+					released = released_quantities(qi.name, exclude=doc.name)
 				if qi.docstatus != 1 or qi.company != doc.company:
 					frappe.throw(_("Select a submitted quality inspection from this company."))
+				origin = sample_release_origin(source, source_row)
 			kind = row.get("custom_aki_release_kind")
 			if kind not in used or row.item_code != qi.item_code or row.s_warehouse != warehouse or row.get("custom_aki_source_row") != source_row.name:
 				frappe.throw(_("Release source, item and inspection must match."))
-			origin = sample_release_origin(source, source_row)
 			if row.get("custom_aki_sample_origin") and row.custom_aki_sample_origin != origin:
 				frappe.throw(_("The sample origin must match the inspected receipt row."))
 			if origin:
@@ -358,7 +378,7 @@ def validate_transfer(doc, method=None):
 				validate_serial_batch_source(row, source_row, doc)
 			used[kind] += flt(row.transfer_qty)
 			limit = flt(qi.get("custom_accepted_qty" if kind == "Accepted" else "custom_rejected_qty"))
-			if used[kind] <= 0 or used[kind] + used_release(qi.name, kind, doc.name) > limit + EPSILON:
+			if used[kind] <= 0 or used[kind] + flt(released.get(kind)) > limit + EPSILON:
 				frappe.throw(_("Release quantity exceeds the remaining inspection allowance."))
 	elif requires_available_sales_stock(doc.doctype, doc.get("is_return")):
 		for row in doc.get("items", []) + doc.get("packed_items", []):
@@ -478,9 +498,15 @@ def make_release(inspection, accepted_qty=0, rejected_qty=0, accepted_warehouse=
 
 
 def build_release(inspection, accepted_qty, rejected_qty, accepted_warehouse, rejected_warehouse):
-	qi = frappe.get_doc("Quality Inspection", inspection); qi.check_permission("read")
+	qi = frappe.get_doc("Quality Inspection", inspection)
+	return _build_release(qi, accepted_qty, rejected_qty, accepted_warehouse, rejected_warehouse)
+
+
+def _build_release(qi, accepted_qty, rejected_qty, accepted_warehouse, rejected_warehouse, *, locked=None):
+	qi.check_permission("read")
 	frappe.has_permission("Stock Entry", "create", throw=True)
-	source, row, warehouse, source_qty = source_details(qi)
+	details = locked[0] if locked else source_details(qi)
+	source, row, warehouse, _source_qty = details
 	origin = sample_release_origin(source, row)
 	if origin:
 		target = frappe.db.get_value("Sample Loan In Item", origin, "loan_warehouse")
@@ -490,6 +516,8 @@ def build_release(inspection, accepted_qty, rejected_qty, accepted_warehouse, re
 		rejected_warehouse = rejected_warehouse or frappe.get_cached_value("Company", qi.company, "custom_aki_rejected_warehouse")
 	entry = frappe.new_doc("Stock Entry")
 	entry.update({"stock_entry_type": "Material Transfer", "purpose": "Material Transfer", "company": qi.company, "custom_quality_inspection": qi.name})
+	if locked:
+		entry.flags.aki_locked_release = (_LOCKED_RELEASE, frappe.session.user, qi, details, locked[1])
 	for kind, qty, target in (("Accepted", accepted_qty, accepted_warehouse), ("Rejected", rejected_qty, rejected_warehouse)):
 		qty = flt(qty)
 		if qty < 0: frappe.throw(_("Release quantity cannot be negative."))

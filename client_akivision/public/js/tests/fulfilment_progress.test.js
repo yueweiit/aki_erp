@@ -139,6 +139,30 @@ test("connected forms wait longer for an event and collapse events received duri
 	await offline.respond(0, {doctype: "Purchase Receipt", drafts: []});
 });
 
+test("a newly submitted source keeps checking limited times if the socket is unavailable", async () => {
+	const empty = {doctype: "Purchase Receipt", drafts: [], can_retry: true};
+	for (const initiallyConnected of [false, true]) {
+		const flow = setup("Purchase Order", {docstatus: 1, __onload: {aki_auto_receiving: true}});
+		flow.frappe.realtime.socket.connected = initiallyConnected;
+		await flow.respond(0, empty);
+		flow.submit();
+		flow.frappe.realtime.socket.connected = false;
+		const initialChecks = initiallyConnected ? 4 : 5;
+		for (let i = 0; i < initialChecks; i++) {
+			const pending = flow.timers[i]();
+			assert.equal(flow.calls[i + 1].request.args.waiting, true);
+			await flow.respond(i + 1, empty);
+			await pending;
+		}
+		assert.equal(flow.delays[initialChecks], 6500);
+		const ready = flow.timers[initialChecks]();
+		await flow.respond(initialChecks + 1, {...empty, drafts: ["PR-LATE"]});
+		await ready;
+		assert.equal(flow.timers.length, initialChecks + 1);
+		assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR-LATE");
+	}
+});
+
 test("finding a manual putaway action on form refresh stops the submit poll", async () => {
 	const flow = setup("Quality Inspection", {docstatus: 1, __onload: {aki_auto_receiving: true}});
 	flow.submit();

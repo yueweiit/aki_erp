@@ -135,12 +135,19 @@
 		// for missed events and give a disconnected form an earlier first check.
 		const delays = frappe.realtime.socket?.connected ? [1400, 2000, 3200, 8000] : [350, 850, 1300, 1700, 8000];
 		delays[0] += Math.floor(Math.random() * 200);
+		let extendOffline = !retry;
 		const generation = frm._akiPollGeneration = {doctype: doc.doctype, name: doc.name, retry};
 		const poll = async () => {
 			if (generation !== frm._akiPollGeneration) return;
 			const source = frm.doc;
 			if (!sameSource(generation, source) || !current(frm, source) || source.docstatus !== 1) {
 				return stopPolling(frm);
+			}
+			if (!delays.length && extendOffline && !frappe.realtime.socket?.connected) {
+				// A just-submitted source may still be queued when the first
+				// polling window closes and no commit notification can reach it.
+				extendOffline = false;
+				delays.push(6500, 11000);
 			}
 			// The worker may finish with the very same error. Show it again at the deadline.
 			if (!delays.length) {

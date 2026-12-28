@@ -156,6 +156,29 @@ class TestSalesSupplyPlan(unittest.TestCase):
 				if frappe.db.db_type == "mariadb":
 					self.assertLess(sql.call_count, len(demands))
 
+	def test_posted_component_balances_use_native_ledger_cutoff_and_collation(self):
+		from erpnext.stock.utils import get_stock_balance
+
+		future = self.component()
+		self.stock(self.item, 12)
+		self.stock(future.name, 6)
+		entry = frappe.db.get_value("Stock Ledger Entry", {"item_code": future.name, "warehouse": self.wh})
+		frappe.db.set_value("Stock Ledger Entry", entry, "posting_datetime", f"{add_days(today(), 2)} 12:00:00")
+		pairs = [(self.item, self.wh), (future.name, self.wh), (self.item.lower(), self.wh),
+			(self.item, self.fixture.warehouses["Rejected"])]
+		expected = {pair: flt(get_stock_balance(*pair)) for pair in pairs}
+		self.assertEqual((expected[pairs[0]], expected[pairs[1]], expected[pairs[-1]]), (12, 0, 0))
+		for batch_size, query_count in ((len(pairs), 1), (len(pairs) - 1, 2)):
+			with (
+				self.subTest(batch_size=batch_size),
+				patch.object(supply_stock, "COMPONENT_BATCH_SIZE", batch_size),
+				patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql,
+			):
+				self.assertEqual(supply_stock.posted_component_balances(pairs + [pairs[0]]), expected)
+				if frappe.db.db_type == "mariadb":
+					ledger_queries = [call for call in sql.call_args_list if "tabStock Ledger Entry" in str(call.args[0])]
+					self.assertEqual(len(ledger_queries), query_count)
+
 	def test_ordered_qty_keeps_pending_legacy_item_spelling_on_cancellation(self):
 		from erpnext.stock.stock_balance import get_ordered_qty_by_bin
 
