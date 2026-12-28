@@ -25,6 +25,7 @@
   "reversed_by",
   "proof_type",
   "proof_content",
+  "opening_batch_proof",
   "allocations"
  ],
  "fields": [
@@ -153,6 +154,15 @@
    "no_copy": 1
   },
   {
+   "fieldname": "opening_batch_proof",
+   "label": "Opening Import Batch Proof",
+   "fieldtype": "Link",
+   "options": "AKI Order Ledger Attachment",
+   "search_index": 1,
+   "hidden": 1,
+   "no_copy": 1
+  },
+  {
    "fieldname": "allocations",
    "label": "Order Allocations",
    "fieldtype": "Table",
@@ -160,5 +170,5 @@
    "options": "AKI Order Payment Allocation"
   }
  ],
- "modified": "2026-12-25 17:35:00.000000"
+ "modified": "2026-12-28 10:00:00.000000"
 }

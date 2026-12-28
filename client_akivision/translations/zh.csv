@@ -3339,3 +3339,30 @@ Choose File,选择文件
 No file selected,尚未选择文件
 "XLSX only, up to 100 rows. Leave the amount blank to skip a row. Enter amounts without formulas.",支持 XLSX 格式，每批最多 100 行。金额留空的行会跳过，请勿使用公式。
 Opening Balance Preview,期初金额预览
+AKI Order Ledger Attachment,订单台账凭证附件
+Order Ledger Entry,台账登记记录
+Ledger Proof Files,凭证附件
+Proof File Name,凭证文件名
+Choose Proof File,选择凭证文件
+Clear Proof Selection,移除所选凭证
+Download Proof,下载凭证
+Upload Proof,上传凭证
+Opening Balance Proof (Optional),期初核对凭证（选填）
+Batch Opening Proof (Optional),批次共用凭证（选填）
+Supplementary Proof File,补传凭证
+Opening Import Batch Proof,期初导入批次凭证
+Original Payment Proof,原始收付款凭证
+Use the order ledger to add proof files.,请通过订单台账添加凭证。
+A proof file must belong to one entry or one opening import batch.,凭证须关联一条登记记录或一个期初导入批次。
+Order ledger proof files are retained for audit.,已上传的台账凭证会保留供核对。
+"Select an opening, payment or refund entry for the proof file.",请选择期初、收付款或退款记录来关联凭证。
+Select a payment proof file.,请选择凭证文件。
+Select one file for each upload field.,每个上传位置请选择一份文件。
+You cannot access this proof file.,您无权访问这份凭证。
+No proof files have been attached.,还没有上传凭证。
+Proof file uploaded.,凭证已上传。
+Uploading proof...,正在上传凭证…
+Retry Upload,重试上传
+The proof upload result is unknown. Retry to confirm this file.,上传结果尚未确认。请重试以核对这份凭证。
+Order data or proof changed. Preview the workbook again.,订单数据或凭证已变化，请重新预览表格。
+{0} will be shared by the {1} orders in this import.,本次导入的 {1} 张订单将共用凭证 {0}。

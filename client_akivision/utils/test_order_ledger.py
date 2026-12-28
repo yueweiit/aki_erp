@@ -1,5 +1,6 @@
 """Integration tests for an initialized QA site. Fixtures and registrations roll back."""
 
+import base64
 import json
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -12,12 +13,14 @@ from frappe.handler import execute_cmd
 from frappe.model.rename_doc import rename_doc
 from frappe.utils import add_days, get_datetime, nowdate
 from openpyxl import load_workbook
+from PIL import Image, ImageFile
 from werkzeug.datastructures import FileStorage
 from werkzeug.wrappers import Request, Response
 
 from client_akivision.utils import amount_guard
 from client_akivision.utils import amount_protection as protection
 from client_akivision.utils import order_ledger as ledger
+from client_akivision.utils import order_ledger_attachments as attachments
 from client_akivision.utils import order_ledger_files as files
 from client_akivision.utils import order_payments as payments
 
@@ -70,6 +73,15 @@ class OrderLedgerTest(unittest.TestCase):
 
 	def record(self, payload, key=None):
 		return ledger.register(self.order_type, self.company, json.dumps(payload), key or frappe.generate_hash())
+
+	def upload_request(self, proof=None, *, opening_workbook=None, filename="银行回单.pdf"):
+		parts = {}
+		if opening_workbook is not None:
+			parts["file"] = (BytesIO(opening_workbook), "opening.xlsx")
+		if proof is not None:
+			parts["proof" if opening_workbook is not None else "file"] = (BytesIO(proof), filename)
+		request = Request.from_values(method="POST", data=parts)
+		return patch.object(frappe.local, "request", request, create=True)
 
 	def reverse(self, entry):
 		return ledger.reverse(self.order_type, self.company, entry, "QA correction", frappe.generate_hash())
@@ -344,7 +356,7 @@ class OrderLedgerTest(unittest.TestCase):
 
 		def upload(value, token=""):
 			data = files._spreadsheet([files._headers(), [old, self.party, "CNY", 25], [second, self.party, "CNY", value]])
-			with patch.object(files, "_upload", return_value=FileStorage(stream=BytesIO(data))):
+			with self.upload_request(opening_workbook=data):
 				return ledger.openings(self.order_type, self.company, key, token)
 
 		with self.assertRaises(frappe.ValidationError):
@@ -358,6 +370,177 @@ class OrderLedgerTest(unittest.TestCase):
 		self.assertEqual(self.row(old).paid, 25)
 		self.assertEqual(self.row(second).paid, 0)
 		self.assertEqual(self.report("entries")["summary"][0].payments, 0)
+
+	def test_opening_confirmation_saves_one_private_proof(self):
+		old = self.fixture("old-proof", old=True)
+		pdf = b"%PDF-1.4\nopening evidence\n%%EOF"
+		data = self.payload({old: 25}, kind="Opening")
+		key = frappe.generate_hash()
+		with self.upload_request(pdf):
+			entry = self.record(data, key)
+		with self.upload_request(pdf):
+			self.assertEqual(self.record(data, key), entry)
+		info = ledger.list_proofs(self.order_type, self.company, entry)
+		self.assertEqual(len(info["rows"]), 1)
+		proof = info["rows"][0]
+		self.assertEqual((proof["file_name"], proof["scope"], proof["uploaded_by"]), ("银行回单.pdf", "Entry", "Administrator"))
+		self.assertEqual(self.row(old).paid, 25)
+		ledger.download(self.order_type, self.company, "proof", entry_id=entry, attachment_id=proof["attachment_id"])
+		self.assertEqual(frappe.response.filecontent, pdf)
+
+	def test_batch_proof_is_bound_to_preview_and_requires_all_orders(self):
+		old = self.fixture("batch-old", old=True)
+		second = self.fixture("batch-other", old=True, party=self.party + "-OTHER")
+		pdf = b"%PDF-1.4\nbatch evidence\n%%EOF"
+		key = frappe.generate_hash()
+		book = files._spreadsheet([files._headers(), [old, self.party, "CNY", 15], [second, self.party + "-OTHER", "CNY", 20]])
+
+		def opening(proof, token="", filename="批次凭证.pdf"):
+			with self.upload_request(proof, opening_workbook=book, filename=filename):
+				return ledger.openings(self.order_type, self.company, key, token)
+
+		initial_count = frappe.db.count(attachments.ATTACHMENT)
+		preview = opening(pdf)
+		self.assertEqual(preview["proof_name"], "批次凭证.pdf")
+		self.assertEqual(self.row(old).state, "pending")
+		self.assertEqual(frappe.db.count(attachments.ATTACHMENT), initial_count)
+		for proof, filename in ((None, "批次凭证.pdf"), (pdf + b"\n ", "批次凭证.pdf"), (pdf, "换名.pdf")):
+			with self.assertRaises(frappe.ValidationError):
+				opening(proof, preview["token"], filename)
+		self.assertEqual(opening(pdf, preview["token"]), {"count": 2})
+		self.assertEqual(opening(pdf, preview["token"]), {"count": 2})
+		self.assertEqual(frappe.db.count(attachments.ATTACHMENT), initial_count + 1)
+		first_entry = self.report("entries", order=old)["rows"][0].entry_id
+		second_entry = self.report("entries", order=second)["rows"][0].entry_id
+		batch = ledger.list_proofs(self.order_type, self.company, first_entry)["rows"][0]
+		self.assertEqual(batch["scope"], "Batch")
+		self.assertEqual(ledger.list_proofs(self.order_type, self.company, second_entry)["rows"], [batch])
+		ledger.download(self.order_type, self.company, "proof", entry_id=second_entry, attachment_id=batch["attachment_id"])
+		self.assertEqual(frappe.response.filecontent, pdf)
+
+		with patch.object(ledger, "scope", return_value=" AND o.name=" + frappe.db.escape(old)):
+			self.assertEqual(ledger.list_proofs(self.order_type, self.company, first_entry)["rows"], [])
+			with self.assertRaises(frappe.PermissionError):
+				ledger.download(self.order_type, self.company, "proof", entry_id=first_entry, attachment_id=batch["attachment_id"])
+			with self.upload_request(pdf, filename="订单补充.pdf"):
+				individual = ledger.upload_proof(self.order_type, self.company, first_entry, frappe.generate_hash())
+			self.assertEqual(ledger.list_proofs(self.order_type, self.company, first_entry)["rows"][0]["attachment_id"], individual)
+			ledger.download(self.order_type, self.company, "proof", entry_id=first_entry, attachment_id=individual)
+		with self.assertRaises(frappe.PermissionError):
+			ledger.download(self.order_type, self.company, "proof", entry_id=second_entry, attachment_id=individual)
+		self.assertEqual(self.row(old).paid, 15)
+		self.assertEqual(self.row(second).paid, 20)
+
+	def test_supplement_keeps_legacy_proof_and_cannot_change_amount(self):
+		entry = self.record(self.payload({self.first: 10}))
+		original = b"%PDF-1.4\nlegacy evidence\n%%EOF"
+		pdf = b"%PDF-1.4\nsupplement\n%%EOF"
+		frappe.db.set_value(ledger.ENTRY, entry, {
+			"proof_type": "pdf", "proof_content": base64.b64encode(original).decode("ascii"),
+		})
+		key = frappe.generate_hash()
+		with self.upload_request(pdf):
+			proof = ledger.upload_proof(self.order_type, self.company, entry, key)
+		with self.upload_request(pdf):
+			self.assertEqual(ledger.upload_proof(self.order_type, self.company, entry, key), proof)
+		with self.upload_request(pdf, filename="另一个文件.pdf"), self.assertRaises(frappe.ValidationError):
+			ledger.upload_proof(self.order_type, self.company, entry, key)
+		with self.upload_request(pdf, filename="补传第二份.pdf"):
+			second = ledger.upload_proof(self.order_type, self.company, entry, frappe.generate_hash())
+		proofs = ledger.list_proofs(self.order_type, self.company, entry)["rows"]
+		self.assertEqual({p["attachment_id"] for p in proofs}, {"", proof, second})
+		self.assertEqual(frappe.db.get_value(ledger.ENTRY, entry, "amount"), 10)
+		self.assertEqual(self.row(self.first).balance, 90)
+		ledger.download(self.order_type, self.company, "proof", entry_id=entry)
+		self.assertEqual(frappe.response.filecontent, original)
+		ledger.download(self.order_type, self.company, "proof", entry_id=entry, attachment_id=proof)
+		self.assertEqual(frappe.response.filecontent, pdf)
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc(attachments.ATTACHMENT, proof).save()
+		with patch.object(ledger, "cashier", return_value=False), self.upload_request(pdf):
+			with self.assertRaises(frappe.PermissionError):
+				ledger.upload_proof(self.order_type, self.company, entry, frappe.generate_hash())
+			with self.assertRaises(frappe.PermissionError):
+				ledger.list_proofs(self.order_type, self.company, entry)
+		with patch.object(protection, "enabled", return_value=True), patch.object(
+			protection, "grants", return_value={self.company: {"sales", "finance"}},
+		):
+			self.assertFalse(ledger.list_proofs(self.order_type, self.company, entry)["can_download"])
+			with self.assertRaises(frappe.PermissionError):
+				ledger.download(self.order_type, self.company, "proof", entry_id=entry, attachment_id=proof)
+
+	def test_proof_upload_rejects_invalid_files_and_non_cash_events(self):
+		entry = self.record(self.payload({self.first: 10}))
+		terms = self.record(self.payload({self.first: 0}, kind="Terms", due_date=nowdate()))
+		initial_count = frappe.db.count(attachments.ATTACHMENT)
+		for content in (None, b"not even a PDF", b"x" * (files.MAX_SIZE + 1)):
+			with self.upload_request(content), self.assertRaises(frappe.ValidationError):
+				ledger.upload_proof(self.order_type, self.company, entry, frappe.generate_hash())
+		request = Request.from_values(method="POST", data={
+			"file": [(BytesIO(b"%PDF-1.4\nQA\n%%EOF"), filename) for filename in ("one.pdf", "two.pdf")],
+		})
+		with patch.object(frappe.local, "request", request, create=True), self.assertRaises(frappe.ValidationError):
+			ledger.upload_proof(self.order_type, self.company, entry, frappe.generate_hash())
+		with self.upload_request(b"%PDF-1.4\nQA\n%%EOF"), self.assertRaises(frappe.ValidationError):
+			ledger.upload_proof(self.order_type, self.company, terms, frappe.generate_hash())
+		self.assertEqual(frappe.db.count(attachments.ATTACHMENT), initial_count)
+		for image_format, extension in (("PNG", "png"), ("JPEG", "jpg")):
+			with BytesIO() as output:
+				Image.new("RGB", (2, 2)).save(output, image_format)
+				content = output.getvalue()
+			with self.upload_request(content, filename=f"回单.{extension}"):
+				proof = ledger.upload_proof(self.order_type, self.company, entry, frappe.generate_hash())
+			ledger.download(self.order_type, self.company, "proof", entry_id=entry, attachment_id=proof)
+			self.assertEqual(frappe.response.filecontent, content)
+			self.assertEqual(frappe.response.filename, f"order-proof.{extension}")
+
+	def test_incomplete_jpeg_is_rejected_when_pillow_allows_truncation(self):
+		entry = self.record(self.payload({self.first: 10}))
+		with BytesIO() as output:
+			Image.effect_noise((64, 64), 50).convert("RGB").save(output, "JPEG")
+			jpeg = output.getvalue()
+
+		args = (self.order_type, self.company, entry)
+		with patch.object(ImageFile, "LOAD_TRUNCATED_IMAGES", True):
+			with self.upload_request(jpeg[:-80], filename="incomplete.jpg"), self.assertRaises(frappe.ValidationError):
+				ledger.upload_proof(*args, request_id=frappe.generate_hash())
+			self.assertEqual(ledger.list_proofs(*args)["rows"], [])
+			with self.upload_request(jpeg, filename="complete.jpg"):
+				proof = ledger.upload_proof(*args, request_id=frappe.generate_hash())
+			self.assertTrue(ImageFile.LOAD_TRUNCATED_IMAGES)
+		ledger.download(self.order_type, self.company, "proof", entry_id=entry, attachment_id=proof)
+		self.assertEqual(frappe.response.filecontent, jpeg)
+
+	def test_proof_cursor_stays_stable_when_another_proof_is_added(self):
+		entry = self.record(self.payload({self.first: 10}))
+		other = self.record(self.payload({self.second: 10}))
+		pdf = b"%PDF-1.4\nQA\n%%EOF"
+		names = []
+		for index in range(3):
+			proof = files.ProofUpload("pdf", pdf, f"proof-{index}.pdf")
+			name = attachments.save(proof, entry_id=entry, key=f"{self.prefix}-proof-{index}")
+			# Exercise the stable ordering by name when creation times match.
+			frappe.db.set_value(attachments.ATTACHMENT, name, "creation", add_days(nowdate(), -1))
+			names.append(name)
+		frappe.db.set_value(ledger.ENTRY, entry, {
+			"proof_type": "pdf", "proof_content": base64.b64encode(pdf).decode("ascii"),
+		})
+
+		args = (self.order_type, self.company, entry)
+		with patch.object(ledger, "PAGE_SIZE", 2):
+			first = ledger.list_proofs(*args)
+			self.assertEqual([row["attachment_id"] for row in first["rows"]], [names[2], names[1], ""])
+			self.assertEqual(first["next_cursor"], names[1])
+			offset_page = ledger.list_proofs(*args, start=first["next_start"])
+			self.assertEqual([row["attachment_id"] for row in offset_page["rows"]], [names[0]])
+			with self.upload_request(pdf, filename="new.pdf"):
+				new_proof = ledger.upload_proof(*args, request_id=frappe.generate_hash())
+			second = ledger.list_proofs(*args, cursor=first["next_cursor"])
+			self.assertEqual([row["attachment_id"] for row in second["rows"]], [names[0]])
+			self.assertIsNone(second["next_cursor"])
+			self.assertEqual(ledger.list_proofs(*args)["rows"][0]["attachment_id"], new_proof)
+			with self.assertRaises(frappe.PermissionError):
+				ledger.list_proofs(self.order_type, self.company, other, cursor=first["next_cursor"])
 
 	def test_private_proof_and_protected_access(self):
 		pdf = b"%PDF-1.4\nQA\n%%EOF"
@@ -437,7 +620,12 @@ class OrderLedgerTest(unittest.TestCase):
 			args = dict(order_type=self.order_type, company=self.company, view="orders", filters=json.dumps({"order": self.first}))
 			authorize(ledger.API + "register", **args, request_id=frappe.generate_hash(),
 				payload=json.dumps(self.payload({self.first: 24})))
-			self.assertTrue(execute_cmd(ledger.API + "register"))
+			entry = execute_cmd(ledger.API + "register")
+			self.assertTrue(entry)
+			authorize(ledger.API + "list_proofs", **args, entry_id=entry)
+			self.assertFalse(execute_cmd(ledger.API + "list_proofs")["can_download"])
+			with self.assertRaises(frappe.PermissionError):
+				authorize(ledger.API + "upload_proof", "GET", **args, entry_id=entry)
 			authorize(ledger.API + "query", **args)
 			result = execute_cmd(ledger.API + "query")
 			self.assertEqual(result["rows"][0].balance, 76)

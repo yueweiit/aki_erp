@@ -1,7 +1,10 @@
 """Bounded, private proof uploads and review-before-import opening balances."""
 
 import base64
+import unicodedata
+from dataclasses import dataclass
 from decimal import Decimal
+from hashlib import sha256
 from io import BytesIO
 from zipfile import BadZipFile, ZipFile
 
@@ -10,15 +13,39 @@ from frappe import _
 from frappe.core.doctype.access_log.access_log import make_access_log
 
 from client_akivision.utils import order_ledger as ledger
+from client_akivision.utils import order_ledger_attachments as attachments
 from client_akivision.utils import order_payments as payments
 from client_akivision.utils.amount_protection import reject
 
 MAX_SIZE = 3 * 1024 * 1024
 
 
-def _upload():
+@dataclass(frozen=True, slots=True)
+class ProofUpload:
+	extension: str
+	content: bytes
+	filename: str
+
+	def fingerprint(self):
+		return [self.filename, sha256(self.content).hexdigest()]
+
+
+class JPEGProofStream(BytesIO):
+	def read(self, size=-1):
+		block = super().read(size)
+		# Frappe enables Pillow's truncated-image recovery globally. Fail the
+		# proof's read before the JPEG decoder can supply a synthetic end marker.
+		if not block and size != 0:
+			raise OSError("Incomplete JPEG data")
+		return block
+
+
+def _upload(field="file"):
 	request = getattr(frappe.local, "request", None)
-	return request.files.get("file") if request else None
+	files = request.files.getlist(field) if request else []
+	if len(files) > 1:
+		reject(_("Select one file for each upload field."))
+	return files[0] if files else None
 
 
 def _content(file):
@@ -28,20 +55,31 @@ def _content(file):
 	return content
 
 
-def read_proof():
-	file = _upload()
+def _proof_name(name, extension):
+	name = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
+	stem = name.rsplit(".", 1)[0]
+	stem = "".join(char for char in stem if unicodedata.category(char)[0] != "C").strip(" .")
+	return f"{stem[:120] or 'order-proof'}.{extension}"
+
+
+def read_proof(field="file"):
+	file = _upload(field)
 	if file is None:
 		return None
 	content = _content(file)
 	if content.startswith(b"%PDF-") and b"%%EOF" in content[-1024:]:
-		return "pdf", content
+		return ProofUpload("pdf", content, _proof_name(file.filename, "pdf"))
 	from PIL import Image
 
+	stream = JPEGProofStream(content) if content.startswith(b"\xff\xd8") else BytesIO(content)
 	try:
-		with Image.open(BytesIO(content), formats=["PNG", "JPEG"]) as image:
+		with stream, Image.open(stream, formats=["PNG", "JPEG"]) as image:
 			if image.width * image.height <= 25000000:
+				if image.format == "JPEG":
+					image.load()
+					return ProofUpload("jpg", content, _proof_name(file.filename, "jpg"))
 				image.verify()
-				return ("png" if image.format == "PNG" else "jpg"), content
+				return ProofUpload("png", content, _proof_name(file.filename, "png"))
 	except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
 		pass
 	reject(_("Choose a PDF, PNG or JPEG payment proof."))
@@ -116,12 +154,13 @@ def import_openings(order_type, company, request_id, confirm):
 		rows = _parse_xlsx(content)
 	except (ValueError, OSError, KeyError, TypeError, IndexError, BadZipFile, SyntaxError, RuntimeError, OverflowError):
 		reject(_("Use the current XLSX template with 1 to 100 complete rows and no formulas."))
+	proof = read_proof("proof")
 	if confirm:
-		return payments.run_write(_process_openings, order_type, company, rows, request_id, confirm)
-	return _process_openings(order_type, company, rows, request_id, confirm)
+		return payments.run_write(_process_openings, order_type, company, rows, request_id, confirm, proof)
+	return _process_openings(order_type, company, rows, request_id, confirm, proof)
 
 
-def _process_openings(order_type, company, rows, request_id, confirm):
+def _process_openings(order_type, company, rows, request_id, confirm, proof=None):
 	names = [r[0] for r in rows]
 	orders = payments.get_orders(order_type, company, names, lock=bool(confirm))
 	preview = []
@@ -131,9 +170,12 @@ def _process_openings(order_type, company, rows, request_id, confirm):
 			reject(_("Order, counterparty or currency does not match the workbook."))
 		amount = payments.money(value, payments.precision(order_type, currency))
 		preview.append(dict(order_no=number, party=party, currency=currency, total=str(order.grand_total), amount=str(amount)))
-	token = payments.digest([order_type, company, frappe.session.user, preview])
+	snapshot = [order_type, company, frappe.session.user, preview]
+	if proof:
+		snapshot.append(proof.fingerprint())
+	token = payments.digest(snapshot)
 	if confirm and confirm != token:
-		reject(_("Order data changed. Preview the workbook again."))
+		reject(_("Order data or proof changed. Preview the workbook again."))
 	if confirm:
 		key, signature = payments._request(order_type, company, request_id, token)
 		if payments._retry(key, signature):
@@ -143,14 +185,19 @@ def _process_openings(order_type, company, rows, request_id, confirm):
 		number = row["order_no"]
 		payments._checked_amount(orders[number], history[number], "Opening", Decimal(row["amount"]))
 	if not confirm:
-		return {"preview": preview, "token": token}
+		result = {"preview": preview, "token": token}
+		if proof:
+			result["proof_name"] = proof.filename
+		return result
 	# The enclosing request commits all entries together. No importer job or finance document is created.
+	batch_proof = attachments.save(proof) if proof else None
 	for i, row in enumerate(preview):
 		order = orders[row["order_no"]]
 		amount = Decimal(row["amount"])
 		payments._insert({
 			"order_type": order_type, "company": company, "party": order.party, "currency": order.currency,
 			"entry_kind": "Opening", "posting_date": str(frappe.db.get_global(ledger.START))[:10], "amount": amount,
+			"opening_batch_proof": batch_proof,
 		}, [payments._line(order, amount)], key if i == 0 else payments.digest([key, i]), signature)
 	return {"count": len(preview)}
 
@@ -202,14 +249,17 @@ def _export(order_type, view, rows):
 	return _spreadsheet([[columns[k] for k in keys], *[[cell(row, k) for k in keys] for row in rows]])
 
 
-def download(order_type, company, kind, view, filters, entry_id):
+def download(order_type, company, kind, view, filters, entry_id, attachment_id=""):
 	ledger.check_access(order_type, company, write=kind != "export", output=True)
 	if kind == "proof":
 		entry, _lines, _orders = payments.linked_entry(order_type, company, entry_id)
-		if entry.proof_type not in ("pdf", "png", "jpg"):
-			reject(_("No payment proof was attached."))
-		extension = entry.proof_type
-		data = base64.b64decode(frappe.db.get_value(ledger.ENTRY, entry.name, "proof_content"), validate=True)
+		legacy = None
+		if not attachment_id and entry.proof_type in attachments.FORMATS:
+			legacy = frappe.db.get_value(ledger.ENTRY, entry.name, "proof_content")
+		if legacy:
+			extension, data = entry.proof_type, base64.b64decode(legacy, validate=True)
+		else:
+			extension, data = attachments.download_content(order_type, company, entry, attachment_id)
 	elif kind == "template":
 		extension = "xlsx"
 		rows = [_headers()]

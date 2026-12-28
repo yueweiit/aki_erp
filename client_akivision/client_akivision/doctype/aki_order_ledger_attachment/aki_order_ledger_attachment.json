@@ -1,0 +1,58 @@
+{
+ "doctype": "DocType",
+ "name": "AKI Order Ledger Attachment",
+ "module": "Client Akivision",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "permissions": [],
+ "field_order": [
+  "payment_entry",
+  "is_batch_proof",
+  "file_name",
+  "proof_type",
+  "proof_content",
+  "request_digest"
+ ],
+ "fields": [
+  {
+   "fieldname": "payment_entry",
+   "label": "Order Ledger Entry",
+   "fieldtype": "Link",
+   "options": "AKI Order Payment",
+   "search_index": 1
+  },
+  {
+   "fieldname": "is_batch_proof",
+   "label": "Opening Import Batch Proof",
+   "fieldtype": "Check"
+  },
+  {
+   "fieldname": "file_name",
+   "label": "Proof File Name",
+   "fieldtype": "Data",
+   "reqd": 1
+  },
+  {
+   "fieldname": "proof_type",
+   "label": "Proof Type",
+   "fieldtype": "Data",
+   "reqd": 1
+  },
+  {
+   "fieldname": "proof_content",
+   "label": "Private Payment Proof",
+   "fieldtype": "Long Text",
+   "hidden": 1,
+   "no_copy": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "request_digest",
+   "label": "Request Digest",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "no_copy": 1
+  }
+ ],
+ "modified": "2026-12-28 10:00:00.000000"
+}

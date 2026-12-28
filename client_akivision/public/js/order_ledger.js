@@ -34,6 +34,9 @@
 	}
 	const date = value => value ? frappe.datetime.str_to_user(value) : "—";
 	const id = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+	const proofKinds = new Set(["Opening", "Payment", "Refund"]);
+	const proofFormats = ".pdf,.png,.jpg,.jpeg";
+	const proofHint = () => __("Choose a PDF, PNG or JPEG payment proof.") + " (3 MB)";
 	const methods = {Bank: __("Bank Transfer"), Cash: __("Cash"), Acceptance: __("Acceptance Bill"), Other: __("Other")};
 	const kinds = {Opening: __("Order Opening Balance"), Payment: __("Order Payment"), Refund: __("Refund"),
 		Reversal: __("Order Payment Reversal"), Terms: __("Agreed Payment Date"), Reconcile: __("Confirm Order Amount Change")};
@@ -53,19 +56,45 @@
 	};
 	const td = (tr, text, css = "") => $("<td>").text(text === "" || text == null ? "—" : text).addClass(css).appendTo(tr);
 
-	async function call(method, args, file, signal) {
+	function proofPicker(root, label) {
+		const section = $("<div class='ledger-proof-field'>").appendTo(root);
+		$("<div class='ledger-opening-label'>").text(label).appendTo(section);
+		const picker = $("<div class='ledger-opening-picker'>").appendTo(section);
+		const file = $("<input type='file' hidden>").attr("accept", proofFormats).appendTo(picker);
+		const helpId = "ledger-proof-help-" + id();
+		const choose = button(__("Choose Proof File"), () => file[0].click()).attr("aria-describedby", helpId).appendTo(picker);
+		const filename = $("<span class='ledger-opening-filename text-muted' role='status'>").appendTo(picker);
+		const clear = button(__("Clear Proof Selection"), () => file.val("").trigger("change")).appendTo(picker).hide();
+		$("<p class='ledger-opening-help small text-muted'>").attr("id", helpId).text(proofHint()).appendTo(section);
+		const showSelection = (name, canClear = true) => {
+			filename.text(name || __("No file selected")).attr("title", name || null).toggleClass("text-muted", !name);
+			clear.toggle(Boolean(name) && canClear);
+		};
+		file.on("change", () => showSelection(file[0].files[0]?.name));
+		showSelection();
+		return {section, file, actions: choose.add(clear), showSelection};
+	}
+
+	async function call(method, args, file, {signal, proof, filename} = {}) {
 		const data = new FormData();
 		for (const [key, value] of Object.entries(args)) data.append(key, value);
 		if (file) data.append("file", file);
+		if (proof) data.append("proof", proof);
 		const get = method === "context";
-		const res = await fetch(api + method + (get ? "?" + new URLSearchParams(args) : ""), {
-			method: get ? "GET" : "POST", body: get ? null : data, cache: "no-store", signal,
-			headers: {"X-Frappe-CSRF-Token": frappe.csrf_token, "X-Requested-With": "XMLHttpRequest"},
-		});
+		let res;
+		try {
+			res = await fetch(api + method + (get ? "?" + new URLSearchParams(args) : ""), {
+				method: get ? "GET" : "POST", body: get ? null : data, cache: "no-store", signal,
+				headers: {"X-Frappe-CSRF-Token": frappe.csrf_token, "X-Requested-With": "XMLHttpRequest"},
+			});
+		} catch (err) {
+			if (signal?.aborted) throw err;
+			throw new Error(__("The ledger request failed. Check access and refresh."));
+		}
 		if (method === "download" && res.ok && res.headers.get("Content-Disposition")?.includes("attachment")) {
 			const link = document.createElement("a");
 			link.href = URL.createObjectURL(await res.blob());
-			link.download = res.headers.get("Content-Disposition").match(/filename="?([\w.-]+)/)?.[1] || "ledger.xlsx";
+			link.download = filename || res.headers.get("Content-Disposition").match(/filename="?([\w.-]+)/)?.[1] || "ledger.xlsx";
 			link.click();
 			setTimeout(() => URL.revokeObjectURL(link.href), 30000);
 			return;
@@ -96,6 +125,7 @@
 			this.seq = 0;
 			this.filters = {};
 			this.selected = new Map();
+			this.proofUploads = new Map();
 			this.action = sales ? __("Record Receipt") : __("Record Payment");
 			this.paid = sales ? __("Net Received") : __("Net Paid");
 			this.staff = sales ? __("Sales Person") : __("Procurement Specialist");
@@ -350,36 +380,40 @@
 						this.refresh();
 					});
 				} else if (this.ctx.can_register && !row.restricted) {
-					if (row.proof_type && this.output) add(__("Payment Proof"), () => this.download("proof", row.entry_id));
+					if (proofKinds.has(row.entry_kind)) add(__("Ledger Proof Files"), () => this.proofDialog(row));
 					if (!row.reversed_by && !row.reverses && row.entry_kind !== "Reconcile") add(__("Reverse Entry"), () => this.reverse(row));
 				}
 			}
 		}
 
 		dialog(title, action, save) {
-			let busy = false;
+			let busy = false, closed = false;
 			const dialog = new frappe.ui.Dialog({
 				title, size: "large", fields: [{fieldtype: "HTML", fieldname: "content"}],
 				primary_action_label: action,
 				primary_action: async () => {
-					if (busy) return;
+					if (busy || closed) return;
 					busy = true;
 					dialog.get_primary_btn().prop("disabled", true);
 					try {
 						if (await save(dialog)) {
-							dialog.hide();
+							if (!closed) dialog.hide();
 							frappe.show_alert({message: __("Order ledger updated."), indicator: "green"});
-							this.refresh();
+							if (this.root.is(":visible")) this.refresh();
 						}
 					} catch (e) {
-						error(e);
+						if (!closed) error(e);
 					} finally {
 						busy = false;
-						dialog.get_primary_btn().prop("disabled", false);
+						if (!closed) dialog.get_primary_btn().prop("disabled", false);
 					}
 				},
 			});
 			dialog.fields_dict.content.$wrapper.addClass("aki-ledger-dialog");
+			dialog.$wrapper.one("hide.bs.modal", () => {
+				closed = true;
+				dialog.$wrapper.find("input[type=file]").val("");
+			}).one("hidden.bs.modal", () => dialog.$wrapper.remove());
 			dialog.show();
 			return dialog;
 		}
@@ -432,10 +466,11 @@
 			});
 			const bottom = $("<div class='ledger-inputs'>").appendTo(root);
 			const ref = payment ? field(bottom, __("Bank Reference")).attr("maxlength", 140) : null;
-			const proof = payment ? field(bottom, __("Payment Proof"), "file").attr("accept", ".png,.jpg,.jpeg,.pdf") : null;
+			const proof = proofKinds.has(kind)
+				? proofPicker(root, kind === "Opening" ? __("Opening Balance Proof (Optional)") : __("Payment Proof")).file
+				: null;
 			const remarks = field(root, reconciling ? __("Reason for Confirmation") : __("Remarks"))
 				.attr("maxlength", 500).prop("required", reconciling);
-			if (payment) $("<p class='text-muted small ledger-notice'>").text(__("Choose a PDF, PNG or JPEG payment proof.") + " (3 MB)").appendTo(root);
 		}
 
 		async reverse(row) {
@@ -457,6 +492,131 @@
 				}
 				const reason = field(root, __("Reversal Reason")).attr("maxlength", 500);
 			} catch (e) { error(e); }
+		}
+
+		proofDialog(row) {
+			const args = {...this.args(), entry_id: row.entry_id};
+			const uploads = this.proofUploads;
+			const pendingUpload = () => uploads.get(row.entry_id);
+			let closed = false, listRequest, nextCursor;
+			const dialog = new frappe.ui.Dialog({
+				title: __("Ledger Proof Files"), size: "large",
+				fields: [{fieldtype: "HTML", fieldname: "content"}],
+				primary_action_label: __("Upload Proof"),
+				primary_action: () => upload(),
+			});
+			const root = dialog.fields_dict.content.$wrapper.addClass("aki-ledger-dialog");
+			const heading = $("<strong>").text(row.entry_id).appendTo(root);
+			heading.attr("title", row.order_no);
+			const picker = proofPicker(root, __("Supplementary Proof File"));
+			const primary = dialog.get_primary_btn().prop("disabled", true);
+			const notice = $("<p class='ledger-opening-help text-danger small' role='alert' hidden>").appendTo(root);
+			const list = $("<div class='ledger-proof-list' aria-live='polite'>").appendTo(root);
+			const more = button(__("More"), () => load(nextCursor)).appendTo(root).hide();
+			const retry = button(__("Refresh"), () => load()).appendTo(root).hide();
+			picker.file.on("change", () => {
+				notice.prop("hidden", true);
+				updateUpload();
+			});
+
+			function showError(err) {
+				if (!closed) notice.text(err.message).prop("hidden", false);
+			}
+
+			async function load(cursor = "") {
+				listRequest?.abort();
+				const request = new AbortController();
+				listRequest = request;
+				more.hide();
+				retry.hide();
+				const pending = pendingUpload();
+				if (!pending || pending.request) notice.prop("hidden", true);
+				if (!cursor) list.text(__("Loading..."));
+				try {
+					const data = await call("list_proofs", {...args, cursor}, undefined, {signal: request.signal});
+					if (closed || listRequest !== request) return;
+					if (!cursor) list.empty();
+					if (!cursor && !data.rows.length) list.text(__("No proof files have been attached."));
+					for (const proof of data.rows) {
+						const item = $("<div class='ledger-proof-row'>").appendTo(list);
+						const details = $("<div>").appendTo(item);
+						$("<div class='ledger-proof-name'>").text(proof.file_name).appendTo(details);
+						const origin = proof.scope === "Batch" ? __("Opening Import Batch Proof")
+							: proof.scope === "Legacy" ? __("Original Payment Proof") : "";
+						const timestamp = proof.uploaded_at ? frappe.datetime.str_to_user(proof.uploaded_at) : "";
+						$("<div class='small text-muted'>")
+							.text([origin, proof.uploaded_by, timestamp].filter(Boolean).join(" · ")).appendTo(details);
+						if (data.can_download) {
+							button(__("Download Proof"), () => call("download", {
+								...args, kind: "proof", attachment_id: proof.attachment_id,
+							}, undefined, {filename: proof.file_name}).catch(showError)).appendTo(item);
+						}
+					}
+					nextCursor = data.next_cursor;
+					more.toggle(Boolean(nextCursor));
+				} catch (err) {
+					if (closed || listRequest !== request) return;
+					if (!cursor) list.empty();
+					showError(err);
+					retry.show();
+				}
+			}
+
+			function updateUpload() {
+				const pending = pendingUpload();
+				const file = pending?.file || picker.file[0].files[0];
+				const busy = Boolean(pending?.request);
+				picker.showSelection(file?.name, !pending);
+				picker.actions.prop("disabled", Boolean(pending));
+				primary.text(busy ? __("Uploading proof...") : pending ? __("Retry Upload") : __("Upload Proof"))
+					.prop("disabled", busy || !file);
+				if (pending && !busy) {
+					notice.text(__("The proof upload result is unknown. Retry to confirm this file."))
+						.prop("hidden", false);
+				}
+			}
+
+			function followUpload() {
+				updateUpload();
+				pendingUpload()?.request?.then(() => {
+					if (closed) return;
+					picker.file.val("").trigger("change");
+					load();
+				}, err => {
+					if (closed) return;
+					updateUpload();
+					if (!pendingUpload() || err.status === 401 || err.status === 403) showError(err);
+				});
+			}
+
+			function upload() {
+				const pending = pendingUpload();
+				const file = pending?.file || picker.file[0].files[0];
+				if (closed || pending?.request || !file) return;
+				const task = pending || {file, requestId: id()};
+				notice.prop("hidden", true);
+				task.request = call("upload_proof", {...args, request_id: task.requestId}, file).then(() => {
+					uploads.delete(row.entry_id);
+					frappe.show_alert({message: __("Proof file uploaded."), indicator: "green"});
+				}, err => {
+					task.request = null;
+					const rejected = [400, 409, 413, 415, 417, 422].includes(err.status);
+					const denied = [401, 403, 404].includes(err.status);
+					// A denied retry cannot confirm an earlier submission.
+					if (rejected || (denied && !pending)) uploads.delete(row.entry_id);
+					throw err;
+				});
+				uploads.set(row.entry_id, task);
+				followUpload();
+			}
+			dialog.$wrapper.one("hide.bs.modal", () => {
+				closed = true;
+				listRequest?.abort();
+				picker.file.val("");
+			}).one("hidden.bs.modal", () => dialog.$wrapper.remove());
+			dialog.show();
+			load();
+			followUpload();
 		}
 
 		importDialog() {
@@ -504,7 +664,9 @@
 			const help = $("<p class='ledger-opening-help small text-muted'>")
 				.attr("id", helpId)
 				.text(__("XLSX only, up to 100 rows. Leave the amount blank to skip a row. Enter amounts without formulas.")).appendTo(root);
-			const actions = primary.add(back).add(choose);
+			const batchProof = proofPicker(root, __("Batch Opening Proof (Optional)"));
+			const proofSummary = $("<p class='ledger-opening-help small' hidden>").appendTo(root);
+			const actions = primary.add(back).add(choose).add(batchProof.actions);
 			const notice = $("<p class='ledger-opening-help text-danger small' role='alert' hidden>").appendTo(root);
 			const preview = $("<div>").appendTo(root);
 			file.on("change", () => {
@@ -513,6 +675,7 @@
 				primary.prop("disabled", !name);
 				notice.prop("hidden", true);
 			});
+			batchProof.file.on("change", () => notice.prop("hidden", true));
 
 			function showError(err) {
 				if (!closed) notice.text(err.message).prop("hidden", false);
@@ -526,6 +689,8 @@
 				choose.show();
 				help.show();
 				template.show();
+				batchProof.section.show();
+				proofSummary.prop("hidden", true);
 				back.hide();
 				file.prop("disabled", false);
 				primary.text(__("Preview Again"));
@@ -542,7 +707,9 @@
 				actions.prop("disabled", true);
 				notice.prop("hidden", true);
 				try {
-					const data = await call("openings", {...args, request_id: requestId, confirm}, workbook, previewRequest?.signal);
+					const data = await call("openings", {...args, request_id: requestId, confirm}, workbook, {
+						signal: previewRequest?.signal, proof: batchProof.file[0].files[0],
+					});
 					if (confirm && data.count) {
 						if (!closed) dialog.hide();
 						frappe.show_alert({message: __("Order ledger updated."), indicator: "green"});
@@ -576,6 +743,11 @@
 					choose.hide();
 					help.hide();
 					template.hide();
+					batchProof.section.hide();
+					if (data.proof_name) {
+						proofSummary.text(__("{0} will be shared by the {1} orders in this import.", [data.proof_name, data.preview.length]))
+							.prop("hidden", false);
+					}
 					back.show();
 					primary.text(__("Confirm {0} opening balances", [data.preview.length]));
 					scroll.trigger("focus");
@@ -599,6 +771,7 @@
 				closed = true;
 				previewRequest?.abort();
 				file.val("");
+				batchProof.file.val("");
 			}).one("hidden.bs.modal", () => dialog.$wrapper.remove());
 			dialog.show();
 		}

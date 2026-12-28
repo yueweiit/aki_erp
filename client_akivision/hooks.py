@@ -82,7 +82,7 @@ app_include_js = [
 	"/assets/client_akivision/js/list_quick_entry.js?v=2026121404",
 ]
 app_include_css = [
-	"/assets/client_akivision/css/order_ledger.css?v=2026122802",
+	"/assets/client_akivision/css/order_ledger.css?v=2026122803",
 	"/assets/client_akivision/css/job_home.css?v=2026122204",
 	"/assets/client_akivision/css/desk_layout.css?v=2026122402",
 	"/assets/client_akivision/css/sales_product_ranking.css?v=2026122504",

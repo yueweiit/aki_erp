@@ -1,6 +1,5 @@
 """Atomic order allocations. All writers lock the original orders in the same order."""
 
-import base64
 import hashlib
 import json
 import re
@@ -177,6 +176,8 @@ def prepare(order_type, company, payload, request_id, proof=None):
 	if not isinstance(payload, dict) or payload.get("kind") not in ("Opening", "Payment", "Refund", "Terms", "Reconcile"):
 		reject(_("Choose a valid order payment action."))
 	kind = payload["kind"]
+	if proof and kind not in ("Opening", "Payment", "Refund"):
+		reject(_("Select an opening, payment or refund entry for the proof file."))
 	lines = payload.get("lines")
 	if not isinstance(lines, list) or not lines or not all(isinstance(line, dict) for line in lines):
 		reject(_("Select the orders to allocate."))
@@ -184,7 +185,8 @@ def prepare(order_type, company, payload, request_id, proof=None):
 		reject(_("Select a single order for this action."))
 	names = [_text(line.get("order_no")) for line in lines]
 	orders = get_orders(order_type, company, names, lock=True)
-	key, signature = _request(order_type, company, request_id, [payload, proof and proof[1]])
+	proof_signature = proof.fingerprint() if proof and kind == "Opening" else proof and proof.content
+	key, signature = _request(order_type, company, request_id, [payload, proof_signature])
 	if retry := _retry(key, signature):
 		return retry
 	records = history(order_type, company, names, lock=True)
@@ -233,8 +235,13 @@ def prepare(order_type, company, payload, request_id, proof=None):
 				reject(_("This bank reference has already been registered."))
 			entry.update(bank_reference=reference, reference_key=bank_key)
 		if proof:
-			entry.update(proof_type=proof[0], proof_content=base64.b64encode(proof[1]).decode("ascii"))
-	return _insert(entry, allocations, key, signature)
+			entry["proof_type"] = proof.extension
+	name = _insert(entry, allocations, key, signature)
+	if proof:
+		from client_akivision.utils import order_ledger_attachments
+
+		order_ledger_attachments.save(proof, entry_id=name)
+	return name
 
 
 def register(order_type, company, payload, request_id):

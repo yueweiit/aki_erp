@@ -20,7 +20,9 @@ SALES = "Sales Order"
 PURCHASE = "Purchase Order"
 PAGES = {"order-receivables": SALES, "order-payables": PURCHASE}
 API = "client_akivision.utils.order_ledger."
-METHODS = {API + method for method in ("context", "query", "register", "review", "reverse", "openings", "download")}
+METHODS = {API + method for method in (
+	"context", "query", "register", "review", "reverse", "openings", "download", "list_proofs", "upload_proof",
+)}
 PAGE_SIZE = 30
 EXPORT_LIMIT = 10000
 # The most recent explicit confirmation supersedes the first active snapshot.
@@ -281,6 +283,13 @@ SUMS = """
 """
 
 
+def readable_allocation(order_type):
+	"""Order access predicate for the entry and allocation aliases e and a."""
+	return f"""SELECT 1 FROM `tab{order_type}` o
+		WHERE o.name=a.order_no AND o.company=%(company)s AND o.docstatus IN (1,2)
+			AND o.{identifiers(order_type)[0]}=e.party AND o.currency=e.currency {scope(order_type)}"""
+
+
 def _protect_split_details(order_type, company, rows):
 	"""A bank reference, note or proof is shared by the whole payment, even in a one-order search."""
 	if not rows:
@@ -289,11 +298,7 @@ def _protect_split_details(order_type, company, rows):
 		f"""SELECT DISTINCT a.parent
 		FROM `tabAKI Order Payment Allocation` a
 		JOIN `tabAKI Order Payment` e ON e.name=a.parent
-		WHERE a.parent IN %(ids)s AND NOT EXISTS (
-			SELECT 1 FROM `tab{order_type}` o
-			WHERE o.name=a.order_no AND o.company=%(company)s AND o.docstatus IN (1,2)
-				AND o.{identifiers(order_type)[0]}=e.party AND o.currency=e.currency {scope(order_type)}
-		)""",
+		WHERE a.parent IN %(ids)s AND NOT EXISTS ({readable_allocation(order_type)})""",
 		{"ids": tuple({row.entry_id for row in rows}), "company": company}, pluck=True,
 	))
 	for row in rows:
@@ -388,7 +393,24 @@ def openings(order_type: str, company: str, request_id: str = "", confirm: str =
 
 
 @frappe.whitelist(methods=["POST"])
-def download(order_type: str, company: str, kind: str, view: str = "orders", filters: str = "{}", entry_id: str = ""):
+def list_proofs(order_type: str, company: str, entry_id: str, start: int = 0, cursor: str = ""):
+	from client_akivision.utils import order_ledger_attachments
+
+	return _reply(order_ledger_attachments.list_proofs(order_type, company, entry_id, start, cursor))
+
+
+@frappe.whitelist(methods=["POST"])
+def upload_proof(order_type: str, company: str, entry_id: str, request_id: str):
+	from client_akivision.utils import order_ledger_attachments
+
+	return _reply(order_ledger_attachments.upload_proof(order_type, company, entry_id, request_id))
+
+
+@frappe.whitelist(methods=["POST"])
+def download(
+	order_type: str, company: str, kind: str, view: str = "orders", filters: str = "{}",
+	entry_id: str = "", attachment_id: str = "",
+):
 	from client_akivision.utils import order_ledger_files
 
-	order_ledger_files.download(order_type, company, kind, view, parse_filters(filters), entry_id)
+	order_ledger_files.download(order_type, company, kind, view, parse_filters(filters), entry_id, attachment_id)
