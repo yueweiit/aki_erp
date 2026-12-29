@@ -544,10 +544,13 @@ class TestAccessPolicy(unittest.TestCase):
 
 	def test_inventory_report_filters_before_aggregation_and_has_no_money_columns(self):
 		from client_akivision.utils.access_policy_inventory import execute
+
+		record("User Permission", PREFIX+"INV-CO", user=self.users["warehouse"], allow="Company",
+			for_value=PREFIX+"COMPANY", apply_to_all_doctypes=1)
 		frappe.set_user(self.users["warehouse"])
 		columns, rows = execute(frappe._dict(company=PREFIX+"COMPANY", to_date="2026-12-01"))
 		self.assertFalse(any(c["fieldtype"] == "Currency" for c in columns))
-		self.assertEqual([(r["warehouse"], r["actual_qty"]) for r in rows], [(PREFIX+"W1", 19)])
+		self.assertEqual([(r["warehouse"], r["actual_qty"]) for r in rows], [(PREFIX+"W1", 19), (PREFIX+"W2", 12)])
 		self.assertEqual(execute(frappe._dict(company=PREFIX+"COMPANY", to_date="2026-11-30"))[1], [])
 
 
@@ -1112,7 +1115,10 @@ class TestAccessPolicy(unittest.TestCase):
 
 		from frappe.desk.query_report import _export_query
 		from openpyxl import load_workbook
+		from client_akivision.utils.access_policy_inventory import export_query
 
+		record("User Permission", PREFIX+"INV-CO", user=self.users["warehouse"], allow="Company",
+			for_value=PREFIX+"COMPANY", apply_to_all_doctypes=1)
 		for n, qty, rate in ((1, 19, 10), (2, 12, 20)):
 			frappe.db.set_value("Stock Ledger Entry", PREFIX+f"SLE{n}", {
 				"stock_value_difference": qty * rate, "stock_value": qty * rate, "valuation_rate": rate,
@@ -1125,9 +1131,15 @@ class TestAccessPolicy(unittest.TestCase):
 					file_format_type=kind, include_hidden_columns=1)
 				if not expected:
 					params.custom_columns = [{"fieldname": "valuation_rate"}]
+				selected = role == "warehouse" and kind == "Excel"
+				if selected:
+					params.filters["warehouse"] = PREFIX+"W2"
 				with patch.object(frappe.local, "form_dict", params):
 					policy.auth_guard()
-					_, _, content = _export_query(params, {}, populate_response=False)
+					with patch("frappe.desk.query_report.export_query", side_effect=lambda: _export_query(
+						frappe.form_dict, {}, populate_response=False,
+					)):
+						_, _, content = export_query()
 				if kind == "CSV":
 					rows = list(csv.reader(StringIO(content.decode("utf-8-sig"))))
 				else:
@@ -1136,7 +1148,7 @@ class TestAccessPolicy(unittest.TestCase):
 					book.close()
 				columns, *details, total = rows
 				self.assertEqual(details[0][columns.index(frappe._("Item Code"))], PREFIX+"ITEM")
-				self.assertEqual(float(total[columns.index(frappe._("Closing Stock Qty"))]), 31 if expected else 19)
+				self.assertEqual(float(total[columns.index(frappe._("Closing Stock Qty"))]), 12 if selected else 31)
 				for label in ("Unit Cost", "Stock Value"):
 					self.assertEqual(frappe._(label) in columns, expected, (kind, role, label))
 				if expected:

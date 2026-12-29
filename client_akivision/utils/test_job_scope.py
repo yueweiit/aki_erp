@@ -88,6 +88,7 @@ class TestJobScope(unittest.TestCase):
 
 	def setUp(self):
 		frappe.db.savepoint("job_rules")
+		self.addCleanup(frappe.clear_cache, user=self.users[jobs.WAREHOUSE])
 		self.addCleanup(frappe.db.rollback, save_point="job_rules")
 		self.addCleanup(frappe.set_user, "Administrator")
 
@@ -1116,6 +1117,179 @@ class TestJobScope(unittest.TestCase):
 		self.check_scope(jobs.QUALITY, "Quality Inspection", "QI0", "QI1", "QI2")
 		rows = _candidates(self.company, ["quality"], "actionable", "", 1, target="Quality Inspection")
 		self.assertEqual([r.name for r in rows], [p+"QI0", p+"QI1", p+"QI2"])
+
+	def test_warehouse_stock_list_reads_company_inventory_with_or_without_operating_grants(self):
+		from frappe.desk import reportview
+
+		from custom_filters.custom_filters import warehouse
+
+		p = self.prefix
+		user = self.users[jobs.WAREHOUSE]
+		group = p+"STORES"
+		record("Warehouse", group, warehouse_name=group, company=self.company, lft=6200, rgt=6203, is_group=1)
+		frappe.db.set_value("Warehouse", p+"FG", {"lft": 6201, "rgt": 6202, "parent_warehouse": group})
+		foreign = p+"FOREIGN"
+		record("Company", foreign, company_name=foreign, abbr=p[:7]+"F", default_currency="CNY")
+		record("Warehouse", p+"FOREIGN-WH", company=foreign, lft=6300, rgt=6301)
+		record("Bin", p+"FOREIGN-BIN", company=self.company, warehouse=p+"FOREIGN-WH", item_code=p+"FIN", actual_qty=99)
+
+		args = dict(doctype="Bin", fields=["name", "warehouse", "actual_qty", "stock_value", "valuation_rate"],
+			filters=[["Bin", "name", "like", p+"%"]], order_by="`tabBin`.`warehouse` asc",
+			start=0, page_length=3, save_user_settings="false")
+		native_count = frappe.get_attr(frappe.override_whitelisted_method("frappe.desk.reportview.get_count"))
+		self.assertIs(native_count, reportview.get_count)
+		for assigned in (False, True):
+			if assigned:
+				frappe.set_user("Administrator")
+				record("User Permission", p+"STORES-GRANT", user=user, allow="Warehouse",
+					for_value=group, apply_to_all_doctypes=1)
+				frappe.clear_cache(user=user)
+			self.check_scope(jobs.WAREHOUSE, "Bin", *(("FGFIN", "FGRAW") if assigned else ()))
+			self.assertEqual(visible_warehouse_names(self.company), {p+"FG", p+"WIP", p+"OTHER"})
+			self.assertEqual(warehouse.get_leaf_warehouses(group), [p+"FG"])
+			self.assertEqual({row[0] for row in warehouse.search_inventory_warehouses(
+				"Warehouse", p, "name", 0, 20, {"company": self.company},
+			)}, {group, p+"FG", p+"WIP", p+"OTHER"})
+			with self.assertRaises(frappe.PermissionError):
+				warehouse.get_leaf_warehouses(p+"FOREIGN-WH")
+			self.assertFalse(frappe.has_permission("Warehouse", "read", doc=p+"OTHER"))
+			self.assertEqual(bool(policy.matches("Warehouse", p+"FG", user)), assigned)
+			for allowed in (False, True):
+				stock_entry = frappe.new_doc("Stock Entry", company=self.company, purpose="Material Receipt",
+					items=[{"item_code": p+"FIN", "t_warehouse": p+("FG" if allowed else "OTHER")}])
+				if allowed and assigned:
+					job_scope.validate(stock_entry, user, jobs.assigned())
+				else:
+					with self.assertRaises(frappe.PermissionError):
+						job_scope.validate(stock_entry, user, jobs.assigned())
+			with patch.object(frappe.local, "form_dict", frappe._dict(args), create=True):
+				page_one = warehouse.get_inventory_detail_rows()
+				self.assertEqual(warehouse.get_inventory_detail_count(), 6)
+				self.assertEqual(native_count(), 2 if assigned else 0)
+			with patch.object(frappe.local, "form_dict", frappe._dict(args, start=3), create=True):
+				page_two = warehouse.get_inventory_detail_rows()
+			rows = [dict(zip(page["keys"], row)) for page in (page_one, page_two) for row in page["values"]]
+			self.assertEqual({row["warehouse"] for row in rows}, {p+"FG", p+"WIP", p+"OTHER"})
+			self.assertEqual([row["actual_qty"] for row in rows], [2] * 6)
+			self.assertTrue(all("stock_value" not in row and "valuation_rate" not in row for row in rows))
+			for row in rows:
+				can_open_form = assigned and row["warehouse"] == p+"FG"
+				self.assertIs(row["inventory_read_only"], not can_open_form)
+				self.assertEqual(frappe.has_permission("Bin", "read", doc=row["name"]), can_open_form)
+			self.assertIsNone(frappe.flags.get("aki_inventory_quantity_query"))
+
+		method = "custom_filters.custom_filters.warehouse.get_leaf_warehouses"
+		with (
+			patch.object(policy, "enabled", return_value=True),
+			patch.object(frappe.local, "request", Request.from_values(path=f"/api/method/{method}"), create=True),
+			patch.object(frappe.local, "form_dict", frappe._dict(cmd=method, warehouse=p+"OTHER"), create=True),
+		):
+			policy.before_request()
+			self.assertEqual(warehouse.get_leaf_warehouses(p+"OTHER"), [p+"OTHER"])
+			self.assertFalse(policy.matches("Warehouse", p+"OTHER", user))
+
+		frappe.set_user("Administrator")
+		frappe.db.set_value("User Permission", p+"STORES-GRANT", "hide_descendants", 1)
+		record("User Permission", p+"WAREHOUSE-ITEM", user=user, allow="Item", for_value=p+"FIN",
+			apply_to_all_doctypes=1)
+		frappe.clear_cache(user=user)
+		frappe.set_user(user)
+		self.assertFalse(frappe.has_permission("Warehouse", "read", doc=p+"FG"))
+		self.assertEqual(visible_warehouse_names(self.company), {p+"FG", p+"WIP", p+"OTHER"})
+		warehouse_filter = args["filters"] + [["Bin", "warehouse", "=", p+"OTHER"]]
+		form = frappe._dict(args, filters=warehouse_filter, order_by="name asc")
+		with patch.object(frappe.local, "form_dict", form, create=True):
+			self.assertEqual(warehouse.get_inventory_detail_count(), 1)
+			page = warehouse.get_inventory_detail_rows()
+			[row] = [dict(zip(page["keys"], values)) for values in page["values"]]
+			self.assertEqual(row["name"], p+"OTHERFIN")
+			self.assertTrue(row["inventory_read_only"])
+			self.assertNotIn("stock_value", frappe.model.get_permitted_fields("Bin", permission_type="read"))
+
+	def test_warehouse_without_company_scope_keeps_legacy_stock_permissions(self):
+		from custom_filters.custom_filters import warehouse
+
+		from client_akivision.utils.inventory_read_scope import can_view_company_inventory
+
+		p = self.prefix
+		user = self.users[jobs.WAREHOUSE]
+		other_company = p+"OTHER-CO"
+		record("Company", other_company, company_name=other_company, abbr=p[:7]+"F", default_currency="CNY")
+		frappe.db.delete("User Permission", {"user": user, "allow": "Company"})
+		record("User Permission", p+"WIP-GRANT", user=user, allow="Warehouse", for_value=p+"WIP",
+			apply_to_all_doctypes=1)
+		for suffix, quantity in (("WIP", 2), ("OTHER", 17)):
+			record("Stock Ledger Entry", p+suffix+"-SLE", item_code=p+"FIN", warehouse=p+suffix,
+				company=self.company, posting_date="2026-12-01", actual_qty=quantity, is_cancelled=0)
+		frappe.clear_cache(user=user)
+		frappe.set_user(user)
+
+		args = frappe._dict(doctype="Bin", fields=["name", "warehouse", "actual_qty"],
+			filters=[["Bin", "name", "like", p+"%"]], page_length=20)
+		with (
+			patch.object(policy, "enabled", return_value=True),
+			patch.object(frappe.local, "form_dict", args, create=True),
+		):
+			self.assertFalse(can_view_company_inventory())
+			self.assertEqual(warehouse.get_inventory_detail_count(), 2)
+			page = warehouse.get_inventory_detail_rows()
+			self.assertNotIn("inventory_read_only", page["keys"])
+			self.assertEqual({row[page["keys"].index("warehouse")] for row in page["values"]}, {p+"WIP"})
+			self.assertEqual(visible_warehouse_names(self.company), {p+"WIP"})
+			self.assertEqual(warehouse.get_leaf_warehouses(p+"WIP"), [p+"WIP"])
+			columns, rows = inventory.execute({"company": self.company, "item_code": p+"FIN", "to_date": "2026-12-01"})
+			self.assertEqual({row["warehouse"]: row["actual_qty"] for row in rows if row.get("warehouse")}, {p+"WIP": 2})
+			self.assertNotIn("valuation_rate", {column["fieldname"] for column in columns})
+
+	def test_warehouse_realtime_inventory_uses_company_scope_and_the_selected_warehouse(self):
+		from frappe.desk import query_report
+		from frappe.desk.search import search_link
+
+		from client_akivision.utils import amount_protection
+		from client_akivision.utils.inventory_read_scope import WAREHOUSE_SEARCH
+
+		p = self.prefix
+		user = self.users[jobs.WAREHOUSE]
+		record("User Permission", p+"WIP-GRANT", user=user, allow="Warehouse", for_value=p+"WIP", apply_to_all_doctypes=1)
+		for warehouse, qty in ((p+"WIP", 2), (p+"OTHER", 17)):
+			record("Stock Ledger Entry", warehouse+"-SLE", item_code=p+"FIN", warehouse=warehouse,
+				company=self.company, posting_date="2026-12-01", actual_qty=qty, stock_value=78, is_cancelled=0)
+		frappe.clear_cache(user=user)
+		frappe.set_user(user)
+		filters = dict(company=self.company, item_code=[p+"FIN"], to_date="2026-12-01")
+		report_name = "Realtime Inventory"
+		method = "frappe.desk.query_report.run"
+		request = Request.from_values(path=f"/api/method/{method}", method="GET")
+		for protected in (False, True):
+			search = dict(doctype="Warehouse", query=WAREHOUSE_SEARCH, txt=p+"OTHER", filters={"company": self.company})
+			search_method = "frappe.desk.search.search_link"
+			search_request = Request.from_values(path=f"/api/method/{search_method}", method="GET")
+			with (
+				patch.object(amount_protection, "enabled", return_value=protected),
+				patch.object(frappe.local, "request", search_request, create=True),
+				patch.object(frappe.local, "form_dict", frappe._dict(cmd=search_method, **search), create=True),
+				patch.dict(frappe.flags),
+			):
+				if protected:
+					amount_guard.authorize()
+				self.assertEqual([row["value"] for row in search_link(**search)], [p+"OTHER"])
+			for selected, expected in ((None, {p+"WIP": 2, p+"OTHER": 17}), (p+"OTHER", {p+"OTHER": 17})):
+				with (
+					patch.object(amount_protection, "enabled", return_value=protected),
+					patch.object(frappe.local, "request", request, create=True),
+					patch.object(frappe.local, "form_dict", frappe._dict(
+						cmd=method, report_name=report_name, filters=frappe.as_json(dict(filters, warehouse=selected)),
+					), create=True),
+					patch.dict(frappe.flags),
+				):
+					if protected:
+						amount_guard.authorize()
+					policy.before_request()
+					result = query_report.run(report_name, frappe.form_dict.filters, ignore_prepared_report=True)
+				rows = [row for row in result["result"] if isinstance(row, dict) and row.get("warehouse")]
+				self.assertEqual({row["warehouse"]: row["actual_qty"] for row in rows}, expected)
+				self.assertTrue(all("stock_value" not in row and "valuation_rate" not in row for row in rows))
+		self.assertFalse(frappe.has_permission("Warehouse", "read", doc=p+"OTHER"))
 
 	def test_warehouse_amount_filter_does_not_depend_on_legacy_switch(self):
 		from client_akivision.utils.access_policy_output import before_print, export_fields

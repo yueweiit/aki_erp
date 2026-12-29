@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 import frappe
 
 from client_akivision.utils import access_policy as policy
-from client_akivision.utils import amount_protection, job_scope, sample_loan_access
+from client_akivision.utils import amount_protection, inventory_read_scope, job_scope, sample_loan_access
 from client_akivision.utils import job_profiles as jobs
 from client_akivision.utils import kpi_page_permissions as kpi
 from client_akivision.utils import order_ledger
@@ -368,6 +368,7 @@ def configure(bootinfo):
 		"report": available, "details": details,
 		"values": full, "landing": only_stock and available, "reader": limited,
 		"sales_summary": job_scope.sales_inventory_summary(),
+		"company_warehouse_scope": inventory_read_scope.can_view_company_inventory(),
 	}
 	if protected and available:
 		# QueryReport normally opens the full Report document, including script and roles.

@@ -3150,6 +3150,8 @@ Workshop inventory and related BOMs,虚拟仓库存、工单关联物料清单
 Assigned operating warehouses,授权作业仓
 Warehouse operations,仓库作业
 Related orders and inspections,相关订单及质检单
+"Related orders, inspections and company inventory quantities",相关订单、质检单及授权公司库存数量
+Company inventory quantities and assigned operating warehouses,查看授权公司库存，按授权库位作业
 Quality inspection,质量检验
 Inspection sources,质检来源单据
 "Items, products, BOMs and master data",物料、产品、物料清单和基础资料

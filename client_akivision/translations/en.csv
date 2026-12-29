@@ -91,6 +91,8 @@ Enter your own system account as the sample handler in the outgoing loan workboo
 "Own and team orders, own sample loans and returns","Own and team orders, own sample loans and returns"
 "All company sample loans and returns, edit only own sales orders and outgoing loans","All company sample loans and returns, edit only own sales orders and outgoing loans"
 AKI Production Reader,AKI Production Reader
+"Related orders, inspections and company inventory quantities","Related orders, inspections and company inventory quantities"
+Company inventory quantities and assigned operating warehouses,Company inventory quantities and assigned operating warehouses
 AKI BOM Maintainer,AKI BOM Maintainer
 Unread notifications: {0},Unread notifications: {0}
 Notification details and calendar events are hidden during temporary amount protection.,Notification details and calendar events are hidden during temporary amount protection.

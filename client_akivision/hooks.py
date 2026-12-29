@@ -890,6 +890,7 @@ after_migrate.append("client_akivision.utils.local_procurement.ensure_schema")
 
 # Opt-in business responsibility policy; native role and User Permissions remain in force.
 permission_query_conditions["*"] = "client_akivision.utils.access_policy.query_conditions"
+inventory_quantity_query = "client_akivision.utils.inventory_read_scope.company_inventory_query"
 has_permission["*"] = "client_akivision.utils.access_policy.has_permission"
 for _event in ("before_insert", "validate", "before_submit", "before_cancel"):
 	_events = doc_events.setdefault("*", {})

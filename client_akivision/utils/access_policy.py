@@ -430,6 +430,11 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 
 
 def query_conditions(user=None, doctype=None):
+	if doctype in {"Bin", "Warehouse"} and frappe.flags.get("aki_inventory_quantity_query") == (
+		doctype, user or frappe.session.user,
+	):
+		# The inventory query applies its own company and item scope.
+		return "1=0" if doctype == "Bin" and _stale_inventory_grant(user) else ""
 	if doctype == "File" and samples.sales_only(user or frappe.session.user):
 		# Native File lists filter by DocType. Limit attachments to the same individual loans.
 		checks = []
@@ -613,6 +618,11 @@ def before_request():
 	form = frappe.form_dict
 	path = getattr(getattr(frappe.local, "request", None), "path", "")
 	cmd = form.get("cmd") or path.split("/method/")[-1]
+	from client_akivision.utils import inventory_read_scope
+
+	direct_method = path in {"", "/", f"/api/method/{cmd}", f"/api/v1/method/{cmd}", f"/api/v2/method/{cmd}"}
+	if direct_method and cmd == "frappe.desk.query_report.run" and form.get("report_name") == inventory_read_scope.REPORT:
+		form.filters = inventory_read_scope.company_inventory_report_filters(form.get("filters"))
 	if cmd == "client_akivision.utils.access_policy_inventory.export_query":
 		cmd = "frappe.desk.query_report.export_query"
 	if cmd.startswith("frappe.desk.query_report.") and not can_view_inventory_value():
@@ -636,10 +646,11 @@ def before_request():
 	if enabled() and not is_admin():
 		# Only this RPC takes a new Item identifier. A caller-supplied cmd must
 		# never reclassify a link on a different route, or inside nested args.
-		creating_product = cmd == CREATE_PRODUCT and path in {
-			"", "/", f"/api/method/{CREATE_PRODUCT}", f"/api/v1/method/{CREATE_PRODUCT}",
-			f"/api/v2/method/{CREATE_PRODUCT}",
-		}
+		creating_product = direct_method and cmd == CREATE_PRODUCT
+		reading_inventory_tree = (
+			direct_method and cmd == inventory_read_scope.WAREHOUSE_LEAVES
+			and inventory_read_scope.can_view_company_inventory()
+		)
 		payloads = [form]
 		if form.get("args"):
 			args = frappe.parse_json(form.args) if isinstance(form.args, str) else form.args
@@ -654,6 +665,8 @@ def before_request():
 			for dt, name in links:
 				if dt == "Item" and payload is form and creating_product:
 					require_item_creation()
+					continue
+				if dt == "Warehouse" and name == form.get("warehouse") and reading_inventory_tree and payload is form:
 					continue
 				if name and not matches(dt, name):
 					frappe.throw(_("The linked party or project is outside your responsibility scope."), frappe.PermissionError)

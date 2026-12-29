@@ -8,7 +8,13 @@ frappe.query_reports["Realtime Inventory"] = {
 			get_data: txt => frappe.db.get_link_options("Item", txt, {is_stock_item: 1}) },
 		{ fieldname: "item_group", label: __("Item Group"), fieldtype: "Link", options: "Item Group" },
 		{ fieldname: "warehouse", label: __("Warehouse"), fieldtype: "Link", options: "Warehouse",
-			get_query: () => ({filters: {company: frappe.query_report.get_filter_value("company")}}) },
+			get_query: () => {
+				const filters = {company: frappe.query_report.get_filter_value("company")};
+				if (frappe.boot?.aki_inventory?.company_warehouse_scope) {
+					return {query: "custom_filters.custom_filters.warehouse.search_inventory_warehouses", filters};
+				}
+				return {filters};
+			} },
 		{ fieldname: "show_zero_finished_goods", label: __("Show Zero-stock Finished Goods"), fieldtype: "Check" },
 	],
 	formatter(value, row, column, data, format) {

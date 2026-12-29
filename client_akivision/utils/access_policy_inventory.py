@@ -5,7 +5,10 @@ from frappe import _
 from frappe.utils import cint, flt, getdate, nowdate
 from frappe.utils.nestedset import get_descendants_of
 
+from custom_filters.custom_filters.warehouse import inventory_query
+
 from client_akivision.utils import access_policy as policy, job_profiles, job_scope, sample_loan_settings
+from client_akivision.utils.inventory_read_scope import REPORT, company_inventory_report_filters
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
@@ -35,8 +38,7 @@ def visible_warehouse_names(company, requested=None, *, include_disabled=True):
 	filters = {"company": company}
 	if not include_disabled:
 		filters["disabled"] = 0
-	rows = frappe.get_list("Warehouse", filters=filters, fields=["name", "is_group", "lft", "rgt"],
-		limit_page_length=0)
+	rows = inventory_query("Warehouse", filters=filters, fields=["name", "is_group", "lft", "rgt"]).run(as_dict=True)
 	if requested:
 		branch = next((row for row in rows if row.name == requested), None)
 		if not branch:
@@ -73,10 +75,10 @@ def get_finished_goods_bins(warehouses, item_groups=None):
 	)
 	if not item_codes:
 		return []
-	return frappe.get_list(
+	return inventory_query(
 		"Bin", filters={"warehouse": ["in", tuple(warehouses)], "item_code": ["in", item_codes]},
-		fields=["item_code", "warehouse", "planned_qty"], limit_page_length=0,
-	)
+		fields=["item_code", "warehouse", "planned_qty"],
+	).run(as_dict=True)
 
 
 def pending_production_column():
@@ -96,7 +98,10 @@ def export_query():
 	from frappe.desk import query_report
 
 	form = frappe.form_dict
-	if form.get("report_name") != "Realtime Inventory" or not job_scope.sales_inventory_summary():
+	if form.get("report_name") != REPORT:
+		return query_report.export_query()
+	form.filters = company_inventory_report_filters(form.get("filters"))
+	if not job_scope.sales_inventory_summary():
 		return query_report.export_query()
 
 	from frappe.desk.reportview import clean_params, parse_json

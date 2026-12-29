@@ -58,6 +58,25 @@ test("inventory readers see item codes as escaped text while warehouse staff kee
 	assert.equal(render("item_code"), "native");
 });
 
+test("the company inventory job uses the inventory warehouse selector for the current company", () => {
+	let company = "Company 1";
+	const access = {company_warehouse_scope: true};
+	const frappe = {
+		boot: {aki_inventory: access}, query_reports: {},
+		defaults: {get_user_default: () => company},
+		datetime: {system_datetime: () => "2026-12-29"},
+		query_report: {get_filter_value: () => company},
+	};
+	vm.runInNewContext(source, {frappe, __: text => text});
+	const selector = frappe.query_reports["Realtime Inventory"].filters.find(df => df.fieldname === "warehouse");
+	assert.equal(selector.get_query().query, "custom_filters.custom_filters.warehouse.search_inventory_warehouses");
+	assert.equal(selector.get_query().filters.company, "Company 1");
+	company = "Company 2";
+	assert.equal(selector.get_query().filters.company, "Company 2");
+	access.company_warehouse_scope = false;
+	assert.equal(selector.get_query().query, undefined);
+});
+
 test("unit cost keeps currency formatting on rows and has no additive total", () => {
 	const frappe = {
 		query_reports: {}, defaults: {get_user_default: () => "AKI"},

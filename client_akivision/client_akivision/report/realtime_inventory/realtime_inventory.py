@@ -17,6 +17,7 @@ from client_akivision.utils.access_policy_inventory import (
     visible_item_groups,
     visible_warehouse_names,
 )
+from client_akivision.utils.inventory_read_scope import REPORT_WAREHOUSE_FILTER, can_view_company_inventory
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
 
 
@@ -140,6 +141,13 @@ def _inventory_report(filters, *, include_values):
     frappe.has_permission("Company", "select", doc=company, throw=True)
     for doctype in ("Item", "Bin", "Warehouse"):
         frappe.has_permission(doctype, "read", throw=True)
+    if filters.get(REPORT_WAREHOUSE_FILTER):
+        filters = frappe._dict(filters)
+        filters.warehouse = filters.get("warehouse") or filters[REPORT_WAREHOUSE_FILTER]
+        if not isinstance(filters.warehouse, str):
+            frappe.throw(_("Select a warehouse you can read in this company."), frappe.PermissionError)
+        if not can_view_company_inventory():
+            frappe.has_permission("Warehouse", "read", doc=filters.warehouse, throw=True)
 
     if job_scope.sales_inventory_summary():
         scope = _source_scope(filters)

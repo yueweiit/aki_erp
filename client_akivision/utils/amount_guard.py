@@ -12,6 +12,7 @@ from frappe import _
 
 from client_akivision.utils import amount_fields as money
 from client_akivision.utils import amount_protection as policy
+from client_akivision.utils.inventory_read_scope import WAREHOUSE_SEARCH
 from client_akivision.utils import kpi_page_permissions as kpi
 from client_akivision.utils import order_ledger, sample_loan_access
 
@@ -216,6 +217,7 @@ LINK_QUERIES = {
 	)
 } | {
 	"client_akivision.utils.sales_order_entry.search_sales_order_items",
+	WAREHOUSE_SEARCH,
 	"frappe.contacts.doctype.address.address.address_query",
 	"frappe.contacts.doctype.contact.contact.contact_query",
 	"frappe.core.doctype.user.user.user_query",
