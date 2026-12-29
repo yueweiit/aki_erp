@@ -20,6 +20,7 @@ QUEUE_RETRY_LIMIT = 2
 PENDING_FIELDS = ("pending_key", "creation", "modified")
 VERSION_EVENT_PREFIX = "aki-fulfilment-version:"
 SUPPLY_SCAN = "client_akivision.utils.supply_events.replan_affected"
+AVAILABLE_STOCK_SCAN = "client_akivision.utils.automatic_delivery.replan_items"
 SUPPLY_SCAN_BATCH_SIZE = 32
 SUPPLY_SCAN_ITEM_LIMIT = 100
 
@@ -221,10 +222,10 @@ def _execute_claimed(name, record, *, batch_scans=False):
 	try:
 		if user != record.owner:
 			frappe.set_user(record.owner)
-		if record.method == SUPPLY_SCAN:
+		if record.method in (SUPPLY_SCAN, AVAILABLE_STOCK_SCAN):
 			try:
-				if batch_scans and not (arguments.get("after_date") or arguments.get("after_name")):
-					completed.extend(_merge_supply_scans(name, record.owner, arguments))
+				if batch_scans and not any(arguments.get(key) for key in ("after_date", "after_name", "after")):
+					completed.extend(_merge_supply_scans(name, record.owner, arguments, method=record.method))
 				frappe.get_attr(record.method)(**arguments)
 			except TRANSIENT_ERRORS as error:
 				raise _RecordConflict from error
@@ -243,8 +244,8 @@ def _execute_claimed(name, record, *, batch_scans=False):
 			frappe.set_user(user)
 
 
-def _merge_supply_scans(name, owner, arguments):
-	"""Combine committed first-page scans for the same company and actor."""
+def _merge_supply_scans(name, owner, arguments, *, method=SUPPLY_SCAN):
+	"""Combine committed first pages for the same method, company and actor."""
 	items = set(arguments["items"])
 	if len(items) >= SUPPLY_SCAN_ITEM_LIMIT:
 		return []
@@ -255,13 +256,14 @@ def _merge_supply_scans(name, owner, arguments):
 		AND JSON_VALUE(j.arguments, '$.company')=%s
 		AND COALESCE(JSON_VALUE(j.arguments, '$.after_date'), '')=''
 		AND COALESCE(JSON_VALUE(j.arguments, '$.after_name'), '')=''
+		AND COALESCE(JSON_VALUE(j.arguments, '$.after'), '')=''
 		AND NOT EXISTS (
 			SELECT 1 FROM `tabAKI Fulfilment Job` active
 			WHERE active.coalescing_key=j.coalescing_key AND active.pending_key IS NULL
 			AND active.retry_after IS NOT NULL
 		)
 		ORDER BY j.creation,j.name LIMIT %s""",
-		(owner, SUPPLY_SCAN, name, arguments["company"], SUPPLY_SCAN_BATCH_SIZE - 1),
+		(owner, method, name, arguments["company"], SUPPLY_SCAN_BATCH_SIZE - 1),
 		as_dict=True,
 	)
 	if not candidates:

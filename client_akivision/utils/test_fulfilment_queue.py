@@ -23,6 +23,30 @@ class TestFulfilmentQueue(unittest.TestCase):
 		frappe.set_user("Administrator")
 		frappe.db.rollback(save_point="test_fulfilment_queue")
 
+	def test_available_stock_scan_merges_only_unclaimed_first_pages_of_its_method(self):
+		if not fulfilment_queue._supports_coalescing():
+			self.skipTest("Requires the MariaDB fulfilment queue schema")
+		company = f"QA {frappe.generate_hash(length=10)}"
+		method = fulfilment_queue.AVAILABLE_STOCK_SCAN
+
+		def queue(item, *, scan=method, **kwargs):
+			return fulfilment_queue.enqueue(scan, queue="default", coalesce_company=company,
+				company=company, items=[item], **kwargs)
+
+		with (
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "after_rollback", CallbackManager()),
+			patch.object(fulfilment_queue, "get_redis_conn") as redis,
+		):
+			seed = queue("A")
+			merge = queue("B")
+			queue("C", after="SO-010")
+			queue("D", scan=fulfilment_queue.SUPPLY_SCAN)
+			redis.return_value.pipeline.return_value.__enter__.return_value.execute.return_value = [b"queued"]
+			args = dict(company=company, items=["A"])
+			self.assertEqual(fulfilment_queue._merge_supply_scans(seed, "Administrator", args, method=method), [merge])
+			self.assertEqual(args["items"], ["A", "B"])
+
 	def test_receipt_records_work_when_default_queue_is_full(self):
 		receipt = SimpleNamespace(doctype=receiving.RECEIPT, name="TEST-FULFILMENT-RECEIPT",
 			company="Test Company",

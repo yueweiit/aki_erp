@@ -174,9 +174,7 @@ def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, pla
 					frappe.db.rollback()
 				finally:
 					release()
-				frappe.local.cache.clear()
-				if request_cache := getattr(frappe.local, "request_cache", None):
-					request_cache.clear()
+				_clear_read_caches()
 				del frappe.local.message_log[message_count:]
 				del frappe.flags.currently_saving[saving_count:]
 				backoff = uniform(delay / 2, delay)
@@ -194,7 +192,7 @@ def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, pla
 					company = planning_company()
 					# End the eligibility check's snapshot before waiting for
 					# either the company row lock or the Redis gates.
-					frappe.db.rollback()
+					_restart_read_transaction()
 				if gates is None:
 					gate_client, gates = _open_gates(lock_keys)
 				if not _acquire_gates(gates, locks, company, gate_deadline):
@@ -213,6 +211,17 @@ def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, pla
 				finish()
 
 
+def _clear_read_caches():
+	frappe.local.cache.clear()
+	if request_cache := getattr(frappe.local, "request_cache", None):
+		request_cache.clear()
+
+
+def _restart_read_transaction():
+	frappe.db.rollback()
+	_clear_read_caches()
+
+
 def _open_gates(keys):
 	client = short_redis_connection(frappe.cache)
 	try:
@@ -228,22 +237,32 @@ def _open_gates(keys):
 def _acquire_gates(gates, locks, company, deadline):
 	max_pause = 0.08
 	while monotonic() < deadline:
-		acquired = False
 		using_redis = bool(gates)
 		try:
-			acquired = _try_gates(gates, locks, company, deadline)
-			if acquired:
-				return True
-		finally:
-			if not acquired:
-				try:
-					if company:
-						frappe.db.rollback()
-				finally:
-					_release_gates(locks)
-		if using_redis and not gates:
+			# This observation acquires no locks. Skip the company queue while
+			# another transaction holds an item gate. The actual acquisitions
+			# still use company first and then the sorted item gates.
+			busy = company and gates and gates[0].redis.exists(*(gate.name for gate in gates))
+		except RedisError:
+			gates.clear()
 			_warn_gate_unavailable()
-			continue  # Retry the company lock without Redis after rolling back this attempt.
+			continue
+		if not busy:
+			acquired = False
+			try:
+				acquired = _try_gates(gates, locks, company, deadline)
+				if acquired:
+					return True
+			finally:
+				if not acquired:
+					try:
+						if company:
+							frappe.db.rollback()
+					finally:
+						_release_gates(locks)
+			if using_redis and not gates:
+				_warn_gate_unavailable()
+				continue
 		if (remaining := deadline - monotonic()) > 0:
 			sleep(min(remaining, uniform(max_pause / 2, max_pause)))
 			max_pause = min(max_pause * 2, 0.24)

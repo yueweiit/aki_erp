@@ -20,6 +20,8 @@ class TestSubmitRetry(unittest.TestCase):
 		self.state.local.aki_submit_retry_cleanup = None
 		self.state.flags.currently_saving = []
 		self.gate_client = Mock()
+		self.gate_client.exists.return_value = 0
+		self.gate_client.lock.return_value.redis = self.gate_client
 		connection = patch.object(submit_retry, "short_redis_connection", return_value=self.gate_client)
 		connection.start()
 		self.addCleanup(connection.stop)
@@ -92,6 +94,7 @@ class TestSubmitRetry(unittest.TestCase):
 	def test_busy_item_releases_company_and_preceding_item_before_waiting(self):
 		events = []
 		first = Mock()
+		first.redis.exists.return_value = 0
 		first.release.side_effect = lambda: events.append("release first")
 		second = Mock()
 		second.acquire.side_effect = [False, True]
@@ -110,6 +113,7 @@ class TestSubmitRetry(unittest.TestCase):
 
 	def test_busy_company_does_not_take_an_item_gate(self):
 		gate = Mock()
+		gate.redis.exists.return_value = 0
 		locks = []
 		with (
 			patch.object(submit_retry, "frappe", self.state),
@@ -127,6 +131,7 @@ class TestSubmitRetry(unittest.TestCase):
 	def test_redis_timeout_rolls_back_company_before_cleanup_and_fallback(self):
 		events = []
 		first, second = Mock(), Mock()
+		first.redis.exists.return_value = 0
 		first.release.side_effect = lambda: events.append("release first")
 		second.acquire.side_effect = RedisError("read timed out")
 		self.state.db.rollback.side_effect = lambda: events.append("release company")
@@ -269,6 +274,45 @@ class TestSubmitRetry(unittest.TestCase):
 					submit_retry._retry(submit, lock_keys=("shared",), planning_company=company_lookup)
 					self.callbacks.run()
 					self.assertEqual(events, ["submit", "rollback", "rollback", "connect Redis", "Company A", "item gate", "submit"])
+
+	def test_successful_native_submit_never_opens_a_redis_retry_connection(self):
+		data = {"doctype": "Purchase Order", "name": "PO-1", "company": "Company A", "items": [{"item_code": "A"}]}
+		self.state.parse_json.return_value = data
+		self.state.db.db_type = "mariadb"
+		committed = Mock()
+		self.callbacks.add(committed)
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "short_redis_connection", side_effect=RedisError("DNS unavailable")) as connect,
+			patch.object(submit_retry, "native_savedocs", return_value="desk") as desk,
+			patch.object(submit_retry, "native_submit", return_value="api") as api,
+		):
+			self.state.request.path = "/api/method/frappe.desk.form.save.savedocs"
+			self.assertEqual(submit_retry.savedocs(data, "Submit"), "desk")
+			self.state.request.path = "/api/method/frappe.client.submit"
+			self.assertEqual(submit_retry.submit(data), "api")
+			desk.assert_called_once_with(data, "Submit")
+			api.assert_called_once_with(data)
+		connect.assert_not_called()
+		self.state.get_doc.assert_not_called()
+		self.state.db.rollback.assert_not_called()
+		self.callbacks.run()
+		committed.assert_called_once()
+
+	def test_observed_busy_item_waits_before_acquiring_the_company_lock(self):
+		events = []
+		gate = self.gate_client.lock.return_value
+		self.gate_client.exists.side_effect = [1, 0]
+		gate.acquire.side_effect = lambda **_kwargs: events.append("item gate") or True
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep", side_effect=lambda _: events.append("wait")),
+			patch("client_akivision.utils.supply_stock.lock_company", side_effect=lambda name, **_kw: events.append(name)),
+		):
+			self.assertTrue(submit_retry._acquire_gates([gate], [], "Company A", float("inf")))
+		self.assertEqual(events, ["wait", "Company A", "item gate"])
+		self.assertEqual(self.gate_client.exists.call_count, 2)
+		self.state.db.rollback.assert_not_called()
 
 	def test_planning_retry_does_not_lock_an_unverified_company(self):
 		source = Mock(company="Company B", docstatus=0)
