@@ -199,6 +199,8 @@
 			];
 		};
 		install_stock_location_display(listview);
+		install_inventory_count(listview);
+		install_read_only_inventory_details(listview);
 		install_inventory_list_settings(listview);
 		update_in_transit_sort_label(listview.sort_selector);
 		listview.setup_columns();
@@ -324,6 +326,88 @@
 				},
 			},
 		};
+	}
+
+	function install_inventory_count(listview) {
+		listview.get_count_str = async function () {
+			const loaded = this.data.length;
+			const unique = new Set(this.data.map(row => row.name)).size;
+			const filters = this.get_filters_for_args();
+			const limit = this.count_upper_bound;
+			const distinct = Array.isArray(filters) && filters.some(filter => filter[0] !== "Bin");
+			const total = await frappe.xcall(
+				"custom_filters.custom_filters.warehouse.get_inventory_detail_count",
+				{doctype: "Bin", filters, limit, distinct},
+				limit ? "GET" : "POST",
+				{cache: Boolean(limit)}
+			);
+			this.total_count = total;
+			this.count_without_children = unique !== loaded ? unique : undefined;
+
+			const number = value => format_number(value, null, 0);
+			let count = "??";
+			if (loaded > total) {
+				count = number(loaded) + "+";
+			} else if (limit && total === limit) {
+				count = number(limit - 1) + "+";
+			} else if (total != null) {
+				count = number(total);
+			}
+			if (this.count_without_children) {
+				return __("{0} of {1} ({2} rows with children)", [number(unique), count, number(loaded)]);
+			}
+			return __("{0} of {1}", [number(loaded), count]);
+		};
+	}
+
+	function install_read_only_inventory_details(listview) {
+		const get_subject_element = listview.get_subject_element.bind(listview);
+		listview.get_subject_element = function (doc, title) {
+			const subject = get_subject_element(doc, title);
+			if (doc.inventory_read_only) {
+				const link = subject.querySelector("a[data-name]");
+				link.href = "#";
+				link.removeAttribute("data-doctype");
+				link.setAttribute("aria-haspopup", "dialog");
+				link.dataset.inventoryDetails = "";
+			}
+			return subject;
+		};
+
+		// Delegate inside the row so the standard List View click handler keeps ordinary form links.
+		listview.$result.on("click", ".list-row > .level-left, .list-row > .level-right", event => {
+			const link = event.currentTarget.closest(".list-row").querySelector("a[data-inventory-details]");
+			if (!link) return;
+			const control = event.target.closest("a, button, input, .select-like, .filterable, [data-toggle]");
+			if (control ? control !== link : event.ctrlKey || event.metaKey) return;
+
+			event.preventDefault();
+			event.stopPropagation();
+			const row = listview.data.find(row => row.name === link.dataset.name);
+			if (row) show_inventory_details(row);
+		});
+	}
+
+	function show_inventory_details(row) {
+		const escape = frappe.utils.escape_html;
+		const fields = [
+			[__("Item Code"), row.item_code],
+			[__("Company"), row.company],
+			[__("Warehouse"), row.inventory_warehouse_label || row.warehouse],
+			[__("Stock Location"), row.inventory_stock_location],
+			[__("Stock UOM"), row.stock_uom],
+		];
+		for (const fieldname of ["actual_qty", "reserved_qty", in_transit_qty_fieldname]) {
+			const field = readable_inventory_field(fieldname);
+			if (field && row[fieldname] != null) {
+				fields.push([__(label_inventory_field(field).label), frappe.format(row[fieldname], field, {}, row)]);
+			}
+		}
+		const rows = fields
+			.filter(([, value]) => value != null && value !== "")
+			.map(([label, value]) => `<dt class="col-6 text-muted">${escape(label)}</dt><dd class="col-6">${escape(String(value))}</dd>`)
+			.join("");
+		frappe.msgprint({title: __("Inventory Details"), message: `<dl class="row mb-0">${rows}</dl>`});
 	}
 
 	function format_stock_total(df, row, sales_reserved_qty = 0) {

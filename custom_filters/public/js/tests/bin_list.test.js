@@ -20,6 +20,9 @@ function make_bin_list({
 	const header_titles = new Map();
 	const unsortable_headers = new Set();
 	const sort_labels = new Map();
+	const result_handlers = new Map();
+	const calls = [];
+	const messages = [];
 	let settings_dialog;
 	class Filter {
 		constructor(filter_list, fieldname) {
@@ -49,18 +52,29 @@ function make_bin_list({
 	const frappe = {
 		boot: {aki_inventory: {values}},
 		listview_settings,
-		utils: {escape_html: value => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;")},
+		utils: {escape_html: value => String(value)
+			.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")},
 		format: value => String(value),
 		get_meta: () => meta,
 		model: {
 			with_doctype: (_doctype, callback) => callback(),
 			get_full_column_name: full_column,
 		},
-		meta: {get_docfield: (_doctype, fieldname) => ({fieldname, permlevel: Number(fieldname === hidden_field)})},
+		meta: {get_docfield: (_doctype, fieldname) => ({
+			fieldname, label: fieldname, permlevel: Number(fieldname === hidden_field),
+		})},
 		perm: {has_perm: (_doctype, permlevel) => permlevel === 0},
 		ui: {Filter},
+		async xcall(method, args, type, options) {
+			calls.push({method, args, type, options});
+			return this.count_result;
+		},
+		msgprint: options => messages.push(options),
 	};
-	vm.runInNewContext(source, {frappe, __: value => value});
+	vm.runInNewContext(source, {
+		frappe, format_number: String,
+		__: (value, args = []) => value.replace(/\{(\d+)\}/g, (match, index) => args[index] ?? match),
+	});
 	const settings = listview_settings.Bin;
 
 	const fields_dict = {
@@ -137,8 +151,11 @@ function make_bin_list({
 			fields: JSON.stringify(configured_columns.map(fieldname => meta.fields.find(field => field.fieldname === fieldname))),
 		},
 		view_user_settings: {filters: saved},
+		data: [],
+		count_upper_bound: 1001,
 		$result: {
 			css() {},
+			on: (event, selector, handler) => result_handlers.set(event, {selector, handler}),
 			find: selector => ({
 				removeAttr(attributes) {
 					if (attributes.split(" ").includes("data-sort-by")) unsortable_headers.add(selector);
@@ -149,6 +166,18 @@ function make_bin_list({
 					return this;
 				},
 			}),
+		},
+		get_filters_for_args: () => filter_area.get(),
+		get_count_str: async () => "native count",
+		get_subject_element(row) {
+			const attributes = {"data-doctype": "Bin"};
+			const link = {
+				href: `/desk/bin/${row.name}`,
+				dataset: {name: row.name},
+				setAttribute: (key, value) => {attributes[key] = value;},
+				removeAttribute: key => {delete attributes[key];},
+			};
+			return {link, attributes, querySelector: () => link};
 		},
 		get_call_args() {
 			return {
@@ -178,11 +207,72 @@ function make_bin_list({
 
 	return {
 		settings, filter_area, fields_dict, filter_list, listview, frappe,
-		header_titles, sort_labels, unsortable_headers,
+		header_titles, sort_labels, unsortable_headers, result_handlers, calls, messages,
 		get settings_dialog() {return settings_dialog;},
 		type(term) {value = term; input();},
 	};
 }
+
+test("the inventory list counts its own rows and leaves the report view on native counting", async () => {
+	const {listview, frappe, calls} = make_bin_list();
+	frappe.count_result = 6;
+	listview.data = [{name: "BIN-A"}, {name: "BIN-B"}];
+	assert.equal(await listview.get_count_str(), "2 of 6");
+	assert.equal(listview.total_count, 6);
+	assert.equal(calls[0].method, "custom_filters.custom_filters.warehouse.get_inventory_detail_count");
+	assert.deepEqual(structuredClone(calls[0].args), {
+		doctype: "Bin", filters: listview.get_call_args().args.filters, limit: 1001, distinct: false,
+	});
+	assert.equal(calls[0].type, "GET");
+	assert.equal(calls[0].options.cache, true);
+
+	frappe.count_result = 1001;
+	assert.equal(await listview.get_count_str(), "2 of 1000+");
+	listview.count_upper_bound = 0;
+	listview.data = [];
+	frappe.count_result = 0;
+	assert.equal(await listview.get_count_str(), "0 of 0");
+	assert.equal(calls.at(-1).type, "POST");
+
+	const report = make_bin_list({view: "Report"});
+	assert.equal(await report.listview.get_count_str(), "native count");
+	assert.deepEqual(report.calls, []);
+});
+
+test("a quantity-only inventory row opens an escaped stock preview and keeps ordinary form links", () => {
+	const {listview, messages, result_handlers} = make_bin_list({hidden_field: "reserved_qty"});
+	const row = {
+		name: "BIN-B", inventory_read_only: true, item_code: '<Lens & "Housing">',
+		company: "AKI", warehouse: "FG - AKI", inventory_stock_location: "Shelf 1",
+		stock_uom: "Pcs", actual_qty: 0, reserved_qty: 63748, ordered_qty: 2, stock_value: 125000,
+	};
+	listview.data = [row];
+	const {link, attributes} = listview.get_subject_element(row);
+	assert.equal(link.href, "#");
+	assert.equal(attributes["aria-haspopup"], "dialog");
+	assert.equal(attributes["data-doctype"], undefined);
+	const native = listview.get_subject_element({name: "BIN-A", inventory_read_only: false});
+	assert.equal(native.link.href, "/desk/bin/BIN-A");
+	assert.equal(native.attributes["data-doctype"], "Bin");
+
+	const {handler} = result_handlers.get("click");
+	const event = {
+		target: {closest: () => link},
+		currentTarget: {closest: () => ({querySelector: () => link})},
+		preventDefault() {this.prevented = true;},
+		stopPropagation() {this.stopped = true;},
+	};
+	handler({...event, target: {closest: () => ({})}});
+	assert.equal(messages.length, 0);
+	handler(event);
+	assert.equal(event.prevented && event.stopped, true);
+	assert.equal(messages[0].title, "Inventory Details");
+	assert.match(messages[0].message, /&lt;Lens &amp; &quot;Housing&quot;&gt;/);
+	assert.match(messages[0].message, /Shelf 1/);
+	assert.match(messages[0].message, /<dd class="col-6">0<\/dd>/);
+	assert.match(messages[0].message, /In-transit Qty/);
+	assert.doesNotMatch(messages[0].message, /(?:63748|125000)/);
+});
 
 test("Bin starts with an item code prefix filter and keeps exact route filters", () => {
 	const {settings, fields_dict, filter_area, type} = make_bin_list({exact: "1368201108-v0"});
