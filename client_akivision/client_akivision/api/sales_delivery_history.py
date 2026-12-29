@@ -12,17 +12,13 @@ from frappe.utils import getdate
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api.sales_import_staging import completed_documents
 from client_akivision.utils import sales_dashboard_history as history
+from client_akivision.utils.sales_archive_items import ITEM_HEADERS
 
-
-ITEM_HEADERS = {
-	"item_code": ("items.item_code", "产品代码", "产品编码", "物料编码", "Product Code", "Item Code"),
-	"uom": ("items.uom", "items.custom_excel_unit", "单位", "Unit"),
-}
 ORDER_LINE_HEADERS = {
 	"order_line": ("items.name", "销售订单明细行ID", "Sales Order Item ID"),
 }
 DELIVERY_HEADERS = {
-	**ITEM_HEADERS,
+	**{key: ITEM_HEADERS[key] for key in ("item_code", "uom", "internal_model")},
 	"po_no": archive.ORDER_HEADERS["po_no"],
 	"order_number": (
 		"items.against_sales_order", "against_sales_order", "系统销售订单号", "系统订单号",
@@ -30,7 +26,6 @@ DELIVERY_HEADERS = {
 	),
 	"order_line": ("items.so_detail", "so_detail", "销售订单明细行ID", "Sales Order Item ID"),
 	"delivery_line": ("items.name", "送货单明细行ID", "Delivery Note Item ID"),
-	"internal_model": ("items.custom_internal_model", "内部机种", "内部型号", "内部机号", "Internal Model"),
 	"external_model": ("items.custom_external_model", "外部型号", "External Model"),
 	"source_model": ("items.custom_excel_model", "型号", "Model"),
 	"goods_name": (

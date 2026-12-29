@@ -8,6 +8,7 @@
 	const sales_details_method = "client_akivision.utils.order_dashboard_metrics.get_sales_dashboard_details";
 	const sales_ranking_block = "Top 10 Selling Products";
 	const sales_ranking_method = "client_akivision.utils.sales_product_ranking.get_sales_product_ranking";
+	const ranking_review_method = "client_akivision.utils.sales_product_ranking.get_sales_product_ranking_reviews";
 	const sales_scope_widgets = ".aki-sales-total-card, .aki-sales-ranking-widget";
 	const ranking_scope_key = "aki-sales-ranking-scope";
 	// Frappe's standard time-series response uses the English abbreviations in get_period().
@@ -101,6 +102,102 @@
 			result.history_unavailable && __("Sales archive could not be read"),
 			result.review_count > 0 && __("{0} archived records to review", [result.review_count]),
 		].filter(Boolean);
+	}
+
+	function ranking_review_labels() {
+		return {
+			header: __("Check the original company, document number, customer or date"),
+			customer: __("The customer code and name identify different or ambiguous customers"),
+			overlap: __("Check the match with a submitted document"),
+			missing_detail: __("No product details found"),
+			product_conflict: __("Conflicting product identifiers"),
+			conflicting_line: __("Conflicting archived line values"),
+			quantity_conflict: __("Archived rows disagree on quantity"),
+			missing_product: __("Missing product code or internal model"),
+			unmatched_product: __("No accessible product matches"),
+			ambiguous_product: __("Several finished goods match"),
+			invalid_quantity: __("Missing or invalid ordered quantity"),
+			missing_uom: __("Missing quantity unit"),
+			invalid_conversion: __("Archived unit conversion cannot be verified"),
+			stock_uom_unavailable: __("Stock unit cannot be verified"),
+			missing_conversion: __("No usable conversion to the stock unit"),
+		};
+	}
+
+	function review_summary(reasons, labels) {
+		return Object.entries(reasons || {}).map(([key, count]) =>
+			__("{0} ({1})", [labels[key] || __("Needs review"), count])
+		).join(" · ");
+	}
+
+	function show_ranking_reviews(filters) {
+		let start = 0, page_size = 30, closed = false, request = 0;
+		const labels = ranking_review_labels();
+		const dialog = new frappe.ui.Dialog({
+			title: __("Archived order lines to review"),
+			size: "extra-large",
+			fields: [{fieldtype: "HTML", fieldname: "details"}],
+			onhide: () => { closed = true; },
+		});
+		const panel = dialog.fields_dict.details.$wrapper;
+		const status = $("<div>", {class: "text-muted", role: "status"}).appendTo(panel);
+		const summary = $("<div>", {class: "text-muted small mb-2"}).appendTo(panel);
+		const grid = $("<div>", {class: "aki-history-grid", tabindex: 0, "aria-label": __("Archived order lines to review")})
+			.appendTo(panel);
+		const pager = $("<div>", {class: "aki-history-buttons mt-2"}).appendTo(panel);
+		const previous = $("<button>", {type: "button", class: "btn btn-default btn-sm",
+			text: __("Previous page", null, "Sales history")}).appendTo(pager).on("click", () => load(start - page_size));
+		const next = $("<button>", {type: "button", class: "btn btn-default btn-sm",
+			text: __("Next page", null, "Sales history")}).appendTo(pager).on("click", () => load(start + page_size));
+
+		async function load(offset) {
+			const id = ++request;
+			previous.prop("disabled", true);
+			next.prop("disabled", true);
+			status.text(__("Loading..."));
+			summary.empty();
+			grid.empty();
+			try {
+				const result = await frappe.xcall(ranking_review_method, {filters, start: offset}, "GET", {silent: true});
+				if (closed || id !== request) return;
+				start = offset;
+				page_size = result.page_size;
+				if (!result.rows.length && start && !result.history_unavailable) {
+					return load(Math.max(0, Math.floor((result.total - 1) / page_size) * page_size));
+				}
+				status.text(result.history_unavailable ? __("Sales archive could not be read") : result.total
+					? __("Rows {0}–{1} of {2}", [start + 1, start + result.rows.length, result.total])
+					: __("No Data"));
+				summary.text(review_summary(result.reasons, labels));
+				if (!result.rows.length) return;
+
+				const table = $("<table>", {class: "table table-sm"}).appendTo(grid);
+				const head = $("<tr>").appendTo($("<thead>").appendTo(table));
+				const body = $("<tbody>").appendTo(table);
+				for (const title of [__("Excel row"), __("Product Code"), __("Quantity"), __("UOM"), __("Reason not included")]) {
+					$("<th>", {scope: "col", text: title}).appendTo(head);
+				}
+				for (const row of result.rows) {
+					const tr = $("<tr>").appendTo(body);
+					const source_rows = row.source_rows?.length ? row.source_rows.join(" / ") : row.row;
+					for (const value of [source_rows, row.product_code, row.quantity, row.uom,
+						labels[row.reason] || __("Needs review")]) {
+						$("<td>", {text: value === "" || value == null ? "—" : String(value)}).appendTo(tr);
+					}
+				}
+				previous.prop("disabled", start === 0);
+				next.prop("disabled", start + page_size >= result.total);
+			} catch {
+				if (closed || id !== request) return;
+				status.text(__("Unable to load the archived order lines."));
+				$("<button>", {type: "button", class: "btn btn-default btn-sm", text: __("Retry")})
+					.appendTo(grid).on("click", () => load(offset));
+			}
+		}
+
+		dialog.show();
+		load(0);
+		return dialog;
 	}
 
 	function show_sales_details(filters, card_name, initial_source = "all") {
@@ -442,13 +539,15 @@
 			async load_ranking() {
 				const scope = order_scope(sales_scope_for_widget(this.widget, true));
 				const request = this.ranking_request = {};
+				this.ranking_review_dialog?.hide();
+				this.ranking_review_dialog = null;
 				this.subtitle_field.text(__("Ranked by ordered quantity"));
 				this.body.empty().attr("aria-busy", "true");
 				$("<div>", {class: "text-muted", role: "status", text: __("Loading...")}).appendTo(this.body);
 				try {
 					const data = await frappe.xcall(sales_ranking_method, {filters: scope}, "GET", {silent: true});
 					if (request !== this.ranking_request || !this.widget[0].isConnected) return;
-					this.render_ranking(data);
+					this.render_ranking(data, scope);
 				} catch {
 					if (request !== this.ranking_request || !this.widget[0].isConnected) return;
 					this.body.empty();
@@ -461,7 +560,7 @@
 				}
 			}
 
-			render_ranking(data) {
+			render_ranking(data, scope) {
 				this.body.empty();
 				if (data.company) {
 					this.subtitle_field.text([
@@ -497,13 +596,26 @@
 					$("<div>", {class: "text-muted", role: "status", text: __("No data matching the current filters.")})
 						.appendTo(this.body);
 				}
-				const notes = [
-					data.history_included && __("Verified archived order lines included."),
-					data.history_incomplete && __("Some archived order lines could not be verified."),
-					data.history_unavailable && __("Sales archive could not be read"),
-				].filter(Boolean);
-				if (notes.length) {
-					$("<div>", {class: "text-muted small mt-2", text: notes.join(" ")}).appendTo(this.body);
+				if (data.history_included || data.history_incomplete || data.history_unavailable) {
+					const notes = $("<div>", {class: "text-muted small mt-2 d-flex flex-wrap align-items-center gap-2"})
+						.appendTo(this.body);
+					if (data.history_included_count != null && (data.history_included_count || data.history_review_count)) {
+						$("<span>", {text: __("{0} archived order lines included", [data.history_included_count])}).appendTo(notes);
+					} else if (data.history_included) {
+						$("<span>", {text: __("Verified archived order lines included.")}).appendTo(notes);
+					}
+					if (scope && data.history_review_count > 0) {
+						$("<button>", {
+							type: "button", class: "btn btn-default btn-xs",
+							text: __("{0} archived order lines to review", [data.history_review_count]),
+							title: review_summary(data.history_review_reasons, ranking_review_labels()),
+						}).appendTo(notes).on("click", () => { this.ranking_review_dialog = show_ranking_reviews(scope); });
+					} else if (data.history_incomplete) {
+						$("<span>", {text: __("Some archived order lines could not be verified.")}).appendTo(notes);
+					}
+					if (data.history_unavailable) {
+						$("<span>", {text: __("Sales archive could not be read")}).appendTo(notes);
+					}
 				}
 			}
 		};

@@ -39,6 +39,10 @@ def archived_delivery_rows(rows):
 		return list(history.archived_deliveries(doc, [COMPANY]))
 
 
+def resolve_codes(lookups, *_args):
+	return {lookup: (lookup.code, None) for lookup in lookups}
+
+
 def source_delivery(number, qty, *, po="00010", status="", is_return=0, order_number="", line="", unit="个",
 	customer="QA Buyer", company=COMPANY):
 	return [company, customer, po, number, "2026-08-04", "PRODUCT-1", qty, unit, status, is_return,
@@ -197,9 +201,10 @@ class TestUnifiedDeliveryNotes(TestCase):
 			patch.object(frappe, "get_meta", return_value=frappe._dict(has_field=lambda field: field == "custom_internal_model")),
 			patch.object(frappe, "has_permission", return_value=True),
 			patch.object(frappe, "get_list", return_value=list(items)),
-			patch.object(deliveries, "get_permitted_fields", return_value=["custom_internal_model"]),
+			patch.object(deliveries.sales_archive_items, "readable_master_fields", return_value={"custom_internal_model"}),
+			patch.object(orders, "_readable_child_fields", return_value={"item_code", "custom_internal_model"}),
 		):
-			deliveries._resolve_archive_items([record.lines[0] for record in records], "Delivery Note")
+			deliveries._resolve_delivery_items([record.lines[0] for record in records])
 		progress = history.match_deliveries(records, [candidate("ORDER-001", 2)])
 		self.assertEqual(records[0].lines[0].item_code, "PRODUCT-1")
 		self.assertEqual(progress[("archive", 2, 2)].qty, 3)
@@ -295,13 +300,13 @@ class TestUnifiedDeliveryNotes(TestCase):
 			patch.object(orders, "completed_documents", return_value={}),
 			patch.object(history, "completed_documents", return_value={}),
 			patch.object(deliveries, "_formal_order_candidates", return_value={"FORMAL-OTHER-PRODUCT": formal}),
-			patch.object(deliveries, "_resolve_archive_items"),
+			patch.object(deliveries.sales_archive_items, "resolve_items", side_effect=resolve_codes),
 		):
 			record, = deliveries._archive_orders_for_matching(doc)
 			orders._link_archive_orders([record], doc.task, deliveries.ORDER_LINK_FIELDS, [], [])
 			self.assertTrue(record.summary["review"])
 			result = deliveries._history_matches([record], doc.task, [note])
-		item = deliveries._archived_progress_item(record, *record.rows[0], result, with_deliveries=True)
+		item = deliveries._archived_progress_item(record, record.item_lines[0], result, with_deliveries=True)
 		self.assertEqual((item["qty"], item["matched_qty"], item["uom"], item["review"]), (10, 3, "个", False))
 		self.assertEqual(item["deliveries"][0]["reference"]["number"], "SHIP")
 		self.assertEqual(note.lines[0].order["row"], record.origins[0])
@@ -326,12 +331,12 @@ class TestUnifiedDeliveryNotes(TestCase):
 				else deliveries.ORDER_LINE_FIELDS),
 			patch.object(deliveries, "_formal_order_candidates", return_value={}),
 			patch.object(deliveries, "_delivery_items", return_value=[item]),
-			patch.object(deliveries, "_resolve_archive_items"),
+			patch.object(deliveries.sales_archive_items, "resolve_items", side_effect=resolve_codes),
 			patch.object(history, "completed_documents", return_value={}),
 		):
 			record, = deliveries._archive_orders_for_matching(doc)
 			progress = deliveries._history_progress([record], doc.task)
-			entry = deliveries._archived_progress_item(record, *record.rows[0], progress, with_deliveries=True)
+			entry = deliveries._archived_progress_item(record, record.item_lines[0], progress, with_deliveries=True)
 			self.assertEqual(entry["matched_qty"], 4)
 			self.assertFalse(entry["review"])
 			self.assertEqual(entry["deliveries"][0]["reference"], {"source": "formal", "number": "DN-IMPORTED"})
@@ -357,7 +362,7 @@ class TestUnifiedDeliveryNotes(TestCase):
 			patch.object(deliveries, "_available_archive", side_effect=[(object(), None, False), (None, None, False)]),
 			patch.object(deliveries, "_archived_delivery_results", return_value=([specified, po_only], {})),
 			patch.object(deliveries, "_formal_order_candidates", return_value={"FORMAL-SO": formal}),
-			patch.object(deliveries, "_resolve_archive_items"),
+			patch.object(deliveries.sales_archive_items, "resolve_items", side_effect=resolve_codes),
 		):
 			result = deliveries.get_deliveries(source="archive")
 		by_number = {row["original_number"]: row["items"][0] for row in result["rows"]}

@@ -80,17 +80,21 @@ def correction_mapping(properties, doctype, headers):
 	}
 
 
-def _item_matches(inputs, doctype, *, lock=False, stock_units=None, match_models=True):
+def _item_matches(inputs, doctype, *, lock=False, stock_units=None, match_models=True,
+	archived=False, issues=None):
 	"""Count candidates before permissions and use the same resolver under the save lock."""
-	model_values = sorted({key.model or key.code for key in inputs if key.model or key.code})
+	model_values = {key.model or key.code for key in inputs if key.model or key.code}
+	if archived:
+		# Old product-code columns can contain short internal models even when a second model was supplied.
+		model_values.update(key.code for key in inputs if key.code and key.model)
 	models = {}
 	if match_models and frappe.get_meta("Item").has_field("custom_internal_model"):
 		models = api._find_sales_import_items(
-			model_values, "custom_internal_model", for_update=lock, finished_model=True
+			sorted(model_values), "custom_internal_model", for_update=lock, finished_model=True
 		)
 	# An explicit code is evidence even when a separate model matched.
 	values = sorted({key.code for key in inputs if key.code and (key.model or not models.get(key.code))})
-	primary, alternate = ("item_code", "name") if doctype == "Sales Order" else ("name", "item_code")
+	primary, alternate = ("item_code", "name") if archived or doctype == "Sales Order" else ("name", "item_code")
 	by_code = api._find_sales_import_items(values, primary, for_update=lock)
 	by_code.update(
 		api._find_sales_import_items([v for v in values if v not in by_code], alternate, for_update=lock)
@@ -126,17 +130,34 @@ def _item_matches(inputs, doctype, *, lock=False, stock_units=None, match_models
 				)
 			readable.update(items)
 	results = {}
+
+	def reject(key, message, reason, evidence=()):
+		results[key] = (None, message)
+		if issues is not None:
+			# The archive may explain conflicts between readable items without disclosing other candidates.
+			issues[key] = reason if all(item.name in readable for item in evidence) else "unmatched_product"
+
 	for key in inputs:
 		model, code = key.model, key.code
 		candidates = models.get(model or code, [])
-		explicit = by_code.get(code, []) if model else []
+		exact = by_code.get(code, [])
+		explicit = exact if model else []
 		chosen = None
 		if candidates:
+			if archived and model and not exact and (aliases := models.get(code)):
+				compatible = {item.name for item in aliases}
+				common = [item for item in candidates if item.name in compatible]
+				if not common:
+					reject(key, _("The internal model and product code identify different items."),
+						"product_conflict", [*candidates, *aliases])
+					continue
+				candidates = common
 			if explicit:
 				if len(explicit) == 1:
 					chosen = next((c for c in candidates if c.name == explicit[0].name), None)
 				if not chosen:
-					results[key] = (None, _("The internal model and product code identify different items."))
+					reject(key, _("The internal model and product code identify different items."),
+						"product_conflict", [*candidates, *explicit])
 					continue
 			elif len(candidates) == 1:
 				chosen = candidates[0]
@@ -146,11 +167,12 @@ def _item_matches(inputs, doctype, *, lock=False, stock_units=None, match_models
 				if len(matching_labels) > 1 or (
 					chosen and matching_labels and (chosen.item_name or "").strip() not in matching_labels
 				):
-					results[key] = (
-						None,
+					reject(
+						key,
 						_(
 							"The names or item code in this row identify different finished goods for this model. Check the item details."
 						),
+						"product_conflict", candidates,
 					)
 					continue
 				labels = key.names or key.legacy_names
@@ -158,31 +180,36 @@ def _item_matches(inputs, doctype, *, lock=False, stock_units=None, match_models
 				if not chosen and len(named) == 1:
 					chosen = named[0]
 		elif code:
-			direct = by_code.get(code) or by_name.get(code) or []
+			direct = exact or by_name.get(code) or []
 			if len(direct) == 1:
 				chosen = direct[0]
 		if (
 			chosen
 			and chosen.name in readable
-			and not chosen.disabled
-			and (doctype == "Delivery Note" or chosen.item_group == api.FINISHED_GOODS_ITEM_GROUP)
+			and (
+				(archived and not candidates and bool(exact))
+				or (not chosen.disabled
+					and (doctype == "Delivery Note" or chosen.item_group == api.FINISHED_GOODS_ITEM_GROUP))
+			)
 		):
 			results[key] = (chosen.name, None)
 			if stock_units is not None:
 				stock_units[chosen.name] = chosen.stock_uom
 		elif not model and not code:
-			results[key] = (None, _("Enter an internal model or a product code."))
+			reject(key, _("Enter an internal model or a product code."), "missing_product")
 		elif len(candidates) > 1:
-			results[key] = (
-				None,
+			reject(
+				key,
 				_(
 					"Several finished goods match this model. Enter the exact item name or a separate complete item code."
 				),
+				"ambiguous_product", candidates,
 			)
 		else:
-			results[key] = (
-				None,
+			reject(
+				key,
 				_("No enabled item you can access matches this value under the sales document's item rules."),
+				"unmatched_product",
 			)
 	return results
 

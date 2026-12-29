@@ -1,17 +1,16 @@
 """Ordered quantities for the Selling workspace."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from decimal import Decimal
 from functools import cache
 
 import frappe
 from erpnext.stock.doctype.item.item import get_uom_conv_factor
 from frappe import _
-from frappe.model import get_permitted_fields
-from frappe.utils import create_batch
+from frappe.utils import cint, create_batch
 
 from client_akivision.client_akivision.api.unified_sales_orders import _order_children, _readable_child_fields
-from client_akivision.utils import amount_protection
+from client_akivision.utils import amount_protection, sales_archive_items
 from client_akivision.utils.order_dashboard_metrics import _sales_filters, _sales_scope
 from client_akivision.utils.sales_dashboard_history import get_archive_orders
 
@@ -20,6 +19,7 @@ ORDER = "Sales Order"
 ORDER_ITEM = "Sales Order Item"
 QUANTITY_FIELDS = ("item_code", "qty", "uom", "stock_qty", "stock_uom")
 BATCH_SIZE = 500
+REVIEW_PAGE_SIZE = 30
 
 
 def _can_read(user=None):
@@ -65,9 +65,9 @@ def _formal_quantities(scope, fields):
 
 
 def _item_masters(codes):
-	if not codes or not frappe.has_permission("Item", "read"):
+	if not codes:
 		return {}
-	permitted = get_permitted_fields("Item")
+	permitted = sales_archive_items.readable_master_fields()
 	if "stock_uom" not in permitted:
 		return {}
 	fields = ["name", "stock_uom"]
@@ -78,20 +78,6 @@ def _item_masters(codes):
 		for item in frappe.get_list("Item", filters={"name": ["in", batch]}, fields=fields, page_length=0)
 		if item.stock_uom
 	}
-
-
-def _archive_model_codes(models, order_line_fields):
-	model_field = "custom_internal_model"
-	if (
-		not models or not frappe.has_permission("Item", "read")
-		or model_field not in get_permitted_fields("Item")
-		or (frappe.get_meta(ORDER_ITEM).has_field(model_field) and model_field not in order_line_fields)
-	):
-		return {}
-	from client_akivision.client_akivision.api.sales_document_batch import ItemLookup, _item_matches
-
-	matches = _item_matches({ItemLookup(model, None) for model in models}, ORDER)
-	return {lookup.model: code for lookup, (code, _) in matches.items() if code}
 
 
 def _item_conversions(codes):
@@ -106,21 +92,16 @@ def _item_conversions(codes):
 	}
 
 
-@frappe.whitelist(methods=["GET"])
-@frappe.read_only()
-def get_sales_product_ranking(filters=None):
+def _ranking_context(filters):
 	if not _can_read():
 		frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
 	fields = _readable_child_fields(ORDER_ITEM, "items")
 	if not set(QUANTITY_FIELDS).issubset(fields):
 		frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
-	scope = _sales_scope(frappe._dict(frappe.parse_json(filters) or {}))
-	if not scope:
-		return {"rows": []}
+	return _sales_scope(frappe._dict(frappe.parse_json(filters) or {})), fields
 
-	official, names, recorded_units = _formal_quantities(
-		scope, [*QUANTITY_FIELDS, *sorted(fields & {"item_name"})]
-	)
+
+def _archived_quantities(scope, fields):
 	archive, unavailable = get_archive_orders(
 		ORDER,
 		scope.company,
@@ -130,18 +111,24 @@ def get_sales_product_ranking(filters=None):
 		product_line_fields=fields,
 		allow_sales_lead=True,
 	)
-	archive = [
-		row for row in archive if not scope.start or not row.date or scope.start <= row.date <= scope.end
-	]
-	archived_lines = [line for row in archive for line in (row.product_lines or ())]
-	incomplete = any(not row.product_lines for row in archive)
+	lines = []
+	for order in archive:
+		if scope.start and (not order.date or not scope.start <= order.date <= scope.end):
+			continue
+		for line in order.product_lines or [frappe._dict(row=order.row, issue="missing_detail")]:
+			if not order.counted:
+				line.issue = order.issue or "header"
+			lines.append(line)
 
-	model_codes = _archive_model_codes(
-		{model for code, model, unit, qty in archived_lines if not code and model and unit and qty and qty > 0},
-		fields,
-	)
-	archived_lines = [(code or model_codes.get(model), unit, qty) for code, model, unit, qty in archived_lines]
-	archive_units = {(code, unit) for code, unit, qty in archived_lines if code and unit and qty and qty > 0}
+	matches = sales_archive_items.resolve_items({line.lookup for line in lines if not line.issue}, ORDER, fields)
+	for line in lines:
+		if not line.issue:
+			line.item_code, line.issue = matches[line.lookup]
+	return lines, unavailable
+
+
+def _quantity_totals(official, recorded_units, archive_lines):
+	archive_units = {(line.item_code, line.uom) for line in archive_lines if not line.issue}
 	product_units = official.keys() | archive_units
 	items = _item_masters({code for code, _ in product_units})
 	units = {code: next(iter(recorded)) for code, recorded in recorded_units.items() if len(recorded) == 1}
@@ -175,18 +162,37 @@ def get_sales_product_ranking(filters=None):
 
 	for (code, unit), qty in official.items():
 		add_quantity(code, unit, qty)
-	included = False
-	for code, unit, qty in archived_lines:
-		if code in items and add_quantity(code, unit, qty):
-			included = True
-		else:
-			incomplete = True
+	for line in archive_lines:
+		if line.issue:
+			continue
+		if line.item_code not in items:
+			line.issue = "stock_uom_unavailable"
+		elif not add_quantity(line.item_code, line.uom, line.quantity):
+			line.issue = "missing_conversion"
+	return totals, units, items
 
+
+@frappe.whitelist(methods=["GET"])
+@frappe.read_only()
+def get_sales_product_ranking(filters=None):
+	scope, fields = _ranking_context(filters)
+	if not scope:
+		return {"rows": []}
+
+	official, names, recorded_units = _formal_quantities(scope, [*QUANTITY_FIELDS, *sorted(fields & {"item_name"})])
+	archive_lines, unavailable = _archived_quantities(scope, fields)
+	totals, units, items = _quantity_totals(official, recorded_units, archive_lines)
+	reasons = Counter(line.issue for line in archive_lines if line.issue)
+	review_count = sum(reasons.values())
+	included_count = len(archive_lines) - review_count
 	return {
 		"company": scope.company,
 		"fiscal_year": scope.fiscal_year,
-		"history_included": included,
-		"history_incomplete": incomplete,
+		"history_included": bool(included_count),
+		"history_incomplete": bool(review_count),
+		"history_included_count": included_count,
+		"history_review_count": review_count,
+		"history_review_reasons": dict(reasons),
 		"history_unavailable": unavailable,
 		"rows": [
 			{
@@ -198,4 +204,31 @@ def get_sales_product_ranking(filters=None):
 			}
 			for code in sorted(totals, key=lambda code: (-totals[code], code))[:10]
 		],
+	}
+
+
+@frappe.whitelist(methods=["GET"])
+@frappe.read_only()
+def get_sales_product_ranking_reviews(filters=None, start: int = 0):
+	scope, fields = _ranking_context(filters)
+	if not scope:
+		return {"rows": [], "total": 0, "page_size": REVIEW_PAGE_SIZE}
+	lines, unavailable = _archived_quantities(scope, fields)
+	_quantity_totals({}, {}, lines)
+	pending = sorted((line for line in lines if line.issue), key=lambda line: line.row)
+	start = max(0, cint(start))
+	return {
+		"rows": [
+			{
+				"row": line.row, "product_code": line.source_item_code or "",
+				"quantity": line.source_quantity or "", "uom": line.source_uom or "",
+				"reason": line.issue,
+				**({"source_rows": list(line.source_rows)} if line.source_rows and len(line.source_rows) > 1 else {}),
+			}
+			for line in pending[start:start + REVIEW_PAGE_SIZE]
+		],
+		"total": len(pending),
+		"page_size": REVIEW_PAGE_SIZE,
+		"reasons": dict(Counter(line.issue for line in pending)),
+		"history_unavailable": unavailable,
 	}

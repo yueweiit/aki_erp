@@ -22,6 +22,8 @@ client_akivision.sales_history = (function () {
 	const tax_inclusive = ["含税单价", "单价(含税)", "Tax Inclusive Price", "Tax Inclusive Unit Price", "Unit Price (Incl. Tax)"];
 	const tax_exclusive = ["不含税单价", "未含税单价", "未税单价", "税前单价", "单价(不含税)", "单价(未税)",
 		"Tax Exclusive Price", "Tax Exclusive Unit Price", "Unit Price (Excl. Tax)"];
+	const order_quantities = ["订单数量", "订购数量", "订货数量", "下单数量", "Order Qty", "Order Quantity", "Ordered Quantity"];
+	const delivery_quantities = ["发货数量", "送货数量", "出货数量", "Delivered Qty", "Delivered Quantity", "Shipped Quantity"];
 
 	function header_label(title) {
 		return title.normalize("NFKC").trim().replace(field_suffix, "").replace(item_suffix, "")
@@ -31,10 +33,14 @@ client_akivision.sales_history = (function () {
 
 	function common_columns(doctype, headers) {
 		if (!["Sales Order", "Delivery Note"].includes(doctype)) return [];
+		const delivery = doctype === "Delivery Note";
+		const other_quantities = new Set((delivery ? order_quantities : delivery_quantities).map(header_label));
 		const positions = new Map();
 		headers.forEach((title, index) => {
 			const field = title.normalize("NFKC").trim().match(field_suffix);
-			const key = field ? field[1].toLowerCase() : header_label(title);
+			const heading = header_label(title);
+			const key = field ? field[1].toLowerCase() : heading;
+			if (["items.qty", "qty"].includes(key) && other_quantities.has(heading)) return;
 			// An ambiguous heading stays available by position in the original view.
 			positions.set(key, positions.has(key) ? null : index);
 		});
@@ -53,7 +59,6 @@ client_akivision.sales_history = (function () {
 
 		const po = find("po_no", "客户订单号", "客户采购订单号", "Customer PO No", "Customer Order No",
 			"Customer's Purchase Order", "Customer's Purchase Order No");
-		const delivery = doctype === "Delivery Note";
 		if (delivery) {
 			add(__("Delivery Note No"), "reference", find("custom_excel_delivery_no",
 				"送货单号", "原送货单号", "Delivery Note No", "Original Delivery Note No"));
@@ -75,7 +80,7 @@ client_akivision.sales_history = (function () {
 		add(__("Internal Model"), "code", find("items.custom_internal_model", "内部机种", "内部型号", "Internal Model"));
 		add(__("Product Name", null, "Sales history"), "name", find("items.item_name", "items.custom_excel_goods_name",
 			"item_name", "货物名称", "物料名称", "商品名称", "产品名称", "Goods Name", "Item Name", "Product Name"));
-		const qty = find("items.qty", "qty", "数量", "Quantity");
+		const qty = find("items.qty", "qty", "数量", "Quantity", ...(delivery ? delivery_quantities : order_quantities));
 		const unit = find("items.uom", "items.custom_excel_unit", "uom", "单位", "Unit");
 		if (!qty.length) add(__("UOM"), "measure", unit);
 		else add(unit.length ? __("Quantity / Unit") : __("Quantity"), "measure", qty, {unit});
@@ -103,9 +108,13 @@ client_akivision.sales_history = (function () {
 	}
 
 	function common_value(values, column) {
-		const value = column.kind === "name"
+		let value = column.kind === "name"
 			? first_value(values, column.indices)
 			: String(values[column.indices[0]] ?? "");
+		if (column.kind === "measure" && column.indices.length > 1) {
+			const measured = column.indices.map(index => String(values[index] ?? "").trim()).filter(Boolean);
+			value = [...new Set(measured)].join(" / ");
+		}
 		if (column.kind === "date") return value.replace(/^(\d{4}-\d{2}-\d{2})[ T]00:00:00$/, "$1");
 		const suffix = column.unit ?? (value.trim() ? column.currency : undefined);
 		if (!suffix?.length) return value;

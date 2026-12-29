@@ -656,7 +656,8 @@ client_akivision.unified_sales_orders = (function () {
 					task_cell(order_cell, row);
 				}
 
-				cell("internal-model", item.internal_model || "—");
+				const model = cell("internal-model", item.internal_model || "—");
+				if (!formal && item.item_code) model.attr("title", `${__("Item Code")} ${item.item_code}`);
 				cell("external-model", item.external_model || "—");
 				cell("goods", item.goods_name || "—");
 				cell("qty", item.qty == null ? "—" : format_number(item.qty, null, Number.isInteger(item.qty) ? 0 : undefined));

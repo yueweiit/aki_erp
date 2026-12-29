@@ -1150,10 +1150,9 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual((all_years["fiscal_year"], all_years["rows"][0]["quantity"]), (None, 76))
 		self.assertEqual(ranking.get_sales_product_ranking({**filters, "fiscal_year": "2024"})["rows"], [])
 
-		permitted = ranking.get_permitted_fields("Item")
-		with patch.object(ranking, "get_permitted_fields", return_value=[
-			field for field in permitted if field != "custom_internal_model"
-		]):
+		permitted = ranking.sales_archive_items.readable_master_fields()
+		with patch.object(ranking.sales_archive_items, "readable_master_fields",
+			return_value=permitted - {"custom_internal_model"}):
 			masked = ranking.get_sales_product_ranking(filters)
 		self.assertEqual(
 			[(row["internal_model"], row["quantity"]) for row in masked["rows"]], [(None, 16), (None, 16)]
@@ -1213,6 +1212,173 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual({row["item_code"]: row["quantity"] for row in result["rows"]}, {
 			saved: 14, variant: 30, variant_override: 27,
 		})
+
+	def test_legacy_product_code_resolves_consistently_in_ranking_delivery_and_order_export(self):
+		from client_akivision.client_akivision.api import sales_import_history as archive
+		from client_akivision.client_akivision.api import sales_register_export, unified_sales_orders
+		from client_akivision.utils import sales_product_ranking as ranking
+
+		company = self.prefix + "-Ranking"
+		frappe.get_doc({"doctype": "Company", "name": company, "company_name": company,
+			"abbr": self.prefix[-5:], "default_currency": "CNY"}).db_insert()
+		customer = self.add_customer()
+		model = self.prefix + "-1045"
+		code = self.add_item(self.prefix + "-1045101100-v0", "AKW-35R4-1.1C", internal_model=model)
+		self.add_item(model, "Other finished product")
+		self.add_item(self.prefix + "-Raw", "Component", internal_model=model, item_group="Raw Material")
+		ambiguous = self.prefix + "-COMMON"
+		for label in ("A", "B"):
+			self.add_item(self.prefix + label, label, internal_model=ambiguous)
+		frappe.db.set_value("Item", code, {"stock_uom": "Pcs", "custom_external_model": "EXTERNAL-1045"})
+		order = frappe.get_doc({"doctype": "Sales Order", "name": self.prefix + "-Formal",
+			"company": company, "customer": customer.name, "transaction_date": "2026-12-03",
+			"po_no": "CURRENT-ORDER", "docstatus": 1, "status": "To Deliver and Bill", "currency": "CNY"})
+		order.db_insert()
+		order.append("items", {"item_code": code, "qty": 8, "uom": "Pcs", "stock_qty": 8, "stock_uom": "Pcs"}).db_insert()
+
+		headers = ["公司", "客户", "客户订单号", "订单日期", "产品代码", "内部机型", "货物名称", "数量", "单位",
+			"含税单价", "币种", "外部型号"]
+		content = self.workbook([
+			headers,
+			[company, customer.name, "LEGACY-1045", "2026-12-04", model, None, "镜头", 1, "Pcs", 1250, "CNY"],
+			[company, customer.name, "EXACT-CODE", "2026-11-23", code, None, "镜头", 2, "Pcs", 1250, "CNY", "OLD-EXT"],
+			[company, customer.name, "CONFLICT", "2026-11-23", model, model, "镜头", 5, "Pcs"],
+			[company, customer.name, "AMBIGUOUS", "2026-11-23", ambiguous, None, "镜头", 20, "Pcs"],
+			[company, customer.name, "MISSING-UNIT", "2026-11-23", code, None, "镜头", 50, None],
+			[company, customer.name, "MISSING-CONVERSION", "2026-11-23", code, None, "镜头", 50, "Unknown pack"],
+		])
+		task = self.make_staging_task("Sales Order", content, "-selling-legacy-codes")
+		source_hash = archive.get_history(task)["source_hash"]
+		archive.archive_source(task, source_hash)
+		delivery_task = self.make_staging_task("Delivery Note", self.workbook([
+			["公司", "客户", "客户订单号", "原送货单号", "送货日期", "产品代码", "数量", "单位"],
+			[company, customer.name, "LEGACY-1045", "SHIP-1045", "2026-12-06", code, 1, "Pcs"],
+		]), "-legacy-matched-delivery")
+		archive.archive_source(delivery_task, archive.get_history(delivery_task)["source_hash"])
+
+		scope = {"company": company, "fiscal_year": "2026"}
+		result = ranking.get_sales_product_ranking(scope)
+		self.assertEqual([(row["item_code"], row["quantity"], row["uom"]) for row in result["rows"]],
+			[(code, 11, "Pcs")])
+		self.assertEqual((result["history_included_count"], result["history_review_count"]), (2, 4))
+		reviews = ranking.get_sales_product_ranking_reviews(scope)
+		self.assertEqual(reviews["reasons"], {
+			"product_conflict": 1, "ambiguous_product": 1, "missing_uom": 1, "missing_conversion": 1,
+		})
+		self.assertEqual(reviews["rows"][0], {
+			"row": 4, "product_code": model, "quantity": "5", "uom": "Pcs", "reason": "product_conflict",
+		})
+		self.assertEqual(ranking.get_sales_product_ranking_reviews({**scope, "fiscal_year": "2025"})["total"], 0)
+		with patch.object(ranking.amount_protection, "enabled", return_value=True):
+			with self.assertRaises(frappe.PermissionError):
+				ranking.get_sales_product_ranking_reviews(scope)
+		frappe.clear_messages()
+
+		filters = {"company": company, "source": "archive", "po_no": "LEGACY-1045"}
+		row, = unified_sales_orders.get_orders(**filters, keyword=code)["rows"]
+		item, = row["items"]
+		self.assertEqual((item["item_code"], item["internal_model"], item["external_model"], item["goods_name"]),
+			(code, model, "EXTERNAL-1045", "镜头"))
+		self.assertEqual(item["delivery_progress"]["matched_qty"], 1)
+		self.assertFalse(item["delivery_progress"]["review"])
+		self.assertEqual(row["amount"], 1250)
+		self.assertEqual(unified_sales_orders.get_orders(**filters, keyword="EXTERNAL-1045")["total"], 1)
+		page = sales_register_export._register("Sales Order", filters, None, "view")
+		export, = sales_register_export._lines(page["rows"][0], False)
+		self.assertEqual((export["internal_model"], export["external_model"], export["progress"]),
+			(model, "EXTERNAL-1045", 100))
+		exact, = unified_sales_orders.get_orders(company=company, source="archive", po_no="EXACT-CODE")["rows"]
+		self.assertEqual(exact["items"][0]["external_model"], "OLD-EXT")
+		raw, = unified_sales_orders.get_archived_order(2, source_hash)["rows"]
+		self.assertEqual(raw["values"][4:9], [model, "", "镜头", "1", "Pcs"])
+
+	def test_archive_progress_and_exports_use_order_quantities_and_unique_child_lines(self):
+		from client_akivision.client_akivision.api import sales_import_history as archive
+		from client_akivision.client_akivision.api import sales_register_export, unified_delivery_notes, unified_sales_orders
+		from client_akivision.utils import sales_product_ranking as ranking
+
+		company = self.prefix + "-Archive"
+		frappe.get_doc({
+			"doctype": "Company", "name": company, "company_name": company,
+			"abbr": self.prefix[-5:], "default_currency": "CNY",
+		}).db_insert()
+		customer = self.add_customer().name
+
+		def add_product(suffix, **kwargs):
+			code = self.add_item(f"{self.prefix}-{suffix}", f"Lens {suffix}", **kwargs)
+			frappe.db.set_value("Item", code, "stock_uom", "Pcs")
+			return code
+
+		product = add_product("ORDERED")
+		duplicate = add_product("DUPLICATE")
+		retired = add_product("RETIRED", disabled=1)
+		inconsistent = add_product("CONFLICT")
+		other_alias, wrong_model = (f"{self.prefix}-{suffix}" for suffix in ("SHORT-A", "SHORT-B"))
+		add_product("SKU-A", internal_model=other_alias)
+		add_product("SKU-B", internal_model=wrong_model)
+
+		task = self.make_staging_task("Sales Order", self.workbook([
+			["公司", "客户", "客户订单号", "订单日期", "产品代码", "数量", "订购数量", "送货数量 [items.qty]",
+				"单位", "ID (Items)", "含税单价", "币种", "内部机种"],
+			[company, customer, "BY-ORDERED-QTY", "2026-12-04", product, None, 10, 3, "Pcs", None, 100, "CNY"],
+			[company, customer, "DUPLICATE-ID", "2026-12-04", duplicate, 5, None, None, "Pcs", "DUP-1", 100, "CNY"],
+			[None, None, None, None, duplicate, 5, None, None, "Pcs", "DUP-1", 100],
+			[company, customer, "RETIRED-SKU", "2026-12-04", retired, 2, None, None, "Pcs", None, 100, "CNY"],
+			[company, customer, "DUPLICATE-CONFLICT", "2026-12-04", inconsistent, 4, None, None, "Pcs", "CON-1", 100, "CNY"],
+			[None, None, None, None, inconsistent, 9, None, None, "Pcs", "CON-1", 100],
+			[company, customer, "ALIAS-CONFLICT", "2026-12-04", other_alias, 37, None, None, "Pcs", None, 100, "CNY", wrong_model],
+		]), "-order-progress-archive")
+		source_hash = archive.get_history(task)["source_hash"]
+		archive.archive_source(task, source_hash)
+		delivery_task = self.make_staging_task("Delivery Note", self.workbook([
+			["公司", "客户", "客户订单号", "原送货单号", "送货日期", "产品代码", "发货数量",
+				"订购数量 [items.qty]", "单位", "销售订单明细行ID"],
+			[company, customer, "BY-ORDERED-QTY", "SHIP-3", "2026-12-06", product, 3, 10, "Pcs"],
+			[company, customer, "DUPLICATE-ID", "SHIP-DUP", "2026-12-06", duplicate, 3, 5, "Pcs", "DUP-1"],
+			[company, customer, "RETIRED-SKU", "SHIP-RETIRED", "2026-12-06", retired, 2, 2, "Pcs"],
+		]), "-delivery-progress-archive")
+		archive.archive_source(delivery_task, archive.get_history(delivery_task)["source_hash"])
+
+		scope = {"company": company, "fiscal_year": "2026"}
+		result = ranking.get_sales_product_ranking(scope)
+		self.assertEqual({row["item_code"]: row["quantity"] for row in result["rows"]},
+			{product: 10, duplicate: 5, retired: 2})
+		self.assertEqual((result["history_included_count"], result["history_review_count"]), (3, 2))
+		reviews = ranking.get_sales_product_ranking_reviews(scope)
+		self.assertEqual(reviews["reasons"], {"quantity_conflict": 1, "product_conflict": 1})
+		self.assertEqual(reviews["rows"][0], {
+			"row": 6, "source_rows": [6, 7], "product_code": inconsistent, "quantity": "4 / 9",
+			"uom": "Pcs", "reason": "quantity_conflict",
+		})
+		self.assertEqual(reviews["rows"][1]["product_code"], other_alias)
+
+		for po, ordered, shipped, percentage in (
+			("BY-ORDERED-QTY", 10, 3, 30),
+			("DUPLICATE-ID", 5, 3, 60),
+			("RETIRED-SKU", 2, 2, 100),
+		):
+			with self.subTest(po=po):
+				filters = {"company": company, "source": "archive", "po_no": po}
+				row, = unified_sales_orders.get_orders(**filters)["rows"]
+				item, = row["items"]
+				self.assertEqual(item["qty"], ordered)
+				self.assertEqual(row["amount"], ordered * 100)
+				self.assertEqual(item["delivery_progress"]["matched_qty"], shipped)
+				self.assertFalse(item["delivery_progress"]["review"])
+				page = sales_register_export._register("Sales Order", filters, None, "view")
+				exported, = sales_register_export._lines(page["rows"][0], False)
+				self.assertEqual((exported["qty"], exported["progress"], exported["amount"]),
+					(ordered, percentage, ordered * 100))
+				origin = page["rows"][0]["history"][0]
+				detail, = unified_delivery_notes.get_order_delivery_progress(**origin)["items"]
+				self.assertEqual((detail["qty"], detail["matched_qty"], len(detail["deliveries"])), (ordered, shipped, 1))
+
+		raw = unified_sales_orders.get_archived_order(3, source_hash)["rows"]
+		self.assertEqual([entry["row"] for entry in raw], [3, 4])
+		self.assertEqual(unified_sales_orders.get_orders(company=company, source="archive", po_no="ALIAS-CONFLICT")
+			["rows"][0]["items"][0].get("item_code"), None)
+		key = data_import.sales_batch.ItemLookup(None, retired)
+		self.assertIsNone(data_import.sales_batch._item_matches({key}, "Delivery Note")[key][0])
 
 	def test_history_calculates_amount_once_per_explicit_sales_order_line_id(self):
 		from client_akivision.client_akivision.api import sales_import_history as history

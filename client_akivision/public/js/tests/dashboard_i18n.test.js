@@ -157,7 +157,7 @@ function createRankingElement(tag, attrs = {}) {
 		text(value) { this.attrs.text = value; return this; },
 		prop(name, value) { this.attrs[name] = value; return this; },
 		off() { return this; },
-		on() { return this; },
+		on(event, handler) { if (event === "click") this.click = handler; return this; },
 	};
 }
 
@@ -238,6 +238,65 @@ test("the ranking preserves small positive quantities or identifies the display 
 		assert.equal(track.children[0].attrs.text, label);
 		assert.equal(column.attrs.style, "--aki-sales-ranking-share: 1");
 	}
+});
+
+test("the ranking reviews show source cells as text and page within the displayed scope", async () => {
+	const calls = [];
+	const scope = {company: "QA Company", fiscal_year: "2026", include_closed_orders: 1};
+	const source = "<img src=x onerror=alert(1)>";
+	const reviewReasons = {quantity_conflict: 1, ambiguous_product: 30};
+	const reasonsText = "Archived rows disagree on quantity (1) · Several finished goods match (30)";
+	let dialog;
+	class Dialog {
+		constructor(options) {
+			dialog = this;
+			this.options = options;
+			this.panel = createRankingElement("<div>");
+			this.fields_dict = {details: {$wrapper: this.panel}};
+		}
+		show() {}
+		hide() { this.options.onhide(); }
+	}
+	const {factory} = salesWidgets({
+		Dialog, createElement: createRankingElement,
+		xcall: async (method, {filters, start}, type) => {
+			calls.push(start);
+			assert.match(method, /get_sales_product_ranking_reviews$/);
+			assert.equal(type, "GET");
+			assert.deepEqual(filters, scope);
+			const rows = Array.from({length: start === 0 ? 30 : 1}, (_, i) => ({
+				row: start + i + 2, product_code: source, quantity: "1", uom: "Pcs", reason: "ambiguous_product",
+			}));
+			if (start === 0) Object.assign(rows[0], {source_rows: [2, 34], quantity: "4 / 9", reason: "quantity_conflict"});
+			return {total: 31, page_size: 30, reasons: reviewReasons, rows};
+		},
+	});
+	const rank = new factory.custom_block();
+	rank.body = createRankingElement("<div>");
+	rank.render_ranking({
+		rows: [], history_incomplete: true, history_included_count: 0, history_review_count: 31,
+		history_review_reasons: reviewReasons,
+	}, scope);
+	const button = rank.body.children[1].children[1];
+	assert.equal(button.attrs.text, "31 archived order lines to review");
+	assert.equal(button.attrs.title, reasonsText);
+	button.click();
+	await new Promise(resolve => setImmediate(resolve));
+	const [status, reasons, grid, pager] = dialog.panel.children;
+	const [previous, next] = pager.children;
+	assert.equal(status.attrs.text, "Rows 1–30 of 31");
+	assert.equal(reasons.attrs.text, reasonsText);
+	assert.equal(previous.attrs.disabled, true);
+	assert.equal(next.attrs.disabled, false);
+	const rows = grid.children[0].children[1].children;
+	assert.deepEqual(rows[0].children.map(cell => cell.attrs.text),
+		["2 / 34", source, "4 / 9", "Pcs", "Archived rows disagree on quantity"]);
+	assert.deepEqual(rows[1].children.map(cell => cell.attrs.text), ["3", source, "1", "Pcs", "Several finished goods match"]);
+	next.click();
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(status.attrs.text, "Rows 31–31 of 31");
+	assert.equal(next.attrs.disabled, true);
+	assert.deepEqual(calls, [0, 30]);
 });
 
 test("the Selling total uses the chosen fiscal year and the detail uses the same scope", async () => {

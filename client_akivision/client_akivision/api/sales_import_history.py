@@ -25,6 +25,9 @@ KEY = "aki_sales_history"
 PAGE_SIZE = 50
 SNAPSHOT_DIRECTORY = ".aki-sales-history"
 
+ORDER_QUANTITY_HEADERS = ("订单数量", "订购数量", "订货数量", "下单数量", "Order Qty", "Order Quantity", "Ordered Quantity")
+DELIVERY_QUANTITY_HEADERS = ("发货数量", "送货数量", "出货数量", "Delivered Qty", "Delivered Quantity", "Shipped Quantity")
+
 COMMON_HEADERS = {
 	"company": ("公司", "Company"),
 	"customer": ("客户", "Customer"),
@@ -36,7 +39,7 @@ COMMON_HEADERS = {
 	"grand_total": ("含税总计", "整单含税金额", "Grand Total"),
 	"base_grand_total": ("本位币含税总计", "Grand Total (Company Currency)"),
 	"unclassified_total": ("整单金额", "整单总额", "Total Document Amount"),
-	"items.qty": ("数量", "发货数量", "送货数量", "Qty", "Quantity"),
+	"items.qty": ("数量", "Qty", "Quantity"),
 	"items.rate": ("含税单价", "单价(含税)", "Tax Inclusive Price", "Tax Inclusive Unit Price", "Unit Price (Incl. Tax)"),
 	"unclassified_rate": ("单价", "Unit Price", "Rate"),
 	"net_rate": ("不含税单价", "未含税单价", "未税单价", "税前单价", "单价(不含税)", "单价(未税)",
@@ -51,6 +54,7 @@ COMMON_HEADERS = {
 ORDER_HEADERS = {
 	"po_no": ("客户订单号", "客户采购订单号", "Customer Order No", "Customer PO No", "Customer's Purchase Order No"),
 	"transaction_date": ("日期", "订单日期", "Date", "Order Date", "Transaction Date"),
+	"items.qty": (*COMMON_HEADERS["items.qty"], *ORDER_QUANTITY_HEADERS),
 	"gross_amount": (*COMMON_HEADERS["gross_amount"], "订单含税金额", "Tax Inclusive Order Amount"),
 	"unclassified_amount": ("订单金额", "原表订单金额", "明细金额", "订单明细金额", "Order Amount",
 		"Source Sheet Order Amount", "Line Amount", "items.custom_excel_order_amount"),
@@ -58,6 +62,7 @@ ORDER_HEADERS = {
 DELIVERY_HEADERS = {
 	"custom_excel_delivery_no": ("送货单号", "原送货单号", "Delivery Note No", "Original Delivery Note No"),
 	"posting_date": ("日期", "送货日期", "发货日期", "过账日期", "Date", "Delivery Date", "Posting Date", "Delivery Note Date"),
+	"items.qty": (*COMMON_HEADERS["items.qty"], *DELIVERY_QUANTITY_HEADERS),
 	"gross_amount": (*COMMON_HEADERS["gross_amount"], "送货含税金额", "出货含税金额", "Tax Inclusive Delivery Amount"),
 	"unclassified_amount": ("送货金额", "出货金额", "发货金额", "Delivery Amount", "items.delivery_amount"),
 }
@@ -74,6 +79,8 @@ def _header(text):
 def source_columns(doctype, headers, *, extra_headers=None):
 	aliases = {**COMMON_HEADERS, **(ORDER_HEADERS if doctype == "Sales Order" else DELIVERY_HEADERS)}
 	aliases.update(extra_headers or {})
+	other_quantity = DELIVERY_QUANTITY_HEADERS if doctype == "Sales Order" else ORDER_QUANTITY_HEADERS
+	other_quantity = {_header(label) for label in other_quantity}
 	keys = {_header(label): field for field, labels in aliases.items() for label in (field, *labels)}
 	keys.update({
 		"custom_excel_customer_name": "customer_name", "items.amount": "unclassified_amount", "items.net_amount": "net_amount",
@@ -86,6 +93,17 @@ def source_columns(doctype, headers, *, extra_headers=None):
 		heading = _header(caption)
 		by_caption = keys.get(heading)
 		key = keys.get(field[1].lower()) if field else by_caption
+		if key == "items.qty" and heading in other_quantity:
+			# A source column explicitly describing the other quantity may be mislabeled as items.qty.
+			continue
+		if key == "original_order_no" and (table := TABLE_SUFFIX.search(caption)):
+			if (
+				"order_line" in aliases and table.group().strip().casefold() != "(yyyy-mm-dd)"
+				and heading in {"id", "编号", "name"}
+			):
+				key = "order_line"
+			else:
+				continue
 		if key in ("items.rate", "unclassified_rate"):
 			# Keep undetermined rates visible to the zero-price check.
 			key = by_caption if by_caption in ("items.rate", "net_rate") and heading != "items.rate" else "unclassified_rate"

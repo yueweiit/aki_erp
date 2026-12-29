@@ -11,11 +11,17 @@ import frappe
 from frappe.model import get_permitted_fields
 from frappe.permissions import get_role_permissions, get_user_permissions
 
-from client_akivision.client_akivision.api.data_import import _sales_excel_serial_date
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import sales_import_staging as staging
-from client_akivision.utils import access_policy, amount_protection, job_scope, order_record_permissions, temporary_customer
-
+from client_akivision.client_akivision.api.data_import import _sales_excel_serial_date
+from client_akivision.utils import (
+	access_policy,
+	amount_protection,
+	job_scope,
+	order_record_permissions,
+	temporary_customer,
+)
+from client_akivision.utils.sales_archive_items import ITEM_HEADERS, ItemLookup
 
 DOCUMENT_FIELDS = {
 	"Sales Order": ("transaction_date", "po_no"),
@@ -324,19 +330,9 @@ def sales_order_workbook_groups(book, companies, *, display_headers=None):
 	from client_akivision.client_akivision.api.sales_delivery_history import ORDER_LINE_HEADERS
 
 	headers = book["columns"]
-	columns = []
-	for index, key in archive.source_columns(
+	columns = archive.source_columns(
 		"Sales Order", headers, extra_headers={**ORIGINAL_ORDER_HEADERS, **ORDER_LINE_HEADERS},
-	):
-		caption = archive.FIELD_SUFFIX.sub("", normalize("NFKC", headers[index]).strip())
-		if key != "original_order_no" or not (table := archive.TABLE_SUFFIX.search(caption)):
-			columns.append((index, key))
-		# Standard exports can label child IDs "ID (Items)" without a field identifier.
-		elif (
-			table.group().strip().casefold() != "(yyyy-mm-dd)"
-			and archive._header(caption) in {"id", "编号", "name"}
-		):
-			columns.append((index, "order_line"))
+	)
 	if display_headers:
 		columns.extend((index, key) for index, key in archive.source_columns(
 			"Sales Order", headers, extra_headers=display_headers,
@@ -401,21 +397,63 @@ def _source_currency(rows):
 def _lines_by_source_id(rows):
 	"""Group an order's repeated child IDs and preserve independent rows without an ID."""
 	lines = defaultdict(list)
-	conflicts = set()
+	conflicts = defaultdict(set)
 	for number, row in rows:
-		ids = row.get("order_line", ())
-		line_id, conflict = _collapse(ids)
-		if conflict:
-			conflicts.update(_identity(value) for value in ids)
-		else:
-			lines[_identity(line_id) if line_id else number].append((number, row))
-	return [members for key, members in lines.items() if key not in conflicts], bool(conflicts)
+		ids = {_identity(value) for value in row.get("order_line", ()) if value}
+		key = min(ids) if ids else number
+		lines[key].append((number, row))
+		for other in ids - {key}:
+			conflicts[key].add(other)
+			conflicts[other].add(key)
+
+	# If two IDs appear on one row, keep that row and both sets of duplicate rows for review.
+	blocked = []
+	while conflicts:
+		pending = [next(iter(conflicts))]
+		members = []
+		while pending:
+			key = pending.pop()
+			if key in conflicts:
+				pending.extend(conflicts.pop(key))
+				members.extend(lines.pop(key, ()))
+		blocked.append(members)
+	return list(lines.values()), blocked
 
 
 def _merge_line_fields(rows, keys):
 	if len(rows) == 1:
 		return rows[0][1]
-	return {key: [value for _, row in rows for value in row[key]] for key in keys}
+	return {key: [value for _, row in rows for value in row.get(key, ())] for key in keys}
+
+
+@dataclass(frozen=True)
+class ArchiveItemLine:
+	rows: tuple[int, ...]
+	fields: dict
+	conflicting_id: bool
+
+	@property
+	def row(self):
+		return self.rows[0]
+
+
+def archive_item_lines(rows, detail_fields):
+	"""Build one logical item per explicit child ID, with its original Excel row numbers."""
+	lines, conflicts = _lines_by_source_id(
+		(number, fields) for number, fields in rows
+		if fields.get("order_line") or any(fields.get(key) for key in detail_fields)
+	)
+	result = []
+	for groups, conflicting_id in ((lines, False), (conflicts, True)):
+		for group in groups:
+			group.sort(key=lambda entry: entry[0])
+			keys = {key for _, fields in group for key in fields}
+			result.append(ArchiveItemLine(
+				tuple(number for number, _ in group),
+				defaultdict(list, _merge_line_fields(group, keys)),
+				conflicting_id,
+			))
+	return sorted(result, key=lambda line: line.row)
 
 
 def _amount(rows, base_currency, valid_currencies, confirmed_currency="", *, blank_rate_rows=frozenset()):
@@ -531,47 +569,89 @@ def _possible_overlaps(doctype, company, number_field, groups, traced):
 	return by_number, by_original
 
 
-def _product_quantity(fields, *, read_conversion_factor):
-	code, code_conflict = _collapse(fields["item_code"])
-	model, model_conflict = _collapse(fields["internal_model"])
-	unit, unit_conflict = _collapse(fields["uom"])
-	stock_unit, stock_conflict = _collapse(fields["stock_uom"])
-	qty = _single_amount(fields["ordered_qty"])
-	stock_qty = _single_amount(fields["stock_qty"])
-	if code_conflict or (not code and model_conflict) or unit_conflict or stock_conflict or any(
-		fields[key] and value is None
-		for key, value in (("ordered_qty", qty), ("stock_qty", stock_qty))
-	):
-		return "", "", "", None
-	if qty is not None and qty <= 0:
-		return "", "", "", None
-	if stock_qty and stock_qty > 0:
-		return code, model, stock_unit, stock_qty
-	if fields["conversion_factor"]:
-		factor = _single_amount(fields["conversion_factor"]) if read_conversion_factor else None
-		if not (factor and factor > 0 and qty and stock_unit):
-			return "", "", "", None
-		return code, model, stock_unit, qty * factor
-	return code, model, unit, qty
-
-
-def _product_lines(rows, *, read_conversion_factor):
-	keys = ("item_code", "internal_model", "uom", "ordered_qty", "stock_uom", "stock_qty", "conversion_factor")
-	lines, conflicting_ids = _lines_by_source_id(
-		(number, row) for number, row in rows if any(row.get(key) for key in (*keys, "detail", "order_line"))
+def archive_item_lookup(row, item_fields):
+	code, code_conflict = _collapse(row.get("item_code", ()))
+	model, model_conflict = _collapse(row.get("internal_model", ()))
+	if code_conflict or model_conflict:
+		return None
+	return ItemLookup(
+		model, code,
+		frozenset(row.get("item_name", ())) if "item_name" in item_fields else frozenset(),
+		frozenset(row.get("goods_name", ())) if "custom_excel_goods_name" in item_fields else frozenset(),
 	)
-	result = [
-		_product_quantity(_merge_line_fields(line, keys), read_conversion_factor=read_conversion_factor)
-		for line in lines
-	]
-	if conflicting_ids:
-		result.append(("", "", "", None))
-	return result
+
+
+PRODUCT_HEADERS = {
+	**ITEM_HEADERS,
+	"stock_uom": ("items.stock_uom", "库存单位", "库存计量单位", "Stock UOM"),
+	"stock_qty": ("items.stock_qty", "数量(库存单位)", "库存单位数量", "按库存单位的数量", "Qty as per Stock UOM"),
+	"conversion_factor": ("items.conversion_factor", "单位换算系数", "换算系数", "UOM Conversion Factor"),
+}
+
+
+def _product_quantity(fields, *, read_conversion_factor):
+	uom, unit_conflict = _collapse(fields.get("uom", ()))
+	stock_uom, stock_conflict = _collapse(fields.get("stock_uom", ()))
+	qty = _single_amount(fields.get("items.qty", ()))
+	stock_qty = _single_amount(fields.get("stock_qty", ()))
+	if unit_conflict or stock_conflict:
+		return None, "", "conflicting_line"
+	if (
+		(qty is None and fields.get("items.qty")) or (stock_qty is None and fields.get("stock_qty"))
+		or (qty is not None and qty <= 0)
+	):
+		return None, "", "invalid_quantity"
+	if stock_qty and stock_qty > 0:
+		qty, uom = stock_qty, stock_uom
+	elif factors := fields.get("conversion_factor"):
+		if not qty:
+			return None, "", "invalid_quantity"
+		factor = _single_amount(factors) if read_conversion_factor else None
+		if not factor or factor < 0:
+			return None, "", "invalid_conversion"
+		qty, uom = qty * factor, stock_uom
+	if not qty:
+		return None, "", "invalid_quantity"
+	if not uom:
+		return None, "", "missing_uom"
+	return qty, uom, ""
+
+
+def _product_line(line, item_fields):
+	fields = line.fields
+	lookup = archive_item_lookup(fields, item_fields)
+	conflicting_qty = next((
+		key for key in ("items.qty", "stock_qty") if len({_decimal(value) for value in fields[key]} - {None}) > 1
+	), None)
+	if conflicting_qty:
+		qty, uom, issue = None, "", "quantity_conflict"
+	else:
+		qty, uom, issue = _product_quantity(fields, read_conversion_factor="conversion_factor" in item_fields)
+	if line.conflicting_id:
+		issue = "conflicting_line"
+	elif lookup is None:
+		issue = "product_conflict"
+	on_stock_basis = conflicting_qty == "stock_qty" or (not fields["items.qty"] and bool(fields["stock_qty"]))
+
+	def original(key):
+		return " / ".join(dict.fromkeys(fields[key]))
+
+	return frappe._dict(
+		row=line.row, source_rows=line.rows, lookup=lookup, quantity=qty, uom=uom,
+		source_item_code=original("item_code"),
+		source_quantity=original("stock_qty" if on_stock_basis else "items.qty"),
+		source_uom=original("stock_uom" if on_stock_basis else "uom"),
+		issue=issue,
+	)
+
+
+def _product_lines(rows, item_fields):
+	return [_product_line(line, item_fields) for line in archive_item_lines(rows, (*PRODUCT_HEADERS, "detail", "items.qty"))]
 
 
 def get_archive_orders(doctype, company, base_currency, *, include_closed=False, read_amounts=True,
 	with_customer_key=False, delivery_dates=None, product_line_fields=None, allow_sales_lead=False):
-	from client_akivision.client_akivision.api.sales_delivery_history import DELIVERY_HEADERS, ITEM_HEADERS, document_state
+	from client_akivision.client_akivision.api.sales_delivery_history import document_state
 
 	is_sales_order = doctype == "Sales Order"
 	with_product_lines = product_line_fields is not None
@@ -582,14 +662,7 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 			and not _archive_role_allows_company(doctype, company, frappe.session.user, include_children=True)
 		):
 			return [], False
-		display_headers = {
-			**ITEM_HEADERS,
-			"internal_model": DELIVERY_HEADERS["internal_model"],
-			"ordered_qty": ("items.qty", "数量", "订单数量", "订购数量", "Qty", "Quantity", "Ordered Quantity"),
-			"stock_uom": ("items.stock_uom", "库存单位", "库存计量单位", "Stock UOM"),
-			"stock_qty": ("items.stock_qty", "数量(库存单位)", "库存单位数量", "按库存单位的数量", "Qty as per Stock UOM"),
-			"conversion_factor": ("items.conversion_factor", "单位换算系数", "换算系数", "UOM Conversion Factor"),
-		}
+		display_headers = PRODUCT_HEADERS
 	selected_archive = None
 	try:
 		selected_archive = resolve_order_archive(doctype, company=company, allow_sales_lead=allow_sales_lead)
@@ -724,16 +797,16 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		if with_customer_key:
 			customer_id = next((member.customer_id for member in members if member.customer_id in readable_customers), "")
 			order.customer_key = f"customer:{customer_id}" if customer_id else f"archive:{_identity(party or label)}"
-		if with_product_lines and order.counted:
-			order.product_lines = _product_lines(
-				group_rows, read_conversion_factor="conversion_factor" in product_line_fields,
-			)
+		if with_product_lines:
+			order.product_lines = _product_lines(group_rows, product_line_fields)
 		result.append(order)
 
 	if is_sales_order and delivery_dates:
 		selected = {row.row for row in result if row.counted and row.date and delivery_dates[0] <= row.date <= delivery_dates[1]}
 		if selected:
-			from client_akivision.client_akivision.api.unified_delivery_notes import archived_order_delivery_statuses
+			from client_akivision.client_akivision.api.unified_delivery_notes import (
+				archived_order_delivery_statuses,
+			)
 
 			statuses = archived_order_delivery_statuses(frappe._dict(book=book, state=state, task=task), selected)
 			for row in result:

@@ -12,7 +12,7 @@ from frappe.utils import cint
 from client_akivision.client_akivision.api import sales_delivery_history as reconciliation
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import unified_sales_orders as orders
-from client_akivision.utils import amount_protection, fulfilment_tasks, job_scope
+from client_akivision.utils import amount_protection, fulfilment_tasks, job_scope, sales_archive_items
 from client_akivision.utils import sales_dashboard_history as history
 from client_akivision.utils.delivery_note_number import visible_delivery_number
 
@@ -287,26 +287,24 @@ def _formal_order_candidates(deliveries, linked_orders):
 	) for doc in headers}
 
 
-def _resolve_archive_items(lines, doctype):
-	from client_akivision.client_akivision.api.sales_document_batch import ItemLookup, _item_matches
-
-	permitted = set(get_permitted_fields("Item")) if frappe.has_permission("Item", "read") else set()
-	read_model = "custom_internal_model" in permitted
-	lookups = []
+def _apply_archive_item_matches(lines, doctype, item_fields):
+	matches = sales_archive_items.resolve_items({row.lookup for row in lines if row.lookup is not None}, doctype, item_fields)
 	for row in lines:
-		if not (row.item_code or row.internal_model):
-			continue
-		if not permitted or (row.internal_model and not read_model):
-			row.item_code, row.review = None, True
-			continue
-		names = frozenset([row.goods_name]) if row.goods_name and "item_name" in permitted else frozenset()
-		lookups.append((row, ItemLookup(row.internal_model, row.item_code, names)))
-	if not lookups:
+		if row.lookup is not None:
+			row.item_code, issue = matches[row.lookup]
+			row.review = row.review or bool(issue)
+
+
+def _resolve_delivery_items(lines):
+	if not lines:
 		return
-	matches = _item_matches({key for _, key in lookups}, doctype, match_models=read_model)
-	for row, key in lookups:
-		row.item_code = matches[key][0]
-		row.review = row.review or not row.item_code
+	fields = orders._readable_child_fields(ITEM_DOCTYPE, "items", DOCTYPE)
+	for row in lines:
+		names = frozenset([row.goods_name]) if row.goods_name and "item_name" in fields else frozenset()
+		row.lookup = sales_archive_items.ItemLookup(row.internal_model, row.item_code, names) if (
+			row.item_code or row.internal_model
+		) else None
+	_apply_archive_item_matches(lines, DOCTYPE, fields)
 
 
 def _posted_line_matches(record, items):
@@ -360,7 +358,8 @@ def _history_matches(archived_orders, order_task, deliveries, *, order_companies
 		return {}
 	if not ORDER_LINK_FIELDS <= set(get_permitted_fields("Sales Order")):
 		return {}
-	if not ORDER_LINE_FIELDS <= orders._readable_child_fields(orders.ITEM_DOCTYPE, "items"):
+	item_fields = orders._readable_child_fields(orders.ITEM_DOCTYPE, "items")
+	if not ORDER_LINE_FIELDS <= item_fields:
 		return {}
 	companies = {record.summary["company"] for record in deliveries if record.summary["company"]}
 	allowed = companies.intersection(order_companies) if order_companies else {
@@ -368,7 +367,7 @@ def _history_matches(archived_orders, order_task, deliveries, *, order_companies
 	}
 	archived_orders = [order for order in archived_orders if order.summary["company"] in allowed]
 	linked, uncertain = reconciliation.trace_documents(archived_orders, order_task, "Sales Order") if archived_orders else ({}, set())
-	_resolve_archive_items([line for record in deliveries if record.active for line in record.lines], DOCTYPE)
+	_resolve_delivery_items([line for record in deliveries if record.active for line in record.lines])
 	_attach_posted_items(deliveries)
 	formal = _formal_order_candidates([record for record in deliveries if record.active], linked)
 	candidates, archived_lines = list(formal.values()), []
@@ -382,16 +381,15 @@ def _history_matches(archived_orders, order_task, deliveries, *, order_companies
 		if reconciliation.document_state(record.rows):
 			continue
 		lines = []
-		for index, row in orders._archive_item_rows(record.rows):
-			code, code_conflict = history._collapse(row["item_code"])
+		for archive_line in record.item_lines:
+			row = archive_line.fields
 			unit, unit_conflict = history._collapse(row["uom"])
 			line_id, id_conflict = history._collapse(row["order_line"])
-			model, model_conflict = history._collapse(row["internal_model"])
+			lookup = history.archive_item_lookup(row, item_fields)
 			lines.append(frappe._dict(
-				row=index, item_code=code, uom=unit, order_line=line_id,
-				internal_model=model, goods_name=history._collapse(row["goods_name"] or row["item_name"])[0],
+				row=archive_line.row, item_code=None, lookup=lookup, uom=unit, order_line=line_id,
 				qty=history._single_amount(row["items.qty"]),
-				review=code_conflict or unit_conflict or id_conflict or model_conflict,
+				review=archive_line.conflicting_id or lookup is None or unit_conflict or id_conflict,
 			))
 		candidates.append(frappe._dict(
 			key=("archive", key), reference={"source": "archive", "number": summary["number"], **summary["history"][0]},
@@ -399,7 +397,7 @@ def _history_matches(archived_orders, order_task, deliveries, *, order_companies
 			date=summary["date"], lines=lines, review=record.source_review or key in uncertain,
 		))
 		archived_lines.extend(lines)
-	_resolve_archive_items(archived_lines, "Sales Order")
+	_apply_archive_item_matches(archived_lines, "Sales Order", item_fields)
 	return reconciliation.match_deliveries(deliveries, candidates, po_companies=allowed)
 
 
@@ -430,13 +428,14 @@ def _history_progress(archived_orders, order_task, *, order_companies=(), delive
 	return _history_matches(archived_orders, order_task, [*deliveries, *traced.values()], order_companies=order_companies)
 
 
-def _archived_progress_item(record, index, row, progress, *, with_deliveries=False):
-	value = progress.get(("archive", record.origins[0], index))
+def _archived_progress_item(record, line, progress, *, with_deliveries=False):
+	value = progress.get(("archive", record.origins[0], line.row))
+	row = line.fields
 	qty = history._single_amount(row["items.qty"])
 	result = {
 		"qty": qty, "uom": history._collapse(row["uom"])[0],
 		"matched_qty": value.qty if value else None,
-		"review": not value or value.review or value.qty is None or qty is None or not 0 <= value.qty <= qty,
+		"review": line.conflicting_id or not value or value.review or value.qty is None or qty is None or not 0 <= value.qty <= qty,
 	}
 	if with_deliveries:
 		result["deliveries"] = value.deliveries if value else []
@@ -458,8 +457,7 @@ def archived_order_delivery_statuses(snapshot, selected):
 		key = record.origins[0]
 		if key not in selected:
 			continue
-		lines = [_archived_progress_item(record, index, row, progress)
-			for index, row in orders._archive_item_rows(record.rows)]
+		lines = [_archived_progress_item(record, line, progress) for line in record.item_lines]
 		if not lines or any(line["review"] or line["qty"] <= 0 for line in lines):
 			continue
 		if all(line["matched_qty"] == line["qty"] for line in lines):
@@ -486,8 +484,8 @@ def add_archive_progress(page, archived_orders, task, *, order_companies=None):
 			progress = _history_progress(archived_orders, task, order_companies=order_companies,
 				delivery_companies=archive_companies)
 	for record in records:
-		for item, (index, row) in zip(record.summary["items"], orders._archive_item_rows(record.rows), strict=True):
-			item["delivery_progress"] = _archived_progress_item(record, index, row, progress)
+		for item, line in zip(record.summary["items"], record.item_lines, strict=True):
+			item["delivery_progress"] = _archived_progress_item(record, line, progress)
 
 
 @frappe.whitelist(methods=["GET"])
@@ -782,10 +780,10 @@ def get_order_delivery_progress(sales_order: str = "", row: int = 0, source_hash
 			progress = _history_progress(records, snapshot.task, order_companies=snapshot.companies,
 				delivery_companies=delivery_archive_companies)
 			items = []
-			for index, line in orders._archive_item_rows(record.rows):
-				item = _archived_progress_item(record, index, line, progress, with_deliveries=True)
-				item["item_code"] = history._collapse(line["item_code"])[0]
-				item["item_name"] = history._collapse(line["goods_name"] or line["item_name"])[0]
+			for line in record.item_lines:
+				item = _archived_progress_item(record, line, progress, with_deliveries=True)
+				item["item_code"] = history._collapse(line.fields["item_code"])[0]
+				item["item_name"] = history._collapse(line.fields["goods_name"] or line.fields["item_name"])[0]
 				items.append(item)
 			return {"source": "archive", "items": items}
 	frappe.throw(_("This historical order was not found."), frappe.DoesNotExistError)

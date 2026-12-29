@@ -2039,6 +2039,23 @@ Ranked by ordered quantity,按订购数量排名
 Less than {0},小于 {0}
 Verified archived order lines included.,已纳入可核实的历史订单明细。
 Some archived order lines could not be verified.,部分历史订单明细待核对，暂未计入。
+{0} archived order lines included,已计入历史明细 {0} 行
+{0} archived order lines to review,待核对 {0} 行
+Archived order lines to review,待核对的历史订单明细
+Reason not included,未计入原因
+No product details found,未找到产品明细
+Conflicting product identifiers,原表中的物料编码或机种存在冲突
+Conflicting archived line values,原表明细数据存在冲突
+Archived rows disagree on quantity,原表明细数量存在冲突
+Missing product code or internal model,缺少产品代码或内部机种
+No accessible product matches,未匹配到可查看的物料
+Several finished goods match,存在多个匹配成品
+Missing or invalid ordered quantity,缺少订购数量或数量无效
+Missing quantity unit,缺少数量单位
+Archived unit conversion cannot be verified,归档单位换算系数无法核实
+Stock unit cannot be verified,库存单位无法核实
+No usable conversion to the stock unit,缺少有效的库存单位换算关系
+Unable to load the archived order lines.,无法加载历史订单明细。
 Unable to load the product ranking.,暂时无法读取热销产品榜单。
 Sales Order Dashboard,销售订单数据面板
 Through Month,截至月份

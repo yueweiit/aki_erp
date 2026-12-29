@@ -98,3 +98,20 @@ Unread notifications: {0},Unread notifications: {0}
 Notification details and calendar events are hidden during temporary amount protection.,Notification details and calendar events are hidden during temporary amount protection.
 No business links are available in this workspace.,No business links are available in this workspace.
 Workspace could not load.,Workspace could not load.
+{0} archived order lines included,{0} archived order lines included
+{0} archived order lines to review,{0} archived order lines to review
+Archived order lines to review,Archived order lines to review
+Reason not included,Reason not included
+No product details found,No product details found
+Conflicting product identifiers,Conflicting product identifiers
+Conflicting archived line values,Conflicting archived line values
+Archived rows disagree on quantity,Archived rows disagree on quantity
+Missing product code or internal model,Missing product code or internal model
+No accessible product matches,No accessible product matches
+Several finished goods match,Several finished goods match
+Missing or invalid ordered quantity,Missing or invalid ordered quantity
+Missing quantity unit,Missing quantity unit
+Archived unit conversion cannot be verified,Archived unit conversion cannot be verified
+Stock unit cannot be verified,Stock unit cannot be verified
+No usable conversion to the stock unit,No usable conversion to the stock unit
+Unable to load the archived order lines.,Unable to load the archived order lines.

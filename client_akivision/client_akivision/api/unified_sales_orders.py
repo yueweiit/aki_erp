@@ -8,13 +8,13 @@ import frappe
 from frappe import _
 from frappe.model import get_permitted_fields
 from frappe.query_builder.functions import Cast, Coalesce, Lower
-from frappe.utils import cint, flt, getdate
+from frappe.utils import cint, create_batch, flt, getdate
 from pypika.terms import Criterion
 
 from client_akivision.client_akivision.api import sales_import_history as archive
-from client_akivision.client_akivision.api.sales_delivery_history import ITEM_HEADERS, ORDER_LINE_HEADERS
+from client_akivision.client_akivision.api.sales_delivery_history import ORDER_LINE_HEADERS
 from client_akivision.client_akivision.api.sales_import_staging import completed_documents
-from client_akivision.utils import amount_protection, fulfilment_tasks
+from client_akivision.utils import amount_protection, fulfilment_tasks, sales_archive_items
 from client_akivision.utils import sales_dashboard_history as history
 
 DOCTYPE = "Sales Order"
@@ -33,13 +33,10 @@ AMOUNT_FIELDS = {"base_grand_total", "grand_total", "currency"}
 ITEM_FIELDS = ("item_code", "item_name", "custom_excel_goods_name", "custom_external_model", "qty")
 ITEM_MODEL_FIELDS = ("custom_internal_model", "custom_external_model")
 ARCHIVE_DISPLAY_HEADERS = {
-	**ITEM_HEADERS,
+	**sales_archive_items.ITEM_HEADERS,
 	**ORDER_LINE_HEADERS,
-	"internal_model": ("内部机种", "内部型号", "内部机号", "items.custom_internal_model"),
 	"external_model": ("外部型号", "items.custom_external_model", "custom_external_model"),
 	"source_model": ("型号", "Model", "items.custom_excel_model"),
-	"goods_name": ("货物名称", "Goods Name", "items.custom_excel_goods_name"),
-	"item_name": ("物料名称", "商品名称", "产品名称", "Item Name", "Product Name", "items.item_name"),
 	"sales_person": ("业务员", "业务人员", "Sales Person", "custom_excel_sales_person", "custom_sales_person"),
 	"delivery_date": ("订单交货日期", "订单交期", "交货日期", "Delivery Date"),
 }
@@ -79,6 +76,7 @@ class ArchivedOrder:
 	search_values: tuple[str, ...]
 	rows: tuple = ()
 	source_review: bool = False
+	item_lines: tuple[history.ArchiveItemLine, ...] = ()
 
 
 def _check_read():
@@ -194,26 +192,21 @@ def _readable_customers(ids):
 	)}
 
 
-def _archive_item_rows(rows):
-	for index, row in rows:
-		if any(row[key] for key in (
-			"detail", "internal_model", "external_model", "source_model", "goods_name", "item_name",
-			"item_code", "items.qty", "items.rate", "net_rate", "unclassified_rate",
-		)):
-			yield index, row
-
-
-def _archived_items(rows, read_prices, zero_rates):
+def _archived_items(lines, read_prices, zero_rates):
 	items = []
-	for index, row in _archive_item_rows(rows):
+	for line in lines:
+		row = line.fields
+		qty = history._single_amount(row["items.qty"])
 		item = {
 			"internal_model": history._collapse(row["internal_model"])[0],
 			"external_model": history._collapse(row["external_model"] or row["source_model"])[0],
 			"goods_name": history._collapse(row["goods_name"] or row["item_name"])[0],
-			"qty": history._single_amount(row["items.qty"]),
+			"qty": qty,
 		}
+		if line.conflicting_id or (row["items.qty"] and qty is None):
+			item["review"] = True
 		if read_prices:
-			item["unit_price"] = 0 if index in zero_rates else history._single_amount(row["items.rate"])
+			item["unit_price"] = 0 if zero_rates.intersection(line.rows) else history._single_amount(row["items.rate"])
 		items.append(item)
 	return items
 
@@ -299,6 +292,10 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True,
 			dates = {history._date(value) for value in values["transaction_date"]}
 			day = next(iter(dates)) if len(dates) == 1 else None
 			zero_rates &= visible_blank_rates
+		item_lines = tuple(history.archive_item_lines(rows, (
+			"detail", "internal_model", "external_model", "source_model", "goods_name", "item_name",
+			"item_code", "items.qty", "items.rate", "net_rate", "unclassified_rate",
+		)))
 		summary = {
 			"source": "archive", "number": "" if original_conflict else original,
 			"po_no": po if read_po_no and not po_conflict else "",
@@ -309,7 +306,7 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True,
 			"unit_price_currency": price_currency,
 			"review": identity_review or status_conflict,
 			"sales_person": list(dict.fromkeys(value for _, row in rows for value in row["sales_person"])) if read_sales_person else [],
-			"items": _archived_items(rows, read_prices, zero_rates),
+			"items": _archived_items(item_lines, read_prices, zero_rates),
 			"history": [{"row": origins[0], "source_hash": state["source_hash"]}],
 		}
 		if read_delivery_date:
@@ -319,7 +316,7 @@ def _archived_orders(book, state, read_amounts, *, read_prices, read_po_no=True,
 			if value and col in search_columns)
 		yield ArchivedOrder(
 			summary, origins, party, (*search, *(str(v) for v in customer.values() if v)),
-			tuple(rows), source_review=summary["review"],
+			tuple(rows), source_review=summary["review"], item_lines=item_lines,
 		)
 
 
@@ -564,9 +561,52 @@ def _readable_item_models(codes):
 	fields = [field for field in ITEM_MODEL_FIELDS if field in permitted]
 	if not fields:
 		return {}
-	return {row.name: row for row in frappe.get_list(
-		"Item", fields=["name", *fields], filters={"name": ["in", sorted(codes)]}, page_length=0,
-	)}
+	return {
+		row.name: row
+		for batch in create_batch(sorted(codes), 500)
+		for row in frappe.get_list("Item", fields=["name", *fields], filters={"name": ["in", batch]}, page_length=0)
+	}
+
+
+def _add_archive_item_models(records, item_fields, *, searchable=False):
+	if "item_code" not in item_fields:
+		return
+	entries = []
+	for record in records:
+		for item, line in zip(record.summary["items"], record.item_lines, strict=True):
+			if line.conflicting_id:
+				continue
+			lookup = history.archive_item_lookup(line.fields, item_fields)
+			if lookup and (lookup.code or lookup.model):
+				entries.append((record, item, lookup))
+	if not entries:
+		return
+
+	matches = sales_archive_items.resolve_items({lookup for _, _, lookup in entries}, DOCTYPE, item_fields)
+	codes = {code for code, _issue in matches.values() if code}
+	if not codes:
+		return
+	masters = _readable_item_models(codes)
+	meta = frappe.get_meta(ITEM_DOCTYPE)
+	model_fields = {
+		key: field for key, field in (("internal_model", "custom_internal_model"), ("external_model", "custom_external_model"))
+		if field in item_fields or not meta.has_field(field)
+	}
+	search_values = defaultdict(list)
+	for record, item, lookup in entries:
+		code, _issue = matches[lookup]
+		if not code:
+			continue
+		item["item_code"] = code
+		master = masters.get(code, {})
+		for key, field in model_fields.items():
+			if not item[key]:
+				item[key] = master.get(field) or ""
+		if searchable:
+			search_values[record.origins[0]].extend((code, *(item[key] for key in model_fields if item[key])))
+	if searchable:
+		for record in records:
+			record.search_values += tuple(search_values[record.origins[0]])
 
 
 @frappe.whitelist(methods=["GET"])
@@ -730,6 +770,8 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 					read_prices=read_prices, read_po_no=read_po_no, read_sales_person=read_sales_person,
 					read_delivery_date="delivery_date" in fields, supervisor_companies=selected_archive.companies,
 					visible_columns=visible_columns, parent_fields=fields, require_verified_company=protected and read_amounts))
+				if term:
+					_add_archive_item_models(all_historical, item_fields, searchable=True)
 				historical = list(_select_archive(all_historical, term, company, first_date, last_date,
 					po_no=po_no, sales_person=sales_person))
 				historical, confirmed = _link_archive_orders(historical, selected_archive.task, fields, filters, search,
@@ -763,11 +805,12 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 	page = rows[offset:offset + limit]
 	fulfilment_tasks.annotate_sales_steps(page, stage, company)
 	_add_formal_details(page, item_fields, read_prices)
-	if selected_archive and selected_archive.task and any(
-		row["source"] == "archive" for row in page
-	):
+	visible_archive_rows = {row["history"][0]["row"] for row in page if row["source"] == "archive"}
+	if selected_archive and selected_archive.task and visible_archive_rows:
 		from client_akivision.client_akivision.api.unified_delivery_notes import add_archive_progress
 
+		if not term:
+			_add_archive_item_models([order for order in historical if order.origins[0] in visible_archive_rows], item_fields)
 		add_archive_progress(page, all_historical, selected_archive.task, order_companies=selected_archive.companies)
 	return {"rows": page, "total": len(historical) + official_count,
 		"owner_export_total": _owner_export_total(DOCTYPE, filters, search, official_count, export_filters),

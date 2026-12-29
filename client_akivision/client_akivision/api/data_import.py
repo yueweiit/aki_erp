@@ -28,6 +28,7 @@ from frappe.core.doctype.data_import.importer import (
 )
 from frappe.utils import cint, create_batch, escape_html, flt, get_time, getdate, guess_date_format, now, strip_html
 from frappe.utils.background_jobs import get_job_status, is_job_enqueued
+from frappe.utils.caching import request_cache
 from frappe.utils.csvutils import read_csv_content
 from frappe.utils.file_manager import get_content_hash
 from frappe.utils.xlsxutils import read_xls_file_from_attached_file, read_xlsx_file_from_attached_file as _read_xlsx_file
@@ -1424,15 +1425,46 @@ def _excel_text(value):
 	return str(value).strip()
 
 
+class _CollatedItemInput(Cast):
+	def __init__(self, value, character_set, collation):
+		super().__init__(value, f"CHAR CHARACTER SET {character_set}")
+		self.collation = collation
+
+	def get_function_sql(self, **kwargs):
+		return f"{super().get_function_sql(**kwargs)} COLLATE {self.collation}"
+
+
+@request_cache
+def _sales_item_column_collations():
+	# The MySQL client can assign a different collation to derived columns than the Item columns use.
+	return {
+		field: (charset, collation)
+		for field, charset, collation in frappe.db.sql("""
+			select column_name, character_set_name, collation_name
+			from information_schema.columns
+			where table_schema = database() and table_name = 'tabItem'
+			and column_name in ('name', 'item_code', 'item_name', 'custom_internal_model')
+		""")
+		if all(value and re.fullmatch(r"[A-Za-z0-9_]+", value) for value in (charset, collation))
+	}
+
+
 def _find_sales_import_items(values, fieldname, *, for_update, finished_model=False):
 	"""Associate candidates with each input using the Item column's comparison rules."""
+	if not values:
+		return {}
 	item = frappe.qb.DocType("Item")
-	postgres = frappe.db.db_type == "postgres"
+	db_type = frappe.db.db_type
+	postgres = db_type == "postgres"
 	cast_type = "TEXT" if postgres else "CHAR"
+	collation = _sales_item_column_collations().get(fieldname) if db_type == "mariadb" else None
 	lookup = _trimmed_model(item[fieldname]) if finished_model else item[fieldname]
 	matches = defaultdict(list)
 	for batch in create_batch(values, 500):
-		sources = [frappe.qb.select(Cast(value, cast_type).as_("lookup_value")) for value in batch]
+		sources = [
+			frappe.qb.select((_CollatedItemInput(value, *collation) if collation else Cast(value, cast_type)).as_("lookup_value"))
+			for value in batch
+		]
 		inputs = sources[0]
 		for source in sources[1:]:
 			inputs = inputs.union_all(source)

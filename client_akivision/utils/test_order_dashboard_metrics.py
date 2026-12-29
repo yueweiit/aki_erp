@@ -38,8 +38,9 @@ class TestOrderDashboardMetrics(TestCase):
 			patch.object(ranking, "_can_read", return_value=False),
 			patch.object(ranking, "_sales_scope") as scope_lookup,
 		):
-			with self.assertRaises(frappe.PermissionError):
-				ranking.get_sales_product_ranking()
+			for method in (ranking.get_sales_product_ranking, ranking.get_sales_product_ranking_reviews):
+				with self.assertRaises(frappe.PermissionError):
+					method()
 			scope_lookup.assert_not_called()
 			frappe.clear_messages()
 
@@ -292,6 +293,9 @@ class TestOrderDashboardMetrics(TestCase):
 			)),
 			patch.object(ranking, "_item_masters", return_value={item_code: frappe._dict(stock_uom="Nos")}),
 			patch.object(ranking, "_item_conversions", return_value={}),
+			patch.object(ranking.sales_archive_items, "resolve_items", side_effect=lambda keys, *_: {
+				key: (key.code, None) for key in keys
+			}),
 		)
 		with ExitStack() as context:
 			for fixture in patches:
@@ -306,6 +310,10 @@ class TestOrderDashboardMetrics(TestCase):
 			self.assertEqual(result["rows"][0]["quantity"], 3516)
 			self.assertTrue(result["history_included"])
 			self.assertTrue(result["history_incomplete"])
+			self.assertEqual(result["history_included_count"], 1)
+			reviews = ranking.get_sales_product_ranking_reviews()
+			self.assertEqual(reviews["reasons"], {"missing_uom": 1, "overlap": 1})
+			self.assertEqual([row["quantity"] for row in reviews["rows"]], ["9", "500"])
 
 			details = metrics.get_sales_dashboard_details(card_name=card.name, source="archive")
 			counted, = [row for row in details["rows"] if row.counted]
@@ -324,6 +332,8 @@ class TestOrderDashboardMetrics(TestCase):
 
 			reads = read.call_count
 			self.assertEqual(history.get_archive_orders("Sales Order", other_company, "CNY", allow_sales_lead=True), ([], False))
+			with patch.object(ranking, "_sales_scope", return_value=frappe._dict(scope, company=other_company)):
+				self.assertEqual(ranking.get_sales_product_ranking_reviews()["total"], 0)
 			with patch.object(history.job_scope, "sales_lead_companies", return_value=frozenset()):
 				self.assertEqual(metrics.get_order_card(card.name)["value"], 7)
 				self.assertEqual(ranking.get_sales_product_ranking()["rows"][0]["quantity"], 3493)
