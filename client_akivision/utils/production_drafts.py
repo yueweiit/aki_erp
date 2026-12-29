@@ -461,6 +461,7 @@ def changed(doc, method=None):
 def retry(work_order: str):
 	work = frappe.get_doc("Work Order", work_order)
 	work.check_permission("read")
+	work.check_permission("write")
 	frappe.has_permission("Stock Entry", "create", throw=True)
 	if not managed(work) or not set(frappe.get_roles()).intersection(("Manufacturing User", "Manufacturing Manager", "System Manager")):
 		frappe.throw(_("You do not have access to this production action."), frappe.PermissionError)

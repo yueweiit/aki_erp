@@ -101,7 +101,7 @@ def _sales_order_readers(order, previous=()):
 	return readers
 
 
-def document_link_conditions(doctype, user, *, include_parent=False):
+def document_link_conditions(doctype, user, *, include_parent=False, parent=None):
 	"""Check stored links in bulk. Read queries already check parent links unless shared."""
 	allowed = {
 		target: values
@@ -115,7 +115,8 @@ def document_link_conditions(doctype, user, *, include_parent=False):
 		for values in allowed.values():
 			values.append("")
 
-	parent = frappe.qb.DocType(doctype)
+	if parent is None:
+		parent = frappe.qb.DocType(doctype)
 	conditions = []
 	if include_parent:
 		if doctype in allowed:

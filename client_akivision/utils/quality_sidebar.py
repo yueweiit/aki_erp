@@ -17,10 +17,12 @@ def sync_quality_sidebar_entries():
 		fields=["name", "idx", "label", "type", *SIDEBAR_ROUTE_FIELDS], order_by="idx, creation")
 	target = _ensure_single_link(items, link_type="Report", link_to="Quality Nonconforming Items",
 		label="质量不合格", icon="clipboard-x", child=0, parent="Quality")
-	ordered = [item for item in items if item.name != target.name]
+	work = _ensure_single_link(items, link_type="DocType", link_to="Work Order",
+		label="Work Order", icon="clipboard-list", child=0, parent="Quality")
+	ordered = [item for item in items if item.name not in {work.name, target.name}]
 	index = next((i + 1 for i, item in enumerate(ordered)
 		if item.link_type == "DocType" and item.link_to == "Quality Inspection"), 0)
-	ordered.insert(index, target)
+	ordered[index:index] = [work, target]
 	setup = next((item for item in ordered
 		if item.type == "Section Break" and item.label in {"Setup", "设置"}), None)
 	if setup:

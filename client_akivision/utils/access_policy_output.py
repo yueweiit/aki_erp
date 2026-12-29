@@ -11,6 +11,25 @@ from client_akivision.utils.access_policy_setup import operation_doctypes, prote
 from client_akivision.utils.item_categories import product_table_filters
 
 
+class WorkOrderAdditionalItemsMixin:
+	"""Apply cost protection when Frappe recomputes the virtual child tables."""
+
+	@property
+	def non_stock_items(self):
+		return _mask_additional_item_costs(super().non_stock_items)
+
+	@property
+	def secondary_items(self):
+		return _mask_additional_item_costs(super().secondary_items)
+
+
+def _mask_additional_item_costs(rows):
+	if policy.protect_amounts():
+		for row in rows:
+			row.update({"rate": None, "amount": None})
+	return rows
+
+
 def export_permission_filters(doctype):
 	frappe.has_permission(doctype, "read", throw=True)
 	if frappe.permissions.can_export(doctype):

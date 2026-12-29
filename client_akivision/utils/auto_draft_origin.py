@@ -173,6 +173,11 @@ def make_work_order_stock_entry(
 ):
 	from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
 
+	from client_akivision.utils import quality_work_orders
+
+	if quality_work_orders.applies(frappe.session.user, "read"):
+		frappe.has_permission("Work Order", "write", doc=work_order_id, throw=True)
+		frappe.has_permission("Stock Entry", "create", throw=True)
 	values = make_stock_entry(
 		work_order_id, purpose, qty, target_warehouse, is_additional_transfer_entry, source_stock_entry
 	)

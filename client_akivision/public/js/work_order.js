@@ -11,13 +11,19 @@ frappe.ui.form.on("Work Order", {
 		frappe.aki_customer_order.mount(frm, frm.doc, field.$wrapper, field);
 		frappe.aki_customer_order.loadMapped(frm);
 		apply_work_order_single_row_layout(frm);
-		add_bom_version_switch(frm);
 		hide_work_order_pricing_fields(frm);
 		sync_live_work_order_state(frm);
 		frm.set_df_property("lead_time", "hidden", 1);
+		schedule_connections_tab_render(frm);
+		if (!frm.is_new() && frappe.user.has_role("AKI Quality Work Order Reader") && !frm.has_perm("write")) {
+			// The native refresh adds production actions even for a read-only viewer.
+			frm.clear_custom_buttons();
+			if (frm.doc.docstatus === 0) frm.set_intro("");
+			return;
+		}
+		add_bom_version_switch(frm);
 		set_default_labor_rate(frm);
 		add_labor_settings_button(frm);
-		schedule_connections_tab_render(frm);
 		setup_production_completion_flow(frm);
 		if (!frm.is_new() && frm.doc.docstatus !== 2) {
 			frm.add_custom_button(__("生成产品组装领料单 PDF"), () => {
@@ -376,6 +382,7 @@ function create_remaining_manufacture_entry(frm, qty) {
 }
 
 function show_production_receipt_dialog(frm, status, reason) {
+	const draft = (status.entries || []).find((entry) => entry.docstatus === 0);
 	const entries = (status.entries || []).map((entry) => {
 		const state = entry.docstatus === 0 ? __("草稿") : __("已提交");
 		return `<tr><td><a href="/desk/stock-entry/${encodeURIComponent(entry.name)}">${frappe.utils.escape_html(entry.name)}</a></td><td>${state}</td><td>${format_production_qty(entry.qty)}</td></tr>`;
@@ -392,7 +399,7 @@ function show_production_receipt_dialog(frm, status, reason) {
 	} else {
 		message += `<div class="text-danger mb-3">${__("工单统计与生产入库记录不一致，当前标记为数据未同步。")}</div>`;
 	}
-	message += `<div class="table-responsive"><table class="table table-bordered"><thead><tr><th>${__("入库单")}</th><th>${__("状态")}</th><th>${__("数量")}</th></tr></thead><tbody>${entries || `<tr><td colspan="3">${__("暂无生产入库记录")}</td></tr>`}</tbody></table></div>`;
+	message += `<div class="table-responsive"><table class="table table-bordered"><thead><tr><th>${__("入库单")}</th><th>${__("状态")}</th><th>${__("数量")}</th></tr></thead><tbody>${entries || `<tr><td colspan="3">${__("No production receipts are accessible.")}</td></tr>`}</tbody></table></div>`;
 
 	const dialog = new frappe.ui.Dialog({
 		title: reason === "draft" ? __("草稿占用") : __("数据未同步"),
@@ -400,7 +407,6 @@ function show_production_receipt_dialog(frm, status, reason) {
 		primary_action_label: reason === "draft" ? __("继续处理入库单") : __("查看关联入库"),
 		primary_action() {
 			if (reason === "draft") {
-				const draft = (status.entries || []).find((entry) => entry.docstatus === 0);
 				if (draft) frappe.set_route("Form", "Stock Entry", draft.name);
 			} else {
 				frappe.set_route("List", "Stock Entry", { work_order: frm.doc.name, purpose: "Manufacture" });
@@ -408,6 +414,9 @@ function show_production_receipt_dialog(frm, status, reason) {
 			dialog.hide();
 		},
 	});
+	if (reason === "draft" && !draft) {
+		dialog.get_primary_btn().hide();
+	}
 	if (reason === "sync" && frappe.user.has_role("System Manager")) {
 		dialog.set_secondary_action(() => recompute_production_progress(frm), __("管理员重算"));
 	}

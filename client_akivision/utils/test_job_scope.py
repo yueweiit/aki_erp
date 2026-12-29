@@ -23,7 +23,7 @@ from client_akivision.client_akivision.report.realtime_inventory import realtime
 from client_akivision.utils import access_policy as policy
 from client_akivision.utils import amount_guard
 from client_akivision.utils import job_profiles as jobs
-from client_akivision.utils import job_scope, project_workbench, test_job_access
+from client_akivision.utils import job_scope, project_workbench, quality_work_orders, test_job_access
 from client_akivision.utils.access_policy_inventory import visible_warehouse_names
 from client_akivision.utils.test_access_policy import record
 
@@ -36,6 +36,10 @@ class TestJobScope(unittest.TestCase):
 		frappe.set_user("Administrator")
 		cls.addClassCleanup(test_job_access.TestJobAccess.cleanup_site)
 		cls.enterClassContext(patch.object(policy, "enabled", return_value=False))
+		from client_akivision.utils import job_setup
+
+		job_setup.ensure_profiles()
+		job_setup._grant("Work Order", jobs.QUALITY_WORK_ORDER_READER, read=1)
 		cls.prefix = p = "JOBS-" + uuid4().hex[:8] + "-"
 		cls.company = p + "CO"
 		record("Company", cls.company, company_name=cls.company, abbr=p[:8], default_currency="CNY",
@@ -88,22 +92,24 @@ class TestJobScope(unittest.TestCase):
 
 	def setUp(self):
 		frappe.db.savepoint("job_rules")
-		self.addCleanup(frappe.clear_cache, user=self.users[jobs.WAREHOUSE])
+		for profile in (jobs.QUALITY, jobs.WAREHOUSE):
+			self.addCleanup(frappe.clear_cache, user=self.users[profile])
 		self.addCleanup(frappe.db.rollback, save_point="job_rules")
 		self.addCleanup(frappe.set_user, "Administrator")
 
 	def check_scope(self, profile, dt, *names):
 		frappe.set_user(self.users[profile])
-		seen = frappe.get_list(dt, filters={"name": ["like", self.prefix+"%"]}, pluck="name", limit_page_length=0)
-		self.assertEqual(set(seen), {self.prefix+n for n in names}, (profile, dt))
+		filters = {"name": ["like", self.prefix+"%"]}
+		seen = set(frappe.get_list(dt, filters=filters, pluck="name", limit_page_length=0))
+		self.assertEqual(seen, {self.prefix+n for n in names}, (profile, dt))
+		for name in frappe.get_all(dt, filters=filters, pluck="name"):
+			self.assertEqual(bool(frappe.has_permission(dt, "read", doc=name)), name in seen, name)
 
 	def _create_user_with_role(self, role, *profiles):
 		profile = self.prefix + role
 		record("Role Profile", profile, role_profile=profile)
 		record("Has Role", profile, parent=profile, parenttype="Role Profile", parentfield="roles", role=role)
 		return test_job_access.TestJobAccess.user(*profiles, profile)
-		for name in frappe.get_all(dt, filters={"name": ["like", self.prefix+"%"]}, pluck="name"):
-			self.assertEqual(bool(frappe.has_permission(dt, "read", doc=name)), name in seen, name)
 
 	def test_sample_loan_company_handler_returns_and_attachments(self):
 		from client_akivision.utils import sample_loan_access as samples
@@ -1104,20 +1110,6 @@ class TestJobScope(unittest.TestCase):
 			frappe.set_user(self.users[name])
 			self.assertFalse(frappe.has_permission("Bin", "read"))
 
-	def test_quality_priority_keeps_company_collaboration(self):
-		from client_akivision.utils.fulfilment_tasks import _candidates
-
-		p = self.prefix
-		for i in range(3):
-			record("Quality Inspection", p+"QI"+str(i), company=self.company, docstatus=0,
-				reference_type="Purchase Receipt", custom_aki_source_row=p+"SOURCE")
-		for i, role in [(0, jobs.QUALITY), (2, jobs.GM)]:
-			record("ToDo", p+"TODO"+str(i), reference_type="Quality Inspection",
-				reference_name=p+"QI"+str(i), allocated_to=self.users[role], status="Open")
-		self.check_scope(jobs.QUALITY, "Quality Inspection", "QI0", "QI1", "QI2")
-		rows = _candidates(self.company, ["quality"], "actionable", "", 1, target="Quality Inspection")
-		self.assertEqual([r.name for r in rows], [p+"QI0", p+"QI1", p+"QI2"])
-
 	def test_warehouse_stock_list_reads_company_inventory_with_or_without_operating_grants(self):
 		from frappe.desk import reportview
 
@@ -1290,6 +1282,378 @@ class TestJobScope(unittest.TestCase):
 				self.assertEqual({row["warehouse"]: row["actual_qty"] for row in rows}, expected)
 				self.assertTrue(all("stock_value" not in row and "valuation_rate" not in row for row in rows))
 		self.assertFalse(frappe.has_permission("Warehouse", "read", doc=p+"OTHER"))
+
+	def test_quality_work_order_read_follows_inspection_and_native_permissions(self):
+		p = self.prefix
+		user = self.users[jobs.QUALITY]
+		work0, work1 = p+"WO0", p+"WO1"
+		for work in (work0, work1):
+			frappe.db.set_value("Work Order", work, {
+				"production_item": p+"FIN", "qty": 8, "produced_qty": 3, "actual_operating_cost": 1234,
+			})
+		manual = record("Quality Inspection", p+"QI-WORK", company=self.company, owner=user,
+			inspection_type="In Process", reference_type="Work Order", reference_name=work0, item_code=p+"FIN")
+		receipt = record("Stock Entry", p+"QI-SOURCE", company=self.company, docstatus=1,
+			purpose="Manufacture", work_order=work1, custom_aki_quarantine_receipt=1)
+		line = record("Stock Entry Detail", p+"QI-ROW", parent=receipt.name, parentfield="items",
+			parenttype="Stock Entry", item_code=p+"FIN", is_finished_item=1, t_warehouse=p+"FG")
+		automatic = record("Quality Inspection", p+"QI-RECEIPT", company=self.company,
+			inspection_type="In Process", reference_type="Stock Entry", reference_name=receipt.name,
+			item_code=p+"FIN", custom_aki_source_row=line.name)
+		other = p+"WO-OTHER"
+		record("Work Order", other, company=self.company, production_item=p+"FIN", owner=user)
+		for i, values in enumerate((
+			{"docstatus": 2},
+			{"item_code": p+"RAW"},
+			{"custom_work_order": work0},
+			{"inspection_type": "Incoming"},
+			{"company": "Other Company"},
+		)):
+			record("Quality Inspection", p+"QI-BAD"+str(i), **{
+				"company": self.company, "inspection_type": "In Process", "reference_type": "Work Order",
+				"reference_name": other, "item_code": p+"FIN", **values,
+			})
+		foreign = p+"WO-FOREIGN"
+		record("Work Order", foreign, company="Other Company", production_item=p+"FIN")
+		record("Quality Inspection", p+"QI-FOREIGN", company="Other Company",
+			inspection_type="In Process", reference_type="Work Order", reference_name=foreign, item_code=p+"FIN")
+		self.check_scope(jobs.QUALITY, "Work Order", "WO0", "WO1")
+		for work in (work0, work1):
+			data = frappe.client.get("Work Order", work)
+			self.assertEqual((data["qty"], data["produced_qty"]), (8, 3))
+			self.assertIn(data.get("actual_operating_cost"), (None, 0))
+			for action in ("create", "write", "submit", "cancel", "export", "print"):
+				self.assertFalse(frappe.has_permission("Work Order", action, doc=work), action)
+		for work in (other, foreign):
+			with self.assertRaises(frappe.PermissionError):
+				frappe.client.get("Work Order", work)
+		self.assertFalse(frappe.has_permission("Job Card", "read"))
+		self.assertFalse(frappe.has_permission("Production Plan", "read"))
+		self.assertFalse(frappe.has_permission("Stock Entry", "create"))
+		for inspection, work in ((manual, work0), (automatic, work1)):
+			doc = frappe.get_doc("Quality Inspection", inspection.name)
+			doc.check_permission("read")
+			doc.run_method("onload")
+			self.assertEqual(doc.get_onload("aki_quality_work_order"), work)
+
+		frappe.set_user("Administrator")
+		frappe.db.set_value("Quality Inspection", automatic.name, "custom_aki_source_row", p+"WRONG-ROW")
+		self.check_scope(jobs.QUALITY, "Work Order", "WO0")
+		frappe.set_user("Administrator")
+		frappe.db.set_value("Quality Inspection", automatic.name, "custom_aki_source_row", line.name)
+		frappe.db.set_value("Work Order Item", p+"SUB", "item_code", p+"RAW")
+		record("User Permission", p+"QI-ITEM", user=user,
+			allow="Item", for_value=p+"FIN", applicable_for="Work Order")
+		frappe.clear_cache(user=user)
+		self.check_scope(jobs.QUALITY, "Work Order", "WO0")
+		with self.assertRaises(frappe.PermissionError):
+			frappe.client.get("Work Order", work1)
+		frappe.set_user("Administrator")
+		frappe.db.delete("User Permission", {"user": user, "applicable_for": "Work Order"})
+		record("User Permission", p+"QI-GRANT", user=user,
+			allow="Quality Inspection", for_value=manual.name, apply_to_all_doctypes=1)
+		frappe.clear_cache(user=user)
+		self.check_scope(jobs.QUALITY, "Work Order", "WO0")
+		with self.assertRaises(frappe.PermissionError):
+			frappe.client.get("Work Order", work1)
+
+	def test_semi_finished_receipt_inspection_links_to_the_parent_work_order(self):
+		p = self.prefix
+		work = p+"WO0"
+		semi_finished = p+"SEMI"
+		frappe.db.set_value("Work Order", work, {"production_item": p+"FIN", "track_semi_finished_goods": 1})
+		record("Item", semi_finished, item_code=semi_finished, is_stock_item=1)
+		job = record("Job Card", p+"SEMI-JOB", company=self.company, work_order=work, finished_good=semi_finished)
+		receipt = record("Stock Entry", p+"SEMI-RECEIPT", company=self.company, docstatus=1,
+			purpose="Manufacture", work_order=work, job_card=job.name, custom_aki_quarantine_receipt=1)
+		line = record("Stock Entry Detail", p+"SEMI-ROW", parent=receipt.name, parentfield="items",
+			parenttype="Stock Entry", item_code=semi_finished, is_finished_item=1, t_warehouse=p+"FG")
+		inspection = record("Quality Inspection", p+"SEMI-QI", company=self.company, inspection_type="In Process",
+			reference_type="Stock Entry", reference_name=receipt.name, item_code=semi_finished, custom_aki_source_row=line.name)
+
+		self.check_scope(jobs.QUALITY, "Work Order", "WO0")
+		inspection.check_permission("read")
+		inspection.run_method("onload")
+		self.assertEqual(inspection.get_onload("aki_quality_work_order"), work)
+
+	def test_quality_reader_preserves_manual_and_production_access(self):
+		p = self.prefix
+		mixed = test_job_access.TestJobAccess.user(jobs.QUALITY, jobs.PRODUCTION)
+		for doctype, name in (("Company", self.company), ("Warehouse", p+"FG"), ("Warehouse", p+"WIP")):
+			record("User Permission", p+"MIX-"+name, user=mixed, allow=doctype,
+				for_value=name, apply_to_all_doctypes=1)
+		frappe.clear_cache(user=mixed)
+		self.assertTrue(frappe.has_permission("Work Order", "write", doc=p+"WO0", user=mixed))
+		self.assertFalse(frappe.has_permission("Work Order", "write", doc=p+"WO1", user=mixed))
+		stale = test_job_access.TestJobAccess.user(roles=(jobs.QUALITY_WORK_ORDER_READER,))
+		self.assertFalse(frappe.has_permission("Work Order", "read", doc=p+"WO0", user=stale))
+
+	def test_legacy_quality_work_orders_still_require_a_readable_inspection(self):
+		p = self.prefix
+		user = self.users[jobs.QUALITY]
+		for work, owner in ((p+"WO0", user), (p+"WO1", "Administrator")):
+			frappe.db.set_value("Work Order", work, {"production_item": p+"FIN", "owner": user})
+			record("Quality Inspection", work+"-QI", company=self.company, owner=owner,
+				inspection_type="In Process", reference_type="Work Order", reference_name=work, item_code=p+"FIN")
+		with patch.object(policy, "enabled", return_value=True):
+			self.check_scope(jobs.QUALITY, "Work Order", "WO0")
+			self.assertTrue(frappe.has_permission("Work Order", "read", doc=p+"WO0"))
+			self.assertFalse(frappe.has_permission("Work Order", "read", doc=p+"WO1"))
+
+	def test_read_only_work_order_actions_require_operation_permissions(self):
+		p = self.prefix
+		native = "erpnext.manufacturing.doctype.work_order.work_order."
+		work = p+"WO0"
+		frappe.db.set_value("Work Order", work, "production_item", p+"FIN")
+		record("Quality Inspection", p+"QI-ACTIONS", company=self.company,
+			inspection_type="In Process", reference_type="Work Order", reference_name=work, item_code=p+"FIN")
+		frappe.set_user(self.users[jobs.QUALITY])
+		work_order = frappe.get_doc("Work Order", work, check_permission="read")
+		with self.assertRaises(frappe.PermissionError):
+			work_order.make_bom()
+
+		doc = frappe.as_json({"name": work})
+		for action, args in (
+			("stop_unstop", (work, "Stopped")),
+			("close_work_order", (work, "Closed")),
+			("make_stock_reservation_entries", (doc,)),
+			("cancel_stock_reservation_entries", (doc, [])),
+			("make_stock_entry", (work, "Manufacture")),
+		):
+			command = native + action
+			with self.subTest(action=action), patch(command) as original:
+				handler = frappe.get_attr(frappe.override_whitelisted_method(command))
+				with self.assertRaises(frappe.PermissionError):
+					handler(*args)
+				original.assert_not_called()
+
+	def test_work_order_bom_requires_create_and_read_permissions_for_the_source_entries(self):
+		from client_akivision.utils import job_setup
+
+		p = self.prefix
+		work = p+"WO0"
+		frappe.db.set_value("Work Order", work, {"production_item": p+"FIN", "docstatus": 1, "status": "Completed"})
+		job_setup._grant("BOM", jobs.BOM_MAINTAINER, read=1, create=1)
+		creator = test_job_access.TestJobAccess.user(jobs.PRODUCTION, jobs.DATA)
+		self.addCleanup(frappe.clear_cache, user=creator)
+		for doctype, name in (("Company", self.company), ("Warehouse", p+"FG"), ("Warehouse", p+"WIP")):
+			record("User Permission", p+"BOM-"+name, user=creator, allow=doctype, for_value=name, apply_to_all_doctypes=1)
+		frappe.clear_cache(user=creator)
+
+		for suffix, status, source, target, item in (
+			("-ALLOWED", 1, p+"WIP", None, p+"RAW"),
+			("-OUTPUT", 1, None, p+"OTHER", p+"FIN"),
+			("-RESTRICTED", 0, p+"OTHER", None, p+"RAW"),
+		):
+			receipt = record("Stock Entry", p+"BOM"+suffix, company=self.company, docstatus=status,
+				purpose="Manufacture", work_order=work)
+			record("Stock Entry Detail", receipt.name+"-ROW", parent=receipt.name, parenttype="Stock Entry",
+				parentfield="items", s_warehouse=source, t_warehouse=target, item_code=item, qty=3)
+
+		frappe.set_user(self.users[jobs.PRODUCTION])
+		self.assertTrue(frappe.has_permission("Work Order", "write", doc=work))
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc("Work Order", work).make_bom()
+
+		frappe.set_user(creator)
+		self.assertTrue(frappe.has_permission("Stock Entry", "read", doc=p+"BOM-ALLOWED"))
+		self.assertFalse(frappe.has_permission("Stock Entry", "read", doc=p+"BOM-OUTPUT"))
+		with patch.object(type(frappe.new_doc("BOM")), "set_bom_material_details"):
+			bom = frappe.get_doc("Work Order", work).make_bom()
+		self.assertEqual((bom.item, bom.company), (p+"FIN", self.company))
+		self.assertEqual([(row.item_code, row.qty, row.source_warehouse) for row in bom.items], [(p+"RAW", 3, p+"WIP")])
+
+		frappe.set_user("Administrator")
+		frappe.db.set_value("Stock Entry", p+"BOM-RESTRICTED", "docstatus", 1)
+		frappe.set_user(creator)
+		self.assertFalse(frappe.has_permission("Stock Entry", "read", doc=p+"BOM-RESTRICTED"))
+		with self.assertRaises(frappe.PermissionError):
+			frappe.get_doc("Work Order", work).make_bom()
+
+	def test_quality_work_order_computed_rows_keep_quantity_and_hide_cost(self):
+		from client_akivision.utils import access_policy_output
+
+		p = self.prefix
+		work = p+"WO0"
+		frappe.db.set_value("Work Order", work, {"production_item": p+"FIN", "qty": 8})
+		frappe.db.set_value("BOM", p+"BOM0", "quantity", 2)
+		record("BOM Item", p+"SERVICES", parent=p+"BOM0", parenttype="BOM", parentfield="items",
+			item_code=p+"RAW", qty=2, base_rate=9, base_amount=18, is_stock_item=0, is_phantom_item=0)
+		record("Stock Entry", p+"SECONDARY", company=self.company, work_order=work, docstatus=1,
+			purpose="Manufacture")
+		record("Stock Entry Detail", p+"SCRAP", parent=p+"SECONDARY", parenttype="Stock Entry",
+			parentfield="items", item_code=p+"RAW", type="Scrap", qty=2, amount=432.50)
+		record("Quality Inspection", p+"QI-COST", company=self.company,
+			inspection_type="In Process", reference_type="Work Order", reference_name=work, item_code=p+"FIN")
+
+		frappe.set_user(self.users[jobs.QUALITY])
+		data = frappe.client.get("Work Order", work)
+		for field, qty in (("non_stock_items", 8), ("secondary_items", 2)):
+			(row,) = data[field]
+			self.assertEqual((row["item_code"], row["qty"]), (p+"RAW", qty))
+			self.assertIn(row.get("amount"), (None, 0))
+			self.assertIn(row.get("rate"), (None, 0))
+		response = Response(frappe.as_json({"data": data}), mimetype="application/json")
+		with patch.object(frappe.local, "form_dict", frappe._dict()):
+			access_policy_output.after_request(response)
+		for field in ("non_stock_items", "secondary_items"):
+			self.assertFalse({"rate", "amount"} & response.get_json()["data"][field][0].keys())
+
+		frappe.set_user(self.users[jobs.FINANCE])
+		data = frappe.client.get("Work Order", work)
+		self.assertEqual(data["non_stock_items"][0]["amount"], 72)
+		self.assertEqual(data["secondary_items"][0]["amount"], 432.50)
+		self.assertEqual(frappe.db.get_value("Stock Entry Detail", p+"SCRAP", "amount"), 432.50)
+
+	def test_production_actions_follow_write_scope_for_quality_and_production_user(self):
+		from client_akivision.utils import fulfilment_tasks, production_drafts, supply_setup, supply_view
+
+		p = self.prefix
+		writable, read_only = p+"WO0", p+"WO1"
+		mixed = test_job_access.TestJobAccess.user(jobs.QUALITY, jobs.PRODUCTION)
+		for doctype, name in (("Company", self.company), ("Warehouse", p+"FG"), ("Warehouse", p+"WIP")):
+			record("User Permission", p+"BATCH-"+name, user=mixed, allow=doctype,
+				for_value=name, apply_to_all_doctypes=1)
+		for work in (writable, read_only):
+			frappe.db.set_value("Work Order", work, {
+				"production_item": p+"FIN", "docstatus": 1, "qty": 4,
+				supply_setup.SUPPLY_DEMAND_FIELD: p+"DEMAND", production_drafts.ISSUE: "Review batch",
+			})
+		record("Quality Inspection", p+"QI-ACTION", company=self.company,
+			inspection_type="In Process", reference_type="Work Order", reference_name=read_only, item_code=p+"FIN")
+		frappe.clear_cache(user=mixed)
+		frappe.set_user(mixed)
+		self.assertTrue(frappe.has_permission("Stock Entry", "create"))
+		self.assertTrue(frappe.has_permission("Work Order", "read", doc=read_only))
+		self.assertFalse(frappe.has_permission("Work Order", "write", doc=read_only))
+		self.assertTrue(frappe.has_permission("Work Order", "write", doc=writable))
+
+		step = (production_drafts.MAKE, 2)
+		with (
+			patch.object(supply_setup, "enabled", return_value=True),
+			patch.object(supply_view, "_get_plan", return_value=[]),
+			patch.object(production_drafts, "active_source", return_value=True),
+			patch.object(production_drafts, "managed", return_value=True) as managed,
+			patch.object(production_drafts, "_drafts", return_value=[]),
+			patch.object(production_drafts, "preview", return_value=step),
+			patch.object(production_drafts, "batch_step", return_value=step),
+			patch.object(production_drafts, "enqueue") as enqueue,
+			patch("erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry") as mapper,
+		):
+			for work, can_write in ((read_only, False), (writable, True)):
+				candidate = frappe._dict(doctype="Work Order", name=work, stage="production_exception")
+				task = fulfilment_tasks._task(candidate, self.company, "blocked")
+				self.assertEqual(task["action"], "retry_production" if can_write else "open")
+				self.assertEqual(fulfilment_tasks.get_progress("Work Order", work).retry_production, can_write)
+			for action, args in (
+				(production_drafts.retry, (read_only,)),
+				(fulfilment_tasks.prepare_production_entry, (read_only, production_drafts.MAKE, 1, "")),
+				(frappe.get_attr(frappe.override_whitelisted_method(
+					"erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry"
+				)), (read_only, production_drafts.MAKE)),
+			):
+				with self.assertRaises(frappe.PermissionError):
+					action(*args)
+			mapper.assert_not_called()
+			enqueue.assert_not_called()
+			production_drafts.retry(writable)
+			self.assertEqual(enqueue.call_args.args[0].name, writable)
+			managed.return_value = False
+			for work, can_write in ((read_only, False), (writable, True)):
+				candidate = frappe._dict(doctype="Work Order", name=work, stage="production_batch")
+				task = fulfilment_tasks._task(candidate, self.company, "actionable")
+				self.assertEqual(task["action"], "production_batch" if can_write else "open")
+
+	def test_production_receipt_summary_lists_only_readable_stock_entries(self):
+		from client_akivision.utils.work_order_completion import get_work_order_receipt_status
+
+		p = self.prefix
+		work = p+"WO0"
+		visible, draft = p+"MFG-VISIBLE", p+"MFG-DRAFT"
+		frappe.db.set_value("Work Order", work, {"production_item": p+"FIN", "qty": 8, "produced_qty": 3})
+		record("Quality Inspection", p+"QI-RECEIPTS", company=self.company,
+			inspection_type="In Process", reference_type="Work Order", reference_name=work, item_code=p+"FIN")
+		for name, submitted, qty in ((visible, 1, 3), (draft, 0, 2)):
+			record("Stock Entry", name, company=self.company, work_order=work, purpose="Manufacture",
+				docstatus=submitted, posting_date=frappe.utils.today(), custom_aki_quarantine_receipt=1)
+			record("Stock Entry Detail", name+"-FIN", parent=name, parenttype="Stock Entry", parentfield="items",
+				item_code=p+"FIN", t_warehouse=p+"FG", is_finished_item=1, transfer_qty=qty)
+
+		frappe.set_user(self.users[jobs.QUALITY])
+		self.assertTrue(frappe.has_permission("Stock Entry", "read", doc=visible))
+		self.assertFalse(frappe.has_permission("Stock Entry", "read", doc=draft))
+		status = get_work_order_receipt_status(work)
+		self.assertEqual([entry["name"] for entry in status["entries"]], [visible])
+		self.assertEqual((status["submitted_qty"], status["draft_qty"], status["remaining_qty"]), (3, 2, 3))
+		self.assertTrue(status["data_synced"])
+		frappe.set_user("Administrator")
+		self.assertEqual({entry["name"] for entry in get_work_order_receipt_status(work)["entries"]}, {visible, draft})
+
+	def test_quality_work_order_install_order_and_missing_schema(self):
+		install = frappe.get_hooks("after_install", app_name="client_akivision")
+		layout = install.index("client_akivision.utils.quality_inspection_layout.ensure_layout")
+		for schema in ("manufacture_quality_gate", "purchase_receiving_automation", "inspection_defects"):
+			self.assertLess(install.index(f"client_akivision.utils.{schema}.ensure_schema"), layout)
+		self.assertLess(layout, install.index("client_akivision.utils.quality_sidebar.sync_quality_sidebar_entries"))
+		self.assertTrue(quality_work_orders._source_fields_ready())
+
+		p = self.prefix
+		work = p+"WO0"
+		frappe.db.set_value("Work Order", work, "production_item", p+"FIN")
+		inspection = record("Quality Inspection", p+"QI-INSTALL", company=self.company,
+			inspection_type="In Process", reference_type="Work Order", reference_name=work, item_code=p+"FIN")
+		self.check_scope(jobs.QUALITY, "Work Order", "WO0")
+		with patch.object(quality_work_orders, "_source_fields_ready", return_value=False):
+			self.check_scope(jobs.QUALITY, "Work Order")
+			inspection.run_method("onload")
+			self.assertNotIn("aki_quality_work_order", inspection.get_onload())
+			self.assertTrue(frappe.has_permission("Work Order", "read", doc=work, user=self.users[jobs.PRODUCTION]))
+
+	def test_quality_work_order_link_appears_with_the_job_sidebar(self):
+		from frappe.boot import get_bootinfo
+
+		from client_akivision.utils import inventory_navigation, quality_sidebar
+
+		quality_sidebar.sync_quality_sidebar_entries()
+		quality_sidebar.sync_quality_sidebar_entries()
+		frappe.set_user(self.users[jobs.QUALITY])
+		boot = get_bootinfo()
+		inventory_navigation.configure(boot)
+		self.assertIn("Work Order", boot.user.can_read)
+		self.assertNotIn("Work Order", boot.user.can_write)
+		self.assertNotIn("manufacturing", boot.workspace_sidebar_item)
+		targets = [row["link_to"] for row in boot.workspace_sidebar_item["quality"]["items"]]
+		self.assertEqual(targets.count("Work Order"), 1)
+		self.assertLess(targets.index("Quality Inspection"), targets.index("Work Order"))
+
+	def test_quality_cannot_use_unreadable_receipt_to_establish_work_order_access(self):
+		p = self.prefix
+		work = p+"WO0"
+		frappe.db.set_value("Work Order", work, "production_item", p+"FIN")
+		receipt = record("Stock Entry", p+"MFG", company=self.company, docstatus=0,
+			purpose="Manufacture", work_order=work)
+		record("Stock Entry Detail", p+"MFG-FIN", parent=receipt.name, parentfield="items",
+			parenttype="Stock Entry", item_code=p+"FIN", is_finished_item=1)
+		frappe.set_user(self.users[jobs.QUALITY])
+		inspection = frappe.get_doc(doctype="Quality Inspection", inspection_type="In Process", company=self.company,
+			item_code=p+"FIN", reference_type="Stock Entry", reference_name=receipt.name)
+		with self.assertRaises(frappe.PermissionError):
+			quality_work_orders.validate_receipt_reference(inspection)
+		self.assertFalse(frappe.has_permission("Work Order", "read", doc=work))
+
+	def test_quality_priority_keeps_company_collaboration(self):
+		from client_akivision.utils.fulfilment_tasks import _candidates
+
+		p = self.prefix
+		for i in range(3):
+			record("Quality Inspection", p+"QI"+str(i), company=self.company, docstatus=0,
+				reference_type="Purchase Receipt", custom_aki_source_row=p+"SOURCE")
+		for i, role in [(0, jobs.QUALITY), (2, jobs.GM)]:
+			record("ToDo", p+"TODO"+str(i), reference_type="Quality Inspection",
+				reference_name=p+"QI"+str(i), allocated_to=self.users[role], status="Open")
+		self.check_scope(jobs.QUALITY, "Quality Inspection", "QI0", "QI1", "QI2")
+		rows = _candidates(self.company, ["quality"], "actionable", "", 1, target="Quality Inspection")
+		self.assertEqual([r.name for r in rows], [p+"QI0", p+"QI1", p+"QI2"])
 
 	def test_warehouse_amount_filter_does_not_depend_on_legacy_switch(self):
 		from client_akivision.utils.access_policy_output import before_print, export_fields

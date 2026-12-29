@@ -9,7 +9,7 @@ import re
 import frappe
 from frappe import _
 
-from client_akivision.utils import job_profiles as jobs, job_scope, sample_loan_access as samples
+from client_akivision.utils import job_profiles as jobs, job_scope, quality_work_orders, sample_loan_access as samples
 
 SETTINGS = "AKI Permission Settings"
 ADMIN = "AKI Business Administrator"
@@ -268,6 +268,13 @@ def _direct_receiving_inspection(alias, user):
 
 def condition(doctype, user=None, alias=None, ptype="read"):
 	user = user or frappe.session.user
+	scope = _condition(doctype, user, alias, ptype)
+	if doctype == "Work Order" and quality_work_orders.applies(user, ptype):
+		return quality_work_orders.read_condition(alias or "`tabWork Order`", user, ptype, scope)
+	return scope
+
+
+def _condition(doctype, user, alias, ptype):
 	if doctype == "Bin" and _stale_inventory_grant(user):
 		return "1=0"
 	if user == "Administrator":
@@ -484,7 +491,10 @@ def has_permission(doc, ptype=None, user=None, debug=False):
 	if not enabled() and doc.doctype not in job_scope.SCOPED | COST_DOCUMENTS | {"File", "Version", "Prepared Report"}:
 		return True
 	profiles = jobs.assigned(user)
-	if not enabled() and not profiles and doc.doctype not in samples.INBOUND | {"File"}:
+	if (
+		not enabled() and not profiles and doc.doctype not in samples.INBOUND | {"File"}
+		and not (doc.doctype == "Work Order" and quality_work_orders.applies(user, ptype))
+	):
 		return True
 	if ptype not in READ and doc.doctype in job_scope.read_only(profiles):
 		return False

@@ -58,7 +58,7 @@ app_include_js = [
 	"/assets/client_akivision/js/toolbar_hover_dropdown.js?v=2026101301",
 	"/assets/client_akivision/js/form_layout.js?v=2026122404",
 	"/assets/client_akivision/js/source_line_display.js?v=2026122405",
-	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026122101",
+	"/assets/client_akivision/js/layered_shortage_dialog.js?v=2026122901",
 	"/assets/client_akivision/js/stock_entry_shortage_dialog.js?v=20261130",
 	"/assets/client_akivision/js/item_module_context.js",
 	"/assets/client_akivision/js/item_quick_entry.js",
@@ -732,6 +732,7 @@ extend_doctype_class = {
 	"Work Order": [
 		"client_akivision.utils.customer_order_reference.WorkOrderSalesLineMixin",
 		"client_akivision.utils.supply_stock.SupplyDemandLockMixin",
+		"client_akivision.utils.access_policy_output.WorkOrderAdditionalItemsMixin",
 	],
 	"Material Request": ["client_akivision.utils.supply_stock.SupplyDemandLockMixin"],
 	"Job Card": ["client_akivision.utils.auto_draft_origin.JobCardDraftOriginMixin"],
@@ -855,6 +856,7 @@ after_migrate.append("client_akivision.utils.user_form.ensure_schema")
 after_migrate.append("client_akivision.utils.project_progress_events.ensure_indexes")
 after_install = [
 	"client_akivision.utils.custom_field_schema.sync_standard_custom_fields",
+	"client_akivision.utils.manufacture_quality_gate.ensure_schema",
 	"client_akivision.utils.list_quick_entry.ensure_schema",
 	"client_akivision.utils.manufacturing_dashboard_metrics.ensure_manufacturing_dashboard_cards",
 	"client_akivision.utils.customer_order_reference.ensure_schema",
@@ -997,6 +999,14 @@ override_whitelisted_methods.update({
 	"frappe.client.submit": "client_akivision.utils.submit_retry.submit",
 	"erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry":
 		"client_akivision.utils.auto_draft_origin.make_work_order_stock_entry",
+	"erpnext.manufacturing.doctype.work_order.work_order.stop_unstop":
+		"client_akivision.utils.quality_work_orders.stop_unstop",
+	"erpnext.manufacturing.doctype.work_order.work_order.close_work_order":
+		"client_akivision.utils.quality_work_orders.close_work_order",
+	"erpnext.manufacturing.doctype.work_order.work_order.make_stock_reservation_entries":
+		"client_akivision.utils.quality_work_orders.make_stock_reservation_entries",
+	"erpnext.manufacturing.doctype.work_order.work_order.cancel_stock_reservation_entries":
+		"client_akivision.utils.quality_work_orders.cancel_stock_reservation_entries",
 	"erpnext.buying.doctype.purchase_order.purchase_order.make_purchase_receipt":
 		"client_akivision.utils.auto_draft_origin.make_purchase_receipt",
 	"erpnext.stock.doctype.pick_list.pick_list.create_stock_entry":
@@ -1017,6 +1027,8 @@ for _dt in ("Stock Entry", "Delivery Note", "Sales Invoice", "Stock Reservation 
 	_aki_add_event(_dt, "validate", "client_akivision.utils.quality_release.validate_transfer")
 	_aki_add_event(_dt, "before_submit", "client_akivision.utils.quality_release.validate_transfer")
 _aki_add_event("Quality Inspection", "validate", "client_akivision.utils.quality_release.validate_inspection")
+_aki_add_event("Quality Inspection", "validate", "client_akivision.utils.quality_work_orders.validate_receipt_reference")
+_aki_add_event("Quality Inspection", "onload", "client_akivision.utils.quality_work_orders.onload")
 _aki_add_event("Quality Inspection", "before_cancel", "client_akivision.utils.quality_release.before_cancel")
 _aki_add_event("Work Order", "before_submit", "client_akivision.utils.quality_release.validate_work_order_sources")
 override_doctype_class["Stock Entry"] = "client_akivision.overrides.stock_entry.QuarantineStockEntry"
@@ -1100,7 +1112,11 @@ for _dt in ("Purchase Order", "Purchase Receiving Notice", "Purchase Receipt", "
 	doctype_js[_dt] = ([_previous_js] if isinstance(_previous_js, str) else list(_previous_js)) + [
 		"public/js/purchase_receiving_drafts.js"
 	]
-after_install.append("client_akivision.utils.inspection_defects.ensure_schema")
+after_install.extend([
+	"client_akivision.utils.inspection_defects.ensure_schema",
+	"client_akivision.utils.quality_inspection_layout.ensure_layout",
+	"client_akivision.utils.quality_sidebar.sync_quality_sidebar_entries",
+])
 _aki_add_event("Quality Inspection", "before_validate", "client_akivision.utils.inspection_defects.prepare")
 for _dt in ("Purchase Receiving Notice", "Purchase Receipt", "Quality Inspection", "Stock Entry"):
 	_aki_add_event(_dt, "before_validate", _purchase_receiving + ".validate_confirmation")

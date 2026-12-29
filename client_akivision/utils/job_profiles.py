@@ -24,6 +24,7 @@ SELLERS = {SALES, LEAD}
 PROJECT_READER = "AKI Project Reader"
 SAMPLE_READER = "AKI Sample Loan Reader"
 PRODUCTION_READER = "AKI Production Reader"
+QUALITY_WORK_ORDER_READER = "AKI Quality Work Order Reader"
 BOM_MAINTAINER = "AKI BOM Maintainer"
 
 
@@ -71,8 +72,9 @@ def definitions(_=str):
 			("Stock", "Buying", MASTER), _("Warehouse operations"),
 			_("Related orders, inspections and company inventory quantities"),
 			_("Company inventory quantities and assigned operating warehouses"), _("No prices or costs")),
-		QUALITY: Job(("Quality Manager", "AKI Quality Operator"), ("Quality Management",),
-			_("Quality inspection"), _("Inspection sources"), _("Shared within the company"), _("No prices or costs")),
+		QUALITY: Job(("Quality Manager", "AKI Quality Operator", QUALITY_WORK_ORDER_READER),
+			("Quality Management",), _("Quality inspection"), _("Inspection sources and related work orders"),
+			_("Shared within the company"), _("No prices or costs")),
 		DATA: Job(("AKI Master Data Maintainer", BOM_MAINTAINER), (MASTER, "Stock", "Contacts"),
 			_("Items, products, BOMs and master data"), _("Master data references"),
 			_("Permitted companies"), _("No prices or costs")),

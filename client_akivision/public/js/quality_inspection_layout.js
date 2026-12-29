@@ -72,7 +72,13 @@
 				return typeof original === "function" ? original(frm.doc) : {};
 			});
 		},
-		refresh: arrange,
+		refresh(frm) {
+			arrange(frm);
+			const work = frm.doc.__onload?.aki_quality_work_order;
+			if (work && !frm.is_new() && frappe.model.can_read("Work Order")) {
+				frm.add_custom_button(__("View Production Work Order"), () => frappe.set_route("Form", "Work Order", work));
+			}
+		},
 		validate: set_inspector,
 		custom_accepted_qty: set_inspector,
 		onload_post_render: arrange,

@@ -17,7 +17,8 @@ LEVEL = 9
 PROFILES = {name: list(job.roles) for name, job in jobs.definitions().items()}
 TRANSACTION_PRICES = policy.SALES | policy.PURCHASE | {"Item Price", "Pricing Rule"}
 OPERATIONS = {"Item", "Item Supplier", "Bin", "Stock Ledger Entry", "BOM", "BOM Item", "BOM Explosion Item", "BOM Operation",
-	"BOM Scrap Item", "Work Order", "Work Order Item", "Work Order Operation", "Job Card", "Project",
+	"BOM Scrap Item", "Work Order", "Work Order Item", "Work Order Operation", "Work Order Additional Item",
+	"Job Card", "Project",
 	"Stock Entry", "Stock Entry Detail", "Stock Reconciliation", "Stock Reconciliation Item", "Delivery Note",
 	"Delivery Note Item", "Material Request", "Material Request Item", "Routing", "Quotation Item",
 	"Sales Order", "Sales Order Item", "Sales Invoice", "Sales Invoice Item", "Purchase Order",

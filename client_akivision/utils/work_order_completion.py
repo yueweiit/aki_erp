@@ -3,6 +3,8 @@
 import frappe
 from frappe.utils import flt
 
+from client_akivision.utils.auto_draft_read import _apply_document_read
+
 
 def _receipt_rows(work_order):
 	return frappe.db.sql(
@@ -22,6 +24,20 @@ def _receipt_rows(work_order):
 		{"work_order": work_order, "production_item": frappe.db.get_value("Work Order", work_order, "production_item")},
 		as_dict=True,
 	)
+
+
+def _readable_receipt_names(rows):
+	if not rows or not frappe.has_permission("Stock Entry", "read"):
+		return set()
+	names = [row.name for row in rows]
+	user = frappe.session.user
+	if user == "Administrator":
+		return set(names)
+	query = frappe.qb.get_query(
+		"Stock Entry", fields=["name"], filters={"name": ["in", names]},
+		ignore_permissions=False, user=user,
+	)
+	return {row.name for row in _apply_document_read(query, "Stock Entry", user).run(as_dict=True)}
 
 
 def get_receipt_status(work_order):
@@ -44,6 +60,7 @@ def get_receipt_status(work_order):
 	tolerance = 10 ** (-precision)
 	over_received = submitted + draft > planned + tolerance
 	data_synced = abs(produced - submitted) <= tolerance and not over_received
+	readable_entries = _readable_receipt_names(rows)
 
 	return {
 		"work_order": work_order,
@@ -65,6 +82,7 @@ def get_receipt_status(work_order):
 				"qty": flt(row.finished_qty),
 			}
 			for row in rows
+			if row.name in readable_entries
 		],
 	}
 

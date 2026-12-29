@@ -97,6 +97,7 @@ def _grants():
 		_grant(dt, jobs.SAMPLE_READER, read=1)
 	for dt in ("Work Order", "Job Card", "BOM"):
 		_grant(dt, jobs.PRODUCTION_READER, read=1)
+	_grant("Work Order", jobs.QUALITY_WORK_ORDER_READER, read=1)
 	_grant("BOM", jobs.BOM_MAINTAINER, read=1, create=1, write=1, submit=1, cancel=1, amend=1)
 	for dt in ("Workstation", "Operation", "Routing", "Company", "Warehouse", "UOM", "Item Group"):
 		_grant(dt, jobs.BOM_MAINTAINER, select=1)
@@ -132,7 +133,7 @@ def _financial_levels():
 		"Job Card", "Stock Ledger Entry"}
 	price_tables = set()
 	for dt in sorted(prices | operations):
-		tables = {df.options for df in frappe.get_meta(dt).get_table_fields()} | {dt}
+		tables = {df.options for df in frappe.get_meta(dt).get_table_fields(include_computed=dt == "Work Order")} | {dt}
 		for table in sorted(tables):
 			costs = setup.protected_fields(table)
 			if dt in prices:

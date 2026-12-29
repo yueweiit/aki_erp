@@ -493,9 +493,11 @@ def _task(candidate, company, view):
 	if stage in ("sales_exception", "production_exception"):
 		if stage == "production_exception" and doc.get(production_drafts.ISSUE):
 			task["issue"] = doc.get(production_drafts.ISSUE)
-			if (production_drafts.managed(doc) and frappe.has_permission("Stock Entry", "create")
+			if (
+				doc.has_permission("write") and production_drafts.managed(doc) and frappe.has_permission("Stock Entry", "create")
 				and not production_drafts._drafts(doc, lock=False)
-				and production_drafts.preview(doc)[1] > quality_release.EPSILON):
+				and production_drafts.preview(doc)[1] > quality_release.EPSILON
+			):
 				task["action"] = "retry_production"
 		else:
 			task["issue"] = frappe.db.get_value("AKI Supply Demand", {
@@ -549,7 +551,8 @@ def _task(candidate, company, view):
 		purpose, maximum = production_drafts.preview(doc)
 		if not purpose or (stage == "production_batch") != (maximum > quality_release.EPSILON):
 			return None
-		if stage == "production_batch" and not production_drafts.managed(doc) and frappe.has_permission("Stock Entry", "create"):
+		if (stage == "production_batch" and not production_drafts.managed(doc)
+			and doc.has_permission("write") and frappe.has_permission("Stock Entry", "create")):
 			task.update(action="production_batch", purpose=purpose, max_qty=maximum, version=cstr(doc.modified))
 	task["items"] = _item_preview(doc)
 	return task
@@ -609,12 +612,14 @@ def prepare_production_entry(work_order: str, purpose: str, qty: float, version:
 		frappe.throw(_("You do not have access to this production action."), frappe.PermissionError)
 	work = frappe.get_doc("Work Order", work_order)
 	work.check_permission("read")
+	work.check_permission("write")
 	_check_company(work.company)
 	frappe.has_permission("Stock Entry", "create", throw=True)
 	if supply_setup.enabled(work.company):
 		lock_company(work.company)
 	work = frappe.get_doc("Work Order", work_order, for_update=True)
 	work.check_permission("read")
+	work.check_permission("write")
 	existing = production_drafts._drafts(work, purpose)
 	if len(existing) > 1:
 		frappe.throw(_("Review the existing drafts linked to this document."))
@@ -727,7 +732,10 @@ def get_progress(doctype: str, name: str, waiting: bool = False, links_only: boo
 		if waiting and not entries and not result.issues:
 			result.details_deferred = True
 			return result
-		if production_drafts.managed(doc) and not entries and "production" in available_roles():
+		if (
+			not entries and production_drafts.managed(doc) and "production" in available_roles()
+			and doc.has_permission("write")
+		):
 			purpose, capacity = production_drafts.preview(doc)
 			result.retry_production = bool(capacity > quality_release.EPSILON and
 				frappe.has_permission("Stock Entry", "create"))

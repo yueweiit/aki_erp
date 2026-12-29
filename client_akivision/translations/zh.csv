@@ -3143,6 +3143,7 @@ This sales person is disabled. You can link the employee. Review and enable the 
 AKI Engineering Projects,AKI研发（仅项目）岗位
 AKI Project Reader,AKI项目只读
 AKI Production Reader,AKI关联生产单只读
+AKI Quality Work Order Reader,AKI质检关联工单只读
 AKI BOM Maintainer,AKI物料清单维护员
 All business modules and delegated project actions,全部业务模块，可代办项目节点
 All business documents,全部业务单据
@@ -3171,6 +3172,11 @@ Related orders and inspections,相关订单及质检单
 Company inventory quantities and assigned operating warehouses,查看授权公司库存，按授权库位作业
 Quality inspection,质量检验
 Inspection sources,质检来源单据
+Inspection sources and related work orders,质检来源单据和关联生产工单
+View Production Work Order,查看生产工单
+Select a production receipt or work order you can read.,请选择您有权查看的生产入库单或生产工单。
+Select a production work order.,请选择生产工单。
+No production receipts are accessible.,暂无可查看的生产入库单。
 "Items, products, BOMs and master data",物料、产品、物料清单和基础资料
 Master data references,基础资料引用信息
 Enter a reason for acting on behalf of the node owner.,请填写代办节点的原因。

@@ -72,7 +72,9 @@ def _apply_job_rules(bootinfo):
 		if not profiles & (jobs.SELLERS | jobs.ENGINEERS | {jobs.BUY}):
 			hidden.update(job_scope.PROJECT_DOCS)
 		if not profiles & (job_scope.OPERATORS | {jobs.ENGINEERING}):
-			hidden.update({"Work Order", "Job Card", "Production Plan"})
+			hidden.update({"Job Card", "Production Plan"})
+			if jobs.QUALITY not in profiles or jobs.QUALITY_WORK_ORDER_READER not in policy.roles():
+				hidden.add("Work Order")
 		if not profiles & (job_scope.OPERATORS | {jobs.QUALITY}):
 			hidden.add("Stock Entry")
 		if jobs.DATA not in profiles:
@@ -339,7 +341,7 @@ def _job_link(key, target, profiles):
 			return target in {"Work Order", "Job Card", "BOM", "Stock Entry", "Material Request"}
 		return jobs.ENGINEERING in profiles and target in {"Work Order", "Job Card", "BOM"}
 	if key == "quality" and jobs.QUALITY in profiles:
-		return target == "Quality Inspection"
+		return target in {"Quality Inspection", "Work Order"}
 	return True
 
 

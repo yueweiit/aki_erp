@@ -275,7 +275,7 @@ frappe.ui.form.on('Work Order', {
         frm.set_df_property('custom_direct_component_supply', 'read_only', frm.doc.docstatus !== 0);
         if (frm.doc.custom_direct_component_supply) frm.set_df_property('use_multi_level_bom', 'read_only', 1);
         if(!frm.doc.custom_layered_mode || frm.doc.docstatus!==1) return;
-        if (!frm.doc.__onload?.aki_auto_entries) frm.add_custom_button(__('本批生产入库'), () => frappe.prompt({fieldname:'qty',label:'本批生产数量',fieldtype:'Float',reqd:1}, async ({qty}) => {
+        if (frm.has_perm("write") && !frm.doc.__onload?.aki_auto_entries) frm.add_custom_button(__('本批生产入库'), () => frappe.prompt({fieldname:'qty',label:'本批生产数量',fieldtype:'Float',reqd:1}, async ({qty}) => {
             if(qty<=0 || qty>flt(frm.doc.qty)-flt(frm.doc.produced_qty)-flt(frm.doc.process_loss_qty)) return frappe.msgprint('数量超过剩余计划量');
             const doc=await frappe.xcall('erpnext.manufacturing.doctype.work_order.work_order.make_stock_entry',{work_order_id:frm.doc.name,purpose:'Manufacture',qty});
             frappe.model.sync(doc); frappe.set_route('Form',doc.doctype,doc.name);
