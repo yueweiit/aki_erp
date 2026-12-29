@@ -105,13 +105,16 @@ class TestUnifiedDeliveryNotes(TestCase):
 			patch.object(orders, "_readable_child_fields", return_value=set()),
 			patch.object(deliveries, "_available_archive") as archive,
 			patch.object(deliveries.fulfilment_tasks, "sales_step_filter", return_value=("dispatch", COMPANY, condition)),
+			patch.object(frappe.permissions, "can_export", return_value=True),
 			patch.object(frappe, "get_list", side_effect=[[frappe._dict(total=21)], [frappe._dict(name="DN-1")]]) as query,
 		):
 			page = deliveries.get_deliveries(source="all", task_view="actionable", dispatch_status="Awaiting Dispatch", start=20)
 		archive.assert_not_called()
 		self.assertEqual(page["rows"][0]["task_stage"], "dispatch")
 		self.assertEqual(page["task_company"], COMPANY)
-		for call in query.call_args_list:
+		delivery_reads = [call for call in query.call_args_list if call.args and call.args[0] == deliveries.DOCTYPE]
+		self.assertEqual(len(delivery_reads), 2)
+		for call in delivery_reads:
 			self.assertIn(condition, call.kwargs["filters"])
 			self.assertIn([deliveries.DISPATCH_FIELD, "=", "Awaiting Dispatch"], call.kwargs["filters"])
 

@@ -312,8 +312,18 @@ def condition(doctype, user=None, alias=None, ptype="read"):
 		return f"EXISTS (SELECT 1 FROM `tabSupplier` s WHERE s.name={a}.supplier AND ({supplier_condition('s', user)}))"
 	if doctype == "Stock Reservation Entry":
 		return warehouse_condition(a, user, "warehouse")
-	if doctype == "Delivery Note" and ptype in READ and WAREHOUSE_SCOPE in roles(user) and roles(user) & {"Stock User", "Stock Manager"}:
-		return f"NOT EXISTS (SELECT 1 FROM `tabDelivery Note Item` wi WHERE wi.parent={a}.name AND NOT ({warehouse_condition('wi', user, 'warehouse')}))"
+	if doctype == "Delivery Note":
+		from client_akivision.utils import sales_warehouse
+
+		if ptype in READ and WAREHOUSE_SCOPE in roles(user) and roles(user) & {"Stock User", "Stock Manager"}:
+			allowed = f"NOT EXISTS (SELECT 1 FROM `tabDelivery Note Item` wi WHERE wi.parent={a}.name AND NOT ({warehouse_condition('wi', user, 'warehouse')}))"
+			if sales_warehouse.configured() and sales_warehouse.has_warehouse_role(user):
+				pending = sales_warehouse.draft_scope(a, user)
+				return f"({pending}) OR (COALESCE({a}.{sales_warehouse.STATUS},'')!='Awaiting Warehouse' AND {allowed})"
+			return allowed
+		if ptype == "write" and sales_warehouse.has_warehouse_role(user):
+			pending = sales_warehouse.draft_scope(a, user)
+			return f"({pending}) OR EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={a}.customer AND ({customer_condition('c', user)}))"
 	if doctype in samples.RETURNS:
 		parent, link = samples.RETURNS[doctype]
 		source = condition(parent, user, "sl", ptype)
@@ -466,6 +476,11 @@ def has_permission(doc, ptype=None, user=None, debug=False):
 	user = user or frappe.session.user
 	if user == "Administrator":
 		return True
+	if doc.doctype == "Sales Order" and ptype in (None, "read") and frappe.flags.aki_warehouse_draft_source:
+		from client_akivision.utils.sales_warehouse import is_draft_source_reader
+
+		if is_draft_source_reader(doc, user):
+			return True
 	if not enabled() and doc.doctype not in job_scope.SCOPED | COST_DOCUMENTS | {"File", "Version", "Prepared Report"}:
 		return True
 	profiles = jobs.assigned(user)
@@ -510,6 +525,12 @@ def validate(doc, method=None):
 	if frappe.session.user == "Administrator":
 		return
 	user = frappe.session.user
+	if doc.doctype == "Delivery Note":
+		from client_akivision.utils.sales_warehouse import can_handle_draft
+
+		old = doc.get_doc_before_save()
+		if old and can_handle_draft(old, user):
+			return  # The waiting draft validator checks the source lines and proposed warehouses.
 	if doc.doctype in MASTERS and doc.is_new() and settings().get("centralized_master_data"):
 		if not is_admin(user) and MAINTAINER not in roles(user):
 			frappe.throw(_("Master data must be created by the designated maintainer."), frappe.PermissionError)

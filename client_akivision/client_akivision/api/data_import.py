@@ -2190,7 +2190,10 @@ def _get_inline_import_preview(doc, plan=None):
 			]
 			preview.review_revision = plan.review_revision
 			visible_rows = {r[0] for r in preview.data}
-			preview.sales_warehouses = [line for p in plan.payloads for line in p.warehouse_lines if line[0] in visible_rows and line[1]]
+			preview.sales_warehouses = [
+				line for p in plan.payloads for line in p.warehouse_lines
+				if line[0] in visible_rows and (line[1] or line[2] == "pending")
+			]
 			preview.sales_file = doc.import_file
 			preview.sales_task = doc.name
 			preview.warnings = plan.warnings[:20]

@@ -3395,3 +3395,28 @@ Retry Upload,重试上传
 The proof upload result is unknown. Retry to confirm this file.,上传结果尚未确认。请重试以核对这份凭证。
 Order data or proof changed. Preview the workbook again.,订单数据或凭证已变化，请重新预览表格。
 {0} will be shared by the {1} orders in this import.,本次导入的 {1} 张订单将共用凭证 {0}。
+Awaiting Warehouse,待定仓
+Source Warehouse Confirmed By,发料仓确认人
+Source Warehouse Confirmed On,发料仓确认时间
+Specify Source Warehouse,指定发料仓
+Confirm Warehouse and Deliver Available Stock,确认仓库并按库存送货
+Select the source warehouse and confirm to process the available quantity.,请选择发料仓。确认后，系统按当前可用库存处理。
+Suggested warehouses: {0},建议发料仓 {0}
+Confirming Source Warehouse,正在确认发料仓
+Warehouse confirmed. Fulfilment has been queued.,发料仓已确认，已安排送货和备料。
+Source warehouse confirmed.,发料仓已确认。
+Use the delivery note to confirm the source warehouse.,请在送货单上确认发料仓。
+Select an available source warehouse for sales deliveries.,请选择可用于销售出库的发料仓。
+The delivery draft no longer matches the outstanding sales order lines. Refresh the draft before confirming.,送货草稿与销售订单未交明细有变动，请刷新草稿后再确认。
+Row {0}: keep the warehouse already specified on the sales order.,第 {0} 行请沿用销售订单已指定的发料仓。
+Row {0} ({1}): select a source warehouse.,请选择第 {0} 行（{1}）的发料仓。
+Confirm the source warehouse before submitting this delivery note.,请先确认发料仓，再提交这张送货单。
+The sales order is no longer waiting for warehouse confirmation.,这张销售订单已退出待定仓流程。
+Only an authorized warehouse operator can edit this delivery draft.,仅有该仓库权限的仓管可以编辑这张送货草稿。
+Only an authorized warehouse operator can confirm the source warehouse.,仅有对应权限的仓管可以确认发料仓。
+This delivery note is not waiting for warehouse confirmation.,这张送货单当前无需确认发料仓。
+The delivery draft has changed. Reload it and confirm again.,送货草稿已更新，请重新加载后再确认。
+Source warehouse confirmed for sales order {0}.,已确认销售订单 {0} 的发料仓。
+Confirm the source warehouse on the delivery note first.,请先在送货单上确认发料仓。
+Use the source warehouse confirmed for this sales order line.,请使用该销售订单明细已确认的发料仓。
+Confirm Sales Delivery Warehouse,确认销售送货发料仓

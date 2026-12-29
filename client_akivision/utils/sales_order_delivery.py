@@ -23,6 +23,8 @@ def make_simple_delivery_note(source_name, target_doc=None, kwargs=None):
 		frappe.throw(_("Only submitted Sales Orders can create a Delivery Note."))
 	if sales_order.status in ("Closed", "On Hold"):
 		frappe.throw(_("Sales Order {0} is {1} and cannot create a Delivery Note.").format(source_name, sales_order.status))
+	if sales_order.get("custom_aki_awaiting_warehouse"):
+		frappe.throw(_("Confirm the source warehouse on the delivery note first."))
 
 	draft_quantities = _get_draft_delivery_quantities(source_name)
 	remaining_by_item = {}

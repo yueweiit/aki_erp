@@ -127,6 +127,7 @@ class ReservationBalanceChanged(frappe.ValidationError):
 def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, existing=None, stock=None,
 	checked_warehouses=None):
 	from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import get_available_qty_to_reserve
+	from client_akivision.utils.sales_warehouse import CONFIRMED_ON, validate_source_warehouse
 	planned = {} if planned is None else planned
 	checked = set() if checked_warehouses is None else checked_warehouses
 
@@ -136,7 +137,10 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, exi
 			checked.add(warehouse)
 
 	allocations = defaultdict(float)
+	confirmed = doc.get(CONFIRMED_ON)
 	for sre in (reserved(doc, row) if existing is None else existing):
+		if confirmed and sre.warehouse != row.warehouse:
+			frappe.throw(_("Use the source warehouse confirmed for this sales order line."))
 		check_sales_warehouse(doc.company, sre.warehouse)
 		check_available(sre.warehouse)
 		allocations[sre.warehouse] += flt(sre.qty)
@@ -146,6 +150,11 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, exi
 	if left <= EPSILON:
 		return allocations
 	warehouses = stock.warehouses[row.item_code] if stock else supply_stock.available_bins(doc.company, row.item_code)
+	if confirmed:
+		if row.warehouse not in checked:
+			validate_source_warehouse(row.warehouse, doc.company)
+			checked.add(row.warehouse)
+		warehouses = [wh for wh in warehouses if wh == row.warehouse]
 	for warehouse in warehouses:
 		if left <= EPSILON: break
 		if not reserve and doc.get("custom_aki_plan_supply") and warehouse != (row.warehouse or doc.set_warehouse):
@@ -311,10 +320,16 @@ def set_delivery_discount(order, delivery_note, mapped):
 
 
 def todo(dn, status):
+	from client_akivision.utils.sales_warehouse import AWAITING
+
 	if dn.doctype == "Delivery Note" and dn.custom_aki_dispatch_status != status:
 		dn.db_set("custom_aki_dispatch_status", status, update_modified=False)
-	assignee = operational_assignee(dn, "warehouse") or frappe.session.user
-	text = {"Awaiting Dispatch": _("Warehouse dispatch confirmation"), "Blocked": _("Automatic delivery needs review")}.get(status, _("Awaiting replenishment"))
+	assignee = operational_assignee(dn, "warehouse")
+	if not assignee and status == AWAITING:
+		return  # The pending draft is still available in the delivery work list.
+	assignee = assignee or frappe.session.user
+	text = {AWAITING: _("Confirm Sales Delivery Warehouse"), "Awaiting Dispatch": _("Warehouse dispatch confirmation"),
+		"Blocked": _("Automatic delivery needs review")}.get(status, _("Awaiting replenishment"))
 	values = dict(description=text, status="Open", allocated_to=assignee, assigned_by=frappe.session.user)
 	task = frappe.db.get_value("ToDo", {"reference_type": dn.doctype, "reference_name": dn.name,
 		"custom_aki_warehouse_task": 1}, ["name", *values], as_dict=True)
@@ -363,12 +378,14 @@ def waiting_delivery(doc, pending, existing, result, *, error=None, keep_reserva
 
 
 def process(sales_order, notify_user=None, priority_after=None, *, balance_retry=False, background_queue="short"):
+	from client_akivision.utils.sales_warehouse import uses_warehouse_workflow
+
 	# On retry, take this lock before the first regular read establishes the
 	# new snapshot. Otherwise waiting behind another planner can stale it again.
 	before_retry = None
 	if getattr(frappe.local, "job", None):
 		company = frappe.db.get_value("Sales Order", sales_order, "company")
-		if supply_setup.enabled(company):
+		if supply_setup.enabled(company) or uses_warehouse_workflow(sales_order):
 			before_retry = partial(supply_stock.lock_company, company)
 	return run_job(_process_and_notify, sales_order, notify_user, priority_after=priority_after,
 		balance_retry=balance_retry, background_queue=background_queue, before_retry=before_retry)
@@ -447,6 +464,8 @@ def queue_balance_retry(sales_order, after, background_queue):
 
 def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=None, balance_retry=False,
 	background_queue="short"):
+	from client_akivision.utils import sales_warehouse
+
 	company = frappe.db.get_value("Sales Order", sales_order, "company")
 	if not enabled(company): return None
 	with service_user(company):
@@ -454,9 +473,15 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 		# Load shared policy and document metadata before taking the planning lock.
 		settings = frappe.get_cached_doc("Stock Settings")
 		frappe.get_meta("Delivery Note")
-		if plan_enabled:
+		if plan_enabled or sales_warehouse.uses_warehouse_workflow(sales_order):
 			supply_stock.lock_company(company)
 		doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
+		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
+		if doc.get(sales_warehouse.PENDING) and sales_warehouse.active_order(doc):
+			frappe.has_permission("Delivery Note", "create", throw=True)
+			with sales_warehouse.draft_source_reader(doc):
+				result["draft"] = sales_warehouse.prepare_draft(doc)
+			return result
 		doc.check_permission("read")
 		managed = doc.get("custom_aki_plan_supply") and plan_enabled
 		if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled") or doc.get("custom_aki_fulfilment_paused"):
@@ -464,7 +489,8 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 				from client_akivision.utils.supply_planning import release_unused
 				release_unused(doc)
 			return {"skipped": True}
-		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
+		if doc.get(sales_warehouse.PENDING):
+			return {"skipped": True}
 		if sales_rows is None and managed:
 			priority_pass = process_earlier_lines(doc, result, priority_after, balance_retry, background_queue)
 			if priority_pass:
@@ -636,11 +662,14 @@ def stock_changed(doc, method=None):
 
 
 def replan_items(company, items, after=""):
+	from client_akivision.utils import sales_warehouse
 	from client_akivision.utils.supply_events import enqueue_order
 
 	# Bounded batches, with continuations rather than an unbounded event scan.
-	orders = frappe.db.sql("""SELECT DISTINCT so.name FROM `tabSales Order` so JOIN `tabSales Order Item` i ON i.parent=so.name
+	warehouse_ready = f" AND COALESCE(so.{sales_warehouse.PENDING},0)=0" if sales_warehouse.configured() else ""
+	orders = frappe.db.sql(f"""SELECT DISTINCT so.name FROM `tabSales Order` so JOIN `tabSales Order Item` i ON i.parent=so.name
 		WHERE so.company=%s AND so.docstatus=1 AND so.status NOT IN ('Closed','On Hold','Cancelled')
+		{warehouse_ready}
 		AND COALESCE(so.custom_aki_fulfilment_paused,0)=0 AND i.item_code IN %s AND i.qty>i.delivered_qty
 		AND so.name>%s ORDER BY so.name LIMIT 100""", (company, tuple(items), after), pluck=True)
 	for name in orders:
@@ -705,7 +734,9 @@ def pause_delivery_orders(doc):
 
 
 def order_status_changed(doc, method=None):
-	if not enabled(doc.company) or doc.status not in ("Closed", "On Hold", "Cancelled"):
+	from client_akivision.utils.sales_warehouse import PENDING
+
+	if (not enabled(doc.company) and not doc.get(PENDING)) or doc.status not in ("Closed", "On Hold", "Cancelled"):
 		return
 	frappe.db.set_value("ToDo", {"reference_type": "Sales Order", "reference_name": doc.name,
 		"custom_aki_warehouse_task": 1}, "status", "Cancelled")
@@ -717,6 +748,7 @@ def order_status_changed(doc, method=None):
 
 def operational_assignee(doc, kind):
 	from client_akivision.utils import access_policy as policy
+	from client_akivision.utils.sales_warehouse import awaiting_draft, can_handle_draft
 	roles = ("Stock User", "Stock Manager") if kind == "warehouse" else ("AKI Production Operator",)
 	users = frappe.db.sql("""SELECT DISTINCT u.name FROM `tabUser` u JOIN `tabHas Role` r
 		ON r.parent=u.name AND r.parenttype='User' WHERE u.enabled=1 AND u.user_type='System User'
@@ -725,6 +757,12 @@ def operational_assignee(doc, kind):
 	warehouses = {r.warehouse for r in doc.items if r.get("warehouse")} if kind == "warehouse" else {doc.fg_warehouse}
 	for user in users:
 		if policy.is_admin(user) or (policy.enabled() and policy.WAREHOUSE_SCOPE not in policy.roles(user)):
+			continue
+		if kind == "warehouse" and awaiting_draft(doc):
+			if can_handle_draft(doc, user) and all(
+				frappe.has_permission("Delivery Note", action, doc=doc, user=user) for action in ("read", "write", "submit")
+			):
+				return user
 			continue
 		if not warehouses or not all(w and policy.matches("Warehouse", w, user)
 			and frappe.has_permission("Warehouse", "read", doc=w, user=user) for w in warehouses):

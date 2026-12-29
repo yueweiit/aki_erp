@@ -44,10 +44,21 @@ def recalculate_sales_order_fulfilment(sales_order):
 def create_draft_fulfilment_documents(sales_order, notify_user=None):
 	"""Use opt-in automatic delivery, preserving the previous draft-only flow."""
 	from client_akivision.utils.automatic_delivery import enabled, process
-	if enabled(frappe.db.get_value("Sales Order", sales_order, "company")):
+	from client_akivision.utils import sales_warehouse
+	from client_akivision.utils.auto_draft_read import notify_follow_up
+	from client_akivision.utils.supply_stock import lock_company
+
+	company = frappe.db.get_value("Sales Order", sales_order, "company")
+	if enabled(company):
 		return process(sales_order, notify_user)
-	frappe.db.sql("select name from `tabSales Order` where name = %s for update", sales_order)
-	doc = frappe.get_doc("Sales Order", sales_order)
+	if sales_warehouse.uses_warehouse_workflow(sales_order):
+		lock_company(company)
+	doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
+	if doc.get(sales_warehouse.PENDING) and sales_warehouse.active_order(doc):
+		doc.check_permission("read")
+		draft = sales_warehouse.prepare_draft(doc)
+		notify_follow_up("Sales Order", doc.name)
+		return {"draft": draft, "delivery_note": None, "work_orders": [], "issues": []}
 	if getattr(doc, "custom_aki_plan_supply", False) or doc.get("custom_aki_fulfilment_paused"):
 		return {"skipped": True}
 	if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled"):

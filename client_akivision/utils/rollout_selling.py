@@ -63,6 +63,12 @@ def protect_states(doc, method=None):
 	old = doc.get_doc_before_save()
 	if doc.doctype == "Delivery Note":
 		from client_akivision.utils.automatic_delivery import enabled
+		from client_akivision.utils.sales_warehouse import SOURCE, creating_draft, refreshing_draft
+
+		if not old and creating_draft(doc):
+			return
+		if old and old.get("custom_auto_fulfilment") and old.get(SOURCE) == doc.get(SOURCE) and refreshing_draft(doc):
+			return
 		automatic = enabled(doc.company)
 		service = frappe.get_cached_value("Company", doc.company, "custom_aki_fulfilment_user") if automatic else None
 		if frappe.session.user == service and frappe.flags.aki_fulfilment_running: return

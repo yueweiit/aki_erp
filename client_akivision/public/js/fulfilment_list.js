@@ -14,6 +14,7 @@
 		await_material: __("Awaiting Materials"), await_inspection_draft: __("Inspection to Create"),
 		await_release_draft: __("Awaiting Release Draft"),
 		await_replenishment: __("Awaiting Stock"), sales_exception: __("Review Sales Fulfilment"),
+		confirm_delivery_warehouse: __("Confirm Sales Delivery Warehouse"),
 		production_exception: __("Review Production Supply"), purchase_exception: __("Confirm Purchase Terms"),
 		delivery_exception: __("Review Stock Issue"), retry: __("Draft Preparation Needs Attention"),
 	};

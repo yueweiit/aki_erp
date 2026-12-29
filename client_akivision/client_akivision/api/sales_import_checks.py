@@ -9,7 +9,7 @@ from pypika.functions import Cast
 from pypika.terms import Function
 
 from client_akivision.client_akivision.api import data_import as api
-from client_akivision.utils import quality_release
+from client_akivision.utils import quality_release, sales_warehouse
 
 
 def _records(dt, fields, filters, *, lock=False, readable=False):
@@ -39,6 +39,8 @@ class WarehouseChoices:
 		)
 		self.available = defaultdict(set)
 		self.available_to_ship = defaultdict(set)
+		self.warehouse_records = defaultdict(list)
+		self.sales_sources = {}
 		self.visible = set()
 		self.items = {}
 		self.defaults = defaultdict(set)
@@ -56,7 +58,7 @@ class WarehouseChoices:
 				return
 			filters["name"] = ["in", sorted(named)]
 		if frappe.has_permission("Warehouse", "read"):
-			fields = ["name", "company", "disabled", "is_group"]
+			fields = ["name", "company", "disabled", "is_group", "warehouse_type"]
 			if frappe.get_meta("Warehouse").has_field("custom_aki_stock_state"):
 				fields.append("custom_aki_stock_state")
 			for wh in _records("Warehouse", fields, filters, lock=lock, readable=True):
@@ -64,6 +66,7 @@ class WarehouseChoices:
 				if wh.disabled or wh.is_group:
 					continue
 				self.available[wh.company].add(wh.name)
+				self.warehouse_records[wh.company].append(wh)
 				if (
 					not wh.get("custom_aki_stock_state")
 					or wh.custom_aki_stock_state == quality_release.AVAILABLE_STOCK_STATE
@@ -114,20 +117,28 @@ class WarehouseChoices:
 
 	def resolve(self, payload, doctype):
 		doc = payload.doc
+		deferred = sales_warehouse.regular_order(doc, doctype=doctype)
 		active = self.available[doc.company]
-		available = (
-			self.available_to_ship[doc.company]
-			if quality_release.requires_available_sales_stock(doctype, cint(doc.get("is_return")))
-			else active
-		)
+		if deferred:
+			if doc.company not in self.sales_sources:
+				excluded = sales_warehouse.excluded_warehouses(doc.company)
+				self.sales_sources[doc.company] = {
+					wh.name for wh in self.warehouse_records[doc.company] if sales_warehouse.is_source_warehouse(wh, excluded)
+				}
+			available = self.sales_sources[doc.company]
+		elif quality_release.requires_available_sales_stock(doctype, cint(doc.get("is_return"))):
+			available = self.available_to_ship[doc.company]
+		else:
+			available = active
 		lines, errors = [], []
 
 		def invalid_selection(name, row, col):
-			message = (
-				_("Quarantine and rejected stock cannot be sold.")
-				if name in active
-				else _("Select an enabled warehouse you can access in this company.")
-			)
+			if name not in active:
+				message = _("Select an enabled warehouse you can access in this company.")
+			elif deferred:
+				message = _("Select an available source warehouse for sales deliveries.")
+			else:
+				message = _("Quarantine and rejected stock cannot be sold.")
 			return api._sales_import_warning(message, row=row, col=col)
 
 		for row, col, name in payload.header_warehouses:
@@ -140,6 +151,12 @@ class WarehouseChoices:
 			warehouse, origin = explicit, "line"
 			if not warehouse and payload.header_warehouses:
 				warehouse, origin = payload.header_warehouses[0][2], "header"
+			if (
+				not warehouse and deferred and master
+				and sales_warehouse.physical_item(item, stock_item=master.is_stock_item)
+			):
+				lines.append((row, None, "pending"))
+				continue
 			if not warehouse and master and not cint(item.get("delivered_by_supplier")):
 				configured = (
 					({doc.get("set_warehouse")}, "form"),
@@ -202,6 +219,8 @@ def prepare_warehouses(source, payloads):
 			for c in headers
 			if (w := api._excel_text(r.get(c.index)))
 		]
+		if sales_warehouse.regular_order(p.doc, doctype=source.doctype) and not p.header_warehouses:
+			p.doc.set_warehouse = None
 		p.line_warehouse_cells = []
 		for row in p.item_rows:
 			values = [(c.column_number, w) for c in lines if (w := api._excel_text(row.get(c.index)))]

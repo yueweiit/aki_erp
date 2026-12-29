@@ -127,6 +127,28 @@ class TestSalesSupplyPlan(unittest.TestCase):
 	def demand(self, order, code=None):
 		return frappe.get_doc("AKI Supply Demand", dict(sales_order=order.name, item_code=code or self.item))
 
+	def test_warehouse_confirmation_starts_managed_supply_only_for_the_shortage(self):
+		from client_akivision.utils.sales_warehouse import confirm_delivery_warehouse
+
+		self.set_mode(self.item, "外购")
+		self.stock(self.item, 2)
+		order = self.fixture.order_without_warehouse(5)
+		waiting = auto.process(order.name)
+		self.assertFalse(waiting["delivery_note"])
+		self.assertFalse(frappe.db.exists("AKI Supply Demand", {"sales_order": order.name}))
+		draft = frappe.get_doc("Delivery Note", waiting["draft"])
+		draft.set_warehouse = self.wh
+		draft.save()
+		confirm_delivery_warehouse(draft.name, str(draft.modified))
+		result = auto.process(order.name)
+		self.assertTrue(result["delivery_note"], result)
+		self.assertEqual(order.reload().items[0].delivered_qty, 2)
+		demand = self.demand(order)
+		self.assertEqual((demand.warehouse, demand.required_qty), (self.wh, 3))
+		self.assertEqual(frappe.db.get_value(
+			"Material Request Item", {"parent": demand.supplies[0].reference_name}, "qty"
+		), 3)
+
 	def test_component_batch_matches_current_stock_with_reservations_and_historical_keys(self):
 		other = self.component()
 		self.stock(self.item, 12)

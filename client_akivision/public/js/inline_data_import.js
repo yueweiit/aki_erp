@@ -173,7 +173,7 @@
 		if (!preview.sales_warehouses?.length) return;
 		const origins = {line: __("Item row"), header: __("Document header"), form: __("Form default warehouse"), item: __("Item default"),
 			item_group: __("Item group default"), brand: __("Brand default"), stock: __("Stock settings default"),
-			return: __("Company return warehouse"), only: __("Only available warehouse")};
+			return: __("Company return warehouse"), only: __("Only available warehouse"), pending: __("Awaiting Warehouse")};
 		const details = $("<details>", {class: "mb-2"}).appendTo(panel);
 		$("<summary>", {text: __("Warehouses for previewed rows")}).appendTo(details);
 		const table = $("<table>", {class: "table table-sm"}).appendTo(details);
@@ -182,7 +182,7 @@
 		const body = $("<tbody>").appendTo(table);
 		for (const [number, warehouse, origin] of preview.sales_warehouses) {
 			const row = $("<tr>").appendTo(body);
-			for (const value of [number, warehouse, origins[origin]]) $("<td>", {text: value}).appendTo(row);
+			for (const value of [number, warehouse || "—", origins[origin]]) $("<td>", {text: value}).appendTo(row);
 		}
 	};
 

@@ -19,7 +19,7 @@ from client_akivision.utils.delivery_note_number import visible_delivery_number
 DOCTYPE = "Delivery Note"
 ITEM_DOCTYPE = "Delivery Note Item"
 DISPATCH_FIELD = "custom_aki_dispatch_status"
-DISPATCH_STATUSES = ("Awaiting Stock", "Awaiting Dispatch", "Blocked", "Dispatched")
+DISPATCH_STATUSES = ("Awaiting Stock", "Awaiting Dispatch", "Blocked", "Dispatched", "Awaiting Warehouse")
 DELIVERY_FIELDS = (
 	"name", "custom_excel_delivery_no", "company", "customer", "customer_name", "posting_date", "po_no",
 	"docstatus", "status", "is_return", DISPATCH_FIELD, "custom_auto_fulfilment",
@@ -570,7 +570,15 @@ def _query_deliveries(keyword="", source="formal", company="", from_date="", to_
 			stage, company, condition = fulfilment_tasks.sales_step_filter(DOCTYPE, task_view, company)
 			filters.append(condition)
 		elif cint(pending_only):
+			from client_akivision.utils import sales_warehouse
+
 			filters.append(_pending_dispatch(fields))
+			if read_dispatch and sales_warehouse.configured():
+				delivery = frappe.qb.DocType(DOCTYPE)
+				filters.append(
+					(Coalesce(delivery[DISPATCH_FIELD], "") != sales_warehouse.AWAITING)
+					| sales_warehouse.active_draft_source(delivery)
+				)
 		if dispatch_status:
 			if read_dispatch:
 				dispatch_filters = [[DISPATCH_FIELD, "=", dispatch_status], ["custom_auto_fulfilment", "=", 1],

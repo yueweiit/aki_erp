@@ -10,7 +10,7 @@ from frappe.utils import cstr, flt
 from pypika.functions import Abs, Sum
 from pypika.terms import Case, ExistsCriterion, ValueWrapper
 
-from client_akivision.utils import production_drafts, quality_release, supply_setup
+from client_akivision.utils import production_drafts, quality_release, sales_warehouse, supply_setup
 from client_akivision.utils import purchase_receiving_automation as receiving
 from client_akivision.utils.auto_draft_read import _apply_document_read, document_link_conditions
 from client_akivision.utils.order_record_permissions import permission_query_conditions
@@ -80,14 +80,20 @@ def configure_sidebar(bootinfo):
 			items.insert(index, dict(type="Link", link_type="DocType", link_to="Stock Entry", route_options=route, label=label, child=0, icon="list"))
 
 
-def _check_company(company):
+def _check_company(company, *, warehouse_delivery=False):
 	# Match the Company link picker. The records below enforce document and warehouse access.
+	# A warehouse operator can handle deliveries without reading a Company form
+	# whose unrelated WIP, quarantine or rejected warehouse links are restricted.
+	if warehouse_delivery and company in sales_warehouse.warehouse_task_companies():
+		return
 	if not frappe.get_list("Company", filters={"name": company}, pluck="name", limit=1):
 		frappe.throw(_("You do not have permission to access this company."), frappe.PermissionError)
 
 
-def _default_company():
+def _default_company(*, warehouse_delivery=False):
 	preferred = frappe.defaults.get_user_default("Company")
+	if warehouse_delivery and (eligible := sales_warehouse.warehouse_task_companies()):
+		return preferred if preferred in eligible else min(eligible)
 	if preferred and frappe.get_list("Company", filters={"name": preferred}, pluck="name", limit=1):
 		return preferred
 	return next(iter(frappe.get_list("Company", pluck="name", order_by="name", limit=1)), None)
@@ -172,6 +178,9 @@ def _sources(role, view):
 			("warehouse_transfer", "Purchase Receipt", {"docstatus": 1, "is_return": 0}),
 			("dispatch", "Delivery Note", {
 				"is_return": 0, "docstatus": 1, MANAGED: 1, "custom_aki_dispatch_status": "Awaiting Dispatch",
+			}),
+			("confirm_delivery_warehouse", "Delivery Note", {
+				"is_return": 0, "docstatus": 0, MANAGED: 1, "custom_aki_dispatch_status": sales_warehouse.AWAITING,
 			}),
 		],
 	}[role]
@@ -297,6 +306,10 @@ def _candidate_query(stage, doctype, filters, company, query, *, names_only=Fals
 		rows = frappe.qb.get_query(doctype, fields=["name"] if names_only else ["name", "modified"], ignore_permissions=False,
 			filters={"company": company, **filters}, distinct=True)
 	rows = _apply_document_read(rows, doctype, frappe.session.user)
+	if stage == "confirm_delivery_warehouse":
+		if not frappe.has_permission("Delivery Note", "submit") or not frappe.has_permission("Delivery Note", "write"):
+			return None
+		rows = rows.where(RawCriterion(sales_warehouse.draft_scope("`tabDelivery Note`", frappe.session.user)))
 	if stage == "review_order" and frappe.session.user != "Administrator":
 		rows = rows.where(_order_submit_condition(table, frappe.session.user))
 	if filters.get("docstatus") == 0:
@@ -366,20 +379,23 @@ def sales_step_filter(doctype, view, company):
 	"""Apply the same role, company and stage rules before register counting and pagination."""
 	if doctype not in ("Sales Order", "Delivery Note") or view not in ("actionable", "waiting", "blocked"):
 		frappe.throw(_("Invalid fulfilment task filters."))
-	source = next(((stage, filters) for role in available_roles()
-		for stage, dt, filters in _sources(role, view) if dt == doctype), None)
-	if not source:
+	sources = list((stage, filters) for role in available_roles()
+		for stage, dt, filters in _sources(role, view) if dt == doctype)
+	if not sources:
 		frappe.throw(_("You do not have access to this fulfilment role."), frappe.PermissionError)
-	stage, filters = source
-	company = company or _default_company()
+	warehouse_delivery = doctype == "Delivery Note"
+	company = company or _default_company(warehouse_delivery=warehouse_delivery)
 	if not company:
 		frappe.throw(_("Select a company to view fulfilment tasks."))
-	_check_company(company)
-	rows = _candidate_query(stage, doctype, filters, company, "", names_only=True)
-	if rows is None:
-		return stage, company, ["name", "=", ""]
+	_check_company(company, warehouse_delivery=warehouse_delivery)
 	table = frappe.qb.DocType(doctype)
-	return stage, company, table.name.isin(rows)
+	match = None
+	for stage, filters in sources:
+		rows = _candidate_query(stage, doctype, filters, company, "", names_only=True)
+		if rows is not None:
+			condition = table.name.isin(rows)
+			match = condition if match is None else match | condition
+	return sources[0][0], company, match if match is not None else ["name", "=", ""]
 
 
 def annotate_sales_steps(page, stage, company):
@@ -388,6 +404,7 @@ def annotate_sales_steps(page, stage, company):
 	labels = {
 		"review_order": _("Review Sales Order"), "sales_progress": _("Sales Fulfilment Progress"),
 		"sales_exception": _("Review Sales Fulfilment"), "dispatch": _("Confirm Physical Dispatch"),
+		"confirm_delivery_warehouse": _("Confirm Sales Delivery Warehouse"),
 		"await_replenishment": _("Awaiting Stock"), "delivery_exception": _("Review Stock Issue"),
 	}
 	issues = {}
@@ -399,8 +416,9 @@ def annotate_sales_steps(page, stage, company):
 			if row.reason:
 				issues.setdefault(row.sales_order, row.reason)
 	for entry in page:
-		entry["task_stage"] = stage
-		entry["task_label"] = labels[stage]
+		entry_stage = "confirm_delivery_warehouse" if entry.get("dispatch_status") == sales_warehouse.AWAITING else stage
+		entry["task_stage"] = entry_stage
+		entry["task_label"] = labels[entry_stage]
 		if stage == "delivery_exception":
 			entry["task_issue"] = _("Automatic delivery needs review")
 		if stage == "sales_exception":
@@ -566,12 +584,13 @@ def _results(company, role, view, query, page, target=None, purpose=None):
 		frappe.throw(_("You do not have access to this fulfilment role."), frappe.PermissionError)
 	if view not in ("actionable", "waiting", "blocked") or not 1 <= page <= 1000 or len(query) > 100:
 		frappe.throw(_("Invalid fulfilment task filters."))
+	warehouse_delivery = target == "Delivery Note"
 	if company is None:
-		company = _default_company()
+		company = _default_company(warehouse_delivery=warehouse_delivery)
 	role = role or roles[0]
 	result = dict(company=company, role=role, roles=roles, tasks=[], next_page=None)
 	if company:
-		_check_company(company)
+		_check_company(company, warehouse_delivery=warehouse_delivery)
 		rows = _candidates(company, roles if target else [role], view, query.strip(), page, target, purpose)
 		for row in rows[:PAGE_SIZE]:
 			try:
@@ -720,6 +739,9 @@ def get_progress(doctype: str, name: str, waiting: bool = False, links_only: boo
 		for entry in frappe.get_all("Delivery Note Item", filters={"against_sales_order": name,
 			"docstatus": ["<", 2]}, pluck="parent", distinct=True, order_by="parent", limit=10):
 			add_link("Delivery Note", entry, next_document=True)
+		if doc.get(sales_warehouse.PENDING):
+			result.steps.append(_("Awaiting Warehouse"))
+			return result
 		if doc.get("custom_aki_fulfilment_paused"):
 			result.issues.append(_("Automatic fulfilment is paused. Review the sales order."))
 		if not managed:

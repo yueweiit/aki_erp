@@ -352,7 +352,13 @@ def _rows(dt, a, user, profiles, read, ptype):
 		if profiles & jobs.SELLERS:
 			allowed.append(_sales_lines(dt, a, user))
 		if dt == "Delivery Note" and jobs.WAREHOUSE in profiles:
-			allowed.append(p.warehouse_rows_condition("Delivery Note Item", a, user))
+			from client_akivision.utils import sales_warehouse
+
+			warehouses = p.warehouse_rows_condition("Delivery Note Item", a, user)
+			if sales_warehouse.configured():
+				allowed.append(sales_warehouse.draft_scope(a, user))
+				warehouses = f"COALESCE({a}.{sales_warehouse.STATUS},'')!='Awaiting Warehouse' AND ({warehouses})"
+			allowed.append(warehouses)
 		return " OR ".join(f"({c})" for c in allowed) or DENY
 	if dt == "Supplier":
 		return _supplier(a, user)
@@ -515,6 +521,12 @@ def validate(doc, user, profiles):
 		return
 	if not doc.is_new() and not p.matches(dt, doc.name, user, "write"):
 		deny()
+	if dt == "Delivery Note" and jobs.WAREHOUSE in profiles:
+		from client_akivision.utils.sales_warehouse import can_handle_draft
+
+		old = doc.get_doc_before_save()
+		if old and can_handle_draft(old, user):
+			return
 	if dt in COMPANY_DOCS | SUPPLIER_PRICES and doc.get("company") and doc.company not in companies(user, dt):
 		deny()
 	own_sale = _validate_sales_source(doc, user, profiles)

@@ -928,6 +928,7 @@ override_whitelisted_methods.update({
 
 # Phased ERP rollout: additive schema and server-side association validation.
 after_migrate.append("client_akivision.utils.erp_rollout.ensure_rollout_fields")
+after_install.append("client_akivision.utils.erp_rollout.ensure_rollout_fields")
 after_migrate.append("client_akivision.utils.stock_movement.backfill")
 after_install.append("client_akivision.utils.stock_movement.backfill")
 after_migrate.append("client_akivision.utils.customer_numbering.ensure_schema")
@@ -1040,6 +1041,23 @@ _aki_add_event("Delivery Note", "before_print", "client_akivision.utils.delivery
 after_install.append("client_akivision.utils.delivery_note_number.sync_print_formats")
 after_migrate.append("client_akivision.utils.delivery_note_number.sync_print_formats")
 _aki_add_event("Delivery Note", "on_cancel", "client_akivision.utils.automatic_delivery.delivery_cancelled")
+_sales_warehouse = "client_akivision.utils.sales_warehouse"
+defer_sales_warehouse = [_sales_warehouse + ".defer_warehouse"]
+extend_doctype_class["Sales Order"].append(_sales_warehouse + ".SalesOrderWarehouseMixin")
+extend_doctype_class["Delivery Note"].append(_sales_warehouse + ".DeliveryWarehouseMixin")
+_aki_add_event("Sales Order", "before_validate", _sales_warehouse + ".before_validate_order")
+_aki_add_event("Sales Order", "validate", _sales_warehouse + ".protect_order")
+_aki_add_event("Sales Order", "before_update_items", _sales_warehouse + ".lock_item_update")
+_aki_add_event("Sales Order", "before_update_after_submit", _sales_warehouse + ".update_order")
+_aki_add_event("Sales Order", "on_update_after_submit", _sales_warehouse + ".refresh_pending_draft")
+_aki_add_event("Sales Order", "before_submit", _sales_warehouse + ".stamp_order")
+_aki_add_event("Delivery Note", "before_validate", _sales_warehouse + ".before_validate_delivery")
+_aki_add_event("Delivery Note", "validate", _sales_warehouse + ".validate_draft")
+_aki_add_event("Delivery Note", "onload", _sales_warehouse + ".onload")
+app_include_js.append("/assets/client_akivision/js/sales_warehouse.js?v=2026122901")
+for _dt in ("Delivery Note", "Sales Invoice", "Stock Reservation Entry", "Pick List", "Work Order", "Material Request"):
+	for _event in ("validate", "before_submit"):
+		_aki_add_event(_dt, _event, _sales_warehouse + ".guard_fulfilment")
 for _dt in ("Stock Entry", "Purchase Receipt", "Stock Reconciliation"):
 	_aki_add_event(_dt, "on_submit", "client_akivision.utils.automatic_delivery.stock_changed")
 for _dt in ("Purchase Receipt", "Stock Entry", "Quality Inspection", "Delivery Note", "Sales Order"):

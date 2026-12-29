@@ -115,3 +115,28 @@ Archived unit conversion cannot be verified,Archived unit conversion cannot be v
 Stock unit cannot be verified,Stock unit cannot be verified
 No usable conversion to the stock unit,No usable conversion to the stock unit
 Unable to load the archived order lines.,Unable to load the archived order lines.
+Awaiting Warehouse,Awaiting Warehouse
+Source Warehouse Confirmed By,Source Warehouse Confirmed By
+Source Warehouse Confirmed On,Source Warehouse Confirmed On
+Specify Source Warehouse,Specify Source Warehouse
+Confirm Warehouse and Deliver Available Stock,Confirm Warehouse and Deliver Available Stock
+Select the source warehouse and confirm to process the available quantity.,Select the source warehouse and confirm to process the available quantity.
+Suggested warehouses: {0},Suggested warehouses: {0}
+Confirming Source Warehouse,Confirming Source Warehouse
+Warehouse confirmed. Fulfilment has been queued.,Warehouse confirmed. Fulfilment has been queued.
+Source warehouse confirmed.,Source warehouse confirmed.
+Use the delivery note to confirm the source warehouse.,Use the delivery note to confirm the source warehouse.
+Select an available source warehouse for sales deliveries.,Select an available source warehouse for sales deliveries.
+The delivery draft no longer matches the outstanding sales order lines. Refresh the draft before confirming.,The delivery draft no longer matches the outstanding sales order lines. Refresh the draft before confirming.
+Row {0}: keep the warehouse already specified on the sales order.,Row {0}: keep the warehouse already specified on the sales order.
+Row {0} ({1}): select a source warehouse.,Row {0} ({1}): select a source warehouse.
+Confirm the source warehouse before submitting this delivery note.,Confirm the source warehouse before submitting this delivery note.
+The sales order is no longer waiting for warehouse confirmation.,The sales order is no longer waiting for warehouse confirmation.
+Only an authorized warehouse operator can edit this delivery draft.,Only an authorized warehouse operator can edit this delivery draft.
+Only an authorized warehouse operator can confirm the source warehouse.,Only an authorized warehouse operator can confirm the source warehouse.
+This delivery note is not waiting for warehouse confirmation.,This delivery note is not waiting for warehouse confirmation.
+The delivery draft has changed. Reload it and confirm again.,The delivery draft has changed. Reload it and confirm again.
+Source warehouse confirmed for sales order {0}.,Source warehouse confirmed for sales order {0}.
+Confirm the source warehouse on the delivery note first.,Confirm the source warehouse on the delivery note first.
+Use the source warehouse confirmed for this sales order line.,Use the source warehouse confirmed for this sales order line.
+Confirm Sales Delivery Warehouse,Confirm Sales Delivery Warehouse

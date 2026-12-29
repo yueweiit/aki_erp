@@ -209,6 +209,15 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 			doctype, fields=fields, filters=filters, distinct=True, ignore_permissions=False
 		)
 	query = _apply_document_read(query, doctype, user)
+	if doctype == "Delivery Note":
+		from client_akivision.utils import sales_warehouse
+
+		if sales_warehouse.configured():
+			delivery = frappe.qb.DocType(doctype)
+			query = query.where(
+				(Coalesce(delivery[sales_warehouse.STATUS], "") != sales_warehouse.AWAITING)
+				| sales_warehouse.active_draft_source(delivery)
+			)
 	if source == DRAFT_REVISION:
 		from client_akivision.utils.purchase_receiving_automation import filter_active_unread_drafts
 

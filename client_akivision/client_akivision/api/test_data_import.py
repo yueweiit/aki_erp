@@ -2264,6 +2264,49 @@ class TestSalesDocumentImport(TestCase):
 		method = frappe.override_whitelisted_method("frappe.core.doctype.data_import.data_import.get_import_status")
 		return frappe.get_attr(method)(data_import_name=task)
 
+	def test_submitted_sales_import_without_warehouse_is_ready_for_warehouse_confirmation(self):
+		customer, item = self.draft_customer_and_item()
+		order_number = self.prefix + "-no-warehouse"
+		rows = [
+			["company", "customer", "po_no", "items.item_code", "items.qty", "items.rate"],
+			[self.company, customer.name, order_number, item, 5, 100],
+		]
+		task = data_import.create_inline_import("Sales Order", submit_after_import=1)["name"]
+		preview = data_import.preview_inline_import(
+			task, self.attachment(self.workbook(rows), "warehouse-confirmation"), submit_after_import=1,
+		)
+		self.assertEqual(preview.sales_summary["eligible"], 1, preview.warnings)
+		self.assertEqual(preview.sales_warehouses, [(2, None, "pending")])
+		self.assertEqual(self.write_drafts(task, preview.preview_revision)["status"], "Success")
+		name = frappe.db.get_value("Sales Order", {"company": self.company, "po_no": order_number}, "name")
+		order = frappe.get_doc("Sales Order", name)
+		self.assertEqual(order.docstatus, 1)
+		self.assertEqual(order.custom_aki_awaiting_warehouse, 1)
+		self.assertFalse(order.items[0].warehouse)
+
+	def test_sales_order_preview_rejects_unsuitable_explicit_source_warehouses(self):
+		customer, item = self.draft_customer_and_item()
+		quarantine = self.add_sales_warehouse("-quarantine", custom_aki_stock_state="Quarantine")
+		transit = self.add_sales_warehouse("-transit", warehouse_type="Transit")
+		available = self.add_sales_warehouse("-source", custom_aki_stock_state="Available")
+		rows = [
+			["company", "customer", "po_no", "items.item_code", "items.qty", "items.rate", "items.warehouse"],
+			[self.company, customer.name, self.prefix + "-quarantine", item, 1, 100, quarantine],
+			[self.company, customer.name, self.prefix + "-transit", item, 1, 100, transit],
+			[self.company, customer.name, self.prefix + "-available", item, 1, 100, available],
+			[self.company, customer.name, self.prefix + "-pending", item, 1, 100, None],
+		]
+		task = data_import.create_inline_import("Sales Order", submit_after_import=1)["name"]
+		preview = data_import.preview_inline_import(
+			task, self.attachment(self.workbook(rows), "invalid-sales-sources"), submit_after_import=1,
+		)
+		self.assertEqual(preview.sales_summary["eligible"], 2, preview.warnings)
+		self.assertEqual(preview.sales_warehouses, [(4, available, "line"), (5, None, "pending")])
+		self.assertEqual(
+			[(w["row"], w["col"]) for w in preview.warnings if "available source warehouse" in w["message"]],
+			[(2, 7), (3, 7)],
+		)
+
 	def test_order_preview_and_worker_use_the_same_canonical_values(self):
 		model = f"MODEL-{self.prefix}"
 		code = self.add_item(f"001-{self.prefix}", "Finished", internal_model=model)
@@ -3948,8 +3991,10 @@ class TestSalesDocumentImport(TestCase):
 				task, {"column_to_field_map": {"6": "items.rate", "7": "items.rate"}}
 			)
 			self.assertEqual(p.sales_summary["eligible"], 3, p.warnings)
+			default_warehouse = None if is_order else wh[2]
 			self.assertEqual(
-				p.sales_warehouses[:3], [(2, wh[0], "header"), (3, wh[1], "line"), (4, wh[2], "item")]
+				p.sales_warehouses[:3], [(2, wh[0], "header"), (3, wh[1], "line"),
+					(4, default_warehouse, "pending" if is_order else "item")]
 			)
 			self.assertTrue(
 				any(w["row"] == 5 and "10" in w["message"] and "99" in w["message"] for w in p.warnings)
@@ -3971,7 +4016,8 @@ class TestSalesDocumentImport(TestCase):
 			)
 			docs = [frappe.get_doc(dt, name) for name in names]
 			self.assertEqual(
-				[(d.items[0].warehouse, d.items[0].rate) for d in docs], list(zip(wh[:3], [10, 0, 12]))
+				[(d.items[0].warehouse or None, d.items[0].rate) for d in docs],
+				list(zip([*wh[:2], default_warehouse], [10, 0, 12]))
 			)
 			if is_order:
 				self.assertEqual([d.custom_is_high_tech_revenue for d in docs], [1, 0, 1])

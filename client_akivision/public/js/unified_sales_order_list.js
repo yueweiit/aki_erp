@@ -439,7 +439,7 @@ client_akivision.unified_sales_orders = (function () {
 			const container = $("<label>", {class: "aki-order-register-field"}).appendTo(form);
 			$("<span>", {text: __("Dispatch Status")}).appendTo(container);
 			const input = $("<select>", {name: extra_key, class: "form-control input-sm"}).appendTo(container);
-			for (const value of ["", "Awaiting Stock", "Awaiting Dispatch", "Blocked", "Dispatched"]) {
+			for (const value of ["", "Awaiting Warehouse", "Awaiting Stock", "Awaiting Dispatch", "Blocked", "Dispatched"]) {
 				$("<option>", {value, text: value ? __(value) : __("All")}).appendTo(input);
 			}
 			return input;

@@ -7,6 +7,7 @@ from frappe.utils import today, add_days, getdate
 
 from client_akivision.utils import automatic_delivery as auto
 from client_akivision.utils import quality_release as quality
+from client_akivision.utils import sales_warehouse
 from client_akivision.utils.stock_entry_types import OTHER_RECEIPT_REASON
 
 
@@ -125,6 +126,8 @@ class TestNativeRollout(unittest.TestCase):
 		frappe.set_user("Administrator")
 		frappe.db.savepoint("native_rollout_case")
 		frappe.flags.warehouse_account_map = {}
+		# Each case acts as a new request and can create different warehouses.
+		frappe.flags.pop("aki_sales_source_warehouses", None)
 
 	def tearDown(self):
 		frappe.set_user("Administrator")
@@ -167,6 +170,275 @@ class TestNativeRollout(unittest.TestCase):
 		doc.update(values)
 		doc.insert(); doc.submit()
 		return doc
+
+	def order_without_warehouse(self, qty):
+		return self.order(qty, items=[{"item_code": self.item.name, "qty": qty, "rate": 100,
+			"delivery_date": add_days(today(), 7)}])
+
+	def test_deferred_warehouse_partial_delivery_and_replenishment(self):
+		from erpnext.stock.utils import get_stock_balance
+
+		from client_akivision.utils import fulfilment_tasks, job_profiles
+
+		warehouse = self.warehouses["Available"]
+		other = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Rollout Second Source",
+			"company": self.company.name}).insert().name
+		receipt = self.receive(12)
+		inspection = self.inspect(receipt, 12, 12)
+		self.release(inspection, 2)
+		release = frappe.get_doc(quality.make_release(inspection.name, 10, accepted_warehouse=other))
+		release.insert().submit()
+		item = frappe.get_doc("Item", self.item.name)
+		item.append("item_defaults", {"company": self.company.name, "default_warehouse": other})
+		item.save()
+		self.production_bom()
+
+		user = frappe.get_doc({"doctype": "User", "first_name": "Warehouse QA",
+			"email": f"warehouse-{frappe.generate_hash(length=8)}@example.test", "send_welcome_email": 0,
+			"role_profiles": [{"role_profile": job_profiles.WAREHOUSE}]}).insert().name
+		for doctype, value in (("Company", self.company.name), ("Warehouse", warehouse)):
+			frappe.get_doc({"doctype": "User Permission", "user": user, "allow": doctype, "for_value": value}).insert()
+
+		order = self.order_without_warehouse(5)
+		self.assertTrue(order.get(sales_warehouse.PENDING))
+		self.assertFalse(order.items[0].warehouse)
+		first = auto.process(order.name)
+		self.assertFalse(first["delivery_note"])
+		self.assertFalse(first["work_orders"])
+		self.assertEqual(auto.process(order.name)["draft"], first["draft"])
+
+		frappe.set_user(user)
+		try:
+			self.assertFalse(frappe.has_permission("Sales Order", "write", doc=order))
+			pending = fulfilment_tasks.get_list_steps("Delivery Note", "actionable", self.company.name)["tasks"]
+			self.assertIn(first["draft"], [task["name"] for task in pending])
+			draft = frappe.get_doc("Delivery Note", first["draft"])
+			self.assertEqual(frappe.db.get_value("ToDo", {"reference_name": draft.name,
+				"reference_type": "Delivery Note", "status": "Open"}, "allocated_to"), user)
+			self.assertEqual(draft.get(sales_warehouse.STATUS), sales_warehouse.AWAITING)
+			self.assertFalse(draft.items[0].warehouse)
+			with self.assertRaises(frappe.ValidationError):
+				sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+			draft.set_warehouse = warehouse
+			draft.save()
+			with self.assertRaisesRegex(frappe.ValidationError, "Confirm the source warehouse"):
+				draft.submit()
+			draft.reload()
+			self.assertTrue(sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))["queued"])
+			self.assertTrue(sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))["already_confirmed"])
+		finally:
+			frappe.set_user("Administrator")
+
+		self.assertEqual(get_stock_balance(self.item.name, warehouse), 2)
+		self.assertEqual(get_stock_balance(self.item.name, other), 10)
+		self.assertFalse(frappe.db.exists("Stock Reservation Entry", {"voucher_no": order.name, "docstatus": 1}))
+		order.reload()
+		self.assertEqual(order.items[0].warehouse, warehouse)
+		self.assertEqual(order.get(sales_warehouse.CONFIRMED_BY), user)
+		self.assertTrue(order.get(sales_warehouse.CONFIRMED_ON))
+
+		result = auto.process(order.name)
+		self.assertEqual(result["delivery_note"], first["draft"])
+		posting = frappe.get_doc("Delivery Note", result["delivery_note"])
+		self.assertEqual([(row.warehouse, row.qty) for row in posting.items], [(warehouse, 2)])
+		self.assertEqual(get_stock_balance(self.item.name, other), 10)
+		self.assertEqual(frappe.db.get_value("Work Order", {"sales_order": order.name}, "qty"), 3)
+		self.assertFalse(auto.process(order.name)["delivery_note"])
+		self.assertEqual(frappe.db.count("Work Order", {"sales_order": order.name}), 1)
+
+		self.release(self.inspect(self.receive(3), 3, 3), 3)
+		follow_up = auto.process(order.name)
+		self.assertTrue(follow_up["delivery_note"], follow_up)
+		self.assertEqual(order.reload().items[0].delivered_qty, 5)
+		self.assertEqual(get_stock_balance(self.item.name, other), 10)
+
+	def test_deferred_warehouse_leaves_delivery_manual_when_auto_delivery_is_off(self):
+		from client_akivision.utils.sales_order_auto_fulfilment import create_draft_fulfilment_documents
+
+		frappe.db.set_value("Company", self.company.name, "custom_aki_auto_delivery", 0)
+		order = self.order_without_warehouse(4)
+		draft = frappe.get_doc("Delivery Note", create_draft_fulfilment_documents(order.name)["draft"])
+		draft.set_warehouse = self.warehouses["Available"]
+		draft.save()
+		result = sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+		self.assertFalse(result["queued"])
+		self.assertEqual(draft.reload().docstatus, 0)
+		self.assertEqual(order.reload().items[0].delivered_qty, 0)
+		self.assertEqual(order.items[0].warehouse, self.warehouses["Available"])
+
+	def test_deferred_warehouse_keeps_explicit_lines_and_waits_if_the_chosen_warehouse_is_empty(self):
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+		frappe.clear_document_cache("Selling Settings", "Selling Settings")
+		chosen = self.warehouses["Available"]
+		other = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Rollout Other Sales Stock",
+			"company": self.company.name}).insert().name
+		inspection = self.inspect(self.receive(5), 5, 5)
+		frappe.get_doc(quality.make_release(inspection.name, 5, accepted_warehouse=other)).insert().submit()
+		rows = [{"item_code": self.item.name, "qty": 2, "rate": 100, "delivery_date": add_days(today(), 7),
+			"warehouse": warehouse} for warehouse in (chosen, None)]
+		order = self.order(4, items=rows)
+		self.assertEqual([row.warehouse or None for row in order.items], [chosen, None])
+		draft = frappe.get_doc("Delivery Note", auto.process(order.name)["draft"])
+		self.assertEqual([row.warehouse or None for row in draft.items], [chosen, None])
+		draft.items[0].warehouse = other
+		with self.assertRaisesRegex(frappe.ValidationError, "keep the warehouse already specified"):
+			draft.save()
+		draft.reload()
+		draft.items[1].warehouse = chosen
+		draft.save()
+		sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+		result = auto.process(order.name)
+		self.assertFalse(result["delivery_note"])
+		self.assertEqual(result["draft"], draft.name)
+		self.assertEqual(order.reload().per_delivered, 0)
+
+	def test_cancelling_order_retires_warehouse_confirmation(self):
+		from client_akivision.client_akivision.api.unified_delivery_notes import get_deliveries
+		from client_akivision.utils.auto_draft_read import unread_count
+		from client_akivision.utils.fulfilment_tasks import get_list_steps
+
+		order = self.order_without_warehouse(5)
+		draft = frappe.get_doc("Delivery Note", auto.process(order.name)["draft"])
+
+		def pending_count():
+			return get_deliveries(company=order.company, keyword=draft.name, pending_only=1)["total"]
+
+		self.assertEqual(pending_count(), 1)
+		before = unread_count("Delivery Note")
+		order.cancel()
+		self.assertTrue(auto.process(order.name)["skipped"])
+		self.assertEqual(unread_count("Delivery Note"), before - 1)
+		self.assertEqual(pending_count(), 0)
+		tasks = get_list_steps("Delivery Note", "actionable", self.company.name)["tasks"]
+		self.assertNotIn(draft.name, [task["name"] for task in tasks])
+		with self.assertRaises(frappe.PermissionError):
+			sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+
+	def test_submitted_quantity_change_refreshes_the_same_pending_delivery(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+
+		order = self.order_without_warehouse(5)
+		draft_name = auto.process(order.name)["draft"]
+		draft = frappe.get_doc("Delivery Note", draft_name)
+		draft.items[0].warehouse = self.warehouses["Available"]
+		draft.save()
+		row = order.items[0]
+		update_child_qty_rate("Sales Order", frappe.as_json([{
+			"docname": row.name, "item_code": row.item_code, "qty": 6, "rate": row.rate,
+			"delivery_date": row.delivery_date, "uom": row.uom, "conversion_factor": row.conversion_factor,
+		}]), order.name)
+		self.assertEqual(auto.process(order.name)["draft"], draft_name)
+		self.assertEqual(draft.reload().items[0].qty, 6)
+		self.assertEqual(draft.items[0].warehouse, self.warehouses["Available"])
+		self.assertTrue(order.reload().get(sales_warehouse.PENDING))
+
+	def test_new_stock_line_reopens_warehouse_confirmation_and_uses_lock_order(self):
+		from erpnext.controllers.accounts_controller import update_child_qty_rate
+		from erpnext.stock.utils import get_stock_balance
+
+		from client_akivision.utils import supply_stock
+
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+		frappe.clear_document_cache("Selling Settings", "Selling Settings")
+		warehouse = self.warehouses["Available"]
+		other = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Rollout New Line Default",
+			"company": self.company.name}).insert().name
+		item = frappe.get_doc("Item", self.item.name)
+		item.append("item_defaults", {"company": self.company.name, "default_warehouse": other})
+		item.save()
+		inspection = self.inspect(self.receive(2), 2, 2)
+		frappe.get_doc(quality.make_release(inspection.name, 2, accepted_warehouse=other)).insert().submit()
+
+		order = self.order_without_warehouse(5)
+		draft = frappe.get_doc("Delivery Note", auto.process(order.name)["draft"])
+		draft.items[0].warehouse = warehouse
+		draft.save()
+		sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+		order.reload()
+		row = order.items[0]
+		line = {field: row.get(field) for field in ("item_code", "rate", "uom", "conversion_factor", "delivery_date")}
+		update_child_qty_rate("Sales Order", frappe.as_json([
+			{**line, "docname": row.name, "qty": row.qty}, {**line, "qty": 2},
+		]), order.name)
+		order.reload()
+		self.assertTrue(order.get(sales_warehouse.PENDING))
+		self.assertEqual([r.warehouse or None for r in order.items], [warehouse, None])
+		result = auto.process(order.name)
+		self.assertFalse(result["delivery_note"])
+		self.assertEqual(result["draft"], draft.name)
+		draft.reload()
+		self.assertEqual(draft.get(sales_warehouse.STATUS), sales_warehouse.AWAITING)
+		self.assertEqual([r.warehouse or None for r in draft.items], [warehouse, None])
+		self.assertEqual(get_stock_balance(item.name, other), 2)
+		draft.items[1].warehouse = other
+		draft.save()
+		sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+
+		locks = []
+		real_lock_company, real_get_doc = supply_stock.lock_company, frappe.get_doc
+
+		def lock_company(company, **kwargs):
+			if company == order.company:
+				locks.append("Company")
+			return real_lock_company(company, **kwargs)
+
+		def get_doc(*args, **kwargs):
+			if args[:2] == ("Sales Order", order.name) and kwargs.get("for_update"):
+				locks.append("Sales Order")
+			return real_get_doc(*args, **kwargs)
+
+		with patch.object(supply_stock, "lock_company", side_effect=lock_company), patch.object(
+			frappe, "get_doc", side_effect=get_doc,
+		):
+			result = auto.process(order.name)
+		self.assertEqual(locks[:2], ["Company", "Sales Order"])
+		self.assertEqual(result["delivery_note"], draft.name)
+		self.assertEqual([r.delivered_qty for r in order.reload().items], [0, 2])
+		self.assertEqual(get_stock_balance(item.name, other), 0)
+
+	def test_quotation_warehouse_is_a_suggestion_when_creating_sales_order(self):
+		from erpnext.selling.doctype.quotation.quotation import make_sales_order
+
+		warehouse = self.warehouses["Available"]
+		item = frappe.get_doc("Item", self.item.name)
+		item.append("item_defaults", {"company": self.company.name, "default_warehouse": warehouse})
+		item.save()
+		quote = frappe.get_doc({"doctype": "Quotation", "quotation_to": "Customer", "party_name": self.customer.name,
+			"company": self.company.name, "currency": "CNY", "selling_price_list": "Rollout Selling",
+			"items": [{"item_code": item.name, "qty": 1, "rate": 100}]}).insert().submit()
+		self.assertEqual(quote.items[0].warehouse, warehouse)
+		order = make_sales_order(quote.name)
+		self.assertFalse(order.items[0].warehouse)
+		order.po_no = "QA-QUOTATION-PO"
+		order.delivery_date = order.items[0].delivery_date = add_days(today(), 7)
+		order.insert().submit()
+		self.assertTrue(order.get(sales_warehouse.PENDING))
+		draft = frappe.get_doc("Delivery Note", auto.process(order.name)["draft"])
+		self.assertFalse(draft.items[0].warehouse)
+		draft.run_method("onload")
+		self.assertEqual(draft.get_onload("aki_warehouse_suggestions"), {item.name: warehouse})
+
+	def test_legacy_pending_order_can_replace_a_warehouse_that_is_no_longer_usable(self):
+		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)
+		frappe.clear_document_cache("Selling Settings", "Selling Settings")
+		other = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Rollout Old Source",
+			"company": self.company.name}).insert().name
+		row = {"item_code": self.item.name, "qty": 1, "rate": 100, "delivery_date": add_days(today(), 7)}
+		with self.assertRaisesRegex(frappe.ValidationError, "required company and quality state"):
+			self.order(2, items=[{**row, "warehouse": self.warehouses["Quarantine"]}, row.copy()])
+
+		order = self.order(2, items=[{**row, "warehouse": other}, row.copy()])
+		draft_name = auto.process(order.name)["draft"]
+		frappe.db.set_value("Warehouse", other, "custom_aki_stock_state", "Quarantine")
+		frappe.flags.pop("aki_sales_source_warehouses", None)
+		self.assertEqual(auto.process(order.name)["draft"], draft_name)
+		self.assertEqual(order.reload().items[0].warehouse, other)
+		draft = frappe.get_doc("Delivery Note", draft_name)
+		self.assertTrue(all(not line.warehouse for line in draft.items))
+		draft.set_warehouse = self.warehouses["Available"]
+		draft.save()
+		sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+		self.assertEqual([line.warehouse for line in order.reload().items], [self.warehouses["Available"]] * 2)
 
 	def production_bom(self):
 		raw = frappe.get_doc({"doctype": "Item", "item_code": "ROLLOUT-REVIEW-RAW",
@@ -584,6 +856,26 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertFalse(auto.process(order.name)["delivery_note"])
 		self.assertEqual(frappe.db.count("ToDo", {"reference_type": "Delivery Note",
 			"reference_name": ["in", [result["delivery_note"], result["draft"]]], "custom_aki_warehouse_task": 1}), 2)
+
+	def test_warehouse_scoped_service_can_map_a_pending_order_without_general_read_access(self):
+		from client_akivision.utils import job_profiles
+		from client_akivision.utils.test_job_access import TestJobAccess
+
+		user = TestJobAccess.user(job_profiles.WAREHOUSE, job_profiles.PRODUCTION)
+		for doctype, value in (("Company", self.company.name), ("Warehouse", self.warehouses["Available"])):
+			frappe.get_doc({"doctype": "User Permission", "user": user, "allow": doctype,
+				"for_value": value, "apply_to_all_doctypes": 1}).insert()
+		company = frappe.get_doc("Company", self.company.name)
+		company.custom_aki_fulfilment_user = user
+		company.save()
+		order = self.order_without_warehouse(2)
+		self.assertFalse(order.has_permission("read", user=user))
+		result = auto.process(order.name)
+		self.assertFalse(result["delivery_note"])
+		draft = frappe.get_doc("Delivery Note", result["draft"])
+		self.assertEqual(draft.get(sales_warehouse.STATUS), sales_warehouse.AWAITING)
+		self.assertFalse(draft.items[0].warehouse)
+		self.assertFalse(order.has_permission("read", user=user))
 
 	def test_warehouse_tasks_fall_back_to_service_user_without_other_operators(self):
 		user = self.isolated_fulfilment_service()
