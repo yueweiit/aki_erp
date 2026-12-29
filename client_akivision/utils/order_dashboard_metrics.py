@@ -304,6 +304,7 @@ def _sales_data(doctype, scope, *, read_amounts):
 	)
 	history, unavailable = get_archive_orders(
 		doctype, scope.company, scope.currency, include_closed=scope.include_closed_orders, read_amounts=read_amounts,
+		allow_sales_lead=doctype == "Sales Order",
 	)
 	history = [
 		row for row in history if row.date is None or not scope.start or scope.start <= row.date <= scope.end
@@ -460,6 +461,8 @@ def get_sales_dashboard_details(filters=None, card_name=None, start: int = 0, so
 		history = [row for row in history if row.currency == currency or (row.issue and not row.currency)]
 	current_count = sum(row["count"] for row in formal_rows) if source in ("all", "formal") else 0
 	rows = history[start:start + DETAIL_PAGE_SIZE]
+	if any(not row.task for row in rows) and date_field not in get_permitted_fields(doctype):
+		rows = [row if row.task else frappe._dict(row, date=None) for row in rows]
 	if len(rows) < DETAIL_PAGE_SIZE and current_count:
 		fields = ["name", "customer_name", date_field, number_field]
 		if read_amounts:
@@ -476,4 +479,4 @@ def get_sales_dashboard_details(filters=None, card_name=None, start: int = 0, so
 			counted=True,
 		) for row in formal)
 	return {"rows": rows, "total": current_count + len(history), "page_size": DETAIL_PAGE_SIZE,
-		"read_amounts": read_amounts, "doctype": doctype}
+		"read_amounts": read_amounts, "doctype": doctype, "history_unavailable": data.unavailable}

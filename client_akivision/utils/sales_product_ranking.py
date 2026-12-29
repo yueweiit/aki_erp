@@ -80,6 +80,20 @@ def _item_masters(codes):
 	}
 
 
+def _archive_model_codes(models, order_line_fields):
+	model_field = "custom_internal_model"
+	if (
+		not models or not frappe.has_permission("Item", "read")
+		or model_field not in get_permitted_fields("Item")
+		or (frappe.get_meta(ORDER_ITEM).has_field(model_field) and model_field not in order_line_fields)
+	):
+		return {}
+	from client_akivision.client_akivision.api.sales_document_batch import ItemLookup, _item_matches
+
+	matches = _item_matches({ItemLookup(model, None) for model in models}, ORDER)
+	return {lookup.model: code for lookup, (code, _) in matches.items() if code}
+
+
 def _item_conversions(codes):
 	doctype = "UOM Conversion Detail"
 	fields = ["uom", "conversion_factor"]
@@ -114,6 +128,7 @@ def get_sales_product_ranking(filters=None):
 		include_closed=scope.include_closed_orders,
 		read_amounts=False,
 		product_line_fields=fields,
+		allow_sales_lead=True,
 	)
 	archive = [
 		row for row in archive if not scope.start or not row.date or scope.start <= row.date <= scope.end
@@ -121,6 +136,11 @@ def get_sales_product_ranking(filters=None):
 	archived_lines = [line for row in archive for line in (row.product_lines or ())]
 	incomplete = any(not row.product_lines for row in archive)
 
+	model_codes = _archive_model_codes(
+		{model for code, model, unit, qty in archived_lines if not code and model and unit and qty and qty > 0},
+		fields,
+	)
+	archived_lines = [(code or model_codes.get(model), unit, qty) for code, model, unit, qty in archived_lines]
 	archive_units = {(code, unit) for code, unit, qty in archived_lines if code and unit and qty and qty > 0}
 	product_units = official.keys() | archive_units
 	items = _item_masters({code for code, _ in product_units})

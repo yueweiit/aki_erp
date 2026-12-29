@@ -1,11 +1,14 @@
 import json
 from collections import defaultdict
+from contextlib import ExitStack
 from datetime import date, timedelta
 from decimal import Decimal
+from io import BytesIO
 from unittest import TestCase
 from unittest.mock import Mock, call, patch
 
 import frappe
+from openpyxl import Workbook
 
 from client_akivision.utils import order_dashboard_metrics as metrics
 from client_akivision.utils import sales_dashboard_history, sales_product_ranking, selling_dashboard_metrics
@@ -206,6 +209,139 @@ class TestOrderDashboardMetrics(TestCase):
 		):
 			self.assertEqual(sales_dashboard_history.get_archive_orders("Sales Order", company, "CNY"), ([], False))
 			read_task.assert_not_called()
+
+	def test_selling_metrics_include_the_sales_leads_company_archive(self):
+		history = sales_dashboard_history
+		archive = history.archive
+		ranking = sales_product_ranking
+		company = "Dashboard Company"
+		other_company = "Other Company"
+		item_code = "QA-PRODUCT"
+		scope = frappe._dict(
+			company=company, currency="CNY", fiscal_year="2026", include_closed_orders=False,
+			start=date(2026, 1, 1), end=date(2026, 12, 31),
+		)
+		fields = {"name", "po_no", "customer", "customer_name", "transaction_date",
+			metrics.AMOUNT_FIELD, metrics.SALES_AMOUNT_FIELD, "currency"}
+		card = frappe._dict(
+			name="Sales Orders Count", doctype="Number Card", **metrics.get_order_card_values("Sales Order", "Count")
+		)
+		task = frappe._dict(
+			name="Historical Sales Orders", reference_doctype="Sales Order", import_type="Insert New Records",
+			has_permission=lambda ptype: False,
+			template_options=json.dumps({archive.KEY: {
+				"snapshot": "qa-snapshot", "file_name": "History.xlsx", "source_hash": "qa-digest",
+			}}),
+		)
+		book = Workbook()
+		sheet = book.active
+		sheet.append([
+			"原订单编号", "公司", "公司 [company]", "客户名称", "客户订单号", "订单日期",
+			"物料编码", "订单数量", "单位", "含税总计", "币种",
+		])
+		for number, archive_company, second_company, day, qty, unit, amount in (
+			("H-1", company, None, "2026-05-05", 23, "Nos", 230),
+			("SO-1", company, None, "2026-05-05", 500, "Nos", 5000),
+			("H-OTHER", other_company, None, "2026-05-05", 600, "Nos", 6000),
+			("H-CONFLICT", company, other_company, "2026-05-05", 700, "Nos", 7000),
+			("H-OLD", company, None, "2025-05-05", 800, "Nos", 8000),
+		):
+			sheet.append([number, archive_company, second_company, "QA Buyer", f"PO-{number}",
+				day, item_code, qty, unit, amount, "CNY"])
+			if number == "H-1":
+				sheet.append([None, None, None, None, None, None, item_code, 9, None])
+		output = BytesIO()
+		book.save(output)
+		book.close()
+
+		def list_orders(doctype, **kwargs):
+			self.assertEqual(doctype, "Sales Order")
+			if isinstance(kwargs["filters"], dict):
+				return [frappe._dict(name="SO-1", po_no="PO-SO-1", customer="QA Buyer", docstatus=1)]
+			return [frappe._dict(transaction_date=date(2026, 5, 5), count=7, amount_count=7,
+				currency="CNY", amount=700)]
+
+		read = Mock(return_value=("History.xlsx", output.getvalue()))
+		direct_read = Mock()
+		patches = (
+			patch.object(frappe, "session", frappe._dict(user="sales-lead@example.test")),
+			patch.dict(archive.staging.TASKS, {(frappe.local.site, task.name): "Sales Order"}, clear=True),
+			patch.object(frappe, "get_doc", return_value=task),
+			patch.object(frappe, "has_permission", return_value=True),
+			patch.object(history.access_policy, "condition", return_value="company scope"),
+			patch.object(history.job_scope, "sales_lead_companies", return_value=frozenset({company})),
+			patch.object(history, "get_role_permissions", return_value={"read": 1}),
+			patch.object(history, "get_user_permissions", return_value={
+				"Company": [{"doc": company, "applicable_for": "Sales Order"}],
+			}),
+			patch.object(history, "get_permitted_fields", return_value=fields),
+			patch.object(metrics, "get_permitted_fields", return_value=fields),
+			patch.object(history.amount_protection, "enabled", return_value=False),
+			patch.object(archive, "_company_archive_workbook", read),
+			patch.object(archive, "_workbook", direct_read),
+			patch.object(history.staging, "completed_documents", return_value={}),
+			patch.object(history, "_customers", return_value=defaultdict(set)),
+			patch.object(frappe, "get_all", side_effect=lambda dt, **kwargs: [company, other_company] if dt == "Company" else ["CNY"]),
+			patch.object(frappe, "get_list", side_effect=list_orders),
+			patch.object(metrics, "_sales_scope", return_value=scope),
+			patch.object(metrics, "_order_card", return_value=card),
+			patch.object(ranking, "_sales_scope", return_value=scope),
+			patch.object(ranking, "_readable_child_fields", return_value=set(ranking.QUANTITY_FIELDS)),
+			patch.object(ranking, "_formal_quantities", return_value=(
+				{(item_code, "Nos"): Decimal(3493)}, {}, {item_code: {"Nos"}},
+			)),
+			patch.object(ranking, "_item_masters", return_value={item_code: frappe._dict(stock_uom="Nos")}),
+			patch.object(ranking, "_item_conversions", return_value={}),
+		)
+		with ExitStack() as context:
+			for fixture in patches:
+				context.enter_context(fixture)
+			self.assertIsNone(archive.get_list_history_source("Sales Order"))
+			list_archive = history.resolve_order_archive("Sales Order", allow_sales_lead=True)
+			self.assertEqual(list_archive.companies, {company})
+			count = metrics.get_order_card(card.name)
+			self.assertEqual(count["value"], 8)
+			self.assertEqual(count["sales_summary"]["archive_count"], 1)
+			result = ranking.get_sales_product_ranking()
+			self.assertEqual(result["rows"][0]["quantity"], 3516)
+			self.assertTrue(result["history_included"])
+			self.assertTrue(result["history_incomplete"])
+
+			details = metrics.get_sales_dashboard_details(card_name=card.name, source="archive")
+			counted, = [row for row in details["rows"] if row.counted]
+			self.assertEqual((counted.number, counted.customer), ("H-1", "QA Buyer"))
+			self.assertEqual(counted.amount, 230)
+			self.assertIsNone(counted.task)
+			self.assertEqual({row.number for row in details["rows"]}, {"H-1", "SO-1"})
+
+			with (
+				patch.object(history, "get_permitted_fields", return_value=set()),
+				patch.object(metrics, "get_permitted_fields", return_value=set()),
+			):
+				details = metrics.get_sales_dashboard_details(card_name=card.name, source="archive")
+				counted, = [row for row in details["rows"] if row.counted]
+				self.assertEqual((counted.number, counted.customer, counted.date, counted.amount), ("", "", None, None))
+
+			reads = read.call_count
+			self.assertEqual(history.get_archive_orders("Sales Order", other_company, "CNY", allow_sales_lead=True), ([], False))
+			with patch.object(history.job_scope, "sales_lead_companies", return_value=frozenset()):
+				self.assertEqual(metrics.get_order_card(card.name)["value"], 7)
+				self.assertEqual(ranking.get_sales_product_ranking()["rows"][0]["quantity"], 3493)
+			self.assertEqual(read.call_count, reads)
+			direct_read.assert_not_called()
+
+			for error in (OSError, frappe.PermissionError):
+				with self.subTest(error=error):
+					read.side_effect = error
+					count = metrics.get_order_card(card.name)
+					self.assertEqual(count["value"], 7)
+					self.assertTrue(count["sales_summary"]["history_unavailable"])
+					result = ranking.get_sales_product_ranking()
+					self.assertEqual(result["rows"][0]["quantity"], 3493)
+					self.assertTrue(result["history_unavailable"])
+					details = metrics.get_sales_dashboard_details(card_name=card.name, source="archive")
+					self.assertEqual(details["rows"], [])
+					self.assertTrue(details["history_unavailable"])
 
 	def test_archive_companies_preserve_exact_names_and_require_unique_aliases(self):
 		companies = ["East (Lab)", "East （Lab）", "West (Lab)"]

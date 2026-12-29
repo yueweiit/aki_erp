@@ -81,19 +81,6 @@ class ArchivedOrder:
 	source_review: bool = False
 
 
-@dataclass
-class SalesOrderArchive:
-	source: dict | None
-	task: object | None
-	state: dict | None
-	companies: frozenset[str] | None = None
-
-	def read(self):
-		if self.companies is None:
-			return archive._workbook(self.task, self.state)
-		return archive._company_archive_workbook(self.task, self.state)
-
-
 def _check_read():
 	if not frappe.has_permission(DOCTYPE, "read"):
 		frappe.throw(_("You are not permitted to view these sales documents."), frappe.PermissionError)
@@ -108,31 +95,6 @@ def _dates(from_date, to_date):
 	if start and end and start > end:
 		frappe.throw(_("Choose a valid order date range."))
 	return start, end
-
-
-def _archive_task(source):
-	if source and source["archived"]:
-		task = archive._task(source["data_import"])
-		state = archive.state_of(task)
-		if state:
-			return task, state
-	return None, None
-
-
-def _order_archive(source):
-	task, state = _archive_task(source)
-	companies = history.sales_lead_archive_companies()
-	if not companies or (state and any(history._can_use_archive(DOCTYPE, company) for company in companies)):
-		return SalesOrderArchive(source, task, state)
-
-	if not state and (name := archive._configured_task_name(DOCTYPE)):
-		task = frappe.get_doc("Data Import", name)
-		if archive._matches_task(task):
-			state = archive.state_of(task)
-	if not state:
-		return SalesOrderArchive(source, None, None)
-
-	return SalesOrderArchive({"archived": True, "can_archive": False}, task, state, companies)
 
 
 def _archive_groups(book, companies):
@@ -754,8 +716,7 @@ def _query_orders(keyword="", source="all", company="", from_date="", to_date=""
 	history_source = None
 	if source != "formal" and (not po_no or read_po_no) and (not sales_person or read_sales_person):
 		try:
-			history_source = archive.get_list_history_source(DOCTYPE)
-			selected_archive = _order_archive(history_source)
+			selected_archive = history.resolve_order_archive(DOCTYPE, allow_sales_lead=True)
 			history_source = selected_archive.source
 			if selected_archive.state:
 				_file_name, content = selected_archive.read()
@@ -827,7 +788,7 @@ def _page_size(export_filters):
 @frappe.whitelist(methods=["GET"])
 def get_archived_order(row: int, source_hash: str):
 	_check_read()
-	selected_archive = _order_archive(archive.get_list_history_source(DOCTYPE))
+	selected_archive = history.resolve_order_archive(DOCTYPE, allow_sales_lead=True)
 	state = selected_archive.state
 	if not state:
 		frappe.throw(_("Historical records are unavailable for this import task."), frappe.PermissionError)

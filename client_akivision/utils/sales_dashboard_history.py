@@ -2,17 +2,19 @@
 
 import re
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from unicodedata import normalize
 
 import frappe
+from frappe.model import get_permitted_fields
 from frappe.permissions import get_role_permissions, get_user_permissions
 
 from client_akivision.client_akivision.api.data_import import _sales_excel_serial_date
 from client_akivision.client_akivision.api import sales_import_history as archive
 from client_akivision.client_akivision.api import sales_import_staging as staging
-from client_akivision.utils import access_policy, job_scope, order_record_permissions, temporary_customer
+from client_akivision.utils import access_policy, amount_protection, job_scope, order_record_permissions, temporary_customer
 
 
 DOCUMENT_FIELDS = {
@@ -108,6 +110,52 @@ def sales_lead_archive_companies(doctype="Sales Order"):
 		company for company in job_scope.sales_lead_companies(doctype, user)
 		if _archive_role_allows_company(doctype, company, user, include_children=True)
 	)
+
+
+@dataclass
+class OrderArchive:
+	source: dict | None
+	task: object | None
+	state: dict | None
+	companies: frozenset[str] | None = None
+
+	def read(self):
+		if self.companies is None:
+			return archive._workbook(self.task, self.state)
+		return archive._company_archive_workbook(self.task, self.state)
+
+
+def _archive_task(source):
+	if source and source["archived"]:
+		task = archive._task(source["data_import"])
+		if state := archive.state_of(task):
+			return task, state
+	return None, None
+
+
+def resolve_order_archive(doctype, *, company=None, allow_sales_lead=False):
+	"""Resolve the existing sealed archive through task access or company-wide sales access."""
+	companies = (
+		sales_lead_archive_companies(doctype) if allow_sales_lead and doctype == "Sales Order" else frozenset()
+	)
+	direct = company is None or _can_use_archive(doctype, company)
+	if company is not None:
+		companies = companies.intersection({company})
+	if not (direct or companies):
+		return OrderArchive(None, None, None)
+
+	source = archive.get_list_history_source(doctype) if direct else None
+	task, state = _archive_task(source)
+	if not companies or (state and (company is not None or any(_can_use_archive(doctype, name) for name in companies))):
+		return OrderArchive(source, task, state)
+
+	if not state and (name := archive._configured_task_name(doctype)):
+		task = frappe.get_doc("Data Import", name)
+		if archive._matches_task(task):
+			state = archive.state_of(task)
+	if not state:
+		return OrderArchive(source, None, None)
+	return OrderArchive({"archived": True, "can_archive": False}, task, state, companies)
 
 
 def group_in_company_scope(members, company, companies):
@@ -273,23 +321,27 @@ def _group_rows(doctype, rows, companies, customers, *, original_number_field=No
 
 
 def sales_order_workbook_groups(book, companies, *, display_headers=None):
+	from client_akivision.client_akivision.api.sales_delivery_history import ORDER_LINE_HEADERS
+
 	headers = book["columns"]
 	columns = []
-	for index, key in archive.source_columns("Sales Order", headers, extra_headers=ORIGINAL_ORDER_HEADERS):
+	for index, key in archive.source_columns(
+		"Sales Order", headers, extra_headers={**ORIGINAL_ORDER_HEADERS, **ORDER_LINE_HEADERS},
+	):
 		caption = archive.FIELD_SUFFIX.sub("", normalize("NFKC", headers[index]).strip())
 		if key != "original_order_no" or not (table := archive.TABLE_SUFFIX.search(caption)):
 			columns.append((index, key))
 		# Standard exports can label child IDs "ID (Items)" without a field identifier.
 		elif (
-			display_headers and "order_line" in display_headers
-			and table.group().strip().casefold() != "(yyyy-mm-dd)"
+			table.group().strip().casefold() != "(yyyy-mm-dd)"
 			and archive._header(caption) in {"id", "编号", "name"}
 		):
 			columns.append((index, "order_line"))
 	if display_headers:
 		columns.extend((index, key) for index, key in archive.source_columns(
 			"Sales Order", headers, extra_headers=display_headers,
-		) if key in display_headers and (key != "delivery_date" or _is_order_date_header(headers[index])))
+		) if key in display_headers and key != "order_line"
+			and (key != "delivery_date" or _is_order_date_header(headers[index])))
 	parsed = dict(_source_rows("Sales Order", book, columns=columns))
 	rows = [(row["row"], parsed.get(row["row"], defaultdict(list))) for row in book["rows"]]
 	return _group_rows("Sales Order", rows, companies, _customers(rows), original_number_field="original_order_no")
@@ -346,6 +398,26 @@ def _source_currency(rows):
 	)
 
 
+def _lines_by_source_id(rows):
+	"""Group an order's repeated child IDs and preserve independent rows without an ID."""
+	lines = defaultdict(list)
+	conflicts = set()
+	for number, row in rows:
+		ids = row.get("order_line", ())
+		line_id, conflict = _collapse(ids)
+		if conflict:
+			conflicts.update(_identity(value) for value in ids)
+		else:
+			lines[_identity(line_id) if line_id else number].append((number, row))
+	return [members for key, members in lines.items() if key not in conflicts], bool(conflicts)
+
+
+def _merge_line_fields(rows, keys):
+	if len(rows) == 1:
+		return rows[0][1]
+	return {key: [value for _, row in rows for value in row[key]] for key in keys}
+
+
 def _amount(rows, base_currency, valid_currencies, confirmed_currency="", *, blank_rate_rows=frozenset()):
 	source_currency, conflict = _source_currency(rows)
 	if conflict:
@@ -360,11 +432,14 @@ def _amount(rows, base_currency, valid_currencies, confirmed_currency="", *, bla
 	if gross_totals:
 		return _single_amount(gross_totals), currency, set()
 
-	line_fields = ("detail", "items.qty", "items.rate", "net_rate", "unclassified_rate")
+	line_fields = ("order_line", "detail", "items.qty", "items.rate", "net_rate", "unclassified_rate")
 	amount_fields = ("gross_amount", "net_amount", "unclassified_amount")
+	tax_fields = ("line_tax", "unclassified_tax")
 	detail_fields = (*line_fields, *amount_fields)
-	details = {number: row for number, row in rows if any(row[key] for key in detail_fields)}
-	if not details:
+	details, conflicting_ids = _lines_by_source_id(
+		(number, row) for number, row in rows if any(row.get(key) for key in detail_fields)
+	)
+	if not details or conflicting_ids:
 		return None, currency, set()
 
 	only_detail = len(details) == 1
@@ -372,30 +447,34 @@ def _amount(rows, base_currency, valid_currencies, confirmed_currency="", *, bla
 	if allow_zero:
 		# Header amounts and unallocated taxes cannot establish the price of an empty line.
 		unallocated = [
-			value for _, row in rows if not any(row[key] for key in line_fields)
-			for key in (*amount_fields, "line_tax", "unclassified_tax") for value in row[key]
+			value for _, row in rows if not any(row.get(key) for key in line_fields)
+			for key in (*amount_fields, *tax_fields) for value in row[key]
 		]
 		if not only_detail:
-			unallocated.extend(value for row in details.values() for value in row["unclassified_tax"])
+			unallocated.extend(value for line in details for _, row in line for value in row["unclassified_tax"])
 		allow_zero = all(_decimal(value) == 0 for value in [*base_totals, *unallocated])
 
 	total = Decimal(0)
 	defaulted = set()
-	for number, row in details.items():
+	numeric_fields = ("items.qty", "items.rate", "net_rate", "unclassified_rate", *amount_fields, *tax_fields)
+	for line in details:
+		row = _merge_line_fields(line, numeric_fields)
+		if len(line) > 1 and any(row[key] and _single_amount(row[key]) is None for key in numeric_fields):
+			return None, currency, set()
 		amount = _line_amount(row, only_detail=only_detail)
 		if (
 			amount is None
 			and allow_zero
-			and number in blank_rate_rows
+			and (blank_rows := blank_rate_rows.intersection(number for number, _ in line))
 			and _single_amount(row["items.qty"]) is not None
 			and all(
 				_decimal(value) == 0
-				for key in ("gross_amount", "net_rate", "net_amount", "line_tax", "unclassified_tax", "unclassified_amount")
+				for key in ("items.rate", "unclassified_rate", "net_rate", *amount_fields, *tax_fields)
 				for value in row[key]
 			)
 		):
 			amount = Decimal(0)
-			defaulted.add(number)
+			defaulted.update(blank_rows)
 		if amount is None:
 			return None, currency, set()
 		total += amount
@@ -454,95 +533,87 @@ def _possible_overlaps(doctype, company, number_field, groups, traced):
 
 def _product_quantity(fields, *, read_conversion_factor):
 	code, code_conflict = _collapse(fields["item_code"])
+	model, model_conflict = _collapse(fields["internal_model"])
 	unit, unit_conflict = _collapse(fields["uom"])
 	stock_unit, stock_conflict = _collapse(fields["stock_uom"])
 	qty = _single_amount(fields["ordered_qty"])
 	stock_qty = _single_amount(fields["stock_qty"])
-	if code_conflict or unit_conflict or stock_conflict or any(
+	if code_conflict or (not code and model_conflict) or unit_conflict or stock_conflict or any(
 		fields[key] and value is None
 		for key, value in (("ordered_qty", qty), ("stock_qty", stock_qty))
 	):
-		return "", "", None
+		return "", "", "", None
 	if qty is not None and qty <= 0:
-		return "", "", None
+		return "", "", "", None
 	if stock_qty and stock_qty > 0:
-		return code, stock_unit, stock_qty
+		return code, model, stock_unit, stock_qty
 	if fields["conversion_factor"]:
 		factor = _single_amount(fields["conversion_factor"]) if read_conversion_factor else None
 		if not (factor and factor > 0 and qty and stock_unit):
-			return "", "", None
-		return code, stock_unit, qty * factor
-	return code, unit, qty
+			return "", "", "", None
+		return code, model, stock_unit, qty * factor
+	return code, model, unit, qty
 
 
 def _product_lines(rows, *, read_conversion_factor):
-	"""Combine repeated explicit line IDs. Equal-looking lines without IDs remain separate."""
-	keys = ("item_code", "uom", "ordered_qty", "stock_uom", "stock_qty", "conversion_factor")
-	lines = defaultdict(lambda: defaultdict(list))
-	conflicting_ids = set()
-	for row_number, fields in rows:
-		if not any(fields[key] for key in (*keys, "detail", "order_line")):
-			continue
-		line_id, line_conflict = _collapse(fields["order_line"])
-		if line_conflict:
-			conflicting_ids.update(_identity(value) for value in fields["order_line"])
-			continue
-		line = lines[_identity(line_id) if line_id else row_number]
-		for key in keys:
-			line[key].extend(fields[key])
+	keys = ("item_code", "internal_model", "uom", "ordered_qty", "stock_uom", "stock_qty", "conversion_factor")
+	lines, conflicting_ids = _lines_by_source_id(
+		(number, row) for number, row in rows if any(row.get(key) for key in (*keys, "detail", "order_line"))
+	)
 	result = [
-		_product_quantity(line, read_conversion_factor=read_conversion_factor)
-		for key, line in lines.items() if key not in conflicting_ids
+		_product_quantity(_merge_line_fields(line, keys), read_conversion_factor=read_conversion_factor)
+		for line in lines
 	]
 	if conflicting_ids:
-		result.append(("", "", None))
+		result.append(("", "", "", None))
 	return result
 
 
 def get_archive_orders(doctype, company, base_currency, *, include_closed=False, read_amounts=True,
-	with_customer_key=False, delivery_dates=None, product_line_fields=None):
+	with_customer_key=False, delivery_dates=None, product_line_fields=None, allow_sales_lead=False):
+	from client_akivision.client_akivision.api.sales_delivery_history import DELIVERY_HEADERS, ITEM_HEADERS, document_state
+
+	is_sales_order = doctype == "Sales Order"
 	with_product_lines = product_line_fields is not None
 	display_headers = None
 	if with_product_lines:
-		from client_akivision.client_akivision.api.sales_delivery_history import (
-			ITEM_HEADERS,
-			ORDER_LINE_HEADERS,
-			document_state,
-		)
-
-		if doctype != "Sales Order" or (
+		if not is_sales_order or (
 			frappe.session.user != "Administrator"
 			and not _archive_role_allows_company(doctype, company, frappe.session.user, include_children=True)
 		):
 			return [], False
 		display_headers = {
 			**ITEM_HEADERS,
-			**ORDER_LINE_HEADERS,
+			"internal_model": DELIVERY_HEADERS["internal_model"],
 			"ordered_qty": ("items.qty", "数量", "订单数量", "订购数量", "Qty", "Quantity", "Ordered Quantity"),
 			"stock_uom": ("items.stock_uom", "库存单位", "库存计量单位", "Stock UOM"),
 			"stock_qty": ("items.stock_qty", "数量(库存单位)", "库存单位数量", "按库存单位的数量", "Qty as per Stock UOM"),
 			"conversion_factor": ("items.conversion_factor", "单位换算系数", "换算系数", "UOM Conversion Factor"),
 		}
-	source = archive.get_list_history_source(doctype)
-	if not source or not source["archived"] or not _can_use_archive(doctype, company):
-		return [], False
-
+	selected_archive = None
 	try:
-		task = archive._task(source["data_import"])
-		state = archive.state_of(task)
-		_, content = archive._workbook(task, state)
+		selected_archive = resolve_order_archive(doctype, company=company, allow_sales_lead=allow_sales_lead)
+		if not selected_archive.state:
+			return [], False
+		_, content = selected_archive.read()
 		book = archive._read_rows(content, limit=None, include_numbers=True, archive_doctype=doctype)
 	except frappe.PermissionError:
 		frappe.clear_last_message()
-		return [], False
+		return [], selected_archive is not None
 	except (frappe.ValidationError, frappe.DoesNotExistError):
 		frappe.clear_last_message()
 		return [], True
 	except OSError:
 		return [], True
 
-	companies = frappe.get_all("Company", pluck="name")
-	groups = _workbook_groups(doctype, book, companies, display_headers=display_headers)
+	task, state = selected_archive.task, selected_archive.state
+	groups = _workbook_groups(doctype, book, frappe.get_all("Company", pluck="name"), display_headers=display_headers)
+	company_scope = selected_archive.companies
+	order_fields = set()
+	if company_scope is not None:
+		groups = [members for members in groups if group_in_company_scope(members, company, company_scope)]
+		order_fields = set(get_permitted_fields(doctype))
+		read_amounts = read_amounts and amount_protection.allowed(company, "sales")
 	readable_customers = set()
 	if with_customer_key and frappe.has_permission("Customer", "select"):
 		customer_ids = {block.customer_id for members in groups for block in members if block.customer_id}
@@ -585,7 +656,7 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 	for members in groups:
 		group_rows = [row for block in members for row in block.rows]
 		origins = {index for index, _ in group_rows}
-		fully_traced = frozenset(origins) in whole_traces if doctype == "Sales Order" else all(
+		fully_traced = frozenset(origins) in whole_traces if is_sales_order else all(
 			index in links_per_row for index in origins
 		)
 		if fully_traced:
@@ -594,13 +665,14 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 		if company_name != company and (company_name or frappe.session.user != "Administrator"):
 			continue
 		statuses = {_identity(v) for _, row in group_rows for v in row["status"]}
-		if statuses & CANCELLED or any("2" in row["docstatus"] for _, row in group_rows):
+		if is_sales_order:
+			if document_state(group_rows):
+				continue
+		elif statuses & CANCELLED or any("2" in row["docstatus"] for _, row in group_rows):
 			continue
 		if not include_closed and statuses & CLOSED:
 			continue
-		if with_product_lines and (
-			document_state(group_rows) or not group_in_company_scope(members, company, {company})
-		):
+		if with_product_lines and not group_in_company_scope(members, company, {company}):
 			continue
 		dates = {_date(v) for _, row in group_rows for v in row[date_field]}
 		day = next(iter(dates)) if len(dates) == 1 else None
@@ -634,10 +706,21 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 				blank_rate_rows=origins.intersection(blank_rate_rows),
 			)
 		order = frappe._dict(
-			source="archive", task=task.name, row=min(origins), date=day, number=original or number,
-			customer=label, currency=currency, amount=amount, counted=not issue,
+			source="archive", task=task.name if company_scope is None else None,
+			row=min(origins), date=day, number=original or number, customer=label,
+			currency=currency, amount=amount, counted=not issue,
 			issue=issue or ("amount" if read_amounts and amount is None else ""),
 		)
+		if company_scope is not None:
+			order.number = original if "name" in order_fields and not original_conflict else ""
+			if not order.number and "po_no" in order_fields and not number_conflict:
+				order.number = number
+			order.customer = ""
+			for field in ("customer_name", "customer"):
+				if field in order_fields:
+					order.customer = _collapse(value for _, row in group_rows for value in row[field])[0]
+					if order.customer:
+						break
 		if with_customer_key:
 			customer_id = next((member.customer_id for member in members if member.customer_id in readable_customers), "")
 			order.customer_key = f"customer:{customer_id}" if customer_id else f"archive:{_identity(party or label)}"
@@ -647,7 +730,7 @@ def get_archive_orders(doctype, company, base_currency, *, include_closed=False,
 			)
 		result.append(order)
 
-	if doctype == "Sales Order" and delivery_dates:
+	if is_sales_order and delivery_dates:
 		selected = {row.row for row in result if row.counted and row.date and delivery_dates[0] <= row.date <= delivery_dates[1]}
 		if selected:
 			from client_akivision.client_akivision.api.unified_delivery_notes import archived_order_delivery_statuses

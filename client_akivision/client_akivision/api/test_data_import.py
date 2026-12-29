@@ -990,7 +990,7 @@ class TestSalesDocumentImport(TestCase):
 		formal("Delivery Note", "CURRENT-DN-USD", "2026-01-12", 60, currency="USD", base_amount=420)
 		order_task = self.make_staging_task("Sales Order", self.workbook([
 			["公司", "客户名称", "客户订单号", "订单日期", "货币", "数量 (明细)", "含税单价 (明细)",
-				"含税金额 (明细) [items.custom_excel_order_amount]", "订单完成状态"],
+				"含税金额 (明细) [items.custom_excel_order_amount]", "订单完成状态", "单据状态代码"],
 			[company, "QA Customer", "LINKED", "2021-12-07", "CNY", 1, 5, 5],
 			[None, None, None, None, None, 1, 4, 4],
 			[company, "QA Customer", "HISTORY", to_excel(date(2021, 12, 7), epoch=MAC_EPOCH), "CNY", 2, 20, 25],
@@ -1001,6 +1001,8 @@ class TestSalesDocumentImport(TestCase):
 			[company, "QA Customer", "BAD-DATE", "bad date", "CNY", 1, 10, 10],
 			[company, "QA Customer", "CANCELLED", "2021-12-07", "CNY", 1, 10, 10, "已作废"],
 			[company, "QA Customer", "CANCELLED-LINKED", "2021-12-07", "CNY", 1, 13, 13],
+			[company, "QA Customer", "DRAFT-LABEL", "2021-12-07", "CNY", 1, 50, 50, "草稿"],
+			[company, "QA Customer", "DRAFT-CODE", "2021-12-07", "CNY", 1, 60, 60, None, 0],
 		], epoch=MAC_EPOCH), "-sales-dashboard")
 		for reference, rows in ((submitted, [2, 3]), (cancelled, [11])):
 			frappe.get_doc({"doctype": "Data Import Log", "name": reference + "-dashboard-log",
@@ -1052,6 +1054,7 @@ class TestSalesDocumentImport(TestCase):
 		self.assertEqual({row.number for row in details["rows"] if row.issue}, {"NO-CURRENCY", "COLLISION", "BAD-DATE"})
 		self.assertEqual([row.source for row in details["rows"] if row.number == "LINKED"], ["formal"])
 		self.assertFalse(any(row.number.startswith("CANCELLED") for row in details["rows"]))
+		self.assertFalse(any(row.number.startswith("DRAFT-") for row in details["rows"]))
 		trend = metrics.get_order_trend(chart, all_years)
 		self.assertEqual((trend["labels"][0], trend["labels"][-1]), ("2021", "2026"))
 		self.assertEqual(trend["datasets"][0]["values"], [70, 0, 0, 0, 0, 100])
@@ -1088,10 +1091,18 @@ class TestSalesDocumentImport(TestCase):
 			"year_start_date": "2025-04-01", "year_end_date": "2026-03-31"}).db_insert()
 		item_a, item_b = (f"{self.prefix}-{code}" for code in ("A", "B"))
 		internal_model = f"{self.prefix}-MODEL"
-		for item_code in (item_a, item_b):
+		ambiguous_model = f"{self.prefix}-AMBIGUOUS"
+		finished = data_import.FINISHED_GOODS_ITEM_GROUP
+		for item_code, model, group in (
+			(item_a, internal_model, finished),
+			(item_b, None, finished),
+			(f"{self.prefix}-RAW", internal_model, "Raw Material"),
+			(f"{self.prefix}-MATCH-1", ambiguous_model, finished),
+			(f"{self.prefix}-MATCH-2", ambiguous_model, finished),
+		):
 			frappe.get_doc({"doctype": "Item", "name": item_code, "item_code": item_code,
-				"item_name": item_code, "stock_uom": "Nos",
-				"custom_internal_model": internal_model if item_code == item_a else None}).db_insert()
+				"item_name": item_code, "stock_uom": "Nos", "item_group": group,
+				"custom_internal_model": model}).db_insert()
 		frappe.get_doc({"doctype": "UOM Conversion Detail", "parent": item_a, "parenttype": "Item",
 			"parentfield": "uoms", "uom": "Box", "conversion_factor": 6}).db_insert()
 
@@ -1111,12 +1122,14 @@ class TestSalesDocumentImport(TestCase):
 		order("CANCELLED", item_b, "2026-03-03", 90, status="Cancelled", docstatus=2)
 		order("OTHER-CO", item_b, "2026-03-03", 90, company=self.company)
 		task = self.make_staging_task("Sales Order", self.workbook([
-			["公司", "客户", "客户订单号", "订单日期", "物料编码", "订单数量", "单位", "送货数量", "状态"],
+			["公司", "客户", "客户订单号", "订单日期", "物料编码", "订单数量", "单位", "送货数量", "状态", "内部机种"],
 			[company, "Ranking Customer", "LINKED", "2026-03-31", item_a, 40, "Nos"],
 			[company, "Ranking Customer", "ARCHIVED", "2025-12-06", item_a, 2, "Box", 1],
 			[None, None, None, None, item_b, 16, "Nos"],
 			[None, None, None, None, item_a, 99, None],
 			[None, None, None, None, item_b, None, "Nos", 100],
+			[None, None, None, None, None, 11, "Nos", None, None, internal_model],
+			[None, None, None, None, None, 50, "Nos", None, None, ambiguous_model],
 			[company, "Ranking Customer", "ARCHIVE-DRAFT", "2026-03-06", item_b, 99, "Nos", None, "草稿"],
 		]), "-selling-products")
 		frappe.get_doc({"doctype": "Data Import Log", "data_import": task, "success": 1,
@@ -1129,7 +1142,7 @@ class TestSalesDocumentImport(TestCase):
 		self.assertTrue(result["history_included"])
 		self.assertTrue(result["history_incomplete"])
 		self.assertEqual([(row["item_code"], row["quantity"], row["uom"]) for row in result["rows"]],
-			[(item_a, 16, "Nos"), (item_b, 16, "Nos")])
+			[(item_a, 27, "Nos"), (item_b, 16, "Nos")])
 		self.assertEqual([row["internal_model"] for row in result["rows"]], [internal_model, None])
 		closed = ranking.get_sales_product_ranking({**filters, "include_closed_orders": 1})
 		self.assertEqual((closed["rows"][0]["item_code"], closed["rows"][0]["quantity"]), (item_b, 36))
@@ -1199,6 +1212,45 @@ class TestSalesDocumentImport(TestCase):
 			result = ranking.get_sales_product_ranking(filters)
 		self.assertEqual({row["item_code"]: row["quantity"] for row in result["rows"]}, {
 			saved: 14, variant: 30, variant_override: 27,
+		})
+
+	def test_history_calculates_amount_once_per_explicit_sales_order_line_id(self):
+		from client_akivision.client_akivision.api import sales_import_history as history
+		from client_akivision.utils.sales_dashboard_history import get_archive_orders
+
+		def order(number, *detail, total=None):
+			return [number, self.company, "QA Customer", "2026-03-05", "CNY", total, *detail]
+
+		def continuation(*detail):
+			return [None, None, None, None, None, None, *detail]
+
+		task = self.make_staging_task("Sales Order", self.workbook([
+			["原订单编号", "公司", "客户", "订单日期", "币种", "含税总计",
+				"ID (Items)", "销售订单明细行ID", "数量", "含税单价", "单价"],
+			order("REPEATED", "L-1", None, 4, 15),
+			continuation(None, "L-1", 4, 15),
+			continuation(None, None, 1, 10),
+			continuation(None, None, 1, 10),
+			order("CONFLICTING-PRICE", "L-1", None, 4, 15),
+			continuation("L-1", None, 4, 16),
+			order("HEADER-AMOUNT", "L-1", None, 4, 15, total=60),
+			continuation("L-1", None, 4, 16),
+			order("SPLIT-CELLS", "L-1", None, 2),
+			continuation("L-1", None, None, 20),
+			order("CONFLICTING-IDS", "L-1", "L-2", 4, 15),
+			order("UNCLASSIFIED-RATE", "L-1", None, 2),
+			continuation("L-1", None, 2, None, 50),
+		]), "-history-line-amounts")
+		history.archive_source(task, history.get_history(task)["source_hash"])
+
+		rows, unavailable = get_archive_orders("Sales Order", self.company, "CNY")
+		self.assertFalse(unavailable)
+		self.assertTrue(all(row.counted for row in rows))
+		self.assertEqual({row.number: row.amount for row in rows if not row.issue}, {
+			"REPEATED": 80, "HEADER-AMOUNT": 60, "SPLIT-CELLS": 40,
+		})
+		self.assertEqual({row.number for row in rows if row.issue == "amount"}, {
+			"CONFLICTING-PRICE", "CONFLICTING-IDS", "UNCLASSIFIED-RATE",
 		})
 
 	def test_sales_dashboard_counts_split_orders_and_drills_into_reconciled_deliveries(self):

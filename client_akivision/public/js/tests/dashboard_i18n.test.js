@@ -149,13 +149,55 @@ function salesWidgets({
 	return {factory, element, events};
 }
 
-function createRankingElement(_tag, attrs = {}) {
+function createRankingElement(tag, attrs = {}) {
 	return {
-		attrs, children: [],
+		tag, attrs, children: [],
 		empty() { this.children.length = 0; },
 		appendTo(parent) { parent.children.push(this); return this; },
+		text(value) { this.attrs.text = value; return this; },
+		prop(name, value) { this.attrs[name] = value; return this; },
+		off() { return this; },
+		on() { return this; },
 	};
 }
+
+test("sales details display company archive rows as text and preserve the archive warning", async () => {
+	let panel;
+	class Dialog {
+		constructor() {
+			panel = createRankingElement("<div>");
+			this.fields_dict = {details: {$wrapper: panel}};
+		}
+		get_value() { return "all"; }
+		show() {}
+	}
+	const formal = {source: "formal", number: "SO-1", name: "SO-1"};
+	let response = {doctype: "Sales Order", page_size: 30, total: 3, rows: [
+		{source: "archive", number: "HIST-1", row: 2, task: null},
+		{source: "archive", number: "HIST-2", row: 3, task: "Sales Archive"},
+		formal,
+	]};
+	const {factory} = salesWidgets({Dialog, createElement: createRankingElement, xcall: async () => response});
+	const card = new factory.number_card();
+	card.card_doc = {name: "Sales Orders Count"};
+	card.sales_summary = {};
+	card.sales_detail_scope = {company: "Company", fiscal_year: "2026"};
+	const displayedRows = () => panel.children[1].children[0].children[1].children;
+
+	card.set_route();
+	await Promise.resolve();
+	const [companyRow, taskRow, submittedRow] = displayedRows();
+	assert.equal(companyRow.children[1].attrs.text, "HIST-1");
+	assert.equal(companyRow.children[1].children.length, 0);
+	assert.equal(taskRow.children[1].children[0].tag, "<a>");
+	assert.equal(submittedRow.children[1].children[0].tag, "<a>");
+
+	response = {...response, rows: [formal], total: 1, history_unavailable: true};
+	card.set_route();
+	await Promise.resolve();
+	assert.equal(displayedRows().length, 1);
+	assert.match(panel.children[0].attrs.text, /Sales archive could not be read/);
+});
 
 test("sales columns show quantities above internal models and distinguish duplicate labels", () => {
 	const {factory} = salesWidgets({createElement: createRankingElement});

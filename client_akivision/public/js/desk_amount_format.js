@@ -148,7 +148,10 @@
 				if (!result.rows.length && start && result.total < start + 1) {
 					return load(Math.max(0, Math.floor((result.total - 1) / result.page_size) * result.page_size));
 				}
-				status.text(result.total ? __("Rows {0}–{1} of {2}", [start + 1, start + result.rows.length, result.total]) : __("No Data"));
+				const summary = result.total
+					? __("Rows {0}–{1} of {2}", [start + 1, start + result.rows.length, result.total])
+					: __("No Data");
+				status.text([summary, ...sales_notes(result)].join(" · "));
 				if (!result.rows.length) return;
 				const table = $("<table>", {class: "table table-sm"}).appendTo(grid);
 				const head = $("<tr>").appendTo($("<thead>").appendTo(table));
@@ -165,11 +168,16 @@
 					const ref = $("<td>").appendTo(tr);
 					const doctype = archived ? "Data Import" : result.doctype;
 					const name = archived ? row.task : row.name;
-					$("<a>", {href: "#", text: row.number || __("Excel row {0}", [row.row])}).appendTo(ref).on("click", event => {
-						event.preventDefault();
-						dialog.hide();
-						frappe.set_route("Form", doctype, name);
-					});
+					const label = row.number || __("Excel row {0}", [row.row]);
+					if (name) {
+						$("<a>", {href: "#", text: label}).appendTo(ref).on("click", event => {
+							event.preventDefault();
+							dialog.hide();
+							frappe.set_route("Form", doctype, name);
+						});
+					} else {
+						ref.text(label);
+					}
 					$("<td>", {text: row.customer || ""}).appendTo(tr);
 					$("<td>", {text: row.date ? frappe.datetime.str_to_user(row.date) : ""}).appendTo(tr);
 					if (result.read_amounts) {
