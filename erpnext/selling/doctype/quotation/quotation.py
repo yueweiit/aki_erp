@@ -377,6 +377,7 @@ def _make_sales_order(source_name, target_doc=None, ignore_permissions=False, ar
 
 	customer = _make_customer(source_name, ignore_permissions)
 	ordered_items = get_ordered_items(source_name)
+	mapped_items = []
 
 	selected_rows = [x.get("name") for x in frappe.flags.get("args", {}).get("selected_items", [])]
 
@@ -409,11 +410,18 @@ def _make_sales_order(source_name, target_doc=None, ignore_permissions=False, ar
 				"Sales Partner", source.referral_sales_partner, "commission_rate"
 			)
 
+		from erpnext.selling.warehouse import defer_sales_warehouse
+
+		for row in mapped_items:
+			if defer_sales_warehouse(target, row):
+				row.warehouse = None
+
 		target.flags.ignore_permissions = ignore_permissions
 		target.run_method("set_missing_values")
 		target.run_method("calculate_taxes_and_totals")
 
 	def update_item(obj, target, source_parent):
+		mapped_items.append(target)
 		balance_stock_qty = obj.stock_qty - ordered_items.get(obj.name, 0.0)
 		target.stock_qty = balance_stock_qty if balance_stock_qty > 0 else 0
 		target.qty = flt(target.stock_qty) / flt(obj.conversion_factor)

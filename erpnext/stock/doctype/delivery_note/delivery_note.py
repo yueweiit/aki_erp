@@ -407,10 +407,16 @@ class DeliveryNote(SellingController):
 				)
 
 	def validate_warehouse(self):
+		from erpnext.selling.warehouse import defer_sales_warehouse
+
 		super().validate_warehouse()
 
 		for d in self.get_item_list():
-			if not d["warehouse"] and frappe.get_cached_value("Item", d["item_code"], "is_stock_item") == 1:
+			if (
+				not d["warehouse"]
+				and frappe.get_cached_value("Item", d["item_code"], "is_stock_item") == 1
+				and not defer_sales_warehouse(self, d)
+			):
 				frappe.throw(_("Warehouse required for stock Item {0}").format(d["item_code"]))
 
 	def update_current_stock(self):

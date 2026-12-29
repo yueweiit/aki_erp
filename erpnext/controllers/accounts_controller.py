@@ -3747,7 +3747,16 @@ def set_order_defaults(parent_doctype, parent_doctype_name, child_doctype, child
 	child_item.update({date_fieldname: trans_item.get(date_fieldname) or p_doc.get(date_fieldname)})
 	child_item.stock_uom = item.stock_uom
 	child_item.uom = trans_item.get("uom") or item.stock_uom
-	child_item.warehouse = get_item_warehouse_(p_doc, item, overwrite_warehouse=True)
+	from erpnext.selling.warehouse import defer_sales_warehouse
+
+	defer_warehouse = child_doctype == "Sales Order Item" and defer_sales_warehouse(p_doc, child_item)
+	if defer_warehouse:
+		# A new row on a submitted order has not been through warehouse confirmation.
+		child_item.warehouse = (
+			None if p_doc.docstatus == 1 else trans_item.get("warehouse") or p_doc.get("set_warehouse")
+		)
+	else:
+		child_item.warehouse = get_item_warehouse_(p_doc, item, overwrite_warehouse=True)
 	conversion_factor = flt(get_conversion_factor(item.item_code, child_item.uom).get("conversion_factor"))
 	child_item.conversion_factor = flt(trans_item.get("conversion_factor")) or conversion_factor
 	child_item.update(get_bin_details(child_item.item_code, child_item.warehouse, p_doc.get("company")))
@@ -3756,8 +3765,7 @@ def set_order_defaults(parent_doctype, parent_doctype_name, child_doctype, child
 		# Initialized value will update in parent validation
 		child_item.base_rate = 1
 		child_item.base_amount = 1
-	if child_doctype == "Sales Order Item":
-		child_item.warehouse = get_item_warehouse_(p_doc, item, overwrite_warehouse=True)
+	if child_doctype == "Sales Order Item" and not defer_warehouse:
 		if not child_item.warehouse:
 			frappe.throw(
 				_(
@@ -4007,6 +4015,8 @@ def update_child_qty_rate(
 	parent = frappe.get_doc(parent_doctype, parent_doctype_name)
 
 	check_doc_permissions(parent, "write")
+	if parent_doctype == "Sales Order":
+		parent.run_method("before_update_items")
 
 	if parent_doctype == "Quotation":
 		ordered_items = get_ordered_items(parent.name)

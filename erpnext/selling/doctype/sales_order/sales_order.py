@@ -30,6 +30,7 @@ from erpnext.manufacturing.doctype.production_plan.production_plan import (
 	get_sales_orders,
 )
 from erpnext.selling.doctype.customer.customer import check_credit_limit
+from erpnext.selling.warehouse import defer_sales_warehouse
 from erpnext.setup.doctype.item_group.item_group import get_item_group_defaults
 from erpnext.stock.doctype.item.item import get_item_defaults
 from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import (
@@ -450,6 +451,7 @@ class SalesOrder(SellingController):
 				)
 				and not d.warehouse
 				and not cint(d.delivered_by_supplier)
+				and not defer_sales_warehouse(self, d)
 			):
 				frappe.throw(
 					_("Source warehouse required for stock item {0}").format(d.item_code), WarehouseRequired
