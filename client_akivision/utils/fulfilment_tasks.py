@@ -623,11 +623,12 @@ def onload(doc, method=None):
 	elif doc.doctype == "Work Order":
 		doc.set_onload("aki_auto_entries", production_drafts.managed(doc))
 	elif doc.doctype in receiving.STAGES:
-		doc.set_onload("aki_auto_receiving", bool(receiving._applies(doc)))
 		if receiving.direct_order(doc):
-			doc.set_onload("aki_pending_services", bool(
-				frappe.has_permission(receiving.RECEIPT, "create") and receiving.pending_services(doc)
-			))
+			auto_receiving, pending_services = receiving.direct_order_form_status(doc)
+			doc.set_onload("aki_pending_services", pending_services)
+		else:
+			auto_receiving = bool(receiving._applies(doc))
+		doc.set_onload("aki_auto_receiving", auto_receiving)
 		if (doc.doctype == receiving.RECEIPT and doc.docstatus == 0 and not doc.get(receiving.GENERATED)
 			and not doc.is_return and receiving.pinned_order(doc.get("custom_purchase_order"))):
 			doc.set_onload("aki_service_receipt", True)

@@ -336,17 +336,23 @@ def _release_inspection(doc):
 	return inspection if inspection and _inspection_source(inspection) else None
 
 
-def _order_rows(order, *, stock):
+def _order_rows_by_stock_type(order):
 	candidates = [row for row in order.items if not row.get("delivered_by_supplier") and flt(row.qty) > 0]
 	codes = {r.item_code for r in candidates if r.item_code}
+	rows = {0: {}, 1: {}}
 	if not codes:
-		return {}
-	eligible = set(frappe.get_all("Item", filters={"name": ["in", list(codes)], "is_stock_item": int(stock)}, pluck="name"))
-	return {row.name: row for row in candidates if row.item_code in eligible}
+		return rows
+	stock_types = dict(frappe.db.get_values(
+		"Item", {"name": ["in", sorted(codes)]}, ["name", "is_stock_item"], order_by=None,
+	))
+	for row in candidates:
+		if (stock_type := stock_types.get(row.item_code)) in rows:
+			rows[stock_type][row.name] = row
+	return rows
 
 
 def stock_order_rows(order):
-	return _order_rows(order, stock=True)
+	return _order_rows_by_stock_type(order)[1]
 
 
 def set_receiving_route(doc, method=None):
@@ -448,8 +454,17 @@ def _open_order(order):
 def pending_services(order):
 	if not direct_order(order) or not _open_order(order):
 		return {}
-	return {key: row for key, row in _order_rows(order, stock=False).items()
+	return {key: row for key, row in _order_rows_by_stock_type(order)[0].items()
 		if flt(row.qty) > flt(row.received_qty)}
+
+
+def direct_order_form_status(order):
+	"""Evaluate both receipt actions from the same item classification on form load."""
+	if not _open_order(order) or not frappe.has_permission(RECEIPT, "create"):
+		return bool(_applies(order)), False
+	rows = _order_rows_by_stock_type(order)
+	pending = any(flt(row.qty) > flt(row.received_qty) for row in rows[0].values())
+	return bool(_applies(order, order_rows=rows[1])), pending
 
 
 @frappe.whitelist(methods=["POST"])

@@ -6,6 +6,7 @@ The installer/schema changes happen before this suite; fixtures roll back.
 
 import json
 import unittest
+from collections import defaultdict
 from unittest.mock import patch
 
 import frappe
@@ -448,6 +449,51 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertEqual(data["docs"][1]["items"][0]["rate"], 12)
 		self.assertEqual(frappe.db.get_value("Item", PREFIX+"ITEM", "valuation_rate"), 97)
 
+	def test_amount_field_classification_batches_schema_for_custom_child_tables(self):
+		from client_akivision.utils import access_policy_setup as setup
+
+		price_children = {field.options for parent in setup.TRANSACTION_PRICES if frappe.db.exists("DocType", parent)
+			for field in frappe.get_meta(parent).get_table_fields()}
+		operation_parents = {dt for dt in setup.OPERATIONS if frappe.db.exists("DocType", dt)}
+		expected = operation_parents | {field.options for parent in operation_parents
+			for field in frappe.get_meta(parent).get_table_fields()}
+
+		with (
+			patch.object(frappe.local, "request_cache", defaultdict(dict)),
+			patch.object(frappe.db, "get_values", wraps=frappe.db.get_values) as reads,
+		):
+			self.assertEqual(setup.operation_doctypes(), expected)
+			self.assertEqual(setup._transaction_child_doctypes(), price_children)
+			output.common_cost_fields(expected)
+			self.assertNotIn("tax_amount", setup.protected_fields("Sales Taxes and Charges"))
+			self.assertIn("planned_operating_cost", setup.protected_fields("Work Order Operation"))
+
+		lookups = [call for call in reads.call_args_list if len(call.args) > 1 and call.args[0] == "DocType"
+			and isinstance(call.args[1], dict) and "name" in call.args[1]]
+		self.assertEqual(len(lookups), 1)
+		self.assertEqual(set(lookups[0].args[1]["name"][1]), setup.OPERATIONS | setup.TRANSACTION_PRICES)
+
+	def test_one_response_keeps_warehouse_and_selling_field_access_separate(self):
+		frappe.set_user(self.users["sales"])
+		source = {"doctype": "Delivery Note", "grand_total": 36, "items": [
+			{"doctype": "Delivery Note Item", "rate": 12, "valuation_rate": 7, "qty": 1}
+			for _ in range(3)
+		]}
+		payload = {"docs": [dict(source, name="own"), dict(source, name="warehouse")]}
+		response = Response(json.dumps(payload), mimetype="application/json")
+		with (
+			patch.object(frappe.local, "form_dict", frappe._dict()),
+			patch.object(output.job_scope, "warehouse_only_sale", side_effect=lambda _dt, name: name == "warehouse"),
+		):
+			output.after_request(response)
+
+		own, warehouse = response.get_json()["docs"]
+		self.assertEqual([row["rate"] for row in own["items"]], [12, 12, 12])
+		self.assertNotIn("grand_total", warehouse)
+		for row in own["items"] + warehouse["items"]:
+			self.assertNotIn("valuation_rate", row)
+		self.assertTrue(all("rate" not in row and row["qty"] == 1 for row in warehouse["items"]))
+
 
 	def test_purchase_price_entry_survives_central_master_creation_switch(self):
 		from client_akivision.utils.access_policy_pricing import save_price
@@ -581,6 +627,20 @@ class TestAccessPolicy(unittest.TestCase):
 		journal.flags.ignore_permissions = True
 		with self.assertRaises(frappe.PermissionError):
 			policy.validate(journal)
+
+
+	def test_cost_input_guard_skips_children_when_no_protection_applies(self):
+		for doctype, user in (
+			("Stock Entry", self.users["cost"]),
+			("Workflow", self.users["warehouse"]),
+			("Gender", self.users["warehouse"]),
+		):
+			with self.subTest(doctype=doctype):
+				frappe.set_user(user)
+				doc = frappe.new_doc(doctype)
+				with patch.object(doc, "get_all_children", wraps=doc.get_all_children) as children:
+					policy.protect_cost_inputs(doc)
+				children.assert_not_called()
 
 
 	def test_new_stock_receipt_cannot_supply_hidden_costs(self):

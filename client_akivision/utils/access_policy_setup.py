@@ -26,12 +26,27 @@ OPERATIONS = {"Item", "Item Supplier", "Bin", "Stock Ledger Entry", "BOM", "BOM 
 
 
 @request_cache
+def _existing_policy_doctypes():
+	return set(frappe.db.get_values(
+		"DocType", {"name": ["in", sorted(OPERATIONS | TRANSACTION_PRICES)]}, "name",
+		order_by=None, pluck=True,
+	))
+
+
+def _child_doctypes(parents):
+	return {field.options for parent in parents for field in frappe.get_meta(parent).get_table_fields()}
+
+
+@request_cache
 def operation_doctypes():
 	"""Include monetary custom child rows (labor/budgets), not just native items."""
-	doctypes = {dt for dt in OPERATIONS if frappe.db.exists("DocType", dt)}
-	for dt in tuple(doctypes):
-		doctypes.update(df.options for df in frappe.get_meta(dt).get_table_fields())
-	return doctypes
+	parents = OPERATIONS & _existing_policy_doctypes()
+	return parents | _child_doctypes(parents)
+
+
+@request_cache
+def _transaction_child_doctypes():
+	return _child_doctypes(TRANSACTION_PRICES & _existing_policy_doctypes())
 
 
 @request_cache
@@ -41,8 +56,7 @@ def protected_fields(doctype):
 
 	meta = frappe.get_meta(doctype)
 	transaction = doctype in TRANSACTION_PRICES or doctype.removesuffix(" Item") in TRANSACTION_PRICES
-	transaction = transaction or any(doctype in {df.options for df in frappe.get_meta(parent).get_table_fields()}
-		for parent in TRANSACTION_PRICES if frappe.db.exists("DocType", parent))
+	transaction = transaction or doctype in _transaction_child_doctypes()
 	# Prices on sales/purchase transactions are allowed only after the row-scope check.
 	fields = {df.fieldname for df in meta.fields if (
 		(df.fieldtype == "Currency" and not transaction)

@@ -571,20 +571,26 @@ def protect_cost_inputs(doc, method=None):
 	own pricing-basis-aware protection; other operational children need the same
 	boundary for both new parents and rows added to an existing document.
 	"""
-	if not protect_amounts() or doc.flags.ignore_permissions:
+	if doc.flags.ignore_permissions or doc.doctype == "BOM" or not doc.meta.get_table_fields():
+		return
+	if not protect_amounts():
 		return
 	from client_akivision.utils.access_policy_setup import LEVEL, operation_doctypes, protected_fields
 
-	if doc.doctype == "BOM" or doc.doctype not in operation_doctypes():
+	doctypes = operation_doctypes()
+	if doc.doctype not in doctypes:
 		return
 	if enabled() and LEVEL in doc.get_permlevel_access("write"):
+		return
+	children = doc.get_all_children()
+	if not children:
 		return
 	previous = doc.get_doc_before_save()
 	old_rows = {(row.doctype, row.parentfield, row.name): row
 		for row in previous.get_all_children()} if previous else {}
 	defaults = {}
-	for row in doc.get_all_children():
-		if row.doctype not in operation_doctypes():
+	for row in children:
+		if row.doctype not in doctypes:
 			continue
 		fields = protected_fields(row.doctype)
 		if row.doctype in {"Stock Entry Detail", "Stock Reconciliation Item"}:

@@ -1,5 +1,7 @@
 """Protect transport/export boundaries without changing persisted accounting data."""
 
+from functools import cache
+
 import frappe
 from frappe import _
 
@@ -54,10 +56,8 @@ def common_cost_fields(doctypes):
 
 
 def after_request(response, request=None):
-	if not policy.protect_amounts() or not response.is_json:
+	if not response.is_json or not policy.protect_amounts():
 		return
-	fields = operation_doctypes()
-	common = common_cost_fields(fields)
 	form = frappe.form_dict
 	cmd = form.get("cmd") or (request.path.split("/method/")[-1] if request else "")
 	if cmd == "erpnext.stock.utils.get_incoming_rate":
@@ -68,10 +68,16 @@ def after_request(response, request=None):
 			data["message"] = None
 			response.set_data(frappe.as_json(data))
 		return
+	fields = operation_doctypes()
+	common = common_cost_fields(fields)
 	default_dt = form.get("doctype") or form.get("dt")
 	if not default_dt and request and "/resource/" in request.path:
 		from urllib.parse import unquote
 		default_dt = unquote(request.path.split("/resource/", 1)[1].split("/", 1)[0])
+
+	@cache
+	def blocked_fields(doctype, parenttype, warehouse_only):
+		return common | protected_fields(doctype, parenttype, warehouse_only=warehouse_only)
 
 	def visit(value, parent_dt=None, transaction_parent=None, warehouse_only=False):
 		if isinstance(value, list):
@@ -81,21 +87,25 @@ def after_request(response, request=None):
 		dt = value.get("doctype") or parent_dt
 		if not isinstance(dt, str):
 			dt = None
-		if dt in fields and not frappe.get_meta(dt).istable:
+		meta = frappe.get_meta(dt) if dt in fields else None
+		if meta is not None and not meta.istable:
 			transaction_parent = dt
 		if value.get("doctype") in ("Sales Order", "Delivery Note"):
 			warehouse_only = job_scope.warehouse_only_sale(dt, value.get("name"))
 		blocked = common
-		if dt in fields:
-			blocked = blocked | protected_fields(dt, value.get("parenttype") or transaction_parent or form.get("parent"),
-				warehouse_only=warehouse_only)
+		if meta is not None:
+			parent = value.get("parenttype") or transaction_parent or form.get("parent")
+			if parent is None or isinstance(parent, str):
+				blocked = blocked_fields(dt, parent, warehouse_only)
+			else:
+				blocked = common | protected_fields(dt, parent, warehouse_only=warehouse_only)
 		result = {}
 		for key, child in value.items():
 			if key in blocked:
 				continue
 			child_dt = dt
-			if dt in fields:
-				df = frappe.get_meta(dt).get_field(key)
+			if meta is not None:
+				df = meta.get_field(key)
 				if df and df.fieldtype in ("Table", "Table MultiSelect"):
 					child_dt = df.options
 			if key == "versions":
