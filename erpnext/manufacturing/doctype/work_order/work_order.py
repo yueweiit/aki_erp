@@ -1852,25 +1852,31 @@ class WorkOrder(Document):
 
 	@frappe.whitelist()
 	def make_bom(self):
+		work_order = frappe.get_doc("Work Order", self.name, check_permission="write")
+		bom = frappe.new_doc("BOM")
+		bom.company = work_order.company
+		bom.item = work_order.production_item
+		bom.conversion_rate = 1
+		bom.check_permission("create")
+
 		data = frappe.db.sql(
-			""" select sed.item_code, sed.qty, sed.s_warehouse
+			""" select se.name as stock_entry, sed.item_code, sed.qty, sed.s_warehouse
 			from `tabStock Entry Detail` sed, `tabStock Entry` se
 			where se.name = sed.parent and se.purpose = 'Manufacture'
 			and (sed.t_warehouse is null or sed.t_warehouse = '') and se.docstatus = 1
 			and se.work_order = %s""",
-			(self.name),
+			(work_order.name,),
 			as_dict=1,
 		)
-
-		bom = frappe.new_doc("BOM")
-		bom.item = self.production_item
-		bom.conversion_rate = 1
+		for source in dict.fromkeys(row.stock_entry for row in data):
+			if not frappe.permissions.has_permission("Stock Entry", "read", doc=source, print_logs=False):
+				frappe.throw(_("Not permitted"), frappe.PermissionError)
 
 		for d in data:
 			bom.append("items", {"item_code": d.item_code, "qty": d.qty, "source_warehouse": d.s_warehouse})
 
-		if self.operations:
-			bom.set("operations", self.operations)
+		if work_order.operations:
+			bom.set("operations", work_order.operations)
 			bom.with_operations = 1
 
 		bom.set_bom_material_details()
