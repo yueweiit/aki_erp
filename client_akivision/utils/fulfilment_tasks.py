@@ -17,7 +17,7 @@ from client_akivision.utils.order_record_permissions import permission_query_con
 from client_akivision.utils.rollout_selling import order_fulfilment
 from client_akivision.utils.production_drafts import ACTIVE_WORK, MAKE, PRODUCTION_PURPOSES, TRANSFER
 from client_akivision.utils.production_drafts import batch_step as _batch_step
-from client_akivision.utils.supply_stock import lock_company
+from client_akivision.utils.supply_stock import EPSILON, lock_company
 
 PAGE = "aki-fulfilment-tasks"
 PAGE_SIZE = 20
@@ -655,7 +655,7 @@ def onload(doc, method=None):
 
 
 @frappe.whitelist(methods=["GET"])
-def get_progress(doctype: str, name: str, waiting: bool = False):
+def get_progress(doctype: str, name: str, waiting: bool = False, links_only: bool = False):
 	"""Compact form summary. Cross-document references require independent read access."""
 	from client_akivision.utils import supply_buying, supply_view
 
@@ -666,23 +666,28 @@ def get_progress(doctype: str, name: str, waiting: bool = False):
 	if not managed and doctype != "Sales Order":
 		return None
 	result = frappe._dict(links=[], next_documents=[], steps=[], issues=[], claim_purchase=False, retry_production=False)
+	if links_only:
+		result.links_only = True
 	seen = set()
 
-	def add_link(dt, number, *, next_document=False):
+	def add_link(dt, number, *, next_document=False, read_verified=False):
 		key = (dt, number)
 		if key in seen or len(result.links) >= 10:
 			return
 		seen.add(key)
-		if frappe.has_permission(dt, "read", doc=number):
+		if read_verified or frappe.has_permission(dt, "read", doc=number):
 			link = {"doctype": dt, "name": number}
 			result.links.append(link)
 			if next_document:
 				result.next_documents.append(link)
 
 	if doctype == "Material Request":
-		result.claim_purchase = supply_buying.can_claim_purchase_draft(doc)
+		if not links_only:
+			result.claim_purchase = supply_buying.can_claim_purchase_draft(doc)
 		for order in supply_buying.orders_by_request([row.name for row in doc.items]):
 			add_link("Purchase Order", order.name, next_document=True)
+		if links_only:
+			return result
 	elif doctype == "Work Order":
 		if not production_drafts.active_source(doc, lock=False):
 			if doc.status in ACTIVE_WORK:
@@ -697,6 +702,8 @@ def get_progress(doctype: str, name: str, waiting: bool = False):
 		if doc.get(production_drafts.ISSUE) and production_drafts.managed(doc):
 			result.production_issue = doc.get(production_drafts.ISSUE)
 			result.issues.append(result.production_issue)
+		if links_only:
+			return result
 		if waiting and not entries and not result.issues:
 			result.details_deferred = True
 			return result
@@ -719,6 +726,11 @@ def get_progress(doctype: str, name: str, waiting: bool = False):
 				pluck="name", order_by="name", limit=10):
 				add_link("Work Order", work, next_document=True)
 			return result
+		if links_only:
+			if not result.next_documents:
+				for dt, number in _sales_follow_up_candidates(doc):
+					add_link(dt, number, next_document=True)
+			return result
 		if waiting and not result.links and not result.issues and not _has_sales_progress(doc):
 			return result
 	for row in supply_view._get_plan(doc, filters):
@@ -732,13 +744,32 @@ def get_progress(doctype: str, name: str, waiting: bool = False):
 				result.steps.append(action)
 		for ref in row.references:
 			if ref["doctype"] != doctype or ref["name"] != name:
-				add_link(ref["doctype"], ref["name"], next_document=(
+				add_link(ref["doctype"], ref["name"], read_verified=True, next_document=(
 					doctype == "Sales Order" and ref["doctype"] in ("Work Order", "Material Request")
 				))
 	if doctype == "Work Order" and production_drafts.managed(doc) and not entries and not result.issues:
 		if not result.steps and not result.retry_production:
 			result.steps.append("Awaiting Materials")
 	return result
+
+
+def _sales_follow_up_candidates(doc):
+	"""Return actual active references without calculating supply or routing options."""
+	return frappe.db.sql(
+		"""SELECT a.reference_type,a.reference_name
+		FROM `tabAKI Supply Demand` d
+		JOIN `tabAKI Supply Allocation` a ON a.parent=d.name
+		LEFT JOIN `tabWork Order` wo ON a.reference_type='Work Order' AND wo.name=a.reference_name
+			AND wo.company=d.company AND wo.docstatus IN (0,1)
+		LEFT JOIN `tabMaterial Request` mr ON a.reference_type='Material Request' AND mr.name=a.reference_name
+			AND mr.company=d.company AND mr.docstatus IN (0,1)
+		WHERE d.sales_order=%s AND d.company=%s AND d.status!='Released'
+		AND (wo.name IS NOT NULL OR mr.name IS NOT NULL)
+		AND (COALESCE(a.kind,'')!='Incoming' OR COALESCE(a.qty,0)+COALESCE(a.held_qty,0)>%s)
+		GROUP BY a.reference_type,a.reference_name
+		ORDER BY MIN(d.creation),MIN(a.idx),a.reference_type,a.reference_name LIMIT 30""",
+		(doc.name, doc.company, EPSILON),
+	)
 
 
 def _has_sales_progress(doc):

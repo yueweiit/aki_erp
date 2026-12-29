@@ -1900,11 +1900,70 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		delivery = {"doctype": "Delivery Note", "name": result["delivery_note"]}
 		progress = fulfilment_tasks.get_progress(order.doctype, order.name, waiting=True)
 		self.assertEqual(progress.next_documents, [delivery])
+		with patch.object(supply_view, "_get_plan", side_effect=AssertionError("Link check must not rebuild the plan")):
+			self.assertEqual(fulfilment_tasks.get_progress(order.doctype, order.name, links_only=True).next_documents, [delivery])
 		(view,) = supply_view.get_plan("Sales Order", order.name)
 		self.assertEqual(
 			(view.status, view.ordered_qty, view.delivered_qty, view.required_qty), ("Delivered", 2, 2, 0)
 		)
 		self.assertIn(delivery, view.references)
+
+	def test_waiting_delivery_replan_reuses_an_unchanged_draft(self):
+		order = self.fixture.order(5)
+		result = auto.process(order.name)
+		draft = frappe.get_doc("Delivery Note", result["draft"])
+		seen = frappe.as_json(["Administrator", "Guest"], indent=None)
+		frappe.db.set_value("Delivery Note", draft.name, "_seen", seen, update_modified=False)
+		task = frappe.db.get_value("ToDo", {"reference_type": "Delivery Note", "reference_name": draft.name,
+			"custom_aki_warehouse_task": 1}, "modified")
+		stored = draft.modified, draft.items[0].name, task
+		self.assertEqual(auto.process(order.name)["draft"], draft.name)
+		draft.reload()
+		task = frappe.db.get_value("ToDo", {"reference_type": "Delivery Note", "reference_name": draft.name,
+			"custom_aki_warehouse_task": 1}, "modified")
+		self.assertEqual((draft.modified, draft.items[0].name, task), stored)
+		self.assertEqual(frappe.db.get_value("Delivery Note", draft.name, "_seen"), seen)
+
+	def test_waiting_delivery_replan_blocks_a_disabled_warehouse(self):
+		order = self.fixture.order(5)
+		draft = frappe.get_doc("Delivery Note", auto.process(order.name)["draft"])
+		warehouse = frappe.get_doc("Warehouse", draft.items[0].warehouse)
+		warehouse.disabled = 1
+		warehouse.save()
+
+		result = auto.process(order.name)
+		self.assertTrue(result["issues"])
+		self.assertEqual(draft.reload().custom_aki_dispatch_status, "Blocked")
+		self.assertTrue(order.reload().custom_aki_fulfilment_paused)
+
+	def test_waiting_delivery_replan_blocks_a_non_sales_item(self):
+		order = self.fixture.order(5)
+		draft = frappe.get_doc("Delivery Note", auto.process(order.name)["draft"])
+		item = frappe.get_doc("Item", draft.items[0].item_code)
+		item.is_sales_item = 0
+		item.save()
+
+		result = auto.process(order.name)
+		self.assertTrue(result["issues"])
+		self.assertEqual(draft.reload().custom_aki_dispatch_status, "Blocked")
+		self.assertTrue(order.reload().custom_aki_fulfilment_paused)
+
+	def test_quick_sales_links_filter_the_underlying_documents(self):
+		order, request = self.purchase_request(5)
+		draft = auto.drafts(order)[0].name
+		links = fulfilment_tasks.get_progress(order.doctype, order.name, links_only=True).next_documents
+		self.assertEqual(links, [{"doctype": "Delivery Note", "name": draft}])
+		has_permission = frappe.has_permission
+
+		def hide_delivery(doctype, *args, **kwargs):
+			permission = args[0] if args else kwargs.get("ptype", "read")
+			if doctype == "Delivery Note" and permission == "read":
+				return False
+			return has_permission(doctype, *args, **kwargs)
+
+		with patch.object(frappe, "has_permission", side_effect=hide_delivery):
+			quick = fulfilment_tasks.get_progress(order.doctype, order.name, links_only=True)
+		self.assertEqual(quick.next_documents, [{"doctype": "Material Request", "name": request.name}])
 
 	def test_multiple_sales_lines_consume_the_same_locked_stock_pool_once(self):
 		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)

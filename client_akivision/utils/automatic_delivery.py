@@ -6,6 +6,7 @@ from itertools import groupby
 
 import frappe
 from frappe import _
+from frappe.model import child_table_fields, default_fields, optional_fields
 from frappe.utils import cint, flt, now_datetime
 
 from client_akivision.utils import sales_order_auto_fulfilment as legacy
@@ -198,6 +199,39 @@ def drafts(doc):
 		ORDER BY dn.name FOR UPDATE""", doc.name, as_dict=True)
 
 
+def _draft_contents(doc):
+	"""Compare stored fields, including custom fields and the order of child rows."""
+	excluded = set(default_fields + child_table_fields + optional_fields)
+
+	def values(row):
+		return {key: value for key, value in row.get_valid_dict(
+			convert_dates_to_str=True, ignore_nulls=True, ignore_virtual=True,
+		).items() if key not in excluded}
+
+	return values(doc), [
+		(df.fieldname, [values(row) for row in doc.get(df.fieldname) or ()])
+		for df in doc.meta.get_table_fields() if not df.is_virtual
+	]
+
+
+def _validate_waiting_draft(doc):
+	# The persisted draft is already locked. Validate it in the save context
+	# because warehouse, item and other linked settings may have changed.
+	doc.check_if_locked()
+	doc.check_permission("write", "save")
+	doc.load_doc_before_save(raise_exception=True)
+	doc.check_docstatus_transition(doc.get_doc_before_save().docstatus)
+	doc.validate_higher_perm_levels()
+	doc._validate_links()
+	# Follow Frappe's validation order and leave the read markers to a real save.
+	doc.run_method("before_validate")
+	if not doc.flags.ignore_validate:
+		doc.run_method("validate")
+		doc.run_method("before_save")
+		doc.set_title_field()
+	doc._validate()
+
+
 def delivery(doc, quantities, existing=None, use_reserved=False):
 	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
 	mapped = make_delivery_note(doc.name, kwargs={"for_reserved_stock": use_reserved})
@@ -215,6 +249,16 @@ def delivery(doc, quantities, existing=None, use_reserved=False):
 		frappe.throw(_("The delivery mapping did not cover all planned quantities; review the order."))
 	if not items: return None
 	dn = frappe.get_doc("Delivery Note", existing, for_update=True) if existing else mapped
+	# The posting path and lines with derived child references use native save.
+	can_reuse = (
+		existing and not use_reserved and dn.docstatus == 0 and dn.custom_auto_fulfilment
+		and not (dn.packed_items or mapped.packed_items)
+		and not any(row.get("serial_no") or row.get("batch_no") or row.get("serial_and_batch_bundle")
+			for row in [*dn.items, *mapped.items])
+	)
+	if can_reuse:
+		previous_items = list(dn.items)
+		before = _draft_contents(dn)
 	if use_reserved:
 		# A reused shortage draft may predate the stock that has just been released.
 		posting = now_datetime()
@@ -224,6 +268,20 @@ def delivery(doc, quantities, existing=None, use_reserved=False):
 	legacy._set_auto_fulfilment_source(dn, doc.name)
 	dn.custom_aki_dispatch_status = "Awaiting Stock"
 	dn.run_method("calculate_taxes_and_totals")
+	if can_reuse:
+		# Native validation populates this field after mapping. Compare the
+		# derived rate as stored so it still detects a real change in price.
+		dn.set_rate_of_stock_uom()
+		if before == _draft_contents(dn):
+			dn.set("items", previous_items)
+			posting = None if dn.set_posting_time else (dn.posting_date, dn.posting_time)
+			_validate_waiting_draft(dn)
+			if posting and not dn.set_posting_time:
+				# Native validation checks the current posting time. A new
+				# timestamp by itself does not require rewriting a draft.
+				dn.posting_date, dn.posting_time = posting
+			if before == _draft_contents(dn):
+				return dn
 	dn.save()
 	return dn
 
@@ -253,18 +311,19 @@ def set_delivery_discount(order, delivery_note, mapped):
 
 
 def todo(dn, status):
-	if dn.doctype == "Delivery Note":
+	if dn.doctype == "Delivery Note" and dn.custom_aki_dispatch_status != status:
 		dn.db_set("custom_aki_dispatch_status", status, update_modified=False)
 	assignee = operational_assignee(dn, "warehouse") or frappe.session.user
-	name = frappe.db.get_value("ToDo", {"reference_type": dn.doctype, "reference_name": dn.name,
-		"custom_aki_warehouse_task": 1}, "name")
 	text = {"Awaiting Dispatch": _("Warehouse dispatch confirmation"), "Blocked": _("Automatic delivery needs review")}.get(status, _("Awaiting replenishment"))
-	if name:
-		frappe.db.set_value("ToDo", name, {"description": text, "status": "Open", "allocated_to": assignee, "assigned_by": frappe.session.user})
+	values = dict(description=text, status="Open", allocated_to=assignee, assigned_by=frappe.session.user)
+	task = frappe.db.get_value("ToDo", {"reference_type": dn.doctype, "reference_name": dn.name,
+		"custom_aki_warehouse_task": 1}, ["name", *values], as_dict=True)
+	if task:
+		if any(task[key] != value for key, value in values.items()):
+			frappe.db.set_value("ToDo", task.name, values)
 	else:
 		frappe.get_doc({"doctype": "ToDo", "reference_type": dn.doctype, "reference_name": dn.name,
-			"allocated_to": assignee, "assigned_by": frappe.session.user,
-			"description": text, "custom_aki_warehouse_task": 1}).insert()
+			"custom_aki_warehouse_task": 1, **values}).insert()
 
 
 def block_delivery(doc, draft, result, error):
@@ -392,6 +451,9 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 	if not enabled(company): return None
 	with service_user(company):
 		plan_enabled = supply_setup.enabled(company)
+		# Load shared policy and document metadata before taking the planning lock.
+		settings = frappe.get_cached_doc("Stock Settings")
+		frappe.get_meta("Delivery Note")
 		if plan_enabled:
 			supply_stock.lock_company(company)
 		doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
@@ -412,9 +474,9 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 				doc.reload()
 				if doc.get("custom_aki_fulfilment_paused"):
 					return result
-		if not frappe.db.get_single_value("Stock Settings", "enable_stock_reservation") or not frappe.db.get_single_value("Stock Settings", "allow_partial_reservation"):
+		if not (settings.enable_stock_reservation and settings.allow_partial_reservation):
 			frappe.throw(_("Enable stock reservation and partial reservation first."))
-		if frappe.db.get_single_value("Stock Settings", "allow_negative_stock") or not frappe.get_cached_value("Company", company, "custom_aki_quality_hold"):
+		if settings.allow_negative_stock or not frappe.get_cached_value("Company", company, "custom_aki_quality_hold"):
 			frappe.throw(_("Automatic delivery requires quarantine processing and non-negative stock."))
 		open_drafts = drafts(doc)
 		delivery_blocked = any(not d.custom_auto_fulfilment for d in open_drafts) or len(open_drafts) > 1
@@ -431,7 +493,7 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 
 				plan_order(doc, {}, set(), result, {}, sales_rows)
 			frappe.db.set_value("ToDo", {"reference_type": "Sales Order", "reference_name": doc.name,
-				"custom_aki_warehouse_task": 1}, "status", "Closed")
+				"custom_aki_warehouse_task": 1, "status": ["!=", "Closed"]}, "status", "Closed")
 			return result
 		recalculating = set(pending) if sales_rows is None else pending.keys() & sales_rows
 		if not recalculating:
@@ -445,7 +507,7 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			todo(doc, "Blocked")
 		else:
 			frappe.db.set_value("ToDo", {"reference_type": "Sales Order", "reference_name": doc.name,
-				"custom_aki_warehouse_task": 1}, "status", "Closed")
+				"custom_aki_warehouse_task": 1, "status": ["!=", "Closed"]}, "status", "Closed")
 		frappe.db.savepoint("aki_delivery_allocation")
 		try:
 			planned = {}

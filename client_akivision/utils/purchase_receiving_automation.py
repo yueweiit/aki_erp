@@ -499,7 +499,7 @@ def _origin_key(doc):
 	return _origin(doc)
 
 
-def _applies(doc):
+def _applies(doc, *, order_rows=None):
 	if doc.docstatus != 1:
 		return False
 	if _production_source(doc):
@@ -513,7 +513,8 @@ def _applies(doc):
 	if doc.doctype == ORDER:
 		if not direct_order(doc) or not _open_order(doc):
 			return False
-		return any(flt(r.qty) > flt(r.received_qty) for r in stock_order_rows(doc).values())
+		rows = stock_order_rows(doc) if order_rows is None else order_rows
+		return any(flt(r.qty) > flt(r.received_qty) for r in rows.values())
 	if doc.doctype == RECEIPT:
 		return doc.get("custom_aki_quarantine_receipt") and not doc.is_return and any(
 			row.purchase_order for row in doc.items
@@ -1032,9 +1033,9 @@ def _prepare_release(inspection):
 		entry.flags.pop("aki_locked_release", None)
 
 
-def _refresh_direct_receipt(order, draft):
+def _refresh_direct_receipt(order, draft, order_rows):
 	"""Reconcile by order line while preserving warehouse input and this batch's selection."""
-	pending = {key: row for key, row in stock_order_rows(order).items() if flt(row.qty) > flt(row.received_qty)}
+	pending = {key: row for key, row in order_rows.items() if flt(row.qty) > flt(row.received_qty)}
 	remap = set()
 	changed = False
 	for row in list(draft.items):
@@ -1063,7 +1064,7 @@ def _refresh_direct_receipt(order, draft):
 	add = remap | {key for key, source in pending.items() if not draft.items or draft.creation == draft.modified
 		or source.creation > draft.modified}
 	if add:
-		mapped = quality.build_quarantine_receipt(locked_source=order)
+		mapped = quality.build_quarantine_receipt(locked_source=order, locked_order_rows=order_rows)
 		for line in mapped.items:
 			if line.purchase_order_item in add:
 				draft.append("items", line)
@@ -1073,16 +1074,18 @@ def _refresh_direct_receipt(order, draft):
 		draft.save()
 
 
-def _prepare(source):
+def _prepare(source, order_rows=None):
 	if source.doctype == ORDER:
 		if not direct_order(source):
 			return
+		if order_rows is None:
+			order_rows = stock_order_rows(source)
 		names = _draft_names(source, lock=True)
 		if len(names) > 1:
 			frappe.throw(_("Review the existing drafts linked to this document."))
 		if names:
-			return _refresh_direct_receipt(source, frappe.get_doc(RECEIPT, names[0], for_update=True))
-		draft = quality.build_quarantine_receipt(locked_source=source)
+			return _refresh_direct_receipt(source, frappe.get_doc(RECEIPT, names[0], for_update=True), order_rows)
+		draft = quality.build_quarantine_receipt(locked_source=source, locked_order_rows=order_rows)
 		if draft.items:
 			draft.set_posting_time = 0
 			use_locked_receipt_order(draft, source)
@@ -1151,16 +1154,19 @@ def _process(doctype, name):
 		source = _lock_source(doctype, name)
 	except frappe.DoesNotExistError:
 		return
-	if not _applies(source):
+	order_rows = None
+	if doctype == ORDER and source.docstatus == 1 and direct_order(source) and _open_order(source):
+		order_rows = stock_order_rows(source)
+	if not _applies(source, order_rows=order_rows):
 		return
-	issue = _attempt(_prepare_as_service, source, savepoint="aki_receiving_source") or ""
+	issue = _attempt(_prepare_as_service, source, order_rows, savepoint="aki_receiving_source") or ""
 	if issue != (source.get(ISSUE) or ""):
 		# The error message is workflow feedback, independent of the source version.
 		frappe.db.set_value(doctype, name, ISSUE, issue, update_modified=False)
 	notify_follow_up(doctype, name)
 
 
-def _prepare_as_service(source):
+def _prepare_as_service(source, order_rows=None):
 	company = frappe.get_cached_doc("Company", source.company)
 	user = company.custom_aki_fulfilment_user
 	if issue := _service_issue(user, company, production=_production_source(source)):
@@ -1169,7 +1175,7 @@ def _prepare_as_service(source):
 	try:
 		frappe.set_user(user)
 		source.check_permission("read")
-		return _prepare(source)
+		return _prepare(source, order_rows)
 	except frappe.PermissionError:
 		# The native receipt mapper renders the supplier address as the service user.
 		# Give the operator an actionable error without disclosing or sharing that address.

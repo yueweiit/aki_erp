@@ -143,13 +143,18 @@ def _sales_share(work, *, lock, demand=None):
 
 def _components(work, purpose):
 	parts = defaultdict(float)
+	items = {}
 	for row in work.required_items:
 		if purpose == TRANSFER and not row.include_item_in_manufacturing:
 			continue
-		if frappe.get_cached_value("Item", row.item_code, "is_stock_item"):
+		if row.item_code not in items:
+			items[row.item_code] = frappe.get_cached_value(
+				"Item", row.item_code, ("is_stock_item", "stock_uom"), as_dict=True,
+			)
+		if (item := items[row.item_code]) and item.is_stock_item:
 			source = work.wip_warehouse if purpose == MAKE and not work.skip_transfer else supply_stock.component_source(work, row)
 			parts[(row.item_code, source)] += flt(row.required_qty)
-	return parts
+	return parts, items
 
 
 def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
@@ -159,7 +164,8 @@ def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
 	scale, step = 10 ** precision, 1
 	checked_warehouses = set()
 	components = []
-	for (code, warehouse), required in sorted(_components(work, purpose).items(), key=lambda part: str(part[0])):
+	parts, items = _components(work, purpose)
+	for (code, warehouse), required in sorted(parts.items(), key=lambda part: str(part[0])):
 		if required <= 0:
 			continue
 		if not warehouse or warehouse in excluded:
@@ -176,13 +182,16 @@ def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
 		(component.item_code, component.warehouse)
 		for component, available in available_components if available > EPSILON
 	) if lock else {}
+	whole_units = {
+		unit: frappe.get_cached_value("UOM", unit, "must_be_whole_number")
+		for unit in {items[component.item_code].stock_uom for component in components}
+	}
 	for component, available in available_components:
 		code, warehouse, required = component.item_code, component.warehouse, component.required_qty
 		if lock and available > EPSILON and posted[code, warehouse] + EPSILON < available:
 			frappe.throw(_("Available stock and the stock ledger disagree. Check the posting time and retry."))
 		maximum = min(maximum, available * flt(work.qty) / required)
-		uom = frappe.get_cached_value("Item", code, "stock_uom")
-		if frappe.get_cached_value("UOM", uom, "must_be_whole_number"):
+		if whole_units[items[code].stock_uom]:
 			# In output precision units, an integral component requires a multiple
 			# of the reduced ratio's denominator. Intersect all such multiples.
 			ratio = Fraction(str(flt(required, 9))) / Fraction(str(work.qty)) / scale
@@ -288,7 +297,8 @@ def _validate_materials(doc, work):
 			continue  # Finished goods and secondary outputs are validated by ERPNext.
 		actual[(row.item_code, row.s_warehouse)] += flt(row.qty) * (flt(row.conversion_factor) or 1)
 	error = _("Check the component quantities and source warehouses for this production batch.")
-	for key, required in _components(work, doc.purpose).items():
+	parts, _items = _components(work, doc.purpose)
+	for key, required in parts.items():
 		expected = flt(required * flt(doc.fg_completed_qty) / work.qty, precision)
 		if abs(flt(actual.pop(key, 0), precision) - expected) > EPSILON:
 			frappe.throw(error)

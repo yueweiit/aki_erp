@@ -119,6 +119,71 @@ test("submission polling stops once the next putaway draft is available", async 
 	assert.deepEqual(flow.frm._akiProgress.content.map(link => link.attrs.href), ["Stock Entry/RELEASE-1"]);
 });
 
+test("a sales form shows the committed link before reading the full progress", async () => {
+	const flow = setup("Sales Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
+	const link = {doctype: "Delivery Note", name: "DN-1"};
+	await flow.respond(0, {links: [], issues: []});
+	flow.submit();
+	const refresh = flow.refreshSource();
+	assert.equal(flow.calls[1].request.args.links_only, true);
+	await flow.respond(1, {links_only: true, links: [link], next_documents: [link], issues: []});
+	await refresh;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Delivery Note/DN-1");
+	assert.equal(flow.calls.length, 2);
+	flow.timers[1]();
+	assert.equal(flow.calls[2].request.args.links_only, undefined);
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Delivery Note/DN-1");
+	await flow.respond(2, {links: [link], next_documents: [link], issues: [], steps: ["Full progress"]});
+	assert.equal(flow.frm._akiProgress.content[0].label, "Full progress");
+});
+
+test("a failed detail read keeps its confirmed link and a later refresh clears the warning", async () => {
+	const flow = setup("Sales Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
+	const link = {doctype: "Delivery Note", name: "DN-1"};
+	const summary = {links: [link], next_documents: [link], issues: []};
+	await flow.respond(0, {links: [], issues: []});
+	flow.submit();
+	const notification = flow.refreshSource();
+	await flow.respond(1, {...summary, links_only: true});
+	await notification;
+	const panel = flow.frm._akiProgress;
+	const anchor = panel.content[0];
+	flow.timers[1]();
+	flow.calls[2].reject({status: 503});
+	await new Promise(setImmediate);
+	assert.equal(panel.content[0], anchor);
+	assert.equal(panel.content[1].attrs.class, "text-warning");
+
+	const refresh = flow.refreshSource();
+	flow.calls[3].reject({status: 0});
+	await refresh;
+	assert.equal(panel.content.length, 2);
+	assert.equal(panel.content[0], anchor);
+
+	const recovery = flow.refreshSource();
+	await flow.respond(4, {...summary, steps: ["Full progress"]});
+	await recovery;
+	assert.equal(panel.content[0].label, "Full progress");
+	assert.equal(panel.content[1].attrs.href, "Delivery Note/DN-1");
+	assert.equal(panel.content.length, 2);
+});
+
+test("a permission rejection clears a previously visible link", async () => {
+	const flow = setup("Sales Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
+	const link = {doctype: "Delivery Note", name: "DN-1"};
+	await flow.respond(0, {links: [], issues: []});
+	flow.submit();
+	const notification = flow.refreshSource();
+	await flow.respond(1, {links_only: true, links: [link], next_documents: [link], issues: []});
+	await notification;
+	const panel = flow.frm._akiProgress;
+	assert.equal(panel.content[0].attrs.href, "Delivery Note/DN-1");
+	flow.timers[1]();
+	flow.calls[2].reject({status: 403});
+	await new Promise(setImmediate);
+	assert.equal(panel.content.length, 0);
+});
+
 test("connected forms wait longer for an event and collapse events received during a check", async () => {
 	const form = {docstatus: 1, __onload: {aki_auto_receiving: true}};
 	const online = setup("Purchase Order", form);

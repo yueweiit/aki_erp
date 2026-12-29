@@ -179,10 +179,11 @@
 		return refreshProgress(frm, doc);
 	}
 
-	async function refreshProgress(frm, doc) {
+	async function refreshProgress(frm, doc, linksFirst = true) {
 		if (!current(frm, doc)) return;
 		const generation = frm._akiPollGeneration;
-		if (await update(frm, generation && __("Checking follow-up drafts…"), true)
+		const linksOnly = linksFirst && sameSource(generation, doc) && !generation.retry && !generation.timedOut;
+		if (await update(frm, generation && __("Checking follow-up drafts…"), true, linksOnly)
 			&& generation === frm._akiPollGeneration) stopPolling(frm);
 	}
 
@@ -207,27 +208,28 @@
 		return data.links.filter(link => types[doctype].includes(link.doctype));
 	}
 
-	function update(frm, pending, full = false) {
+	function update(frm, pending, full = false, linksOnly = false) {
 		const panel = frm._akiProgress;
 		const doc = frm.doc;
 		if (!panel || !applicable(doc)) return;
 		if (frm._akiProgressRequest?.panel === panel) return frm._akiProgressRequest.promise;
 		const request = {panel};
 		frm._akiProgressRequest = request;
-		request.promise = readProgress(frm, doc, panel, pending, full).finally(() => {
+		request.promise = readProgress(frm, doc, panel, pending, full, linksOnly).finally(() => {
 			if (frm._akiProgressRequest === request) frm._akiProgressRequest = null;
 		});
 		return request.promise;
 	}
 
-	async function readProgress(frm, doc, panel, pending, full) {
+	async function readProgress(frm, doc, panel, pending, full, linksOnly) {
 		const batch = doc.__onload?.aki_batch_progress;
 		const plan = batch || plans.includes(doc.doctype);
 		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
+		if (linksOnly && plan) args.links_only = true;
 		const poll = frm._akiPollGeneration;
 		if (!full && pending && sameSource(poll, doc) && !poll.retry && !poll.timedOut) args.waiting = true;
 		const previous = frm._akiProgressToken;
-		const token = frm._akiProgressToken = {panel, workDetails: previous?.panel === panel ? previous.workDetails : null};
+		const token = frm._akiProgressToken = previous?.panel === panel ? {...previous} : {panel};
 		const active = () => current(frm, doc) && panel === frm._akiProgress && token === frm._akiProgressToken;
 		let data;
 		try {
@@ -235,14 +237,34 @@
 				method: plan ? utils + "fulfilment_tasks.get_progress" : receiving + "get_next_step", type: "GET", args,
 			});
 			data = result.message;
-		} catch {
+		} catch (error) {
 			if (!active()) return;
 			token.workDetails = null;
 			stopPolling(frm);
-			panel.empty().text(__("Could not check draft progress. Refresh the form before retrying.")).show();
+			const text = __("Could not check draft progress. Refresh the form before retrying.");
+			const status = error?.status;
+			if (token.linkPreview && (!status || status >= 500 || status === 408 || status === 429)) {
+				token.detailsError ||= $("<span>", {class: "text-warning", text}).appendTo(panel);
+			} else {
+				token.linkPreview = false;
+				token.detailsError = null;
+				panel.empty().text(text);
+			}
+			panel.show();
 			return true;
 		}
 		if (!active()) return;
+		if (plan && data?.links_only) {
+			const hasLink = nextDocuments(data, args.doctype).length > 0;
+			// Query actions and complete progress after the link has rendered.
+			// If there is no link, fetch the reason or available action immediately.
+			setTimeout(() => {
+				if (active()) refreshProgress(frm, doc, false);
+			}, hasLink ? 500 + Math.floor(Math.random() * 600) : 0);
+			if (!hasLink) return false;
+		}
+		token.linkPreview = Boolean(plan && data?.links_only);
+		token.detailsError = null;
 		panel.empty().hide();
 		if (!data) {
 			token.workDetails = null;

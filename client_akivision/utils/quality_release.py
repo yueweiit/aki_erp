@@ -629,7 +629,7 @@ def make_quarantine_receipt(purchase_order=None, receiving_notice=None):
 	return prepare_generated_draft(doc.as_dict())
 
 
-def build_quarantine_receipt(purchase_order=None, receiving_notice=None, *, locked_source=None):
+def build_quarantine_receipt(purchase_order=None, receiving_notice=None, *, locked_source=None, locked_order_rows=None):
 	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
 	from client_akivision.utils import purchase_receiving_automation as automation
 
@@ -675,7 +675,9 @@ def build_quarantine_receipt(purchase_order=None, receiving_notice=None, *, lock
 				row.received_qty = row.qty
 	elif automated:
 		noticed = automation.noticed_order_items({po.name})
-		stock_rows = automation.stock_order_rows(po) if automation.direct_order(po) else None
+		stock_rows = None
+		if automation.direct_order(po):
+			stock_rows = locked_order_rows if locked_order and locked_order_rows is not None else automation.stock_order_rows(po)
 		if stock_rows is not None:
 			doc.set_warehouse = get_quarantine_warehouse(po.company)
 		for row in list(doc.items):
