@@ -48,6 +48,7 @@ function setup(doctype, values) {
 		add_custom_button(label, cb) { actions[label] = cb; },
 		async reload_doc() { this.reloaded = true; },
 	};
+	let route = ["Form", doctype, frm.doc.name];
 	const frappe = {
 		provide() {}, show_alert() {}, ui: {form: {on: (type, opts) => { handlers[type] = opts; }}},
 		realtime: {socket: {connected: false}, on: (event, callback) => { realtime[event] = callback; },
@@ -55,7 +56,7 @@ function setup(doctype, values) {
 		model: {can_read: dt => dt === "Purchase Receipt", can_create: dt => dt === "Purchase Receipt",
 			open_mapped_doc: request => routes.push(request)},
 		format: value => value + "%",
-		get_route: () => ["Form", doctype, frm.doc.name],
+		get_route: () => route,
 		set_route: (...args) => routes.push(args),
 		utils: {debounce: cb => cb, get_form_link: (dt, name) => dt + "/" + name},
 		call: request => new Promise((resolve, reject) => calls.push({request, resolve, reject})),
@@ -70,6 +71,7 @@ function setup(doctype, values) {
 	refresh();
 	return {
 		frappe, frm, calls, routes, actions, timers, delays, refresh, subscriptions, reconnect: () => realtime.connect(),
+		visit: (...next) => { route = next; },
 		submit: () => handlers[doctype].on_submit(frm),
 		refreshSource: (type = doctype, name = frm.doc.name) =>
 			realtime.aki_follow_up_changed({doctype: type, name}),
@@ -407,22 +409,43 @@ test("a production retry reports a different issue immediately", async () => {
 	assert.equal(flow.timers.length, 2);
 });
 
-test("a stale source response and a pre-existing stock link cannot complete a production retry", async () => {
+test("a production retry reads fresh progress while an earlier request is pending", async () => {
 	const before = {links: [{doctype: "Stock Entry", name: "TRANSFER"}], issues: [], retry_production: true};
 	const flow = setup("Work Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
 	await flow.respond(0, before);
 	const queued = flow.frm._akiProgress.content.at(-1).click();
-	flow.refreshSource();
+	const previous = flow.refreshSource();
+	const previousInvalidation = flow.refreshSource();
 	await flow.respond(1, {});
 	await queued;
-	await flow.respond(2, {...before, issues: ["Stale result"]});
 	const pending = flow.timers[0]();
+	assert.equal(flow.calls.length, 4);
+	await flow.respond(2, {...before, issues: ["Stale result"]});
+	await Promise.all([previous, previousInvalidation]);
+	assert.equal(flow.calls.length, 4);
 	await flow.respond(3, before);
 	await pending;
 	assert.equal(flow.frm._akiProgress.content.at(-1).attrs.text, "Checking follow-up drafts…");
 	const done = flow.timers[1]();
 	await flow.respond(4, {links: [{doctype: "Stock Entry", name: "PRODUCTION"}], issues: []});
 	await done;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Stock Entry/PRODUCTION");
+});
+
+test("a commit notification checks a new retry without waiting for the old generation", async () => {
+	const before = {links: [], issues: ["Old failure"], retry_production: true};
+	const flow = setup("Work Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
+	await flow.respond(0, before);
+	const queued = flow.frm._akiProgress.content.at(-1).click();
+	const previous = flow.refreshSource();
+	await flow.respond(1, {});
+	await queued;
+	const ready = flow.refreshSource();
+	assert.equal(flow.calls.length, 4);
+	await flow.respond(3, {links: [{doctype: "Stock Entry", name: "PRODUCTION"}], issues: []});
+	await ready;
+	await flow.respond(2, before);
+	await previous;
 	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Stock Entry/PRODUCTION");
 });
 
@@ -566,10 +589,76 @@ test("request handoff attaches an authorized purchase link without navigating, e
 	assert.deepEqual(flow.routes, []);
 });
 
+test("a form redraw reuses the in-flight check for the same document revision", async () => {
+	const flow = setup("Purchase Order", {docstatus: 1, modified: "revision-1",
+		__onload: {aki_auto_receiving: true}});
+	const panel = flow.frm._akiProgress;
+	flow.refresh();
+	flow.refresh();
+	assert.equal(flow.calls.length, 1);
+	assert.equal(flow.frm._akiProgress, panel);
+	await flow.respond(0, {doctype: "Purchase Receipt", drafts: ["PR-1"]});
+	assert.equal(panel.content[0].attrs.href, "Purchase Receipt/PR-1");
+});
+
+test("returning to the same purchase order checks again after missing a notification", async () => {
+	const flow = setup("Purchase Order", {docstatus: 1, modified: "revision-1",
+		__onload: {aki_auto_receiving: true}});
+	flow.visit("List", "Purchase Order");
+	await flow.refreshSource();
+	assert.equal(flow.calls.length, 1);
+	flow.visit("Form", "Purchase Order", "SOURCE");
+	flow.refresh();
+	assert.equal(flow.calls.length, 2);
+	await flow.respond(1, {doctype: "Purchase Receipt", drafts: ["PR-NEW"]});
+	await flow.respond(0, {doctype: "Purchase Receipt", drafts: []});
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR-NEW");
+});
+
+test("redrawing a work order checks full progress while its lightweight poll is pending", async () => {
+	const flow = setup("Work Order", {docstatus: 1, modified: "revision-1", __onload: {aki_has_supply_plan: true}});
+	await flow.respond(0, {links: [], issues: [], steps: ["Awaiting Materials"]});
+	flow.submit();
+	const poll = flow.timers[0]();
+	assert.equal(flow.calls[1].request.args.waiting, true);
+	flow.refresh();
+	assert.equal(flow.calls.length, 3);
+	assert.equal(flow.calls[2].request.args.waiting, undefined);
+	await flow.respond(2, {links: [], issues: [], steps: ["Materials ready"], retry_production: true});
+	await flow.respond(1, {links: [], issues: [], details_deferred: true});
+	await poll;
+	const content = flow.frm._akiProgress.content;
+	assert.equal(content[0].label, "Materials ready");
+	assert.equal(content[1].attrs.text, "Prepare Next Draft Again");
+});
+
+test("a changed document revision triggers a fresh check while the old request is pending", async () => {
+	const flow = setup("Purchase Order", {docstatus: 1, modified: "revision-1",
+		__onload: {aki_auto_receiving: true}});
+	flow.frm.doc.modified = "revision-2";
+	flow.refresh();
+	assert.equal(flow.calls.length, 2);
+	await flow.respond(1, {doctype: "Purchase Receipt", drafts: ["PR-NEW"]});
+	await flow.respond(0, {doctype: "Purchase Receipt", drafts: ["PR-OLD"]});
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR-NEW");
+});
+
+test("a change to the progress source refreshes the lookup on a redrawn stock entry", async () => {
+	const flow = setup("Stock Entry", {docstatus: 1, work_order: "WO-OLD", __onload: {aki_batch_progress: true}});
+	flow.frm.doc.work_order = "WO-NEW";
+	flow.refresh();
+	assert.equal(flow.calls[1].request.args.name, "WO-NEW");
+	await flow.respond(1, {links: [{doctype: "Stock Entry", name: "ENTRY-NEW"}], issues: []});
+	await flow.respond(0, {links: [{doctype: "Stock Entry", name: "ENTRY-OLD"}], issues: []});
+	assert.deepEqual(flow.frm._akiProgress.content.map(row => row.attrs.href),
+		["Work Order/WO-NEW", "Stock Entry/ENTRY-NEW"]);
+});
+
 test("switching documents invalidates old progress and queued callbacks", async () => {
 	const flow = setup("Work Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
 	flow.submit();
 	flow.frm.doc = {...flow.frm.doc, name: "OTHER"};
+	flow.visit("Form", "Work Order", "OTHER");
 	flow.refresh();
 	await flow.respond(1, {links: [], issues: ["current issue"]});
 	await flow.respond(0, {links: [], issues: ["stale issue"]});

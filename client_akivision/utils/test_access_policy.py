@@ -25,6 +25,21 @@ def record(dt, name, **values):
 
 
 class TestAccessPolicy(unittest.TestCase):
+	def test_policy_schema_probes_are_reused_but_settings_are_refreshed(self):
+		with (
+			patch.object(frappe.local, "request_cache", defaultdict(dict)),
+			patch.object(frappe.db, "exists", return_value=policy.SETTINGS) as exists,
+			patch.object(frappe.db, "table_exists", return_value=True) as has_table,
+			patch.object(frappe, "get_cached_doc", side_effect=[
+				frappe._dict(enabled=1), frappe._dict(enabled=0),
+			]) as read_settings,
+		):
+			self.assertTrue(policy.enabled())
+			self.assertFalse(policy.enabled())
+		exists.assert_called_once_with("DocType", policy.SETTINGS)
+		has_table.assert_called_once_with("AKI Finished Item Group")
+		self.assertEqual(read_settings.call_count, 2)
+
 	@classmethod
 	def setUpClass(cls):
 		if frappe.local.site != "aki-access-qa.localhost":
@@ -1051,6 +1066,50 @@ class TestAccessPolicy(unittest.TestCase):
 		self.assertEqual(frappe.db.get_value("Delivery Note", PREFIX + "DN1", "custom_aki_dispatched_by"), self.users["warehouse"])
 		with self.assertRaises(frappe.PermissionError): confirm_dispatch(PREFIX + "DN2")
 		self.assertEqual(frappe.db.get_value("Bin", PREFIX + "BIN1", "actual_qty"), 19)
+
+	def test_legacy_pending_warehouse_submit_requires_operating_scope(self):
+		from client_akivision.utils import sales_warehouse
+
+		company, customer, user = PREFIX + "COMPANY", PREFIX + "CUSTOMER1", self.users["warehouse"]
+		item = PREFIX + "ITEM"
+		frappe.db.set_single_value(policy.SETTINGS, "enabled", 1)
+		frappe.clear_document_cache(policy.SETTINGS, policy.SETTINGS)
+		record("User Permission", PREFIX + "PENDING-COMPANY", user=user, allow="Company",
+			for_value=company, apply_to_all_doctypes=1)
+		frappe.clear_cache(user=user)
+		order = record("Sales Order", PREFIX + "PENDING-SO", company=company, customer=customer,
+			docstatus=1, status="To Deliver and Bill", **{sales_warehouse.PENDING: 1})
+		drafts = []
+		for number in (1, 2):
+			warehouse = PREFIX + f"W{number}"
+			source = record("Sales Order Item", PREFIX + f"PENDING-SOURCE{number}", parent=order.name,
+				parenttype=order.doctype, parentfield="items", item_code=item, warehouse=warehouse)
+			draft = record("Delivery Note", PREFIX + f"PENDING-DN{number}", company=company, customer=customer,
+				custom_auto_fulfilment=1, **{sales_warehouse.STATUS: sales_warehouse.AWAITING,
+					sales_warehouse.SOURCE: order.name})
+			record("Delivery Note Item", PREFIX + f"PENDING-LINE{number}", parent=draft.name,
+				parenttype=draft.doctype, parentfield="items", warehouse=warehouse, item_code=item,
+				against_sales_order=order.name, so_detail=source.name)
+			drafts.append(draft)
+
+		frappe.set_user(user)
+		self.assertFalse(frappe.has_permission("Customer", "read", doc=customer))
+		self.assertTrue(drafts[0].has_permission("write"))
+		self.assertTrue(drafts[0].has_permission("submit"))
+		self.assertFalse(drafts[1].has_permission("submit"))
+		frappe.set_user("Administrator")
+		frappe.db.set_value("Sales Order", order.name, sales_warehouse.PENDING, 0)
+		self.assertFalse(drafts[0].has_permission("submit", user=user))
+		frappe.db.set_value("Sales Order", order.name, sales_warehouse.CONFIRMED_ON, frappe.utils.now_datetime())
+		frappe.db.set_value("Delivery Note", drafts[1].name, sales_warehouse.STATUS, "")
+		self.assertFalse(drafts[0].has_permission("submit", user=user))
+		self.assertFalse(drafts[1].has_permission("submit", user=user))
+
+		frappe.db.set_value("Delivery Note", drafts[0].name, sales_warehouse.STATUS, "")
+		self.assertTrue(drafts[0].has_permission("write", user=user))
+		self.assertTrue(drafts[0].has_permission("submit", user=user))
+		frappe.db.set_value("Sales Order Item", PREFIX + "PENDING-SOURCE1", "warehouse", PREFIX + "W2")
+		self.assertFalse(drafts[0].has_permission("submit", user=user))
 
 
 	def test_inventory_reader_boot_and_report_are_scoped_with_or_without_responsibility_policy(self):

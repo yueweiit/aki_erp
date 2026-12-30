@@ -4,6 +4,7 @@ from collections import defaultdict
 
 import frappe
 from frappe import _
+from frappe.model.document import get_document_cache_key
 from frappe.utils import flt, get_datetime, getdate, now_datetime, today
 
 EPSILON = 0.000001
@@ -106,6 +107,36 @@ def available_stock(item, warehouse, work=None, sales_row=None, *, lock=True):
 		or (sales_row and r.voucher_type == "Sales Order" and r.voucher_detail_no == sales_row)
 	)
 	return flt(actual) - sum(flt(r.qty) for r in reservations), own
+
+
+def component_items(codes):
+	"""Read the inventory attributes of the items on one work order."""
+	codes = sorted({code for code in codes if code})
+	if not codes:
+		return {}
+
+	# Frappe invalidates the Item value cache on writes and clears it on transaction boundaries.
+	cache = frappe.db.value_cache["Item"].setdefault(("client_akivision", "component_items"), {})
+	fields = ["is_stock_item", "stock_uom"]
+	details = {}
+	missing = []
+	for code in codes:
+		if code in cache:
+			details[code] = cache[code]
+		elif item := frappe.local.cache.get(frappe.cache.make_key(get_document_cache_key("Item", code))):
+			details[code] = frappe._dict({field: item.get(field) for field in fields})
+		else:
+			missing.append(code)
+
+	if len(missing) > 1:
+		items = frappe.get_all("Item", filters={"name": ["in", missing]}, fields=["name", *fields])
+		details.update({item.name: item for item in items})
+	# A historical link can differ from the stored name under the database collation.
+	for code in missing:
+		if code not in details:
+			details[code] = frappe.get_cached_value("Item", code, fields, as_dict=True)
+	cache.update(details)
+	return details
 
 
 def component_stock(demand, required=None, *, lock=True):
@@ -215,26 +246,34 @@ AVAILABLE_BIN_FILTERS = """w.company=%s AND w.is_group=0 AND w.disabled=0
 	AND b.actual_qty>0 AND b.warehouse NOT IN %s"""
 
 
-def available_bins(company, item):
+def available_bins(company, item, *, warehouse=None, excluded=None):
 	from client_akivision.utils.sample_loan_settings import reserved_warehouses
 
-	excluded = tuple(reserved_warehouses(company)) or ("",)
+	excluded = tuple(reserved_warehouses(company) if excluded is None else excluded) or ("",)
+	by_warehouse = "AND b.warehouse=%s" if warehouse else ""
+	values = (item, warehouse, company, excluded) if warehouse else (item, company, excluded)
 	return frappe.db.sql(
 		f"""SELECT b.warehouse FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
-		WHERE b.item_code=%s AND {AVAILABLE_BIN_FILTERS} ORDER BY b.warehouse FOR UPDATE""",
-		(item, company, excluded),
+		WHERE b.item_code=%s {by_warehouse} AND {AVAILABLE_BIN_FILTERS} ORDER BY b.warehouse FOR UPDATE""",
+		values,
 		pluck=True,
 	)
 
 
-def _available_bin_rows(company, items):
+def _available_bin_rows(company, items, *, source_pairs=None, excluded=None):
 	from client_akivision.utils.sample_loan_settings import reserved_warehouses
 
-	excluded = tuple(reserved_warehouses(company)) or ("",)
+	if source_pairs is not None and not source_pairs:
+		return []
+	excluded = tuple(reserved_warehouses(company) if excluded is None else excluded) or ("",)
+	by_warehouse = "AND (b.item_code,b.warehouse) IN %s" if source_pairs else ""
+	values = (tuple(items),)
+	if source_pairs:
+		values += (tuple(sorted(source_pairs)),)
 	return frappe.db.sql(
 		f"""SELECT b.item_code,b.warehouse,b.actual_qty FROM `tabBin` b JOIN `tabWarehouse` w ON w.name=b.warehouse
-		WHERE b.item_code IN %s AND {AVAILABLE_BIN_FILTERS} ORDER BY b.item_code,b.warehouse FOR UPDATE""",
-		(tuple(items), company, excluded),
+		WHERE b.item_code IN %s {by_warehouse} AND {AVAILABLE_BIN_FILTERS} ORDER BY b.item_code,b.warehouse FOR UPDATE""",
+		(*values, company, excluded),
 		as_dict=True,
 	)
 
@@ -242,12 +281,12 @@ def _available_bin_rows(company, items):
 class SalesAllocationStock:
 	"""Locked stock pools for one sales priority slice, before any delivery posting."""
 
-	def __init__(self, company, items, sales_rows):
+	def __init__(self, company, items, sales_rows, *, source_pairs=None, excluded=None):
 		self.company = company
 		self.warehouses = defaultdict(list)
 		self.free = {}
 		self.transfers = {}
-		for row in _available_bin_rows(company, sorted(items)):
+		for row in _available_bin_rows(company, sorted(items), source_pairs=source_pairs, excluded=excluded):
 			self.warehouses[row.item_code].append(row.warehouse)
 			self.free[row.item_code, row.warehouse] = flt(row.actual_qty)
 		if not self.free:

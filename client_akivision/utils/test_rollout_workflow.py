@@ -175,10 +175,20 @@ class TestNativeRollout(unittest.TestCase):
 		return self.order(qty, items=[{"item_code": self.item.name, "qty": qty, "rate": 100,
 			"delivery_date": add_days(today(), 7)}])
 
+	def warehouse_operator(self, warehouse):
+		from client_akivision.utils import job_profiles
+
+		user = frappe.get_doc({"doctype": "User", "first_name": "Warehouse QA",
+			"email": f"warehouse-{frappe.generate_hash(length=8)}@example.test", "send_welcome_email": 0,
+			"role_profiles": [{"role_profile": job_profiles.WAREHOUSE}]}).insert().name
+		for doctype, value in (("Company", self.company.name), ("Warehouse", warehouse)):
+			frappe.get_doc({"doctype": "User Permission", "user": user, "allow": doctype, "for_value": value}).insert()
+		return user
+
 	def test_deferred_warehouse_partial_delivery_and_replenishment(self):
 		from erpnext.stock.utils import get_stock_balance
 
-		from client_akivision.utils import fulfilment_tasks, job_profiles
+		from client_akivision.utils import fulfilment_tasks
 
 		warehouse = self.warehouses["Available"]
 		other = frappe.get_doc({"doctype": "Warehouse", "warehouse_name": "Rollout Second Source",
@@ -193,12 +203,7 @@ class TestNativeRollout(unittest.TestCase):
 		item.save()
 		self.production_bom()
 
-		user = frappe.get_doc({"doctype": "User", "first_name": "Warehouse QA",
-			"email": f"warehouse-{frappe.generate_hash(length=8)}@example.test", "send_welcome_email": 0,
-			"role_profiles": [{"role_profile": job_profiles.WAREHOUSE}]}).insert().name
-		for doctype, value in (("Company", self.company.name), ("Warehouse", warehouse)):
-			frappe.get_doc({"doctype": "User Permission", "user": user, "allow": doctype, "for_value": value}).insert()
-
+		user = self.warehouse_operator(warehouse)
 		order = self.order_without_warehouse(5)
 		self.assertTrue(order.get(sales_warehouse.PENDING))
 		self.assertFalse(order.items[0].warehouse)
@@ -253,18 +258,66 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertEqual(get_stock_balance(self.item.name, other), 10)
 
 	def test_deferred_warehouse_leaves_delivery_manual_when_auto_delivery_is_off(self):
+		from erpnext.stock.utils import get_stock_balance
+
+		from client_akivision.utils import access_policy
 		from client_akivision.utils.sales_order_auto_fulfilment import create_draft_fulfilment_documents
 
+		warehouse = self.warehouses["Available"]
+		self.release(self.inspect(self.receive(6), 6, 6), 6)
+		user = self.warehouse_operator(warehouse)
 		frappe.db.set_value("Company", self.company.name, "custom_aki_auto_delivery", 0)
+		frappe.db.set_single_value(access_policy.SETTINGS, "enabled", 1)
+		frappe.clear_document_cache(access_policy.SETTINGS, access_policy.SETTINGS)
 		order = self.order_without_warehouse(4)
 		draft = frappe.get_doc("Delivery Note", create_draft_fulfilment_documents(order.name)["draft"])
-		draft.set_warehouse = self.warehouses["Available"]
-		draft.save()
-		result = sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
-		self.assertFalse(result["queued"])
-		self.assertEqual(draft.reload().docstatus, 0)
-		self.assertEqual(order.reload().items[0].delivered_qty, 0)
-		self.assertEqual(order.items[0].warehouse, self.warehouses["Available"])
+		frappe.set_user(user)
+		try:
+			self.assertFalse(frappe.has_permission("Customer", "read", doc=self.customer.name))
+			draft.set_warehouse = warehouse
+			draft.save()
+			result = sales_warehouse.confirm_delivery_warehouse(draft.name, str(draft.modified))
+			self.assertFalse(result["queued"])
+			self.assertEqual(draft.reload().docstatus, 0)
+			self.assertEqual(order.reload().items[0].delivered_qty, 0)
+			self.assertEqual(order.items[0].warehouse, warehouse)
+			draft.submit()
+		finally:
+			frappe.set_user("Administrator")
+		self.assertEqual(draft.docstatus, 1)
+		self.assertEqual(order.reload().items[0].delivered_qty, 4)
+		self.assertEqual(get_stock_balance(self.item.name, warehouse), 2)
+
+	def test_pending_delivery_uses_saved_state_and_batches_stock_reads(self):
+		from erpnext.stock.utils import get_bin
+
+		order = self.order_without_warehouse(2)
+		draft = frappe.get_doc("Delivery Note", auto.process(order.name)["draft"])
+		template = draft.items[0].as_dict()
+		draft.set("items", [template.copy() for _ in range(100)])
+		draft._action = "save"
+		draft.load_doc_before_save(raise_exception=True)
+
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+			draft.validate_warehouse()
+			draft.update_current_stock()
+		self.assertFalse(any("tabDelivery Note" in str(call.args[0]) or "tabBin" in str(call.args[0])
+			for call in sql.call_args_list))
+		self.assertTrue(all(row.actual_qty is None for row in draft.items))
+
+		warehouse = self.warehouses["Available"]
+		bin = get_bin(self.item.name, warehouse)
+		frappe.db.set_value("Bin", bin.name, {"actual_qty": 5, "projected_qty": 7})
+		for row in draft.items:
+			row.warehouse = warehouse
+		draft.items[-1].warehouse = self.warehouses["Rejected"]
+		packed = draft.append("packed_items", {"item_code": self.item.name, "warehouse": warehouse})
+		with patch.object(frappe.db, "sql", wraps=frappe.db.sql) as sql:
+			draft.update_current_stock()
+		self.assertEqual(sum("tabBin" in str(call.args[0]) for call in sql.call_args_list), 1)
+		self.assertTrue(all(row.actual_qty == 5 for row in draft.items[:-1]))
+		self.assertIsNone(draft.items[-1].actual_qty)
+		self.assertEqual((packed.actual_qty, packed.projected_qty), (5, 7))
 
 	def test_deferred_warehouse_keeps_explicit_lines_and_waits_if_the_chosen_warehouse_is_empty(self):
 		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)

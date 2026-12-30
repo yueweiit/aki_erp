@@ -127,10 +127,8 @@ def filter_active_drafts(query):
 	return query.where((Coalesce(entry[GENERATED], 0) == 0) | ExistsCriterion(active))
 
 
-def _sales_share(work, *, lock, demand=None):
+def _sales_share(work, *, lock, demand):
 	"""Use the same production priority as planning, capped by the live order line."""
-	if demand is None:
-		demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=lock)
 	if demand.status == "Released":
 		return 0
 	order = None
@@ -162,15 +160,10 @@ def _sales_share(work, *, lock, demand=None):
 
 def _components(work, purpose):
 	parts = defaultdict(float)
-	items = {}
-	for row in work.required_items:
-		if purpose == TRANSFER and not row.include_item_in_manufacturing:
-			continue
-		if row.item_code not in items:
-			items[row.item_code] = frappe.get_cached_value(
-				"Item", row.item_code, ("is_stock_item", "stock_uom"), as_dict=True,
-			)
-		if (item := items[row.item_code]) and item.is_stock_item:
+	rows = [row for row in work.required_items if purpose != TRANSFER or row.include_item_in_manufacturing]
+	items = supply_stock.component_items(row.item_code for row in rows)
+	for row in rows:
+		if (item := items.get(row.item_code)) and item.is_stock_item:
 			source = work.wip_warehouse if purpose == MAKE and not work.skip_transfer else supply_stock.component_source(work, row)
 			parts[(row.item_code, source)] += flt(row.required_qty)
 	return parts, items
@@ -218,18 +211,18 @@ def _kit_capacity(work, purpose, maximum, *, lock, demand=None):
 	return max(0, (floor(maximum * scale + 1e-8) // step) * step / scale)
 
 
-def batch_step(work, *, lock=True, sales_share=None, source_checked=False):
+def batch_step(work, *, lock=True, sales_share=None, source_checked=False, demand=None):
 	finished = flt(work.produced_qty) + flt(work.process_loss_qty)
 	remaining = flt(work.qty) - finished
 	if work.docstatus != 1 or work.status not in ACTIVE_WORK or remaining <= EPSILON:
 		return None, 0
 	if work.track_semi_finished_goods or (work.operations and work.transfer_material_against == "Job Card"):
 		return None, 0
-	demand = None
 	if work.get("custom_aki_supply_demand"):
 		if not source_checked and not active_source(work, lock=lock):
 			return None, 0
-		demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=lock)
+		if demand is None:
+			demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=lock)
 		if sales_share is None:
 			sales_share = _sales_share(work, lock=lock, demand=demand)
 		remaining = min(remaining, sales_share + supply_setup.remaining_stock_build(work))
@@ -364,8 +357,9 @@ def validate_entry(doc, method=None):
 	if doc.is_new() and _drafts(work, doc.purpose):
 		frappe.throw(_("Review the existing drafts linked to this document."))
 	if doc.docstatus == 1:
-		share = _sales_share(work, lock=True)
-		purpose, maximum = batch_step(work, sales_share=share)
+		demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=True)
+		share = _sales_share(work, lock=True, demand=demand)
+		purpose, maximum = batch_step(work, sales_share=share, demand=demand)
 		if (not doc.from_bom or doc.bom_no != work.bom_no or doc.purpose != purpose
 			or not 0 < flt(doc.fg_completed_qty) <= maximum + EPSILON):
 			frappe.throw(_("The production batch has changed. Refresh and confirm the quantity again."))
@@ -428,6 +422,11 @@ def process(work_order, source_entry=None):
 	company = frappe.db.get_value("Work Order", work_order, "company")
 	if not enabled(company):
 		return
+	# Warm the shared metadata and configuration used to construct the stock document.
+	for doctype in ("Work Order", "Stock Entry", "Stock Entry Detail"):
+		frappe.get_meta(doctype)
+	frappe.get_cached_doc("Stock Settings")
+	frappe.get_cached_doc("Company", company)
 	supply_stock.lock_company(company)
 	work = frappe.get_doc("Work Order", work_order, for_update=True)
 	if work.company != company or not managed(work) or not active_source(work):

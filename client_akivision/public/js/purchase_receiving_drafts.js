@@ -18,6 +18,23 @@
 			? doc.__onload?.aki_has_supply_plan || doc.__onload?.aki_sales_follow_up : doc.__onload?.aki_auto_receiving));
 	}
 
+	function waitingRequest(generation, doc, pending, full) {
+		return !full && Boolean(pending) && sameSource(generation, doc) && !generation.retry && !generation.timedOut;
+	}
+
+	function sameProgressRequest(request, frm, doc, route) {
+		return request && request.panel === frm._akiProgress && request.doc === doc
+			&& request.name === doc.name && request.modified === doc.modified
+			&& request.docstatus === doc.docstatus && request.onload === doc.__onload
+			&& request.batch === doc.__onload?.aki_batch_progress && request.workOrder === doc.work_order
+			&& request.token === frm._akiProgressToken && request.route === route;
+	}
+
+	function coversProgress(request, waiting, linksOnly = false) {
+		return (!request.waiting && !request.linksOnly)
+			|| (request.waiting === waiting && request.linksOnly === linksOnly);
+	}
+
 	for (const doctype of formTypes) {
 		frappe.ui.form.on(doctype, {
 			setup(frm) {
@@ -36,8 +53,18 @@
 				if (frm._akiPollGeneration && (!sameSource(frm._akiPollGeneration, doc) || doc.docstatus !== 1)) {
 					stopPolling(frm);
 				}
-				frm._akiProgress?.remove();
-				frm._akiProgress = null;
+				const generation = frm._akiPollGeneration;
+				const pending = sameSource(generation, doc) && __("Checking follow-up drafts…");
+				const workProgress = doctype === "Work Order" || Boolean(doc.__onload?.aki_batch_progress);
+				const waiting = waitingRequest(generation, doc, pending, workProgress);
+				const reading = frm._akiProgressRequest;
+				const reuseProgress = applicable(doc)
+					&& sameProgressRequest(reading, frm, doc, frappe.get_route())
+					&& reading.generation === generation && coversProgress(reading, waiting);
+				if (!reuseProgress) {
+					frm._akiProgress?.remove();
+					frm._akiProgress = null;
+				}
 				if (doctype === "Purchase Order" && doc.docstatus === 1 && doc.custom_aki_direct_purchase_receipt
 					&& doc.__onload?.aki_pending_services && frappe.model.can_create("Purchase Receipt")) {
 					frm.add_custom_button(__("Accept Service Items"), () => {
@@ -97,11 +124,10 @@
 				}
 				if (!applicable(doc)) return;
 				if (doctype === "Material Request") frm.remove_custom_button(__("Purchase Order"), __("Create"));
+				if (reuseProgress) return;
 				frm._akiProgress = $("<div>", {class: "aki-step-info", "aria-live": "polite"})
 					.prependTo(frm.layout.wrapper).hide();
-				const polling = sameSource(frm._akiPollGeneration, doc);
-				const workProgress = doctype === "Work Order" || Boolean(doc.__onload?.aki_batch_progress);
-				update(frm, polling && __("Checking follow-up drafts…"), workProgress);
+				update(frm, pending, workProgress);
 			},
 			on_submit(frm) {
 				const doc = frm.doc;
@@ -172,8 +198,10 @@
 		// A request started before the commit may have returned the old state.
 		// Coalesce concurrent invalidations into the next read for this panel.
 		const inFlight = frm._akiProgressRequest;
-		if (inFlight?.panel === frm._akiProgress) {
-			inFlight.refreshAfter ||= inFlight.promise.then(() => refreshProgress(frm, doc));
+		if (sameProgressRequest(inFlight, frm, doc, frappe.get_route())) {
+			inFlight.refreshAfter ||= inFlight.promise.then(() => {
+				if (inFlight.token === frm._akiProgressToken) return refreshProgress(frm, doc);
+			});
 			return inFlight.refreshAfter;
 		}
 		return refreshProgress(frm, doc);
@@ -212,25 +240,38 @@
 		const panel = frm._akiProgress;
 		const doc = frm.doc;
 		if (!panel || !applicable(doc)) return;
-		if (frm._akiProgressRequest?.panel === panel) return frm._akiProgressRequest.promise;
-		const request = {panel};
+		const generation = frm._akiPollGeneration;
+		const batch = doc.__onload?.aki_batch_progress;
+		const waiting = waitingRequest(generation, doc, pending, full);
+		const route = frappe.get_route();
+		linksOnly = Boolean(linksOnly && (batch || plans.includes(doc.doctype)));
+		const reading = frm._akiProgressRequest;
+		if (sameProgressRequest(reading, frm, doc, route) && coversProgress(reading, waiting, linksOnly)) {
+			return reading.promise;
+		}
+		// Desk allocates a new route array on navigation, even when returning to the same document.
+		const request = {
+			panel, doc, name: doc.name, modified: doc.modified, docstatus: doc.docstatus, onload: doc.__onload,
+			batch, workOrder: doc.work_order, generation, route, waiting, linksOnly,
+		};
 		frm._akiProgressRequest = request;
-		request.promise = readProgress(frm, doc, panel, pending, full, linksOnly).finally(() => {
+		request.promise = readProgress(frm, doc, panel, pending, request).finally(() => {
 			if (frm._akiProgressRequest === request) frm._akiProgressRequest = null;
 		});
 		return request.promise;
 	}
 
-	async function readProgress(frm, doc, panel, pending, full, linksOnly) {
-		const batch = doc.__onload?.aki_batch_progress;
+	async function readProgress(frm, doc, panel, pending, request) {
+		const batch = request.batch;
 		const plan = batch || plans.includes(doc.doctype);
-		const args = batch ? {doctype: "Work Order", name: doc.work_order} : {doctype: doc.doctype, name: doc.name};
-		if (linksOnly && plan) args.links_only = true;
-		const poll = frm._akiPollGeneration;
-		if (!full && pending && sameSource(poll, doc) && !poll.retry && !poll.timedOut) args.waiting = true;
+		const args = batch ? {doctype: "Work Order", name: request.workOrder} : {doctype: doc.doctype, name: request.name};
+		if (request.linksOnly) args.links_only = true;
+		if (request.waiting) args.waiting = true;
 		const previous = frm._akiProgressToken;
-		const token = frm._akiProgressToken = previous?.panel === panel ? {...previous} : {panel};
-		const active = () => current(frm, doc) && panel === frm._akiProgress && token === frm._akiProgressToken;
+		const token = previous?.panel === panel ? {...previous} : {panel};
+		request.token = frm._akiProgressToken = token;
+		const active = () => request.route === frappe.get_route() && current(frm, doc)
+			&& panel === frm._akiProgress && token === frm._akiProgressToken;
 		let data;
 		try {
 			const result = await frappe.call({

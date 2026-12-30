@@ -592,10 +592,11 @@ def plan_components(
 		else getdate(date)
 	)
 	grouped = defaultdict(float)
-	for component in work.required_items:
-		if component.is_customer_provided_item or not frappe.get_cached_value(
-			"Item", component.item_code, "is_stock_item"
-		):
+	components = [row for row in work.required_items if not row.is_customer_provided_item]
+	items = stock.component_items(row.item_code for row in components)
+	for component in components:
+		item = items.get(component.item_code)
+		if not item or not item.is_stock_item:
 			continue
 		remaining = stock.component_remaining(work, component, unused_output=unused_output)
 		grouped[(component.item_code, stock.component_source(work, component))] += remaining

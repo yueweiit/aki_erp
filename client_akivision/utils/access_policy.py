@@ -8,6 +8,7 @@ import re
 
 import frappe
 from frappe import _
+from frappe.utils.caching import request_cache
 
 from client_akivision.utils import job_profiles as jobs, job_scope, quality_work_orders, sample_loan_access as samples
 
@@ -41,9 +42,14 @@ SCOPED = SALES | PURCHASE | set(STOCK) | {"Sample Loan Out Return", "Sample Loan
 	"Bin", "Stock Ledger Entry", "Stock Reservation Entry", "Warehouse", "Work Order", "Job Card", "Quality Inspection", "Item", "Project Progress Reference"}
 
 
+@request_cache
+def _settings_schema_ready():
+	return bool(frappe.db.exists("DocType", SETTINGS) and frappe.db.table_exists("AKI Finished Item Group"))
+
+
 def settings():
-	# Not cached across requests: changing mode/reassigning a supplier revokes access immediately.
-	if not frappe.db.exists("DocType", SETTINGS) or not frappe.db.table_exists("AKI Finished Item Group"):
+	# Cache schema discovery only. Keep the native invalidation of policy settings.
+	if not _settings_schema_ready():
 		return frappe._dict(enabled=0)
 	return frappe.get_cached_doc(SETTINGS)
 
@@ -328,9 +334,9 @@ def _condition(doctype, user, alias, ptype):
 				pending = sales_warehouse.draft_scope(a, user)
 				return f"({pending}) OR (COALESCE({a}.{sales_warehouse.STATUS},'')!='Awaiting Warehouse' AND {allowed})"
 			return allowed
-		if ptype == "write" and sales_warehouse.has_warehouse_role(user):
-			pending = sales_warehouse.draft_scope(a, user)
-			return f"({pending}) OR EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={a}.customer AND ({customer_condition('c', user)}))"
+		if ptype in {"write", "submit"} and sales_warehouse.has_warehouse_role(user):
+			drafts = sales_warehouse.draft_scope(a, user, include_confirmed=True)
+			return f"({drafts}) OR EXISTS (SELECT 1 FROM `tabCustomer` c WHERE c.name={a}.customer AND ({customer_condition('c', user)}))"
 	if doctype in samples.RETURNS:
 		parent, link = samples.RETURNS[doctype]
 		source = condition(parent, user, "sl", ptype)
@@ -539,8 +545,8 @@ def validate(doc, method=None):
 		from client_akivision.utils.sales_warehouse import can_handle_draft
 
 		old = doc.get_doc_before_save()
-		if old and can_handle_draft(old, user):
-			return  # The waiting draft validator checks the source lines and proposed warehouses.
+		if old and can_handle_draft(old, user, include_confirmed=True):
+			return  # The warehouse draft validator checks the source lines and warehouses.
 	if doc.doctype in MASTERS and doc.is_new() and settings().get("centralized_master_data"):
 		if not is_admin(user) and MAINTAINER not in roles(user):
 			frappe.throw(_("Master data must be created by the designated maintainer."), frappe.PermissionError)

@@ -360,8 +360,8 @@ def routing(doc):
 			row.set("loan_warehouse", away)
 
 
-def check_sales_warehouse(company, warehouse):
-	if warehouse and warehouse in reserved_warehouses(company):
+def check_sales_warehouse(company, warehouse, *, excluded=None):
+	if warehouse and warehouse in (reserved_warehouses(company) if excluded is None else excluded):
 		frappe.throw(
 			_("Warehouse {0} is reserved for samples. Review any existing sales reservation.").format(
 				frappe.utils.escape_html(warehouse)

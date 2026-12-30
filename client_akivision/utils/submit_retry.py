@@ -8,6 +8,7 @@ from time import monotonic, sleep
 import frappe
 from frappe.client import submit as native_submit
 from frappe.desk.form.save import savedocs as native_savedocs
+from frappe.utils import cint
 from redis.exceptions import RedisError
 
 from client_akivision.utils.short_redis_connection import short_redis_connection
@@ -39,6 +40,7 @@ def _submit(operation, doc, *args):
 	doctype = data.get("doctype")
 	if doctype not in FULFILMENT_DOCUMENTS:
 		return operation(doc, *args)
+	receipt_retry_data = data if doctype == "Purchase Receipt" and frappe.db.db_type == "mariadb" else None
 	planning_company = _planning_company(data)
 	if doctype == "Work Order" and planning_company and not data.get("custom_aki_supply_demand"):
 		# Independent production also updates shared Bin balances. Acquire the
@@ -50,6 +52,7 @@ def _submit(operation, doc, *args):
 			lock_company(company, wait_seconds=GATE_WAIT_SECONDS)
 	return _retry(
 		operation, doc, *args, lock_keys=_retry_keys(data), planning_company=planning_company,
+		receipt_retry_data=receipt_retry_data,
 	)
 
 
@@ -132,7 +135,10 @@ def run_job(operation, *args, before_retry=None, **kwargs):
 		raise frappe.RetryBackgroundJobError from error
 
 
-def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, planning_company=None, **kwargs):
+def _retry(
+	operation, *args, retry_on=None, lock_keys=(), before_retry=None, planning_company=None,
+	receipt_retry_data=None, **kwargs,
+):
 	retry_on = retry_on or (frappe.QueryDeadlockError,)
 	committed = False
 	locks = []
@@ -171,6 +177,8 @@ def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, pla
 			try:
 				if attempt and before_retry:
 					before_retry()
+				if attempt and receipt_retry_data is not None and gate_deadline is not None:
+					_lock_receipt_ordered_bins(receipt_retry_data, gate_deadline)
 				# Register after preparing the retry transaction and before the
 				# native handler adds its own enqueue callbacks.
 				frappe.db.after_commit.add(mark_committed)
@@ -201,15 +209,9 @@ def _retry(operation, *args, retry_on=None, lock_keys=(), before_retry=None, pla
 				sleep(min(backoff, remaining))
 				if monotonic() >= gate_deadline:
 					raise
-				company = None
-				if planning_company:
-					company = planning_company()
-					# End the eligibility check's snapshot before waiting for
-					# either the company row lock or the Redis gates.
-					_restart_read_transaction()
 				if gates is None:
 					gate_client, gates = _open_gates(lock_keys)
-				if not _acquire_gates(gates, locks, company, gate_deadline):
+				if not _acquire_gates(gates, locks, None, gate_deadline, planning_company=planning_company):
 					raise
 			else:
 				if locks and not committed:
@@ -236,6 +238,86 @@ def _restart_read_transaction():
 	_clear_read_caches()
 
 
+def _receipt_order_items(items):
+	return {
+		(order, detail) for row in items
+		if isinstance(order := row.get("purchase_order"), str) and order
+		and isinstance(detail := row.get("purchase_order_item"), str) and detail
+	}
+
+
+def _lock_receipt_ordered_bins(data, deadline):
+	"""Protect the purchase order warehouses before the retried native stock read."""
+	items = data.get("items")
+	company, name = data.get("company"), data.get("name")
+	if not (isinstance(items, list) and all(isinstance(row, dict) for row in items)
+		and isinstance(name, str) and isinstance(company, str)):
+		return
+	references = _receipt_order_items(items)
+	if not references:
+		return
+
+	source = frappe.get_doc("Purchase Receipt", name)
+	item_codes = {code for row in items if isinstance(code := row.get("item_code"), str) and code}
+	eligible = (
+		source.company == company and source.docstatus == 0
+		and item_codes == {row.item_code for row in source.items if row.item_code}
+		and _receipt_order_items(source.items) == references and source.has_permission("submit")
+	)
+	rate_items = set()
+	if eligible and not (
+		cint(data.get("is_return")) or cint(data.get("is_internal_supplier"))
+		or cint(frappe.db.get_single_value("Buying Settings", "disable_last_purchase_rate"))
+	):
+		rate_items = {
+			code for row in items if isinstance(code := row.get("item_code"), str) and code
+			and not cint(row.get("is_free_item"))
+		}
+	# The permission and source reads opened a snapshot. Only locking reads
+	# should precede the native handler once the stock locks are being taken.
+	_restart_read_transaction()
+	if not eligible:
+		return
+
+	def lock_rows(query, values):
+		remaining = deadline - monotonic()
+		if remaining <= 0:
+			raise frappe.QueryTimeoutError()
+		seconds = int(remaining)
+		wait = f"WAIT {seconds}" if seconds else "NOWAIT"
+		return frappe.db.sql(f"{query} FOR UPDATE {wait}", values)
+
+	orders = tuple(sorted({order for order, _detail in references}))
+	for order in orders:
+		if not lock_rows("SELECT name FROM `tabPurchase Order` WHERE name=%s AND company=%s", (order, company)):
+			return
+	if not lock_rows(
+		"SELECT name FROM `tabPurchase Receipt` WHERE name=%s AND docstatus=0 AND modified=%s",
+		(name, source.modified),
+	):
+		return
+
+	# BuyingController updates the last purchase rate before updating Bin.
+	for item in sorted(rate_items):
+		lock_rows("SELECT name FROM `tabItem` WHERE name=%s", (item,))
+
+	# A quarantine receipt can post elsewhere, but ERPNext recomputes ordered
+	# quantity in the original PO item's warehouse.
+	details = tuple(sorted({detail for _order, detail in references}))
+	rows = lock_rows(
+		"""SELECT parent, name, item_code, warehouse FROM `tabPurchase Order Item`
+			WHERE name IN %s AND parent IN %s AND parenttype='Purchase Order'
+			AND parentfield='items' AND COALESCE(delivered_by_supplier,0)=0""",
+		(details, orders),
+	)
+	bins = {
+		(item, warehouse) for order, detail, item, warehouse in rows
+		if item and warehouse and (order, detail) in references
+	}
+	for item, warehouse in sorted(bins):
+		lock_rows("SELECT name FROM `tabBin` WHERE item_code=%s AND warehouse=%s LIMIT 1", (item, warehouse))
+
+
 def _open_gates(keys):
 	client = short_redis_connection(frappe.cache)
 	try:
@@ -248,7 +330,7 @@ def _open_gates(keys):
 	return client, [client.lock(frappe.cache.make_key(key), timeout=120) for key in keys]
 
 
-def _acquire_gates(gates, locks, company, deadline):
+def _acquire_gates(gates, locks, company, deadline, *, planning_company=None):
 	max_pause = 0.08
 	while monotonic() < deadline:
 		using_redis = bool(gates)
@@ -256,12 +338,18 @@ def _acquire_gates(gates, locks, company, deadline):
 			# This observation acquires no locks. Skip the company queue while
 			# another transaction holds an item gate. The actual acquisitions
 			# still use company first and then the sorted item gates.
-			busy = company and gates and gates[0].redis.exists(*(gate.name for gate in gates))
+			busy = (company or planning_company) and gates and gates[0].redis.exists(*(gate.name for gate in gates))
 		except RedisError:
 			gates.clear()
 			_warn_gate_unavailable()
 			continue
 		if not busy:
+			if planning_company:
+				company = planning_company()
+				planning_company = None
+				# Read the authorized source only when the item gates may be available.
+				# End that read snapshot before locking or calling the native handler.
+				_restart_read_transaction()
 			acquired = False
 			try:
 				acquired = _try_gates(gates, locks, company, deadline)

@@ -14,6 +14,7 @@ class TestSubmitRetry(unittest.TestCase):
 		self.state = Mock(db=Mock(after_commit=self.callbacks, rollback=Mock(side_effect=self.callbacks.reset)),
 			QueryDeadlockError=frappe.QueryDeadlockError)
 		self.state.QueryTimeoutError = frappe.QueryTimeoutError
+		self.state.db.get_single_value.return_value = 0
 		self.state.local.message_log = ["Existing message"]
 		self.state.local.cache = {}
 		self.state.local.request_cache = {}
@@ -273,7 +274,7 @@ class TestSubmitRetry(unittest.TestCase):
 					})
 					submit_retry._retry(submit, lock_keys=("shared",), planning_company=company_lookup)
 					self.callbacks.run()
-					self.assertEqual(events, ["submit", "rollback", "rollback", "connect Redis", "Company A", "item gate", "submit"])
+					self.assertEqual(events, ["submit", "rollback", "connect Redis", "rollback", "Company A", "item gate", "submit"])
 
 	def test_successful_native_submit_never_opens_a_redis_retry_connection(self):
 		data = {"doctype": "Purchase Order", "name": "PO-1", "company": "Company A", "items": [{"item_code": "A"}]}
@@ -299,6 +300,110 @@ class TestSubmitRetry(unittest.TestCase):
 		self.callbacks.run()
 		committed.assert_called_once()
 
+	def test_receipt_checks_stock_locks_only_after_a_conflict(self):
+		data = {"doctype": "Purchase Receipt", "name": "PR-1", "company": "Test Company",
+			"items": [{"item_code": "LENS", "purchase_order": "PO-1", "purchase_order_item": "LINE-1"}]}
+		self.state.parse_json.return_value = data
+		self.state.db.db_type = "mariadb"
+		self.state.db.after_rollback = CallbackManager()
+		steps = []
+
+		def submit(doc, action):
+			self.assertIs(doc, data)
+			self.assertEqual(action, "Submit")
+			steps.append("submit")
+			if steps == ["submit"]:
+				raise frappe.QueryDeadlockError()
+			return "submitted"
+
+		def lock_receipt(doc, deadline):
+			self.assertIs(doc, data)
+			self.assertEqual(deadline, 125)
+			self.gate_client.lock.return_value.acquire.assert_called_once_with(blocking=False)
+			steps.append("lock receipt bins")
+
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch.object(submit_retry, "monotonic", return_value=100),
+			patch.object(submit_retry, "native_savedocs", side_effect=submit),
+			patch.object(submit_retry, "_lock_receipt_ordered_bins", side_effect=lock_receipt),
+		):
+			self.assertEqual(submit_retry.savedocs(data, "Submit"), "submitted")
+			self.callbacks.run()
+		self.assertEqual(steps, ["submit", "lock receipt bins", "submit"])
+
+	def test_receipt_retry_locks_purchase_order_warehouses_in_a_fresh_transaction(self):
+		items = [
+			frappe._dict(item_code="B", warehouse="QUARANTINE", purchase_order="PO-2", purchase_order_item="LINE-2"),
+			frappe._dict(item_code="A", warehouse="QUARANTINE", purchase_order="PO-1", purchase_order_item="LINE-1"),
+		]
+		data = {"doctype": "Purchase Receipt", "name": "PR-1", "company": "Test Company", "items": items}
+		events = []
+		source = Mock(company=data["company"], docstatus=0, modified="saved revision", items=items)
+		source.has_permission.side_effect = lambda kind: events.append(kind) or True
+		self.state.get_doc.return_value = source
+		self.state.db.rollback.side_effect = lambda: events.append("rollback")
+		locked = []
+
+		def query(sql, values):
+			self.assertEqual(events, ["submit", "rollback"])
+			self.assertTrue(sql.endswith("FOR UPDATE WAIT 24"))
+			locked.append(values)
+			if "FROM `tabPurchase Order Item`" in sql:
+				return [("PO-2", "LINE-2", "B", "FINISHED"), ("PO-1", "LINE-1", "A", "COMPONENTS")]
+			return [("locked",)]
+
+		self.state.db.sql.side_effect = query
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "monotonic", return_value=101):
+			submit_retry._lock_receipt_ordered_bins(data, 125)
+		self.assertEqual(locked, [
+			("PO-1", "Test Company"), ("PO-2", "Test Company"), ("PR-1", "saved revision"),
+			("A",), ("B",), (("LINE-1", "LINE-2"), ("PO-1", "PO-2")), ("A", "COMPONENTS"), ("B", "FINISHED"),
+		])
+
+	def test_receipt_retry_only_locks_items_eligible_for_purchase_rate_updates(self):
+		items = [
+			frappe._dict(item_code="A", purchase_order="PO-1", purchase_order_item="LINE-1"),
+			frappe._dict(item_code="GIFT", purchase_order="PO-1", purchase_order_item="LINE-2", is_free_item=1),
+		]
+		data = {"doctype": "Purchase Receipt", "name": "PR-1", "company": "Test Company", "items": items}
+		self.state.get_doc.return_value = Mock(company=data["company"], docstatus=0, modified="saved", items=items)
+		ordered_bins = [("PO-1", "LINE-1", "A", "AVAILABLE"), ("PO-1", "LINE-2", "GIFT", "AVAILABLE")]
+		self.state.db.sql.side_effect = lambda sql, _params: ordered_bins if "`tabPurchase Order Item`" in sql else [
+			("locked",),
+		]
+		with patch.object(submit_retry, "frappe", self.state):
+			for flags, disabled, expected_items in (
+				({}, 0, [("A",)]),
+				({}, 1, []),
+				({"is_return": 1}, 0, []),
+				({"is_internal_supplier": 1}, 0, []),
+			):
+				with self.subTest(flags=flags, disabled=disabled):
+					self.state.db.get_single_value.return_value = disabled
+					self.state.db.sql.reset_mock()
+					submit_retry._lock_receipt_ordered_bins({**data, **flags}, submit_retry.monotonic() + 5)
+					queries = self.state.db.sql.call_args_list
+					self.assertEqual([call.args[1] for call in queries if "FROM `tabItem`" in call.args[0]], expected_items)
+					self.assertEqual([call.args[1] for call in queries if "FROM `tabBin`" in call.args[0]],
+						[("A", "AVAILABLE"), ("GIFT", "AVAILABLE")])
+
+	def test_receipt_retry_does_not_lock_unverified_purchase_order_rows(self):
+		items = [frappe._dict(item_code="A", purchase_order="PO-1", purchase_order_item="LINE-1")]
+		data = {"doctype": "Purchase Receipt", "name": "PR-1", "company": "Test Company", "items": items}
+		source = Mock(company=data["company"], docstatus=0, items=items)
+		self.state.get_doc.return_value = source
+		with patch.object(submit_retry, "frappe", self.state):
+			source.has_permission.return_value = False
+			submit_retry._lock_receipt_ordered_bins(data, float("inf"))
+			source.has_permission.return_value = True
+			submit_retry._lock_receipt_ordered_bins(
+				{**data, "items": [{**items[0], "purchase_order_item": "OTHER-LINE"}]}, float("inf"),
+			)
+		self.state.db.sql.assert_not_called()
+		self.assertEqual(self.state.db.rollback.call_count, 2)
+
 	def test_observed_busy_item_waits_before_acquiring_the_company_lock(self):
 		events = []
 		gate = self.gate_client.lock.return_value
@@ -313,6 +418,28 @@ class TestSubmitRetry(unittest.TestCase):
 		self.assertEqual(events, ["wait", "Company A", "item gate"])
 		self.assertEqual(self.gate_client.exists.call_count, 2)
 		self.state.db.rollback.assert_not_called()
+
+	def test_busy_item_does_not_open_eligibility_snapshot_before_waiting(self):
+		gate = self.gate_client.lock.return_value
+		self.gate_client.exists.side_effect = [1, 0]
+		lookup = Mock(return_value="Company A")
+
+		def wait(_duration):
+			lookup.assert_not_called()
+			self.state.db.rollback.assert_not_called()
+
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep", side_effect=wait) as pause,
+			patch("client_akivision.utils.supply_stock.lock_company") as lock_company,
+		):
+			self.assertTrue(submit_retry._acquire_gates(
+				[gate], [], None, float("inf"), planning_company=lookup,
+			))
+		pause.assert_called_once()
+		lookup.assert_called_once_with()
+		self.state.db.rollback.assert_called_once()
+		lock_company.assert_called_once()
 
 	def test_planning_retry_does_not_lock_an_unverified_company(self):
 		source = Mock(company="Company B", docstatus=0)

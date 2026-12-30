@@ -7,7 +7,7 @@ from itertools import groupby
 import frappe
 from frappe import _
 from frappe.model import child_table_fields, default_fields, optional_fields
-from frappe.utils import cint, flt, now_datetime
+from frappe.utils import cint, cstr, flt, now_datetime
 
 from client_akivision.utils import sales_order_auto_fulfilment as legacy
 from client_akivision.utils import fulfilment_queue, supply_setup, supply_stock
@@ -105,19 +105,67 @@ def reserved(doc, row):
 	return reservations_by_row(doc, [row.name])[row.name]
 
 
-def reservations_by_row(doc, names):
-	detail = "voucher_detail_no=%s" if len(names) == 1 else "voucher_detail_no IN %s"
-	match = names[0] if len(names) == 1 else tuple(names)
-	reservations = defaultdict(list)
-	for row in frappe.db.sql(f"""SELECT name,warehouse,voucher_detail_no,
-		reserved_qty-delivered_qty-transferred_qty-consumed_qty AS qty
+def reservations_by_row(doc, names=None, *, verify_snapshot=False):
+	detail_filter = ""
+	values = (doc.name,)
+	if names and len(names) == 1:
+		detail_filter = "AND voucher_detail_no=%s"
+		values += (names[0],)
+	elif names:
+		detail_filter = "AND voucher_detail_no IN %s"
+		values += (tuple(names),)
+	available_qty = "reserved_qty-delivered_qty-transferred_qty-consumed_qty"
+	active = f"{available_qty}>0"
+	# The native mapping reads every undelivered reservation, even when this job
+	# only allocates one order line. Lock that same set before comparing snapshots.
+	if verify_snapshot:
+		active = f"({active} OR reserved_qty>delivered_qty)"
+	query = f"""SELECT name,modified,warehouse,voucher_detail_no,has_serial_no,has_batch_no,reservation_based_on,
+		reserved_qty,delivered_qty,{available_qty} AS qty
 		FROM `tabStock Reservation Entry` WHERE docstatus=1 AND voucher_type='Sales Order'
-		AND voucher_no=%s AND {detail}
-		AND reserved_qty-delivered_qty-transferred_qty-consumed_qty>0
-		ORDER BY voucher_detail_no,warehouse,name FOR UPDATE""",
-		(doc.name, match), as_dict=True):
-		reservations[row.voucher_detail_no].append(row)
+		AND voucher_no=%s {detail_filter} AND {active}
+		ORDER BY voucher_detail_no,warehouse,name"""
+	current = frappe.db.sql(f"{query} FOR UPDATE", values, as_dict=True)
+	if verify_snapshot and frappe.db.sql(query, values, as_dict=True) != current:
+		raise SalesSourceSnapshotChanged(doc.name)
+	reservations = defaultdict(list)
+	for row in current:
+		if flt(row.qty) > 0:
+			reservations[row.voucher_detail_no].append(row)
 	return reservations
+
+
+class SalesSourceSnapshotChanged(frappe.QueryDeadlockError):
+	"""The native mapper would read an older version of the locked delivery inputs."""
+
+
+def _check_delivery_order_snapshot(snapshot, doc):
+	# The native mapper uses a regular read. Another order or warehouse
+	# operation may have committed while this worker was acquiring locks.
+	if not snapshot or snapshot.docstatus != doc.docstatus or cstr(snapshot.modified) != cstr(doc.modified):
+		raise SalesSourceSnapshotChanged(doc.name)
+
+
+def _check_delivery_item_snapshot(doc):
+	# ERPNext can update fulfilment quantities on the line without changing its
+	# sales order. Compare those inputs as well as the line's version.
+	fields = ("modified", "item_code", "warehouse")
+	quantities = ("qty", "stock_qty", "delivered_qty", "stock_reserved_qty", "conversion_factor")
+	snapshot = frappe.get_all(
+		"Sales Order Item",
+		filters={"parent": doc.name, "parentfield": "items", "parenttype": "Sales Order"},
+		fields=["name", *fields, *quantities, "delivered_by_supplier", "idx"],
+	)
+
+	def versions(items):
+		return {item.name: (
+			*(cstr(item.get(field)) for field in fields),
+			*(flt(item.get(field)) for field in quantities),
+			cint(item.get("delivered_by_supplier")), cint(item.get("idx")),
+		) for item in items}
+
+	if versions(snapshot) != versions(doc.items):
+		raise SalesSourceSnapshotChanged(doc.name)
 
 
 class ReservationBalanceChanged(frappe.ValidationError):
@@ -125,23 +173,29 @@ class ReservationBalanceChanged(frappe.ValidationError):
 
 
 def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, existing=None, stock=None,
-	checked_warehouses=None):
+	checked_warehouses=None, excluded=None):
 	from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import get_available_qty_to_reserve
-	from client_akivision.utils.sales_warehouse import CONFIRMED_ON, validate_source_warehouse
+	from client_akivision.utils.sales_warehouse import CONFIRMED_ON, excluded_warehouses, validate_source_warehouse
 	planned = {} if planned is None else planned
 	checked = set() if checked_warehouses is None else checked_warehouses
+	confirmed = doc.get(CONFIRMED_ON)
+	if excluded is None:
+		excluded = excluded_warehouses(doc.company) if confirmed else sample_warehouses(doc.company)
 
 	def check_available(warehouse):
 		if warehouse not in checked:
-			warehouse_allowed(warehouse, doc.company, "Available")
+			if confirmed:
+				validate_source_warehouse(warehouse, doc.company, excluded=excluded)
+			else:
+				warehouse_allowed(warehouse, doc.company, "Available")
 			checked.add(warehouse)
 
 	allocations = defaultdict(float)
-	confirmed = doc.get(CONFIRMED_ON)
 	for sre in (reserved(doc, row) if existing is None else existing):
 		if confirmed and sre.warehouse != row.warehouse:
 			frappe.throw(_("Use the source warehouse confirmed for this sales order line."))
-		check_sales_warehouse(doc.company, sre.warehouse)
+		if not confirmed:
+			check_sales_warehouse(doc.company, sre.warehouse, excluded=excluded)
 		check_available(sre.warehouse)
 		allocations[sre.warehouse] += flt(sre.qty)
 	if sum(allocations.values()) > needed + EPSILON:
@@ -149,12 +203,14 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, exi
 	left = max(needed - sum(allocations.values()), 0)
 	if left <= EPSILON:
 		return allocations
-	warehouses = stock.warehouses[row.item_code] if stock else supply_stock.available_bins(doc.company, row.item_code)
 	if confirmed:
-		if row.warehouse not in checked:
-			validate_source_warehouse(row.warehouse, doc.company)
-			checked.add(row.warehouse)
-		warehouses = [wh for wh in warehouses if wh == row.warehouse]
+		check_available(row.warehouse)
+	warehouses = stock.warehouses[row.item_code] if stock else supply_stock.available_bins(
+		doc.company, row.item_code, warehouse=row.warehouse if confirmed else None, excluded=excluded,
+	)
+	if confirmed:
+		# The same item may appear on several lines confirmed to different warehouses.
+		warehouses = [warehouse for warehouse in warehouses if warehouse == row.warehouse]
 	for warehouse in warehouses:
 		if left <= EPSILON: break
 		if not reserve and doc.get("custom_aki_plan_supply") and warehouse != (row.warehouse or doc.set_warehouse):
@@ -490,6 +546,7 @@ def _delivery_work_coverage(doc, issues):
 
 
 def _plan_sales_only(doc, result, sales_rows):
+	from client_akivision.utils import sales_warehouse
 	from client_akivision.utils.supply_events import planning_only
 	from client_akivision.utils.supply_planning import plan_order
 
@@ -500,16 +557,19 @@ def _plan_sales_only(doc, result, sales_rows):
 	)
 	names = [row.name for row in rows]
 	existing = reservations_by_row(doc, names) if rows else {}
+	excluded = (sales_warehouse.excluded_warehouses(doc.company)
+		if doc.get(sales_warehouse.CONFIRMED_ON) else sample_warehouses(doc.company))
+	source_pairs = {(r.item_code, r.warehouse or doc.set_warehouse) for r in rows if r.warehouse or doc.set_warehouse}
 	available = supply_stock.SalesAllocationStock(
-		doc.company, {row.item_code for row in rows}, names,
-	) if len(rows) > 1 else None
+		doc.company, {code for code, _warehouse in source_pairs}, names, source_pairs=source_pairs, excluded=excluded,
+	) if len(source_pairs) > 1 else None
 	planned, shortages, soft_claims = {}, {}, {}
 	checked = set()
 	for row in rows:
 		needed = legacy._get_pending_stock_qty(row)
 		reservations = existing[row.name]
 		stock = allocate(doc, row, needed, reserve=False, planned=planned, sales_rows=names,
-			existing=reservations, stock=available, checked_warehouses=checked)
+			existing=reservations, stock=available, checked_warehouses=checked, excluded=excluded)
 		warehouse = row.warehouse or doc.set_warehouse
 		already_reserved = sum(flt(r.qty) for r in reservations if r.warehouse == warehouse)
 		soft_claims[row.name] = max(stock.get(warehouse, 0) - already_reserved, 0)
@@ -525,7 +585,9 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 	background_queue="short", locked_company=None, supply_only=False):
 	from client_akivision.utils import sales_warehouse
 
-	company = locked_company or frappe.db.get_value("Sales Order", sales_order, "company")
+	fields = ("company", "docstatus", "modified", *sales_warehouse.ORDER_SCOPE_FIELDS)
+	snapshot = frappe.db.get_value("Sales Order", sales_order, fields, as_dict=True)
+	company = locked_company or (snapshot and snapshot.company)
 	if not enabled(company):
 		return None
 	supply_only = supply_only or frappe.flags.aki_supply_planning_only
@@ -533,8 +595,11 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 		plan_enabled = supply_setup.enabled(company)
 		# Load shared policy and document metadata before taking the planning lock.
 		settings = frappe.get_cached_doc("Stock Settings")
-		frappe.get_meta("Delivery Note")
-		if not locked_company and (plan_enabled or sales_warehouse.uses_warehouse_workflow(sales_order)):
+		for doctype in ("Sales Order", "Sales Order Item", "Delivery Note", "Delivery Note Item", "Stock Reservation Entry"):
+			frappe.get_meta(doctype)
+		if not locked_company and (
+			plan_enabled or (snapshot and sales_warehouse.regular_order(snapshot, doctype="Sales Order"))
+		):
 			supply_stock.lock_company(company)
 		doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
 		if doc.company != company:
@@ -544,6 +609,8 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			if supply_only:
 				return result
 			frappe.has_permission("Delivery Note", "create", throw=True)
+			_check_delivery_order_snapshot(snapshot, doc)
+			_check_delivery_item_snapshot(doc)
 			with sales_warehouse.draft_source_reader(doc):
 				result["draft"] = sales_warehouse.prepare_draft(doc)
 			return result
@@ -558,6 +625,7 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			return {"skipped": True}
 		if doc.get(sales_warehouse.PENDING):
 			return {"skipped": True}
+		_check_delivery_order_snapshot(snapshot, doc)
 		if supply_only:
 			return _plan_sales_only(doc, result, sales_rows) if managed else result
 		if sales_rows is None and managed:
@@ -621,20 +689,29 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 				(r for r in doc.items if r.name in recalculating),
 				key=lambda r: (r.item_code, (r.delivery_date or doc.delivery_date) if managed else "", r.idx),
 			)
-			existing_reservations = reservations_by_row(doc, sorted(recalculating))
-			items = {
-				row.item_code for row in rows
+			if delivery_blocked:
+				existing_reservations = reservations_by_row(doc, sorted(recalculating))
+			else:
+				_check_delivery_item_snapshot(doc)
+				existing_reservations = reservations_by_row(doc, verify_snapshot=True)
+			uncovered = [
+				row for row in rows
 				if pending[row.name] - sum(flt(sre.qty) for sre in existing_reservations[row.name]) > EPSILON
-			}
+			]
+			confirmed = doc.get(sales_warehouse.CONFIRMED_ON)
+			excluded = sales_warehouse.excluded_warehouses(company) if confirmed else sample_warehouses(company)
 			stock = None
-			if plan_enabled and len(rows) > 1 and items:
-				stock = supply_stock.SalesAllocationStock(doc.company, items, recalculating)
+			if plan_enabled and len(rows) > 1 and uncovered:
+				source_pairs = {(row.item_code, row.warehouse) for row in uncovered if row.warehouse} if confirmed else None
+				stock = supply_stock.SalesAllocationStock(
+					company, {row.item_code for row in uncovered}, recalculating, source_pairs=source_pairs, excluded=excluded,
+				)
 			for row in rows:
 				existing_for_row = existing_reservations[row.name]
 				allocation = allocate(
 					doc, row, pending[row.name], reserve=not delivery_blocked,
 					planned=planned, sales_rows=recalculating, existing=existing_for_row, stock=stock,
-					checked_warehouses=checked_warehouses,
+					checked_warehouses=checked_warehouses, excluded=excluded,
 				)
 				if delivery_blocked and doc.get("custom_aki_plan_supply"):
 					warehouse = row.warehouse or doc.set_warehouse

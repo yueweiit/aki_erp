@@ -22,6 +22,7 @@ WAREHOUSE_ROLES = {"Stock Manager", "Stock User"}
 ORDER_SCOPE_FIELDS = ("order_type", "is_subcontracted", "is_internal_customer", "skip_delivery_note",
 	"inter_company_order_reference")
 SOURCE_WAREHOUSE_FIELDS = ("name", "disabled", "is_group", "warehouse_type", "custom_aki_stock_state")
+_LOCKED_DRAFT_SOURCE = object()
 
 
 def configured():
@@ -71,12 +72,19 @@ def active_order(doc):
 	)
 
 
-def awaiting_draft(doc):
+def _system_delivery_draft(doc):
 	return (
 		doc.get("doctype") == "Delivery Note" and cint(doc.get("docstatus")) == 0
-		and doc.get(STATUS) == AWAITING and doc.get("custom_auto_fulfilment")
-		and doc.get(SOURCE) and not cint(doc.get("is_return"))
+		and doc.get("custom_auto_fulfilment") and doc.get(SOURCE) and not cint(doc.get("is_return"))
 	)
+
+
+def awaiting_draft(doc):
+	return _system_delivery_draft(doc) and doc.get(STATUS) == AWAITING
+
+
+def _manual_delivery_draft(doc):
+	return _system_delivery_draft(doc) and not doc.get(STATUS)
 
 
 def creating_draft(doc):
@@ -99,8 +107,11 @@ def defer_warehouse(doc, row):
 		return physical_item(row)
 	if not awaiting_draft(doc):
 		return False
-	return (creating_draft(doc) or refreshing_draft(doc)
-		or frappe.db.get_value("Delivery Note", doc.get("name"), STATUS) == AWAITING)
+	if creating_draft(doc) or refreshing_draft(doc):
+		return True
+	if hasattr(doc, "get_doc_before_save") and (previous := doc.get_doc_before_save()):
+		return previous.get(STATUS) == AWAITING
+	return frappe.db.get_value("Delivery Note", doc.get("name"), STATUS) == AWAITING
 
 
 class SalesOrderWarehouseMixin:
@@ -129,12 +140,28 @@ class DeliveryWarehouseMixin:
 		for row, warehouse in warehouses:
 			row.warehouse = warehouse
 
+	def set_missing_lead_customer_details(self, for_validate=False):
+		previous = self.get_doc_before_save() if for_validate else None
+		if previous and (awaiting_draft(self) or _manual_delivery_draft(previous)):
+			party_fields = (SOURCE, "company", "customer", "customer_address", "shipping_address_name", "company_address")
+			if (
+				not any(self.has_value_changed(field) for field in party_fields)
+				and (not self.set_posting_time or not self.has_value_changed("posting_date"))
+				and can_handle_draft(previous, include_confirmed=True)
+			):
+				# Warehouse operations reuse the party details already mapped to this draft.
+				# The operator needs access to this draft and the chosen warehouses.
+				return
+		return super().set_missing_lead_customer_details(for_validate=for_validate)
+
 	def check_if_latest(self):
 		# Confirmation and workers always take the order lock before the delivery lock.
+		self.flags.pop("aki_locked_draft_source", None)
 		if not self.is_new() and self.get(SOURCE) and configured():
 			order = frappe.db.get_value("Sales Order", self.get(SOURCE), ["company", PENDING, CONFIRMED_ON])
 			if order and (order[1] or order[2]):
-				_lock_order(self.get(SOURCE), order[0])
+				source = _lock_order(self.get(SOURCE), order[0])
+				self.flags.aki_locked_draft_source = (_LOCKED_DRAFT_SOURCE, source)
 		return super().check_if_latest()
 
 
@@ -166,8 +193,7 @@ def stamp_order(doc, method=None):
 		warehouses = {row.warehouse for row in doc.items if row.warehouse and physical_item(row)}
 		if doc.set_warehouse:
 			warehouses.add(doc.set_warehouse)
-		for warehouse in sorted(warehouses):
-			validate_source_warehouse(warehouse, doc.company)
+		validate_source_warehouses(warehouses, doc.company)
 		mark_pending(doc)
 
 
@@ -287,27 +313,33 @@ def _warehouse_companies(user):
 	return companies(user, "Delivery Note")
 
 
-def warehouse_task_companies(user=None):
+def warehouse_task_companies(user=None, *, company=None):
 	user = user or frappe.session.user
 	if not has_warehouse_role(user) or not frappe.has_permission("Warehouse", "read", user=user):
 		return set()
-	return {company for company in _warehouse_companies(user) if _eligible_warehouses(company, user)}
+	companies = _warehouse_companies(user)
+	if company:
+		companies = companies & {company}
+	return {name for name in companies if _eligible_warehouses(name, user)}
 
 
-def active_draft_source(delivery):
+def active_draft_source(delivery, *, confirmed=False):
 	order = frappe.qb.DocType("Sales Order").as_("warehouse_order")
+	warehouse_state = (Coalesce(order[PENDING], 0) == 0) & order[CONFIRMED_ON].notnull() & (
+		order.customer == delivery.customer
+	) if confirmed else (order[PENDING] == 1)
 	return ExistsCriterion(frappe.qb.from_(order).select(order.name).where(
 		(order.name == delivery[SOURCE]) & (order.company == delivery.company)
-		& (order.docstatus == 1) & (order[PENDING] == 1) & order.status.notin(INACTIVE)
+		& (order.docstatus == 1) & warehouse_state & order.status.notin(INACTIVE)
 		& (Coalesce(order.custom_aki_fulfilment_paused, 0) == 0)
 	))
 
 
-def draft_scope(alias, user):
+def draft_scope(alias, user, *, company=None, include_confirmed=False):
 	"""Only open, system-created drafts in the operator's company and warehouse scope."""
 	if not configured():
 		return "1=0"
-	companies = warehouse_task_companies(user)
+	companies = warehouse_task_companies(user, company=company)
 	if not companies:
 		return "1=0"
 	warehouses = set().union(*(_eligible_warehouses(company, user) for company in companies))
@@ -317,20 +349,36 @@ def draft_scope(alias, user):
 	if alias != "`tabDelivery Note`":
 		delivery = delivery.as_(alias)
 	active_source = active_draft_source(delivery).get_sql(quote_char="`", with_namespace=True, subquery=True)
+	state = f"{alias}.{STATUS}='Awaiting Warehouse' AND {active_source}"
+	if include_confirmed:
+		confirmed_source = active_draft_source(delivery, confirmed=True).get_sql(
+			quote_char="`", with_namespace=True, subquery=True,
+		)
+		state = f"""({state}) OR (
+			COALESCE({alias}.{STATUS},'')='' AND {confirmed_source}
+			AND EXISTS (SELECT 1 FROM `tabDelivery Note Item` l WHERE l.parent={alias}.name)
+			AND NOT EXISTS (SELECT 1 FROM `tabDelivery Note Item` l
+				LEFT JOIN `tabSales Order Item` approved ON approved.name=l.so_detail
+					AND approved.parent={alias}.{SOURCE} AND approved.parent=l.against_sales_order
+					AND approved.item_code=l.item_code AND approved.warehouse=l.warehouse
+				WHERE l.parent={alias}.name AND (approved.name IS NULL OR COALESCE(l.warehouse,'')=''))
+		)"""
 	return f"""({alias}.docstatus=0 AND {alias}.is_return=0 AND {alias}.custom_auto_fulfilment=1
-		AND {alias}.{STATUS}='Awaiting Warehouse' AND {alias}.company IN ({company_sql})
-		AND {active_source}
+		AND {alias}.company IN ({company_sql}) AND ({state})
 		AND NOT EXISTS (SELECT 1 FROM `tabDelivery Note Item` line
 			WHERE line.parent={alias}.name AND COALESCE(line.warehouse,'')!=''
 			AND line.warehouse NOT IN ({warehouse_sql})))"""
 
 
-def can_handle_draft(doc, user=None):
+def can_handle_draft(doc, user=None, *, include_confirmed=False):
 	user = user or frappe.session.user
-	if not awaiting_draft(doc) or not has_warehouse_role(user):
+	if not (awaiting_draft(doc) or (include_confirmed and _manual_delivery_draft(doc))):
+		return False
+	scope = draft_scope("dn", user, company=doc.company, include_confirmed=include_confirmed)
+	if scope == "1=0":
 		return False
 	return bool(frappe.db.sql(
-		f"SELECT 1 FROM `tabDelivery Note` dn WHERE dn.name=%s AND {draft_scope('dn', user)}",
+		f"SELECT 1 FROM `tabDelivery Note` dn WHERE dn.name=%s AND {scope}",
 		doc.name,
 	))
 
@@ -342,11 +390,21 @@ def _lock_order(name, company):
 	return frappe.get_doc("Sales Order", name, for_update=True)
 
 
-def validate_source_warehouse(warehouse, company):
+def validate_source_warehouse(warehouse, company, *, excluded=None):
 	warehouse_allowed(warehouse, company, "Available")
+	if excluded is None:
+		excluded = excluded_warehouses(company)
 	if (frappe.get_cached_value("Warehouse", warehouse, "warehouse_type") == "Transit"
-		or warehouse in excluded_warehouses(company)):
+		or warehouse in excluded):
 		frappe.throw(_("Select an available source warehouse for sales deliveries."))
+
+
+def validate_source_warehouses(warehouses, company):
+	names = sorted({name for name in warehouses if name})
+	if names:
+		excluded = excluded_warehouses(company)
+		for name in names:
+			validate_source_warehouse(name, company, excluded=excluded)
 
 
 def _matches_order_line(line, row, order_name):
@@ -377,13 +435,25 @@ def _draft_rows(doc, order, *, complete=False):
 	return choices
 
 
+def take_locked_draft_source(doc):
+	locked = doc.flags.pop("aki_locked_draft_source", None)
+	if isinstance(locked, tuple) and len(locked) == 2 and locked[0] is _LOCKED_DRAFT_SOURCE:
+		order = locked[1]
+		if order.name == doc.get(SOURCE) and order.company == doc.company:
+			return order
+
+
 def validate_draft(doc, method=None):
+	locked_order = take_locked_draft_source(doc)
 	old = doc.get_doc_before_save()
+	if old and _manual_delivery_draft(old) and can_handle_draft(old, include_confirmed=True):
+		_validate_manual_delivery(doc, old, locked_order)
+		return
 	if not awaiting_draft(doc):
 		if old and awaiting_draft(old):
 			frappe.throw(_("Confirm the source warehouse before submitting this delivery note."))
 		return
-	order = frappe.get_doc("Sales Order", doc.get(SOURCE))
+	order = locked_order or frappe.get_doc("Sales Order", doc.get(SOURCE))
 	if not order.get(PENDING) or not active_order(order) or order.company != doc.company or order.customer != doc.customer:
 		frappe.throw(_("The sales order is no longer waiting for warehouse confirmation."))
 	if not creating_draft(doc) and not (
@@ -392,8 +462,21 @@ def validate_draft(doc, method=None):
 	):
 		frappe.throw(_("Only an authorized warehouse operator can edit this delivery draft."), frappe.PermissionError)
 	choices = _draft_rows(doc, order)
-	for warehouse in sorted({wh for wh in choices.values() if wh}):
-		validate_source_warehouse(warehouse, doc.company)
+	validate_source_warehouses(choices.values(), doc.company)
+
+
+def _validate_manual_delivery(doc, previous, order):
+	if (
+		not order or not order.get(CONFIRMED_ON) or order.get(PENDING) or not active_order(order)
+		or doc.get(SOURCE) != previous.get(SOURCE) or doc.customer != order.customer
+		or not doc.get("custom_auto_fulfilment") or cint(doc.get("is_return")) or doc.get(STATUS)
+	):
+		frappe.throw(_("Confirm the source warehouse on the delivery note first."))
+	approved = {row.name: (row.item_code, row.warehouse) for row in order.items if row.warehouse}
+	if any(row.against_sales_order != order.name or approved.get(row.so_detail) != (row.item_code, row.warehouse)
+		for row in doc.items):
+		frappe.throw(_("Use the source warehouse confirmed for this sales order line."))
+	validate_source_warehouses((row.warehouse for row in doc.items), doc.company)
 
 
 def prepare_draft(order):
@@ -433,11 +516,12 @@ def prepare_draft(order):
 	target.set(SOURCE, order.name)
 	target.custom_auto_fulfilment = 1
 	target.flags.aki_create_warehouse_draft = True
+	target.flags.aki_locked_draft_source = (_LOCKED_DRAFT_SOURCE, order)
 	# This submitted order is already authorized. The worker creates a linked draft
 	# even when the approver's Sales Order role cannot create Delivery Notes.
 	target.flags.ignore_permissions = True
 	target.set_warehouse = None
-	draft = make_delivery_note(order.name, target_doc=target, kwargs={"filtered_children": list(rows)})
+	draft = make_delivery_note(order.name, target_doc=target, kwargs={"filtered_children": set(rows)})
 	sales_order_auto_fulfilment._set_auto_fulfilment_source(draft, order.name)
 	for row in draft.items:
 		row.warehouse = choices[row.so_detail]
@@ -480,19 +564,21 @@ def confirm_delivery_warehouse(delivery_note: str, modified: str):
 	if get_datetime(modified) != get_datetime(doc.modified):
 		frappe.throw(_("The delivery draft has changed. Reload it and confirm again."), frappe.TimestampMismatchError)
 	choices = _draft_rows(doc, order, complete=True)
-	for warehouse in sorted(set(choices.values())):
-		validate_source_warehouse(warehouse, doc.company)
+	validate_source_warehouses(choices.values(), doc.company)
 	changed_rows = [row for row in order.items if row.name in choices and row.warehouse != choices[row.name]]
 	previous_bins = sorted({(row.item_code, row.warehouse) for row in changed_rows if row.warehouse})
 	changes = {row.name: {"warehouse": choices[row.name]} for row in changed_rows}
 	if changes:
 		frappe.db.bulk_update("Sales Order Item", changes)
+		for row in changed_rows:
+			row.warehouse = choices[row.name]
 	queued = automatic_delivery.enabled(order.company)
-	frappe.db.set_value("Sales Order", order.name, {PENDING: 0, CONFIRMED_BY: frappe.session.user, CONFIRMED_ON: now_datetime()})
+	confirmed = {PENDING: 0, CONFIRMED_BY: frappe.session.user, CONFIRMED_ON: now_datetime()}
+	frappe.db.set_value("Sales Order", order.name, confirmed)
+	order.update(confirmed)
 	frappe.db.set_value("Delivery Note", doc.name, STATUS, "Awaiting Stock" if queued else "")
 	frappe.db.set_value("ToDo", {"reference_type": "Delivery Note", "reference_name": doc.name,
 		"custom_aki_warehouse_task": 1, "status": "Open"}, "status", "Closed")
-	order.reload()
 	order.update_reserved_qty(so_item_rows=set(choices))
 	if previous_bins:
 		from erpnext.stock.stock_balance import get_reserved_qty_by_bin, update_bin_qty
