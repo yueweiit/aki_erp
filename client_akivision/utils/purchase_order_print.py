@@ -109,16 +109,17 @@ def _money_rows(doc):
 	taxes = {tax.name: tax for tax in doc.taxes if tax.category != "Valuation"}
 	by_row = defaultdict(float)
 	rates = defaultdict(list)
-	for detail in doc.get("item_wise_tax_details") or []:
-		tax = taxes.get(detail.tax_row)
-		if not tax:
-			continue
-		by_row[detail.item_row] += flt(detail.amount) / (flt(doc.conversion_rate) or 1)
-		if tax.charge_type == "On Net Total" and tax.add_deduct_tax != "Deduct":
-			rates[detail.item_row].append(flt(detail.rate))
+	conversion_rate = flt(doc.conversion_rate) or 1
 
-	precision = doc.precision("grand_total")
-	line_tax = [flt(by_row[row.name], precision) for row in doc.items]
+	def add_tax(item_row, tax, amount, rate):
+		by_row[item_row] += flt(amount) / conversion_rate
+		nominal = flt(rate) if tax.charge_type == "On Net Total" and tax.add_deduct_tax != "Deduct" else None
+		rates[item_row].append(nominal)
+
+	for detail in doc.get("item_wise_tax_details") or []:
+		if tax := taxes.get(detail.tax_row):
+			add_tax(detail.item_row, tax, detail.amount, detail.rate)
+
 	# Historical orders may lack the line tax table. Use their native totals
 	# recalculated on an in-memory clone, with the saved tax and discount inputs.
 	if taxes and not by_row and flt(doc.total_taxes_and_charges):
@@ -127,24 +128,26 @@ def _money_rows(doc):
 		calculated = frappe.get_doc(doc.as_dict())
 		calculate_taxes_and_totals(calculated)
 		for part in calculated.get("_item_wise_tax_details") or []:
-			if part.tax.name in taxes:
-				by_row[part.item.name] += flt(part.amount) / (flt(doc.conversion_rate) or 1)
-				if part.tax.charge_type == "On Net Total" and part.tax.add_deduct_tax != "Deduct":
-					rates[part.item.name].append(flt(part.rate))
+			if tax := taxes.get(part.tax.name):
+				add_tax(part.item.name, tax, part.amount, part.rate)
 		if not by_row:
 			frappe.throw(_("The purchase order tax breakdown could not be calculated. Review the order totals."))
-		line_tax = [flt(by_row[row.name], precision) for row in doc.items]
 
+	precision = doc.precision("grand_total")
 	lines = []
 	schedules = defaultdict(list)
 	for part in sorted(doc.get("custom_delivery_plans") or [], key=lambda r: (str(r.planned_date), cint(r.sequence), r.idx)):
 		if part.purchase_order_item and part.planned_date and part.planned_qty:
 			schedules[part.purchase_order_item].append(f"{_date(part.planned_date)} · {flt(part.planned_qty):g}")
-	for row, tax in zip(doc.items, line_tax, strict=True):
+	for row in doc.items:
+		tax = flt(by_row.get(row.name, 0), precision)
 		amount = flt(row.net_amount + tax, precision)
-		# A charge can be flat or compound. In that case show the effective percentage.
-		nominal = rates[row.name]
-		rate = sum(nominal) if len(nominal) == 1 else (tax * 100 / row.net_amount if row.net_amount else 0)
+		# A single percentage stays nominal through rounding. Mixed charges show the effective rate.
+		components = rates.get(row.name, ())
+		if len(components) == 1 and components[0] is not None:
+			rate = components[0]
+		else:
+			rate = tax * 100 / row.net_amount if row.net_amount else 0
 		notes = [_plain(row.get("custom_excel_item_remarks"))]
 		if schedules[row.name]:
 			notes.append(_("Delivery Schedule") + "\n" + "\n".join(schedules[row.name]))
@@ -328,7 +331,7 @@ def _excel(data):
 
 
 @frappe.whitelist(methods=["POST"])
-def download(name: str, kind: str):
+def download(name: str, kind: str, inline: int = 0):
 	from frappe.core.doctype.access_log.access_log import make_access_log
 	from frappe.utils.pdf import get_pdf
 
@@ -344,5 +347,6 @@ def download(name: str, kind: str):
 		content = get_pdf('<!doctype html><html><head><meta charset="utf-8"></head><body>' + body + '</body></html>',
 			{"page-size": "A4", "orientation": "Portrait"})
 	make_access_log(doctype=DOCTYPE, document=doc.name, method=FORMAT, file_type=kind)
-	frappe.response.update(filename=f"{doc.name}.{kind}", filecontent=content, type="binary")
+	response_type = "pdf" if kind == "pdf" and inline else "binary"
+	frappe.response.update(filename=f"{doc.name}.{kind}", filecontent=content, type=response_type)
 	frappe.flags.aki_authorized_output = True

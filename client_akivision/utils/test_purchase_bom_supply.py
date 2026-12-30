@@ -471,6 +471,8 @@ class TestPurchaseBomSupply(TestCase):
 	def test_print_pdf_and_excel_use_saved_transaction_tax_and_no_hardcoded_approver(self):
 		from openpyxl import load_workbook
 
+		from frappe.utils.response import build_response
+
 		company = frappe.get_doc("Company", self.company)
 		account = company.default_expense_account
 		po = self.po(self.case.item, 2, 100, taxes=[dict(charge_type="On Net Total", account_head=account,
@@ -487,10 +489,43 @@ class TestPurchaseBomSupply(TestCase):
 		self.assertEqual(book.active.print_title_rows, "$10:$10")
 		purchase_order_print.download(po.name, "pdf")
 		self.assertTrue(frappe.response.filecontent.startswith(b"%PDF-"))
+		self.assertTrue(build_response().headers["Content-Disposition"].startswith("attachment;"))
+		frappe.local.response = frappe._dict()
+		purchase_order_print.download(po.name, "pdf", inline=1)
+		preview = build_response()
+		self.assertTrue(preview.data.startswith(b"%PDF-"))
+		self.assertEqual(preview.mimetype, "application/pdf")
+		self.assertTrue(preview.headers["Content-Disposition"].startswith("inline;"))
 		frappe.local.response = frappe._dict()
 
+	def test_compound_purchase_tax_uses_effective_rate_in_print_and_excel(self):
+		from openpyxl import load_workbook
+
+		company = frappe.get_doc("Company", self.company)
+		po = self.po(self.case.item, 1, 100, taxes=[
+			dict(charge_type="On Net Total", account_head=company.default_expense_account, description="VAT",
+				rate=13, category="Total", add_deduct_tax="Add"),
+			dict(charge_type="On Previous Row Amount", row_id=1, account_head=company.default_income_account,
+				description="Surcharge", rate=10, category="Total", add_deduct_tax="Add"),
+		])
+		self.assertTrue(po.reload().item_wise_tax_details)
+		data = purchase_order_print.get_purchase_order_print_data(po.name)
+		self.assertEqual((data.rows[0][5:8], data.total, data.rounding), ([114.3, 114.3, "14.3%"], 114.3, 0))
+		page = frappe.render_template(purchase_order_print.TEMPLATE, {"purchase": data})
+		self.assertIn("14.3%", page)
+		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
+		self.assertEqual((book.active["G11"].value, book.active["H11"].value), (114.3, "14.3%"))
+
+		# Historical orders may need their native tax detail reconstructed in memory.
+		po.set("item_wise_tax_details", [])
+		self.assertEqual(purchase_order_print._money_rows(po), (data.rows, data.rounding))
+
 	def test_buyer_has_single_order_export_and_temporary_output_requires_grant(self):
-		from client_akivision.utils import amount_protection, job_profiles
+		from werkzeug.test import EnvironBuilder
+
+		from frappe.utils.response import build_response
+
+		from client_akivision.utils import amount_guard, amount_protection, job_profiles
 		from client_akivision.utils.test_rollout_workflow import setup_company
 
 		po = self.po(self.case.item, 1, 18)
@@ -507,19 +542,38 @@ class TestPurchaseBomSupply(TestCase):
 			self.assertTrue(purchase_order_print._can_export(po))
 			purchase_order_print.download(po.name, "xlsx")
 			self.assertTrue(frappe.response.filecontent.startswith(b"PK"))
-			for kind in ("pdf", "xlsx"):
+			for kind, inline in (("pdf", 0), ("pdf", 1), ("xlsx", 0)):
 				with self.assertRaises(frappe.PermissionError):
-					purchase_order_print.download(other_order.name, kind)
+					purchase_order_print.download(other_order.name, kind, inline=inline)
 			with patch.object(amount_protection, "enabled", return_value=True), patch.object(
 				amount_protection, "grants", return_value={self.company: {"purchase"}},
 			):
 				with self.assertRaises(frappe.PermissionError):
 					purchase_order_print.download(po.name, "xlsx")
+				with self.assertRaises(frappe.PermissionError):
+					purchase_order_print.download(po.name, "pdf", inline=1)
 			with patch.object(amount_protection, "enabled", return_value=True), patch.object(
 			amount_protection, "grants", return_value={self.company: {"purchase", "allow_output"}},
 			):
 				purchase_order_print.download(po.name, "xlsx")
 				self.assertTrue(frappe.response.filecontent.startswith(b"PK"))
+				request = EnvironBuilder(
+					path="/api/method/client_akivision.utils.purchase_order_print.download", method="POST",
+				).get_request()
+				params = frappe._dict(name=po.name, kind="pdf", inline=1)
+				with (
+					patch.object(frappe.local, "request", request, create=True),
+					patch.object(frappe.local, "form_dict", params, create=True),
+					patch.dict(frappe.flags, {"aki_authorized_output": False}),
+				):
+					amount_guard.authorize()
+					purchase_order_print.download(**params)
+					result = build_response()
+					amount_guard.after_request(result)
+					self.assertEqual((result.status_code, result.mimetype), (200, "application/pdf"))
+					self.assertTrue(result.data.startswith(b"%PDF-"))
+					self.assertTrue(result.headers["Content-Disposition"].startswith("inline;"))
+					self.assertEqual(result.headers["Cache-Control"], "private, no-store")
 		finally:
 			frappe.set_user("Administrator")
 			frappe.local.response = frappe._dict()

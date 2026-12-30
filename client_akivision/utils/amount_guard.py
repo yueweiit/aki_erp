@@ -31,6 +31,7 @@ LOAD = "frappe.desk.form.load.getdoc"
 ROUTE_HISTORY = "frappe.desk.doctype.route_history.route_history.deferred_insert"
 BADGE_STATE = "draft_notifications.notification_log.get_badge_state"
 OUTPUT = "client_akivision.utils.amount_output."
+PURCHASE_ORDER_OUTPUT = "client_akivision.utils.purchase_order_print.download"
 INSPECT = "client_akivision.utils.amount_protection.inspect_access"
 PROJECT = "client_akivision.utils.project_purchasing.get_overview"
 ORDERS = "client_akivision.client_akivision.api.unified_sales_orders.get_orders"
@@ -415,7 +416,7 @@ def authorize():
 			for row in routes
 		):
 			deny()
-	elif cmd in order_ledger.METHODS:
+	elif cmd in order_ledger.METHODS or cmd == PURCHASE_ORDER_OUTPUT:
 		if (
 			request.method != ("GET" if cmd == order_ledger.API + "context" else "POST")
 			or request.path not in {f"/api/method/{cmd}", f"/api/v1/method/{cmd}", f"/api/v2/method/{cmd}"}
@@ -868,7 +869,7 @@ def after_request(response, request=None):
 		return
 	response.headers["Cache-Control"] = "private, no-store"
 	if (
-		cmd in (OUTPUT + "download", order_ledger.API + "download")
+		cmd in (OUTPUT + "download", order_ledger.API + "download", PURCHASE_ORDER_OUTPUT)
 		and frappe.flags.get("aki_authorized_output")
 		and response.status_code == 200
 	):
