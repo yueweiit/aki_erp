@@ -760,12 +760,25 @@ def set_missing_values(source, target):
 
 @frappe.whitelist()
 def make_purchase_receipt(source_name, target_doc=None, args=None):
+	return _map_purchase_receipt(source_name, target_doc, args)
+
+
+def make_purchase_receipt_from_order(order, target_doc=None, args=None):
+	"""Map a receipt from a purchase order already read in the current transaction."""
+	return _map_purchase_receipt(order.name, target_doc, args, order=order)
+
+
+def _map_purchase_receipt(source_name, target_doc, args, *, order=None):
 	if args is None:
 		args = {}
 	if isinstance(args, str):
 		args = json.loads(args)
 
-	has_unit_price_items = frappe.db.get_value("Purchase Order", source_name, "has_unit_price_items")
+	has_unit_price_items = (
+		order.has_unit_price_items
+		if order is not None
+		else frappe.db.get_value("Purchase Order", source_name, "has_unit_price_items")
+	)
 
 	def is_unit_price_row(source):
 		return has_unit_price_items and source.qty == 0
@@ -817,6 +830,7 @@ def make_purchase_receipt(source_name, target_doc=None, args=None):
 		},
 		target_doc,
 		set_missing_values,
+		source_doc=order,
 	)
 
 	return doc

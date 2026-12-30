@@ -2580,7 +2580,25 @@ def make_stock_entry(
 	is_additional_transfer_entry: bool = False,
 	source_stock_entry: str | None = None,
 ):
-	work_order = frappe.get_doc("Work Order", work_order_id)
+	return make_stock_entry_from_work_order(
+		frappe.get_doc("Work Order", work_order_id),
+		purpose,
+		qty,
+		target_warehouse,
+		is_additional_transfer_entry,
+		source_stock_entry,
+	)
+
+
+def make_stock_entry_from_work_order(
+	work_order: WorkOrder,
+	purpose: str,
+	qty: float | None = None,
+	target_warehouse: str | None = None,
+	is_additional_transfer_entry: bool = False,
+	source_stock_entry: str | None = None,
+):
+	"""Build the native stock entry using the work order already loaded by the caller."""
 	if not frappe.db.get_value("Warehouse", work_order.wip_warehouse, "is_group"):
 		wip_warehouse = work_order.wip_warehouse
 	else:
@@ -2588,13 +2606,14 @@ def make_stock_entry(
 
 	stock_entry = frappe.new_doc("Stock Entry")
 	stock_entry.purpose = purpose
-	stock_entry.work_order = work_order_id
+	stock_entry.work_order = work_order.name
 	stock_entry.company = work_order.company
 	stock_entry.from_bom = 1
 	stock_entry.bom_no = work_order.bom_no
 	stock_entry.use_multi_level_bom = work_order.use_multi_level_bom
 	if purpose in ["Material Transfer for Manufacture", "Manufacture"]:
 		stock_entry.subcontracting_inward_order = work_order.subcontracting_inward_order
+		stock_entry.pro_doc = work_order
 	# accept 0 qty as well
 	stock_entry.fg_completed_qty = (
 		qty if qty is not None else (flt(work_order.qty) - flt(work_order.produced_qty))

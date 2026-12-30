@@ -1152,10 +1152,14 @@ def make_project(source_name, target_doc=None):
 
 @frappe.whitelist()
 def make_delivery_note(source_name, target_doc=None, kwargs=None):
+	return make_delivery_note_from_order(frappe.get_doc("Sales Order", source_name), target_doc, kwargs)
+
+
+def make_delivery_note_from_order(order, target_doc=None, kwargs=None):
+	"""Use the native mapping and permission checks with an already loaded order."""
 	from erpnext.stock.doctype.packed_item.packed_item import make_packing_list
 	from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import (
 		get_sre_details_for_voucher,
-		get_sre_reserved_qty_details_for_voucher,
 		get_ssb_bundle_for_voucher,
 	)
 
@@ -1167,9 +1171,12 @@ def make_delivery_note(source_name, target_doc=None, kwargs=None):
 
 	kwargs = frappe._dict(kwargs)
 
-	sre_details = {}
-	if kwargs.for_reserved_stock:
-		sre_details = get_sre_reserved_qty_details_for_voucher("Sales Order", source_name)
+	reservations = (
+		get_sre_details_for_voucher("Sales Order", order.name)
+		if kwargs.for_reserved_stock and not kwargs.skip_item_mapping
+		else []
+	)
+	reserved_items = {row.voucher_detail_no for row in reservations}
 
 	mapper = {
 		"Sales Order": {"doctype": "Delivery Note", "validation": {"docstatus": ["=", 1]}},
@@ -1177,11 +1184,9 @@ def make_delivery_note(source_name, target_doc=None, kwargs=None):
 		"Sales Team": {"doctype": "Sales Team", "add_if_empty": True},
 	}
 
-	# 0 qty is accepted, as the qty is uncertain for some items
-	has_unit_price_items = frappe.db.get_value("Sales Order", source_name, "has_unit_price_items")
-
 	def is_unit_price_row(source):
-		return has_unit_price_items and source.qty == 0
+		# A unit price order can contain lines whose quantity is still uncertain.
+		return order.has_unit_price_items and source.qty == 0
 
 	def select_item(d):
 		filtered_items = kwargs.get("filtered_children", [])
@@ -1215,8 +1220,8 @@ def make_delivery_note(source_name, target_doc=None, kwargs=None):
 		make_packing_list(target)
 
 	def condition(doc):
-		if doc.name in sre_details:
-			del sre_details[doc.name]
+		if doc.name in reserved_items:
+			reserved_items.remove(doc.name)
 			return False
 
 		# make_mapped_doc sets js `args` into `frappe.flags.args`
@@ -1260,57 +1265,51 @@ def make_delivery_note(source_name, target_doc=None, kwargs=None):
 			"postprocess": update_item,
 		}
 
-	so = frappe.get_doc("Sales Order", source_name)
-	target_doc = get_mapped_doc("Sales Order", so.name, mapper, target_doc)
+	target_doc = get_mapped_doc("Sales Order", order.name, mapper, target_doc, source_doc=order)
 
-	if not kwargs.skip_item_mapping and kwargs.for_reserved_stock:
-		sre_list = get_sre_details_for_voucher("Sales Order", source_name)
+	if reservations:
 
-		if sre_list:
+		def update_dn_item(source, target, source_parent):
+			update_item(source, target, order)
 
-			def update_dn_item(source, target, source_parent):
-				update_item(source, target, so)
+		so_items = {row.name: row for row in order.items if row.stock_reserved_qty}
 
-			so_items = {d.name: d for d in so.items if d.stock_reserved_qty}
+		for sre in reservations:
+			source_row = so_items[sre.voucher_detail_no]
+			if not condition(source_row):
+				continue
 
-			for sre in sre_list:
-				if not condition(so_items[sre.voucher_detail_no]):
-					continue
+			dn_item = get_mapped_doc(
+				"Sales Order Item",
+				source_row.name,
+				{
+					"Sales Order Item": {
+						"doctype": "Delivery Note Item",
+						"field_map": {
+							"rate": "rate",
+							"name": "so_detail",
+							"parent": "against_sales_order",
+						},
+						"postprocess": update_dn_item,
+					}
+				},
+				ignore_permissions=True,
+				source_doc=source_row,
+			)
+			dn_item.qty = flt(sre.reserved_qty) / flt(dn_item.get("conversion_factor", 1))
+			dn_item.warehouse = sre.warehouse
 
-				dn_item = get_mapped_doc(
-					"Sales Order Item",
-					sre.voucher_detail_no,
-					{
-						"Sales Order Item": {
-							"doctype": "Delivery Note Item",
-							"field_map": {
-								"rate": "rate",
-								"name": "so_detail",
-								"parent": "against_sales_order",
-							},
-							"postprocess": update_dn_item,
-						}
-					},
-					ignore_permissions=True,
-				)
+			use_serial_batch_fields = frappe.get_single_value("Stock Settings", "use_serial_batch_fields")
+			if (
+				not use_serial_batch_fields
+				and sre.reservation_based_on == "Serial and Batch"
+				and (sre.has_serial_no or sre.has_batch_no)
+			):
+				dn_item.serial_and_batch_bundle = get_ssb_bundle_for_voucher(sre)
 
-				dn_item.qty = flt(sre.reserved_qty) / flt(dn_item.get("conversion_factor", 1))
-				dn_item.warehouse = sre.warehouse
-
-				use_serial_batch_fields = frappe.get_single_value("Stock Settings", "use_serial_batch_fields")
-
-				if (
-					not use_serial_batch_fields
-					and sre.reservation_based_on == "Serial and Batch"
-					and (sre.has_serial_no or sre.has_batch_no)
-				):
-					dn_item.serial_and_batch_bundle = get_ssb_bundle_for_voucher(sre)
-
-				target_doc.append("items", dn_item)
-			else:
-				# Correct rows index.
-				for idx, item in enumerate(target_doc.items):
-					item.idx = idx + 1
+			target_doc.append("items", dn_item)
+		for idx, item in enumerate(target_doc.items, start=1):
+			item.idx = idx
 
 	if not kwargs.skip_item_mapping and frappe.flags.bulk_transaction and not target_doc.items:
 		# the (date) condition filter resulted in an unintendedly created empty DN; remove it
@@ -1318,7 +1317,7 @@ def make_delivery_note(source_name, target_doc=None, kwargs=None):
 		return
 
 	# Should be called after mapping items.
-	set_missing_values(so, target_doc)
+	set_missing_values(order, target_doc)
 
 	return target_doc
 
