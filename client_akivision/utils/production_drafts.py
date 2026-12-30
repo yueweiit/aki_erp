@@ -252,9 +252,9 @@ def preview(work):
 
 
 def build_entry(work, purpose, qty):
-	from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
+	from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry_from_work_order
 
-	entry = frappe.get_doc(make_stock_entry(work.name, purpose, qty))
+	entry = frappe.get_doc(make_stock_entry_from_work_order(work, purpose, qty))
 	if not entry.stock_entry_type:
 		reason = "生产入库" if purpose == MAKE else "生产领料"
 		configured = STOCK_ENTRY_REASON_MAP[reason]["stock_entry_type"]

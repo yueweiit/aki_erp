@@ -630,7 +630,7 @@ def make_quarantine_receipt(purchase_order=None, receiving_notice=None):
 
 
 def build_quarantine_receipt(purchase_order=None, receiving_notice=None, *, locked_source=None, locked_order_rows=None):
-	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt_from_order
 	from client_akivision.utils import purchase_receiving_automation as automation
 
 	frappe.has_permission("Purchase Receipt", "create", throw=True)
@@ -656,7 +656,7 @@ def build_quarantine_receipt(purchase_order=None, receiving_notice=None, *, lock
 			frappe.throw(_("Submit the receiving notice first."))
 	if not enabled(po.company):
 		frappe.throw(_("Quarantine receipt processing is not enabled for this company."))
-	doc = make_purchase_receipt(po.name)
+	doc = make_purchase_receipt_from_order(po)
 	if automated:
 		unreceived = {row.name: max(flt(row.qty) - flt(row.received_qty), 0) for row in po.items}
 		for row in doc.items:

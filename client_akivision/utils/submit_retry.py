@@ -8,7 +8,7 @@ from time import monotonic, sleep
 import frappe
 from frappe.client import submit as native_submit
 from frappe.desk.form.save import savedocs as native_savedocs
-from frappe.utils import cint
+from frappe.utils import cint, cstr
 from redis.exceptions import RedisError
 
 from client_akivision.utils.short_redis_connection import short_redis_connection
@@ -40,7 +40,12 @@ def _submit(operation, doc, *args):
 	doctype = data.get("doctype")
 	if doctype not in FULFILMENT_DOCUMENTS:
 		return operation(doc, *args)
-	receipt_retry_data = data if doctype == "Purchase Receipt" and frappe.db.db_type == "mariadb" else None
+	lock_purchase_stock = None
+	if frappe.db.db_type == "mariadb":
+		if doctype == "Purchase Receipt":
+			lock_purchase_stock = partial(_lock_receipt_ordered_bins, data)
+		elif doctype == "Purchase Order":
+			lock_purchase_stock = partial(_lock_ordered_bins_for_purchase_order, data)
 	planning_company = _planning_company(data)
 	if doctype == "Work Order" and planning_company and not data.get("custom_aki_supply_demand"):
 		# Independent production also updates shared Bin balances. Acquire the
@@ -52,7 +57,7 @@ def _submit(operation, doc, *args):
 			lock_company(company, wait_seconds=GATE_WAIT_SECONDS)
 	return _retry(
 		operation, doc, *args, lock_keys=_retry_keys(data), planning_company=planning_company,
-		receipt_retry_data=receipt_retry_data,
+		lock_purchase_stock=lock_purchase_stock,
 	)
 
 
@@ -137,7 +142,7 @@ def run_job(operation, *args, before_retry=None, **kwargs):
 
 def _retry(
 	operation, *args, retry_on=None, lock_keys=(), before_retry=None, planning_company=None,
-	receipt_retry_data=None, **kwargs,
+	lock_purchase_stock=None, **kwargs,
 ):
 	retry_on = retry_on or (frappe.QueryDeadlockError,)
 	committed = False
@@ -177,8 +182,8 @@ def _retry(
 			try:
 				if attempt and before_retry:
 					before_retry()
-				if attempt and receipt_retry_data is not None and gate_deadline is not None:
-					_lock_receipt_ordered_bins(receipt_retry_data, gate_deadline)
+				if attempt and lock_purchase_stock and gate_deadline is not None:
+					lock_purchase_stock(gate_deadline)
 				# Register after preparing the retry transaction and before the
 				# native handler adds its own enqueue callbacks.
 				frappe.db.after_commit.add(mark_committed)
@@ -238,6 +243,101 @@ def _restart_read_transaction():
 	_clear_read_caches()
 
 
+def _lock_with_deadline(deadline, query, values, *, nowait=False):
+	remaining = deadline - monotonic()
+	if remaining <= 0:
+		raise frappe.QueryTimeoutError()
+	seconds = 0 if nowait else int(remaining)
+	wait = f"WAIT {seconds}" if seconds else "NOWAIT"
+	return frappe.db.sql(f"{query} FOR UPDATE {wait}", values)
+
+
+def _standalone_purchase_rows(order):
+	"""Return stable identifiers for a saved order whose stock writes have no linked source."""
+	if (
+		order.get("custom_source_allocations") or order.get("inter_company_order_reference")
+		or any(cint(order.get(field)) for field in ("is_subcontracted", "is_internal_supplier"))
+	):
+		return None
+	rows = order.get("items")
+	if not isinstance(rows, list) or not rows or len(rows) > 100:
+		return None
+	keys = set()
+	for row in rows:
+		if cint(row.get("delivered_by_supplier")) or any(row.get(link) for link in (
+			"material_request", "material_request_item", "sales_order", "sales_order_item",
+			"production_plan", "production_plan_sub_assembly_item", "blanket_order", "supplier_quotation",
+		)):
+			return None
+		name, item, warehouse = row.get("name"), row.get("item_code"), row.get("warehouse")
+		if not all(isinstance(value, str) and value for value in (name, item)):
+			return None
+		if warehouse is not None and not isinstance(warehouse, str):
+			return None
+		keys.add((name, item, warehouse or None, cint(row.get("is_free_item"))))
+	return keys
+
+
+def _lock_ordered_bins_for_purchase_order(data, deadline):
+	"""Keep the purchase order's stock balance current across a native retry."""
+	name, company = data.get("name"), data.get("company")
+	if not all(isinstance(value, str) and value for value in (name, company)):
+		return
+	if not isinstance(data.get("items"), list) or not all(isinstance(row, dict) for row in data["items"]):
+		return
+	rows = _standalone_purchase_rows(data)
+	if not rows:
+		return
+	source = frappe.get_doc("Purchase Order", name)
+	if (
+		source.docstatus != 0 or source.company != company or cstr(source.modified) != cstr(data.get("modified"))
+		or cstr(source.get("set_warehouse")) != cstr(data.get("set_warehouse"))
+		or rows != _standalone_purchase_rows(source) or not source.has_permission("submit")
+	):
+		return
+
+	default_warehouse = source.get("set_warehouse")
+	pairs = {
+		(item, warehouse or default_warehouse)
+		for _row, item, warehouse, _free in rows
+		if (warehouse or default_warehouse) and frappe.get_cached_value("Item", item, "is_stock_item")
+	}
+	warehouses = {warehouse for _, warehouse in pairs}
+	if any(frappe.get_cached_value("Warehouse", warehouse, "company") != company for warehouse in warehouses):
+		return
+	bins = []
+	for item, warehouse in sorted(pairs):
+		if balance := frappe.db.get_value("Bin", {"item_code": item, "warehouse": warehouse}, "name"):
+			bins.append(balance)
+	if not bins:
+		return
+	rate_items = set()
+	if not cint(frappe.db.get_single_value("Buying Settings", "disable_last_purchase_rate")):
+		rate_items = {item for _row, item, _warehouse, free in rows if not free}
+
+	# End the authorization snapshot before locking. Native submission locks
+	# the saved order before updating Item purchase rates and stock balances.
+	_restart_read_transaction()
+	lock_rows = partial(_lock_with_deadline, deadline)
+	if not lock_rows(
+		"SELECT name FROM `tabPurchase Order` WHERE name=%s AND company=%s AND docstatus=0 AND modified=%s",
+		(name, company, source.modified),
+	):
+		return
+	try:
+		for item in sorted(rate_items):
+			lock_rows("SELECT name FROM `tabItem` WHERE name=%s", item, nowait=True)
+	except frappe.QueryTimeoutError:
+		# Native submission may skip the rate write. Release every SQL lock from
+		# the preflight before retrying natively, so Item still comes before Bin.
+		_restart_read_transaction()
+		if monotonic() >= deadline:
+			raise
+		return
+	for balance in bins:
+		lock_rows("SELECT name FROM `tabBin` WHERE name=%s", balance)
+
+
 def _receipt_order_items(items):
 	return {
 		(order, detail) for row in items
@@ -279,14 +379,7 @@ def _lock_receipt_ordered_bins(data, deadline):
 	if not eligible:
 		return
 
-	def lock_rows(query, values):
-		remaining = deadline - monotonic()
-		if remaining <= 0:
-			raise frappe.QueryTimeoutError()
-		seconds = int(remaining)
-		wait = f"WAIT {seconds}" if seconds else "NOWAIT"
-		return frappe.db.sql(f"{query} FOR UPDATE {wait}", values)
-
+	lock_rows = partial(_lock_with_deadline, deadline)
 	orders = tuple(sorted({order for order, _detail in references}))
 	for order in orders:
 		if not lock_rows("SELECT name FROM `tabPurchase Order` WHERE name=%s AND company=%s", (order, company)):

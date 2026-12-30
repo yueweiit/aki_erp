@@ -333,6 +333,103 @@ class TestSubmitRetry(unittest.TestCase):
 			self.callbacks.run()
 		self.assertEqual(steps, ["submit", "lock receipt bins", "submit"])
 
+	def test_order_stock_lock_is_only_used_after_a_conflict(self):
+		data = {"doctype": "Purchase Order", "name": "PO-1", "company": "Test Company"}
+		self.state.parse_json.return_value = data
+		self.state.db.db_type = "mariadb"
+		self.state.db.after_rollback = CallbackManager()
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch.object(submit_retry, "monotonic", return_value=100),
+			patch.object(submit_retry, "native_savedocs", side_effect=[frappe.QueryDeadlockError(), "submitted"]),
+			patch.object(submit_retry, "_lock_ordered_bins_for_purchase_order") as lock,
+		):
+			self.assertEqual(submit_retry.savedocs(data, "Submit"), "submitted")
+			lock.assert_called_once_with(data, 125)
+
+	def test_order_stock_lock_checks_the_saved_draft_and_locks_rows_in_native_order(self):
+		items = [
+			{"name": "STOCK-LINE", "item_code": "LENS", "warehouse": "AVAILABLE"},
+			{"name": "SERVICE-LINE", "item_code": "FEE", "warehouse": None},
+		]
+		data = {"name": "PO-1", "company": "Test Company", "modified": "version-1", "items": items}
+		saved_items = [items[0], {**items[1], "warehouse": ""}]
+		source = frappe._dict({**data, "items": saved_items}, docstatus=0, has_permission=Mock(return_value=True))
+		self.state.get_doc.return_value = source
+		self.state.get_cached_value.side_effect = lambda doctype, *_args: data["company"] if doctype == "Warehouse" else 1
+		self.state.db.get_value.return_value = "BIN-1"
+		self.state.db.sql.return_value = [("locked",)]
+		with patch.object(submit_retry, "frappe", self.state), patch.object(submit_retry, "monotonic", return_value=10):
+			submit_retry._lock_ordered_bins_for_purchase_order({**data, "modified": "changed"}, 30)
+			submit_retry._lock_ordered_bins_for_purchase_order({**data, "custom_source_allocations": [1]}, 30)
+			self.state.db.sql.assert_not_called()
+			source.has_permission.return_value = False
+			submit_retry._lock_ordered_bins_for_purchase_order(data, 30)
+			self.state.db.sql.assert_not_called()
+			source.has_permission.return_value = True
+			submit_retry._lock_ordered_bins_for_purchase_order(data, 30)
+		self.state.db.rollback.assert_called_once()
+		self.state.db.get_value.assert_called_once_with(
+			"Bin", {"item_code": "LENS", "warehouse": "AVAILABLE"}, "name",
+		)
+		self.assertEqual(
+			[(call.args[0].rsplit(" FOR UPDATE ", 1)[1], call.args[1]) for call in self.state.db.sql.call_args_list],
+			[
+				("WAIT 20", ("PO-1", "Test Company", "version-1")),
+				("NOWAIT", "FEE"),
+				("NOWAIT", "LENS"),
+				("WAIT 20", "BIN-1"),
+			],
+		)
+
+	def test_order_stock_lock_releases_partial_locks_before_native_retry(self):
+		items = [{"name": "LINE", "item_code": "LENS", "warehouse": "AVAILABLE"}]
+		data = {"doctype": "Purchase Order", "name": "PO-1", "company": "Test Company",
+			"modified": "version-1", "items": items}
+		self.state.parse_json.return_value = data
+		self.state.db.db_type = "mariadb"
+		self.state.db.after_rollback = CallbackManager()
+		self.state.get_doc.return_value = frappe._dict(data, docstatus=0, has_permission=Mock(return_value=True))
+		self.state.get_cached_value.side_effect = lambda doctype, *_args: data["company"] if doctype == "Warehouse" else 1
+		self.state.db.get_value.return_value = "BIN-1"
+		events = []
+
+		def rollback():
+			events.append("rollback")
+			self.callbacks.reset()
+
+		def query(sql, _values):
+			if "FROM `tabItem`" in sql:
+				self.assertTrue(sql.endswith("FOR UPDATE NOWAIT"))
+				events.append("busy Item")
+				raise frappe.QueryTimeoutError()
+			self.assertIn("FROM `tabPurchase Order`", sql)
+			events.append("locked order")
+			return [("PO-1",)]
+
+		def submit(doc):
+			self.assertIs(doc, data)
+			events.append("submit")
+			if len(events) == 1:
+				raise frappe.QueryDeadlockError()
+			return "submitted"
+
+		self.state.db.rollback.side_effect = rollback
+		self.state.db.sql.side_effect = query
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch.object(submit_retry, "monotonic", return_value=100),
+			patch.object(submit_retry, "native_submit", side_effect=submit),
+		):
+			self.assertEqual(submit_retry.submit(data), "submitted")
+			lock = self.gate_client.lock.return_value
+			lock.release.assert_not_called()
+			self.callbacks.run()
+			lock.release.assert_called_once()
+		self.assertEqual(events, ["submit", "rollback", "rollback", "locked order", "busy Item", "rollback", "submit"])
+
 	def test_receipt_retry_locks_purchase_order_warehouses_in_a_fresh_transaction(self):
 		items = [
 			frappe._dict(item_code="B", warehouse="QUARANTINE", purchase_order="PO-2", purchase_order_item="LINE-2"),

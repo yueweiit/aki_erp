@@ -9,7 +9,7 @@ from frappe.utils import CallbackManager, add_to_date, now_datetime
 from rq import Retry
 from rq.job import JobStatus
 
-from client_akivision.utils import fulfilment_queue, purchase_receiving_automation as receiving, supply_events
+from client_akivision.utils import fulfilment_queue, purchase_receiving_automation as receiving, supply_events, supply_work_orders
 
 
 class TestFulfilmentQueue(unittest.TestCase):
@@ -22,6 +22,21 @@ class TestFulfilmentQueue(unittest.TestCase):
 	def tearDown(self):
 		frappe.set_user("Administrator")
 		frappe.db.rollback(save_point="test_fulfilment_queue")
+
+	def test_work_order_submission_queues_one_root_replan(self):
+		work = SimpleNamespace(doctype="Work Order", name="WO-1", company="QA", docstatus=1, _action="submit")
+		with (
+			patch.dict(frappe.flags, currently_saving=[(work.doctype, work.name)]),
+			patch.object(supply_work_orders.supply_setup, "enabled", return_value=True),
+			patch.object(supply_work_orders.supply_setup, "standalone_root", return_value=work.name),
+			patch.object(supply_work_orders, "enqueue") as enqueue,
+		):
+			supply_work_orders.changed(work, "on_submit")
+			supply_work_orders.changed(work, "on_change")
+			enqueue.assert_called_once_with(work.name, work.company, queue="short")
+			frappe.flags.currently_saving.clear()
+			supply_work_orders.changed(work, "on_change")
+			enqueue.assert_called_with(work.name, work.company, queue="default")
 
 	def test_available_stock_scan_merges_only_unclaimed_first_pages_of_its_method(self):
 		if not fulfilment_queue._supports_coalescing():

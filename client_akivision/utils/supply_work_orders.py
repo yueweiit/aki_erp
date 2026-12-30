@@ -23,7 +23,14 @@ def enqueue(name, company, *, queue="default"):
 
 
 def changed(doc, method=None):
-	if frappe.flags.aki_fulfilment_running or not supply_setup.enabled(doc.company):
+	if frappe.flags.aki_fulfilment_running:
+		return
+	if method == "on_change" and getattr(doc, "_action", None) == "submit" and (
+		(doc.doctype, doc.name) in (frappe.flags.currently_saving or ())
+	):
+		# The same save runs on_submit and queues the root plan on short.
+		return
+	if not supply_setup.enabled(doc.company):
 		return
 	root = supply_setup.standalone_root(doc)
 	if not root:

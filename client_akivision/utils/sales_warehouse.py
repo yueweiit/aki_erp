@@ -156,8 +156,11 @@ class DeliveryWarehouseMixin:
 
 	def check_if_latest(self):
 		# Confirmation and workers always take the order lock before the delivery lock.
+		if self.is_new():
+			# A worker can already hold the source lock when inserting a draft.
+			return super().check_if_latest()
 		self.flags.pop("aki_locked_draft_source", None)
-		if not self.is_new() and self.get(SOURCE) and configured():
+		if self.get(SOURCE) and configured():
 			order = frappe.db.get_value("Sales Order", self.get(SOURCE), ["company", PENDING, CONFIRMED_ON])
 			if order and (order[1] or order[2]):
 				source = _lock_order(self.get(SOURCE), order[0])
@@ -481,7 +484,7 @@ def _validate_manual_delivery(doc, previous, order):
 
 def prepare_draft(order):
 	"""Create one native Delivery Note while the caller holds the order lock."""
-	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note_from_order
 
 	from client_akivision.utils import automatic_delivery, sales_order_auto_fulfilment
 
@@ -521,7 +524,7 @@ def prepare_draft(order):
 	# even when the approver's Sales Order role cannot create Delivery Notes.
 	target.flags.ignore_permissions = True
 	target.set_warehouse = None
-	draft = make_delivery_note(order.name, target_doc=target, kwargs={"filtered_children": set(rows)})
+	draft = make_delivery_note_from_order(order, target_doc=target, kwargs={"filtered_children": set(rows)})
 	sales_order_auto_fulfilment._set_auto_fulfilment_source(draft, order.name)
 	for row in draft.items:
 		row.warehouse = choices[row.so_detail]

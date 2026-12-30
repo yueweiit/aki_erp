@@ -470,14 +470,14 @@ def direct_order_form_status(order):
 @frappe.whitelist(methods=["POST"])
 def make_service_receipt(source_name: str):
 	"""Map just the non-stock lines. Stock is reserved for the warehouse's automatic draft."""
-	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt
+	from erpnext.buying.doctype.purchase_order.purchase_order import make_purchase_receipt_from_order
 
 	frappe.has_permission(RECEIPT, "create", throw=True)
 	order = _read_source(ORDER, source_name)
 	services = pending_services(order)
 	if not services:
 		frappe.throw(_("This order has no outstanding service items."))
-	doc = make_purchase_receipt(order.name, args={"filtered_children": list(services)})
+	doc = make_purchase_receipt_from_order(order, args={"filtered_children": list(services)})
 	if not doc.items:
 		frappe.throw(_("This order has no outstanding service items."))
 	doc.custom_purchase_order = order.name
@@ -953,10 +953,10 @@ def queue_order_refresh(doc, method=None):
 	# per_received afterwards. Read the final balance only in the after-commit job.
 	if direct_order(doc) and _open_order(doc):
 		invalidate_downstream_drafts(doc)
-		_enqueue(ORDER, doc.name)
+		_enqueue(ORDER, doc.name, queue="default", coalesce_company=doc.company)
 	elif doc.doctype == RECEIPT and doc.get(GENERATED) and not doc.is_return and not doc.get("custom_receiving_notice"):
 		for name in sorted({row.purchase_order for row in doc.items if row.purchase_order}):
-			_enqueue(ORDER, name)
+			_enqueue(ORDER, name, queue="default", coalesce_company=doc.company)
 
 
 def invalidate_downstream_drafts(doc, method=None):
