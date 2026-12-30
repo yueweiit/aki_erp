@@ -1,10 +1,12 @@
 """Data and output permissions shared by the AKI purchase order formats."""
 
-from collections import defaultdict
-from base64 import b64encode
-from io import BytesIO
-from pathlib import Path
 import re
+from base64 import b64encode
+from collections import defaultdict
+from io import BytesIO
+from math import ceil, fsum
+from pathlib import Path
+from unicodedata import east_asian_width
 
 import frappe
 from frappe import _
@@ -17,24 +19,36 @@ DOCTYPE = "Purchase Order"
 FORMAT = "AKI Purchase Order"
 TEMPLATE = "templates/print_formats/purchase_order.html"
 LOGO = "public/images/aki_vision_logo.png"
-COLUMNS = (
-	"No.", "Item Code", "Item Name", "UOM", "Quantity", "Tax-inclusive Unit Price",
-	"Tax-inclusive Amount", "Tax Rate", "Required By", "Remarks",
-)
+DOCUMENT_NUMBER = "AKI-CG-001"
+PRINT_CONTEXT = "AKI Purchase Order Print"
+DEFAULT_COMPANY_NAME = "阿基视觉科技（东莞）有限公司"
+DEFAULT_ENGLISH_NAME = "AKI VISION TECHNOLOGY (Dongguan) co., ltd"
+MIN_ITEM_ROWS = 7
+COLUMN_WIDTHS = (4.54, 12.70, 16.32, 6.60, 7.31, 9.16, 11.00, 8.30, 9.87, 14.20)
+SHEET_WIDTH_PIXELS = 714
+SHEET_FONT_SIZE = 9
+MAX_REMARK_LINES = 12
+CHINESE_REGION = re.compile(r"[\u3400-\u9fff]{2,}(?:省|市|自治区|自治州|区|县)")
+CHINA_NAMES = {"china", "中国", "中华人民共和国"}
 TERMS = (
-	"Identify the purchase order, item code and quantity on the delivery note and packaging.",
-	"Confirm the delivery schedule with the purchasing department and report any changes promptly.",
-	"Goods must meet the specifications and inspection requirements stated in this order.",
-	"Arrange return or replacement of rejected goods with the purchasing department.",
-	"Invoice after reconciliation and follow the payment terms stated on this order.",
-)
-REVIEW_ACTIONS = {
-	"review", "audit", "verify", "approve review", "review passed",
-	"审核", "核价", "审核通过", "核价通过", "核价确认",
-}
-RETURN_ACTIONS = (
-	"reject", "return", "send back", "reopen", "withdraw", "decline",
-	"退回", "驳回", "撤回", "拒绝", "不通过",
+	"1、以上按客户要求分批交货，具体提货时间提前通知，预估第一批交货后每个季度交货100套，两年内提完货。",
+	"2、送货时请开立送货单，单上需明确注明我司采购订单号、品名规格、产品编号、数量。包装袋及外箱需注明："
+	"订单号、品名、数量、出货日期。若有描述不清的单，我司有权拒收货。",
+	"3、产品必需符合2011/65/EU（RoHS2）要求，否则造成的后果由乙方承担。乙方所交物料需符合甲方环境管理物质标准。",
+	"4、收到甲方订单后乙方必须于12小时签回，如不签回者，视默认订单要求的交期，且逾期一日当月货款顺延一个月。",
+	"5、交货日期乙方须严守，如未能如期交货而延误时又未经甲方同意而推迟，甲方有权取消全部或部分订单。"
+	"若因交货延误而造成的损失全部由乙方承担，并逾期一日扣该订单货款1%。",
+	"6、我司收货时间：周一至周五8：00-17：30，在规定时间外需事先商定好，以便我司安排人员收货，"
+	"否则我司不予收货，如因此产生甲方的费用，则由乙方无条件承担。",
+	"7、交货数量和日期如有变更,甲方应于交货前三日内以书面通知乙方更改订单数量或推迟交货，乙方不得有异议。",
+	"8、交货品质须保证符合甲方承认的标准，不符合时甲方有权取消全部或部分订单，若因品质问题延误交期则依条约处理，"
+	"逾期一日扣该订单货款3%。",
+	"9、乙方所交货品于来料检验和生产过程中如有发现不良品，经甲方同意后在指定日期内百分之百补齐良品。"
+	"或是在甲方同意的情况下乙方来人分类筛选，在分类筛选期间，给甲方所增加的成本必须由乙方来承担。"
+	"若因甲方急需出货，而乙方又不能在甲方规定的时间内处理不良品，甲方自行对材料进行分类筛选，"
+	"所产生的费用以每人每小时人民币25元计算，费用从本月货款中扣除。甲方为不良品的退货而产生的一切费用由乙方承担。",
+	"10. 开票：对账确认后开票。",
+	"11. 付款方式：月结60天，转账。",
 )
 
 
@@ -139,7 +153,7 @@ def _money_rows(doc):
 	for part in sorted(doc.get("custom_delivery_plans") or [], key=lambda r: (str(r.planned_date), cint(r.sequence), r.idx)):
 		if part.purchase_order_item and part.planned_date and part.planned_qty:
 			schedules[part.purchase_order_item].append(f"{_date(part.planned_date)} · {flt(part.planned_qty):g}")
-	for row in doc.items:
+	for number, row in enumerate(doc.items, start=1):
 		tax = flt(by_row.get(row.name, 0), precision)
 		amount = flt(row.net_amount + tax, precision)
 		# A single percentage stays nominal through rounding. Mixed charges show the effective rate.
@@ -150,14 +164,14 @@ def _money_rows(doc):
 			rate = tax * 100 / row.net_amount if row.net_amount else 0
 		notes = [_plain(row.get("custom_excel_item_remarks"))]
 		if schedules[row.name]:
-			notes.append(_("Delivery Schedule") + "\n" + "\n".join(schedules[row.name]))
+			notes.append(_print_label("Delivery Schedule") + "\n" + "\n".join(schedules[row.name]))
 		lines.append([
-			row.idx, row.item_code, row.item_name, _(row.uom), row.qty,
+			number, row.item_code, row.item_name, row.uom, row.qty,
 			flt(amount / row.qty, max(row.precision("rate"), 4)) if row.qty else 0,
 			amount, f"{flt(rate, 2):g}%", _date(row.schedule_date),
 			"\n".join(filter(None, notes)),
 		])
-	return lines, flt(doc.grand_total - sum(row[6] for row in lines), precision)
+	return lines
 
 
 def _date(value):
@@ -171,56 +185,80 @@ def _plain(value):
 	return unescape(strip_html(data)).strip()
 
 
-def _approval_names(doc):
-	"""Use recorded workflow transitions on the current approval path."""
-	from frappe.model.workflow import get_workflow_name
+def _print_label(message):
+	return _(message, lang="zh", context=PRINT_CONTEXT)
 
-	workflow_name = get_workflow_name(DOCTYPE) if doc.docstatus == 1 else None
-	if not workflow_name:
-		return "", ""
-	workflow = frappe.get_cached_doc("Workflow", workflow_name)
-	field = workflow.workflow_state_field
-	current = doc.get(field)
-	if not current:
-		return "", ""
 
-	statuses = {row.state: cint(row.doc_status) for row in workflow.states}
-	transitions = defaultdict(set)
-	for row in workflow.transitions:
-		action = " ".join((row.action or "").casefold().split())
-		if any(word in action for word in RETURN_ACTIONS):
-			kind = "return"
-		elif statuses.get(row.state) == 0 and statuses.get(row.next_state) == 1:
-			kind = "approval"
-		elif action in REVIEW_ACTIONS:
-			kind = "review"
-		else:
-			kind = "other"
-		transitions[row.state, row.next_state].add(kind)
+def _print_address(value):
+	"""Collapse redundant lines in the order's saved address."""
+	address = {}
+	last_key = None
+	for line in _plain(value).splitlines():
+		line = " ".join(line.split())
+		key = line.strip(" ，,、。．.").casefold()
+		if key:
+			address.setdefault(key, line)
+			last_key = key
 
-	actors = {}
-	versions = frappe.get_all("Version", {"ref_doctype": DOCTYPE, "docname": doc.name},
-		["data", "owner"], order_by="creation desc, name desc")
-	for version in versions:
-		try:
-			data = frappe.parse_json(version.data) or {}
-		except (TypeError, ValueError):
-			break
-		change = next((row for row in data.get("changed", []) if len(row) == 3 and row[0] == field), None)
-		if not change:
+	if last_key in CHINA_NAMES and any(key not in CHINA_NAMES for key in address):
+		for country in CHINA_NAMES:
+			address.pop(country, None)
+	return "\n".join(
+		line for key, line in address.items()
+		if not (CHINESE_REGION.fullmatch(key) and any(key != other and key in other for other in address))
+	)
+
+
+def _text_width(char):
+	return 2 if east_asian_width(char) in ("W", "F") else 1
+
+
+def _line_capacity(width, font_size):
+	return max(1, int((width - 8) / (font_size * 2 / 3)))
+
+
+def _remark_parts(remark):
+	"""Split notes at printable row boundaries while retaining all text."""
+	width = round(COLUMN_WIDTHS[-1] * SHEET_WIDTH_PIXELS / 100)
+	capacity = _line_capacity(width, SHEET_FONT_SIZE)
+	max_width = capacity * MAX_REMARK_LINES
+	lines = []
+	lines_used = 0
+	for line in remark.split("\n"):
+		start = 0
+		piece_width = 0
+		for index, char in enumerate(line):
+			char_width = _text_width(char)
+			if piece_width + char_width > max_width:
+				if lines:
+					yield "\n".join(lines)
+				yield line[start:index]
+				lines = []
+				lines_used = 0
+				start = index
+				piece_width = 0
+			piece_width += char_width
+
+		wrapped_lines = max(1, ceil(piece_width / capacity))
+		if lines_used + wrapped_lines > MAX_REMARK_LINES:
+			yield "\n".join(lines)
+			lines = []
+			lines_used = 0
+		lines.append(line[start:])
+		lines_used += wrapped_lines
+	if lines:
+		yield "\n".join(lines)
+
+
+def _rows_with_remarks(rows):
+	for row in rows:
+		if not row[-1]:
+			yield row
 			continue
-		_, previous, next_state = change
-		kinds = transitions.get((previous, next_state), ())
-		if next_state != current or len(kinds) != 1 or "return" in kinds:
-			break
-		kind = next(iter(kinds))
-		if kind in ("review", "approval") and version.owner:
-			actors.setdefault(kind, version.owner)
-			if len(actors) == 2:
-				break
-		current = previous
-	return tuple((frappe.get_cached_value("User", actors[key], "full_name") or "") if key in actors else ""
-		for key in ("review", "approval"))
+		parts = _remark_parts(row[-1])
+		yield [*row[:-1], next(parts)]
+		for part in parts:
+			yield [None, _print_label("Item {0} Remarks (continued)").format(row[0]), *([None] * 7), part]
 
 
 def get_purchase_order_print_data(name):
@@ -232,37 +270,55 @@ def get_purchase_order_print_data(name):
 
 def _data(doc):
 	company = frappe.get_cached_doc("Company", doc.company)
-	rows, rounding = _money_rows(doc)
-	reviewed, approved = _approval_names(doc)
-	buyer = doc.get("custom_procurement_specialist")
-	payment = []
-	for row in doc.get("payment_schedule") or []:
-		label = row.get("payment_term") or _plain(row.get("description"))
-		due = _date(row.get("due_date"))
-		if label or due:
-			payment.append(" · ".join(part for part in (label, due) if part))
+	rows = _money_rows(doc)
+	precision = doc.precision("grand_total")
+	total = flt(doc.grand_total, precision)
+	rounding = flt(total - fsum(row[6] for row in rows), precision)
+	padding = [[number, *([None] * 9)] for number in range(len(rows) + 1, MIN_ITEM_ROWS + 1)]
+	currency = "RMB" if doc.currency == "CNY" else doc.currency
 	return frappe._dict(
-		title=_(DOCTYPE), status=_({0: "Draft", 2: "Cancelled"}[doc.docstatus]) if doc.docstatus != 1 else "",
-		company=company.get("custom_aki_po_legal_name") or company.company_name,
-		english_name=company.get("custom_aki_po_english_name") or "",
-		logo="data:image/png;base64," + b64encode(Path(frappe.get_app_path("client_akivision", LOGO)).read_bytes()).decode("ascii"),
-		dept=_("Purchasing Department"), currency=doc.currency, precision=doc.precision("grand_total"),
+		title=_print_label(DOCTYPE),
+		status=_print_label({0: "Draft", 2: "Cancelled"}[doc.docstatus]) if doc.docstatus != 1 else "",
+		company=(company.get("custom_aki_po_legal_name") or "").strip() or DEFAULT_COMPANY_NAME,
+		english_name=(company.get("custom_aki_po_english_name") or "").strip() or DEFAULT_ENGLISH_NAME,
+		logo="data:image/png;base64," + b64encode(
+			Path(frappe.get_app_path("client_akivision", LOGO)).read_bytes()
+		).decode("ascii"),
+		department=_print_label("Issuing Department: Purchasing Department"),
 		header=[
-			(_("Order Date"), _date(doc.transaction_date), _("Purchase Order No."), doc.name),
-			(_("Supplier"), doc.supplier_name or doc.supplier, _("Supplier Code"), doc.supplier),
-			(_("Contact Address"), _plain(doc.address_display), _("Email"), doc.contact_email or ""),
-			(_("Contact Person"), _plain(doc.contact_display), _("Phone"), doc.contact_mobile or ""),
+			(_print_label("Order Date"), _date(doc.transaction_date), _print_label("Purchase Order No."), doc.name),
+			(_print_label("Supplier"), doc.supplier_name or doc.supplier, _print_label("Supplier Code"), doc.supplier),
+			(_print_label("Contact Address"), _print_address(doc.address_display),
+				_print_label("Email Address"), doc.contact_email or ""),
+			(_print_label("Contact Person"), _plain(doc.contact_display), _print_label("Phone"), doc.contact_mobile or ""),
 		],
-		columns=[_(label) for label in COLUMNS],
-		rows=rows, net=doc.net_total, taxes=doc.total_taxes_and_charges, rounding=rounding, total=doc.grand_total,
-		terms=[_(line) for line in TERMS], additional=_plain(doc.get("terms")), payment="\n".join(payment),
-		signatures=[_("Supplier Confirmed Delivery Date"), _("Supplier Signature"), _("Buyer Signature")],
-		approval=[
-			(_("Purchasing Requester"), (frappe.get_cached_value("Employee", buyer, "employee_name") if buyer else
-				frappe.get_cached_value("User", doc.owner, "full_name")) or ""),
-			(_("Reviewed By"), reviewed), (_("Approved By"), approved),
+		columns=[
+			_print_label("No."), _print_label("Product Code"), _print_label("Product Name"), _print_label("UOM"),
+			_print_label("Quantity"), _print_label("Tax-inclusive Unit Price ({0})").format(currency),
+			_print_label("Amount ({0})").format(currency), _print_label("Tax Rate"),
+			_print_label("Arrival Date"), _print_label("Remarks"),
 		],
+		column_widths=COLUMN_WIDTHS, rows=list(_rows_with_remarks(rows + padding)),
+		total=total, total_label=_print_label("Total"), rounding=rounding,
+		rounding_label=_print_label("Rounding Adjustment"),
+		precision=precision, price_precision=max(4, precision),
+		terms_heading=_print_label("Purchase Terms"), terms=TERMS,
+		signatures=[_print_label(label) for label in (
+			"Supplier Confirmed Delivery Date", "Supplier Signature", "Buyer Delivery Confirmation Signature",
+		)],
+		approval=[_print_label(label) for label in ("Purchasing Requester", "Reviewed By", "Approved By")],
+		document_number=_print_label("Document No. {0}").format(DOCUMENT_NUMBER),
 	)
+
+
+def _sheet_text_height(value, width, font_size):
+	# Excel cannot autofit merged rows. Estimate line wrapping for full-width CJK glyphs.
+	capacity = _line_capacity(width, font_size)
+	lines = sum(
+		max(1, ceil(sum(map(_text_width, line)) / capacity))
+		for line in str(value or "").split("\n")
+	)
+	return min(409, lines * font_size * 1.3 + 2)
 
 
 def _excel(data):
@@ -270,82 +326,155 @@ def _excel(data):
 
 	buffer = BytesIO()
 	wb = xlsxwriter.Workbook(buffer, {"strings_to_formulas": False, "strings_to_urls": False})
-	ws = wb.add_worksheet(_("Purchase Order"))
+	ws = wb.add_worksheet(data.title)
 	ws.set_paper(9)  # A4
 	ws.set_portrait()
-	ws.set_margins(0.25, 0.25, 0.4, 0.4)
-	ws.fit_to_pages(1, 0)
-	ws.set_footer("&LAKI-CG-001&R&P / &N")
+	ws.set_margins(10 / 25.4, 10 / 25.4, 10 / 25.4, 10 / 25.4)
+	ws.set_print_scale(100)
 	ws.hide_gridlines(2)
-	title = wb.add_format({"bold": True, "font_size": 16, "valign": "vcenter"})
-	box = wb.add_format({"border": 1, "text_wrap": True, "valign": "vcenter"})
-	head = wb.add_format({"border": 1, "bold": True, "text_wrap": True, "align": "center", "valign": "vcenter", "bg_color": "#E9EEF4"})
-	cash = wb.add_format({"border": 1, "num_format": "#,##0" + ("." + "0" * data.precision if data.precision else ""), "valign": "vcenter"})
-	unit = wb.add_format({"border": 1, "num_format": "#,##0.00####", "valign": "vcenter"})
-	for i, width in enumerate((5, 16, 25, 8, 8, 13, 13, 9, 13, 21)):
-		ws.set_column(i, i, width)
 
-	ws.merge_range(0, 0, 0, 6, data.company, title)
-	ws.merge_range(1, 0, 1, 6, data.english_name)
+	font_size = SHEET_FONT_SIZE
+	terms_size = 8.25
+	style = {"font_name": "SimSun", "font_size": font_size, "valign": "vcenter", "text_wrap": True}
+	grid = style | {"border": 1}
+	plain = wb.add_format(style)
+	box = wb.add_format(grid)
+	head = wb.add_format(grid | {"align": "center"})
+	number_format = grid | {"align": "right"}
+	aligned_number = wb.add_format(number_format)
+	decimals = "." + "0" * data.precision if data.precision else ""
+	cash = wb.add_format(number_format | {"num_format": "#,##0" + decimals})
+	unit = wb.add_format(number_format | {"num_format": "#,##0." + "0" * data.price_precision})
+	line_formats = (head, box, box, head, aligned_number, unit, cash, aligned_number, head, box)
+	title = wb.add_format(style | {"bold": True, "font_size": 15, "align": "center", "top": 1})
+	company_name = wb.add_format(style | {"font_size": 13})
+	english_name = wb.add_format(style | {"font_name": "Arial"})
+	meta = grid | {"border_color": "#bcbcbc"}
+	meta_label = wb.add_format(meta | {"align": "right"})
+	meta_value = wb.add_format(meta)
+	terms_box = style | {"font_size": terms_size, "left": 1, "right": 1}
+	terms_start = wb.add_format(terms_box | {"top": 1})
+	terms_line = wb.add_format(terms_box)
+	terms_end = wb.add_format(terms_box | {"bottom": 1})
+	signature = wb.add_format(grid | {"indent": 1})
+	document_number = wb.add_format(style | {"align": "right"})
+
+	# Keep a few pixels of tolerance within the 190 mm printable width at 96 dpi.
+	widths = [round(width * SHEET_WIDTH_PIXELS / 100) for width in data.column_widths]
+	for col, width in enumerate(widths):
+		ws.set_column_pixels(col, col, width)
+
+	row_heights = []
+
+	def set_height(height):
+		ws.set_row(len(row_heights), height)
+		row_heights.append(height)
+
+	ws.merge_range(0, 0, 0, 8, data.company, company_name)
+	set_height(22)
+	ws.merge_range(1, 0, 1, 8, data.english_name, english_name)
+	set_height(15)
 	logo = frappe.get_app_path("client_akivision", LOGO)
-	if Path(logo).is_file():
-		ws.insert_image(0, 8, logo, {"x_scale": 0.075, "y_scale": 0.075, "description": "AKI Vision"})
-	ws.merge_range(2, 0, 2, 9, f"{data.title}   {data.status}", title)
-	ws.merge_range(3, 0, 3, 9, data.dept)
+	ws.insert_image(0, 9, logo, {"x_scale": 0.078, "y_scale": 0.078, "description": "AKI VISION"})
+	ws.merge_range(2, 0, 2, 9, f"{data.title}　{data.status}" if data.status else data.title, title)
+	set_height(31)
+	ws.merge_range(3, 0, 3, 9, data.department, plain)
+	set_height(15)
 	for index, (left, val, right, other) in enumerate(data.header, start=4):
-		ws.merge_range(index, 0, index, 1, left, head)
-		ws.merge_range(index, 2, index, 5, val, box)
-		ws.merge_range(index, 6, index, 7, right, head)
-		ws.merge_range(index, 8, index, 9, other, box)
-		ws.set_row(index, max(22, 16 * (1 + (len(val) // 35) + val.count("\n"))))
+		ws.merge_range(index, 0, index, 1, left, meta_label)
+		ws.merge_range(index, 2, index, 5, val, meta_value)
+		ws.merge_range(index, 6, index, 7, right, meta_label)
+		ws.merge_range(index, 8, index, 9, other, meta_value)
+		set_height(max(
+			18, _sheet_text_height(val, sum(widths[2:6]), font_size),
+			_sheet_text_height(other, sum(widths[8:10]), font_size),
+		))
+	set_height(9)
 	ws.write_row(9, 0, data.columns, head)
-	ws.set_row(9, 31)
+	set_height(23)
 	ws.repeat_rows(9)
 	ws.freeze_panes(10, 0)
-	index = 10
-	for values in data.rows:
-		height = max(24, 15 * (1 + max(len(str(values[2])) // 14, len(str(values[9])) // 11)))
-		ws.set_row(index, min(height, 180))
-		for col, value in enumerate(values):
-			ws.write(index, col, value, unit if col == 5 else cash if col == 6 else box)
-		index += 1
-	for label, value in [(_("Net Total"), data.net), (_("Taxes and Charges"), data.taxes),
-			*([(_("Rounding Adjustment"), data.rounding)] if data.rounding else []), (_("Grand Total"), data.total)]:
-		ws.merge_range(index, 0, index, 6, f"{label} ({data.currency})", head)
-		ws.merge_range(index, 7, index, 9, value, cash)
-		index += 1
+	first_item = len(row_heights)
+	for row in data.rows:
+		index = len(row_heights)
+		for col, (value, fmt) in enumerate(zip(row, line_formats, strict=True)):
+			ws.write(index, col, value, fmt)
+		wrapped_height = max(_sheet_text_height(row[col], widths[col], font_size) for col in (1, 2, 3, 9))
+		set_height(max(20.5, wrapped_height))
+	closing_start = len(row_heights)
+	ws.write_row(closing_start, 0, [None] * len(widths), box)
+	set_height(20.5)
+	totals = [(data.total_label, data.total)]
+	if data.rounding:
+		totals.insert(0, (data.rounding_label, data.rounding))
+	for label, amount in totals:
+		index = len(row_heights)
+		ws.write_row(index, 0, [None] * len(widths), box)
+		ws.write(index, 5, label, head)
+		ws.write_number(index, 6, amount, cash)
+		set_height(17)
 
-	ws.merge_range(index, 0, index, 9, _("Purchase Terms"), head)
-	for term in [*data.terms, data.additional, data.payment]:
-		for line in filter(None, term.splitlines()):
-			index += 1
-			ws.merge_range(index, 0, index, 9, line, box)
-			ws.set_row(index, min(180, max(22, 16 * (1 + len(line) // 65))))
-	for content in (data.signatures, [f"{label}  {value}" for label, value in data.approval]):
-		index += 1
-		for (left, right), value in zip(((0, 3), (4, 6), (7, 9)), content, strict=True):
-			ws.merge_range(index, left, index, right, value, box)
-		ws.set_row(index, 32)
+	index = len(row_heights)
+	ws.merge_range(index, 0, index, 9, data.terms_heading, terms_start)
+	set_height(19)
+	for number, term in enumerate(data.terms, start=1):
+		last = number == len(data.terms)
+		index = len(row_heights)
+		ws.merge_range(index, 0, index, 9, term, terms_end if last else terms_line)
+		set_height(_sheet_text_height(term, sum(widths), terms_size) + (5 if last else 0))
+
+	for gap, height, labels in ((10, 44, data.signatures), (16, 33, data.approval)):
+		set_height(gap)
+		index = len(row_heights)
+		for (left, right), label in zip(((0, 2), (3, 6), (7, 9)), labels, strict=True):
+			ws.merge_range(index, left, index, right, label, signature)
+		set_height(height)
+	set_height(12)
+	index = len(row_heights)
+	ws.merge_range(index, 0, index, 9, data.document_number, document_number)
+	set_height(15)
+
+	# Keep the final block together within the printable height of A4 at 100%.
+	print_height = 775
+	repeated_height = row_heights[first_item - 1]
+	closing_height = sum(row_heights[closing_start:])
+	height = sum(row_heights[:first_item])
+	page_breaks = []
+	for index in range(first_item, closing_start):
+		row_height = row_heights[index]
+		keep_closing = index == closing_start - 1 and repeated_height + row_height + closing_height <= print_height
+		if height + row_height + (closing_height if keep_closing else 0) > print_height:
+			page_breaks.append(index)
+			height = repeated_height
+		height += row_height
+	if height + closing_height > print_height:
+		page_breaks.append(closing_start)
+	ws.set_h_pagebreaks(page_breaks)
+	ws.print_area(0, 0, len(row_heights) - 1, 9)
 	wb.close()
 	return buffer.getvalue()
+
+
+def _pdf(data):
+	from frappe.utils.pdf import get_pdf
+
+	body = frappe.render_template(TEMPLATE, {"purchase": data})
+	return get_pdf(
+		'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"></head><body>' + body + "</body></html>",
+		{"page-size": "A4", "orientation": "Portrait"},
+	)
 
 
 @frappe.whitelist(methods=["POST"])
 def download(name: str, kind: str, inline: int = 0):
 	from frappe.core.doctype.access_log.access_log import make_access_log
-	from frappe.utils.pdf import get_pdf
 
 	if kind not in ("pdf", "xlsx"):
 		frappe.throw(_("Invalid output format."))
 	doc = frappe.get_doc(DOCTYPE, name)
 	authorize(doc, "export" if kind == "xlsx" else "print")
 	data = _data(doc)
-	if kind == "xlsx":
-		content = _excel(data)
-	else:
-		body = frappe.render_template(TEMPLATE, {"purchase": data})
-		content = get_pdf('<!doctype html><html><head><meta charset="utf-8"></head><body>' + body + '</body></html>',
-			{"page-size": "A4", "orientation": "Portrait"})
+	content = _excel(data) if kind == "xlsx" else _pdf(data)
 	make_access_log(doctype=DOCTYPE, document=doc.name, method=FORMAT, file_type=kind)
 	response_type = "pdf" if kind == "pdf" and inline else "binary"
 	frappe.response.update(filename=f"{doc.name}.{kind}", filecontent=content, type=response_type)

@@ -3452,11 +3452,40 @@ Supplier Confirmed Delivery Date,供应商回复交期
 Supplier Signature,供应商确认签章
 Purchasing Requester,采购申请
 Approved By,批准
-"Identify the purchase order, item code and quantity on the delivery note and packaging.",送货单及包装注明采购订单号、物料编码及数量。
-Confirm the delivery schedule with the purchasing department and report any changes promptly.,请与采购部确认交付日期。交付计划变更时，请及时通知。
-Goods must meet the specifications and inspection requirements stated in this order.,货物应符合本订单约定的规格和检验要求。
-Arrange return or replacement of rejected goods with the purchasing department.,不合格品由供应商与采购部确认退换安排。
-Invoice after reconciliation and follow the payment terms stated on this order.,对账确认后开票，按照本订单约定付款。
+Purchase Order,采购订单,AKI Purchase Order Print
+Draft,草稿,AKI Purchase Order Print
+Cancelled,已取消,AKI Purchase Order Print
+Issuing Department: Purchasing Department,发行部门:采购部,AKI Purchase Order Print
+Order Date,下单日期：,AKI Purchase Order Print
+Purchase Order No.,采购订单号：,AKI Purchase Order Print
+Supplier,供应商：,AKI Purchase Order Print
+Supplier Code,供应商编号：,AKI Purchase Order Print
+Contact Address,联络地址：,AKI Purchase Order Print
+Email Address,邮箱地址：,AKI Purchase Order Print
+Contact Person,联络人名：,AKI Purchase Order Print
+Phone,电话号码：,AKI Purchase Order Print
+No.,序号,AKI Purchase Order Print
+Product Code,产品编号,AKI Purchase Order Print
+Product Name,品名,AKI Purchase Order Print
+UOM,单位,AKI Purchase Order Print
+Quantity,数量,AKI Purchase Order Print
+Tax-inclusive Unit Price ({0}),含税单价\n（{0}）,AKI Purchase Order Print
+Amount ({0}),金额（{0}）,AKI Purchase Order Print
+Tax Rate,税率,AKI Purchase Order Print
+Arrival Date,到货日期,AKI Purchase Order Print
+Remarks,备注,AKI Purchase Order Print
+Delivery Schedule,交付计划,AKI Purchase Order Print
+Item {0} Remarks (continued),第 {0} 项备注（续）,AKI Purchase Order Print
+Rounding Adjustment,舍入调整,AKI Purchase Order Print
+Total,合计,AKI Purchase Order Print
+Purchase Terms,采购条约：,AKI Purchase Order Print
+Supplier Confirmed Delivery Date,供应商回复交期：,AKI Purchase Order Print
+Supplier Signature,供应商确认签章：,AKI Purchase Order Print
+Buyer Delivery Confirmation Signature,买方交期确认签章：,AKI Purchase Order Print
+Purchasing Requester,采购申请：,AKI Purchase Order Print
+Reviewed By,审核：,AKI Purchase Order Print
+Approved By,批准：,AKI Purchase Order Print
+Document No. {0},文件编号：{0},AKI Purchase Order Print
 Purchase FIFO BOM Cost,BOM 采购先进先出成本
 Purchase FIFO Cost Sources,采购成本来源
 Purchase FIFO Cost Status,采购成本完整状态

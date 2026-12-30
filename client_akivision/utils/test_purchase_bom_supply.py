@@ -111,45 +111,95 @@ class TestFifoLayers(TestCase):
 			self.assertEqual((amount, missing), (170, 0))
 
 
-class TestPurchaseApprovalAudit(TestCase):
-	def test_print_uses_the_current_successful_path_and_keeps_unconfirmed_signatures_blank(self):
-		from frappe.model import workflow as native
-
-		field = "workflow_state"
-		states = [
-			frappe._dict(state="录入", doc_status=0),
-			frappe._dict(state="待审批", doc_status=0),
-			frappe._dict(state="待经理确认", doc_status=0),
-			frappe._dict(state="生效", doc_status=1),
-		]
-		transitions = [
-			frappe._dict(state="录入", next_state="待审批", action="提交审核"),
-			frappe._dict(state="待审批", next_state="录入", action="退回"),
-			frappe._dict(state="待审批", next_state="待经理确认", action="核价通过"),
-			frappe._dict(state="待经理确认", next_state="生效", action="确认"),
-		]
-		config = frappe._dict(workflow_state_field=field, states=states, transitions=transitions)
-		doc = frappe._dict(name="QA-PO", docstatus=1, workflow_state="生效")
-		events = [
-			("actual-approver", "待经理确认", "生效"),
-			("actual-reviewer", "待审批", "待经理确认"),
-			("buyer", "录入", "待审批"),
-			("returned-by", "待审批", "录入"),
-			("buyer", "录入", "待审批"),
-		]
-		versions = [frappe._dict(owner=who, data=frappe.as_json({"changed": [[field, old, new]]}))
-			for who, old, new in events]
-		with (
-			patch.object(native, "get_workflow_name", return_value="QA Workflow"),
-			patch.object(frappe, "get_cached_doc", return_value=config),
-			patch.object(frappe, "get_all", return_value=versions) as audit,
-			patch.object(frappe, "get_cached_value", side_effect=lambda _dt, user, _field: user),
+class TestPurchasePrintLayout(TestCase):
+	def test_deduplicate_saved_address_without_dropping_street_or_foreign_country(self):
+		for raw, expected in (
+			("广东省东莞市南城街道18号<br>东莞市<br>广东省<br>China<br><br>", "广东省东莞市南城街道18号"),
+			("广东省<br>广东省东莞市南城街道18号<br>东莞市<br>广东省<br>China", "广东省东莞市南城街道18号"),
+			("南城街道18号<br>东莞市<br>广东省<br>China", "南城街道18号\n东莞市\n广东省"),
+			("天山路88号<br>上海<br>China", "天山路88号\n上海"),
+			("21 Market Street, Suite 4<br/>San Francisco<br>CA 94103<br>United States",
+				"21 Market Street, Suite 4\nSan Francisco\nCA 94103\nUnited States"),
+			("China", "China"),
 		):
-			self.assertEqual(purchase_order_print._approval_names(doc), ("actual-reviewer", "actual-approver"))
-			audit.return_value = []
-			self.assertEqual(purchase_order_print._approval_names(doc), ("", ""))
-			audit.return_value = versions[3:]
-			self.assertEqual(purchase_order_print._approval_names(doc), ("", ""))
+			with self.subTest(expected=expected):
+				self.assertEqual(purchase_order_print._print_address(raw), expected)
+
+	def test_company_print_names_and_currency_follow_the_order(self):
+		from frappe.translate import print_language
+
+		company = frappe._dict(
+			company_name="test", custom_aki_po_legal_name="样张公司", custom_aki_po_english_name="Sample Ltd",
+		)
+		doc = frappe._dict(
+			company="test", currency="USD", docstatus=1, grand_total=123, precision=lambda _field: 2,
+		)
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=company),
+			patch.object(purchase_order_print, "_money_rows", return_value=[]),
+			print_language("en"),
+		):
+			data = purchase_order_print._data(doc)
+			self.assertEqual((data.company, data.english_name), ("样张公司", "Sample Ltd"))
+			self.assertEqual(data.columns[6], "金额（USD）")
+			self.assertEqual([row[0] for row in data.rows], list(range(1, 8)))
+			company.custom_aki_po_legal_name = "  "
+			company.custom_aki_po_english_name = ""
+			data = purchase_order_print._data(doc)
+			self.assertEqual(data.company, "阿基视觉科技（东莞）有限公司")
+			self.assertEqual(data.english_name, "AKI VISION TECHNOLOGY (Dongguan) co., ltd")
+
+	def test_long_delivery_plan_continues_in_excel_and_keeps_pdf_closing_on_one_page(self):
+		from unicodedata import normalize
+
+		from openpyxl import load_workbook
+		from pypdf import PdfReader
+
+		items = [
+			dict(name=f"ITEM-{i}", item_code=f"REVITEM{i:02d}", item_name="镜片", uom="Pcs",
+				qty=1, net_amount=25)
+			for i in range(1, 8)
+		]
+		items[-1].update(qty=55, net_amount=1375)
+		plans = [
+			dict(idx=i+1, sequence=i+1, purchase_order_item=items[-1]["name"],
+				planned_date=add_days("2026-01-02", i), planned_qty=1)
+			for i in range(55)
+		]
+		doc = frappe.get_doc(dict(
+			doctype="Purchase Order", company="test", name="LONG-PO-OUTPUT", currency="CNY",
+			conversion_rate=1, docstatus=1, grand_total=1525, items=items, custom_delivery_plans=plans,
+		))
+		with patch.object(frappe, "get_cached_doc", return_value=frappe._dict()):
+			data = purchase_order_print._data(doc)
+		workbook = load_workbook(BytesIO(purchase_order_print._excel(data)))
+		sheet = workbook.active
+		detail_rows = list(sheet.iter_rows(min_row=11, max_row=10+len(data.rows), values_only=True))
+		dates = [purchase_order_print._date(plan["planned_date"]) for plan in plans]
+		remarks = "\n".join(row[9] for row in detail_rows if row[9])
+		self.assertEqual(remarks.splitlines(), ["交付计划", *(f"{day} · 1" for day in dates)])
+		self.assertEqual([row[0] for row in detail_rows if row[0]], list(range(1, 8)))
+		self.assertEqual(sum(row[4] or 0 for row in detail_rows), 61)
+		self.assertEqual(sum(row[6] or 0 for row in detail_rows), 1525)
+		self.assertGreater(sum(bool(row[9]) for row in detail_rows), 1)
+		self.assertLess(max(sheet.row_dimensions[i].height for i in range(11, 11+len(data.rows))), 409)
+		workbook.close()
+
+		pages = ["".join(normalize("NFKC", page.extract_text()).split())
+			for page in PdfReader(BytesIO(purchase_order_print._pdf(data))).pages]
+		self.assertGreater(len(pages), 1)
+		all_text = "".join(pages)
+		self.assertTrue(all(all_text.count(f"{day}·1") == 1 for day in dates))
+		self.assertEqual(all_text.count("REVITEM07"), 1)
+		for label in ("合计", "采购条约", "月结60天", "AKI-CG-001"):
+			self.assertIn(label, pages[-1])
+			self.assertEqual(all_text.count(label), 1)
+
+	def test_unbroken_remark_is_preserved_in_continuation_rows(self):
+		remark = "镜头装配编号AKI-REFERENCE" * 40
+		parts = list(purchase_order_print._remark_parts(remark))
+		self.assertGreater(len(parts), 1)
+		self.assertEqual("".join(parts), remark)
 
 
 class TestPurchaseBomSupply(TestCase):
@@ -468,27 +518,44 @@ class TestPurchaseBomSupply(TestCase):
 		self.assertEqual(po.items[0].qty, 6)
 		po.submit()
 
-	def test_print_pdf_and_excel_use_saved_transaction_tax_and_no_hardcoded_approver(self):
+	def test_print_pdf_and_excel_use_saved_transaction_tax_and_blank_signatures(self):
 		from openpyxl import load_workbook
+		from pypdf import PdfReader
 
+		from frappe.translate import print_language
 		from frappe.utils.response import build_response
 
 		company = frappe.get_doc("Company", self.company)
 		account = company.default_expense_account
 		po = self.po(self.case.item, 2, 100, taxes=[dict(charge_type="On Net Total", account_head=account,
-			description="税费", rate=13, category="Total", add_deduct_tax="Add")])
-		data = purchase_order_print.get_purchase_order_print_data(po.name)
+			description="税费", rate=13, category="Total", add_deduct_tax="Add")], terms="<p>测试单独付款约定</p>")
+		with print_language("en"):
+			data = purchase_order_print.get_purchase_order_print_data(po.name)
+			page = frappe.get_print(po.doctype, po.name, print_format=purchase_order_print.FORMAT,
+				no_letterhead=1, doc=po)
 		self.assertEqual((data.rows[0][5:8], data.total), ([113, 226, "13%"], 226))
 		fmt = frappe.get_meta("Purchase Order").default_print_format
 		self.assertEqual(fmt, purchase_order_print.FORMAT)
-		page = frappe.get_print(po.doctype, po.name, print_format=fmt, no_letterhead=1, doc=po)
-		self.assertIn("AKI-CG-001", page)
+		self.assertIn("文件编号：AKI-CG-001", page)
+		self.assertIn("供应商编号：", page)
+		self.assertIn("产品编号", page)
+		self.assertIn("月结60天，转账。", page)
+		self.assertIn("买方交期确认签章：", page)
+		self.assertNotIn("测试单独付款约定", page)
 		self.assertNotIn("Rock Niu", page)
 		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
-		self.assertEqual((book.active["F11"].value, book.active["G11"].value), (113, 226))
-		self.assertEqual(book.active.print_title_rows, "$10:$10")
+		sheet = book.active
+		self.assertEqual((sheet["F11"].value, sheet["G11"].value), (113, 226))
+		self.assertEqual((sheet["A17"].value, sheet["A18"].value, sheet["F19"].value, sheet["G19"].value),
+			(7, None, "合计", 226))
+		self.assertEqual(sheet.print_title_rows, "$10:$10")
+		self.assertEqual(tuple(sheet[f"A{index}"].value for index in range(21, 32)), data.terms)
+		self.assertEqual([sheet[cell].value for cell in ("A35", "D35", "H35")], ["采购申请：", "审核：", "批准："])
+		book.close()
 		purchase_order_print.download(po.name, "pdf")
 		self.assertTrue(frappe.response.filecontent.startswith(b"%PDF-"))
+		reader = PdfReader(BytesIO(frappe.response.filecontent))
+		self.assertEqual(len(reader.pages), 1)
 		self.assertTrue(build_response().headers["Content-Disposition"].startswith("attachment;"))
 		frappe.local.response = frappe._dict()
 		purchase_order_print.download(po.name, "pdf", inline=1)
@@ -510,15 +577,60 @@ class TestPurchaseBomSupply(TestCase):
 		])
 		self.assertTrue(po.reload().item_wise_tax_details)
 		data = purchase_order_print.get_purchase_order_print_data(po.name)
-		self.assertEqual((data.rows[0][5:8], data.total, data.rounding), ([114.3, 114.3, "14.3%"], 114.3, 0))
+		self.assertEqual((data.rows[0][5:8], data.total), ([114.3, 114.3, "14.3%"], 114.3))
 		page = frappe.render_template(purchase_order_print.TEMPLATE, {"purchase": data})
 		self.assertIn("14.3%", page)
 		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
 		self.assertEqual((book.active["G11"].value, book.active["H11"].value), (114.3, "14.3%"))
+		book.close()
 
 		# Historical orders may need their native tax detail reconstructed in memory.
 		po.set("item_wise_tax_details", [])
-		self.assertEqual(purchase_order_print._money_rows(po), (data.rows, data.rounding))
+		self.assertEqual(purchase_order_print._money_rows(po), data.rows[:len(po.items)])
+
+	def test_foreign_currency_and_discount_use_saved_order_amounts(self):
+		from openpyxl import load_workbook
+
+		account = frappe.get_cached_value("Company", self.company, "default_expense_account")
+		po = self.po(self.case.item, 1, 100, taxes=[dict(charge_type="On Net Total", account_head=account,
+			description="VAT", rate=13, category="Total", add_deduct_tax="Add")],
+			currency="USD", conversion_rate=7, apply_discount_on="Net Total", discount_amount=20)
+		data = purchase_order_print.get_purchase_order_print_data(po.name)
+		self.assertEqual((po.net_total, data.rows[0][5:8], data.total), (80, [90.4, 90.4, "13%"], 90.4))
+		page = frappe.render_template(purchase_order_print.TEMPLATE, {"purchase": data})
+		self.assertIn("金额（USD）", page)
+		self.assertIn("90.40", page)
+		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
+		self.assertEqual((book.active["G10"].value, book.active["G11"].value, book.active["G19"].value),
+			("金额（USD）", 90.4, 90.4))
+		book.close()
+
+	def test_inclusive_tax_rounding_is_visible_in_pdf_and_excel(self):
+		from unicodedata import normalize
+
+		from openpyxl import load_workbook
+		from pypdf import PdfReader
+
+		account = frappe.get_cached_value("Company", self.company, "default_expense_account")
+		other = self.case.component()
+		items = [dict(item_code=item, qty=1, rate=113.05, warehouse=self.wh, schedule_date=add_days(today(), 2))
+			for item in (self.case.item, other.name)]
+		po = self.po(self.case.item, 1, 113.05, items=items, taxes=[dict(
+			charge_type="On Net Total", account_head=account, description="VAT", rate=13, category="Total",
+			add_deduct_tax="Add", included_in_print_rate=1,
+		)])
+		data = purchase_order_print.get_purchase_order_print_data(po.name)
+		self.assertEqual(([row[6] for row in data.rows[:2]], data.rounding, data.total),
+			([113.05, 113.04], 0.01, 226.10))
+		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
+		sheet = book.active
+		self.assertEqual((sheet["F19"].value, sheet["G19"].value, sheet["F20"].value, sheet["G20"].value),
+			("舍入调整", 0.01, "合计", 226.10))
+		book.close()
+		page = PdfReader(BytesIO(purchase_order_print._pdf(data))).pages[-1].extract_text()
+		self.assertIn("舍入调整", "".join(normalize("NFKC", page).split()))
+		self.assertIn("0.01", page)
+		self.assertIn("226.10", page)
 
 	def test_buyer_has_single_order_export_and_temporary_output_requires_grant(self):
 		from werkzeug.test import EnvironBuilder

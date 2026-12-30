@@ -1,73 +1,124 @@
 {%- set p = purchase or get_purchase_order_print_data(doc.name) -%}
+{% macro item_columns() -%}
+<colgroup>{% for width in p.column_widths %}<col style="width:{{ width }}%">{% endfor %}</colgroup>
+{%- endmacro %}
+{% macro item_row(row) -%}
+<tr class="item">
+  {% for cell in row %}
+  <td class="{{ 'center' if loop.index in (1, 4, 9) else ('numeric' if loop.index in (5, 6, 7, 8) else 'multiline') }}">
+    {%- if cell is none %}&nbsp;
+    {%- elif loop.index == 6 %}{{ "%.*f" | format(p.price_precision, cell) }}
+    {%- elif loop.index == 7 %}{{ "%.*f" | format(p.precision, cell) }}
+    {%- elif loop.index == 5 and cell == cell | int %}{{ cell | int }}
+    {%- else %}{{ cell | e }}{% endif -%}
+  </td>
+  {% endfor %}
+</tr>
+{%- endmacro %}
+{% macro total_row(label, amount, final=false) -%}
+<tr{% if final %} class="total"{% endif %}>
+  {% for column in p.columns %}
+  <td class="{{ 'numeric' if loop.index == 7 else 'center' }}">
+    {%- if loop.index == 6 %}{{ label | e }}
+    {%- elif loop.index == 7 %}{{ "%.*f" | format(p.precision, amount) }}
+    {%- else %}&nbsp;{% endif -%}
+  </td>
+  {% endfor %}
+</tr>
+{%- endmacro %}
 <style>
-@page { size: A4 portrait; margin: 11mm 9mm; }
-.aki-po { font-family: "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; color: #172333; font-size: 9pt; line-height: 1.25; }
-.aki-po h1 { text-align: center; font-size: 18pt; margin: 5px 0 7px; }
-.aki-po strong { font-weight: 700; }
-.aki-po table { width: 100%; border-collapse: collapse; table-layout: fixed; }
-.aki-po td, .aki-po th { padding: 3px 4px; border: 1px solid #74818e; word-wrap: break-word; vertical-align: middle; }
-.aki-po th { background: #e9eef4; }
-.aki-po .brand td { border: 0; }
-.aki-po .brand img { max-width: 105px; max-height: 44px; }
-.aki-po .company { font-size: 14pt; }
-.aki-po .status { text-align: center; font-weight: bold; }
-.aki-po .items { margin-top: 8px; }
-.aki-po .items thead { display: table-header-group; }
-.aki-po .items tr, .aki-po .signs, .aki-po .totals { page-break-inside: avoid; }
-.aki-po .totals { width: 46%; margin: 0 0 0 auto; }
-.aki-po .number { text-align: right; font-variant-numeric: tabular-nums; }
+@page { size: A4 portrait; margin: 10mm; }
+.print-format { margin-top: 10mm; margin-right: 10mm; margin-bottom: 10mm; margin-left: 10mm; }
+@media print {
+  html body { margin: 0; padding: 0; }
+  .print-format { margin: 0 !important; padding: 0 !important; min-height: 0 !important; }
+}
+.aki-po { font: 8.6pt/1.3 "Noto Serif CJK SC", SimSun, serif; color: #000; background: #fff; }
+.aki-po table { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 0; }
+.aki-po td, .aki-po th { padding: 0.5mm 0.85mm; vertical-align: middle; word-wrap: break-word; }
+.aki-po th { font-weight: normal; text-align: center; }
 .aki-po .multiline { white-space: pre-line; }
-.aki-po .date { white-space: nowrap; font-size: 8pt; text-align: center; }
-.aki-po h2 { font-size: 10pt; margin: 8px 0 4px; page-break-after: avoid; }
-.aki-po ol { padding-left: 20px; margin: 4px 0 8px; }
-.aki-po li { padding-bottom: 2px; }
-.aki-po .signs { margin-top: 8px; }
-.aki-po .signs td { height: 34px; }
-.aki-po footer { text-align: right; margin-top: 6px; }
+.aki-po .brand td { height: 15mm; padding: 0; }
+.aki-po .brand .company { font-size: 14pt; }
+.aki-po .brand .english { font: 9.5pt/1.35 Arial, "Noto Sans CJK SC", sans-serif; }
+.aki-po .brand .logo { text-align: right; }
+.aki-po .brand img { display: inline-block; width: 28mm; max-width: 100%; height: auto; vertical-align: middle; }
+.aki-po h1 { border-top: 1px solid #000; text-align: center; font-size: 15pt; margin: 0; padding: 2.6mm 0; }
+.aki-po .status { font-size: 9pt; vertical-align: middle; }
+.aki-po .department { padding: 0.65mm 0; }
+.aki-po .party { border: 1px solid #000; }
+.aki-po .party th, .aki-po .party td { border: 0.45pt solid #d4d4d4; height: 5.4mm; }
+.aki-po .party th { text-align: right; }
+.aki-po .items { margin-top: 3.5mm; }
+.aki-po .items thead { display: table-header-group; }
+.aki-po .items tr { page-break-inside: avoid; }
+.aki-po .grid th, .aki-po .grid td { border: 0.55pt solid #000; height: 6.5mm; }
+.aki-po .grid th { height: 7.2mm; }
+.aki-po .grid .center { text-align: center; }
+.aki-po .grid .numeric { text-align: right; font-variant-numeric: tabular-nums; }
+.aki-po .closing { page-break-inside: avoid; break-inside: avoid; }
+.aki-po .tail .total td { height: 5.3mm; font-weight: 700; }
+.aki-po .terms { border: 1px solid #000; border-top: 0; padding: 3mm 0.9mm 2.8mm; font-size: 8.35pt; line-height: 1.33; }
+.aki-po .terms p { margin: 0; }
+.aki-po .signatures { margin-top: 4.5mm; }
+.aki-po .approval { margin-top: 7mm; }
+.aki-po .signatures td, .aki-po .approval td { border: 0.55pt solid #000; padding: 0.7mm 1.1mm; }
+.aki-po .signatures td { height: 15.2mm; }
+.aki-po .approval td { height: 10.6mm; }
+.aki-po .document-number { text-align: right; margin-top: 6.5mm; padding-right: 0.9mm; }
 </style>
-<div class="aki-po">
+<div class="aki-po" lang="zh-CN">
   <table class="brand">
-    <colgroup><col style="width:82%"><col style="width:18%"></colgroup>
-    <tr><td><strong class="company">{{ p.company | e }}</strong><br>{{ p.english_name | e }}</td>
-      <td style="text-align:right"><img src="{{ p.logo | e }}" alt="AKI Vision"></td></tr>
+    <colgroup><col style="width:85.8%"><col style="width:14.2%"></colgroup>
+    <tr>
+      <td>
+        <div class="company">{{ p.company | e }}</div>
+        <div class="english">{{ p.english_name | e }}</div>
+      </td>
+      <td class="logo"><img src="{{ p.logo | e }}" alt="AKI VISION"></td>
+    </tr>
   </table>
-  <h1>{{ p.title | e }}</h1>
-  {% if p.status %}<p class="status">{{ p.status | e }}</p>{% endif %}
-  <div>{{ _("Issuing Department") }} · {{ p.dept | e }}</div>
-  <table>
-    <colgroup><col style="width:16%"><col style="width:40%"><col style="width:17%"><col style="width:27%"></colgroup>
-    {% for left, val, right, other in p.header %}
-    <tr><th>{{ left | e }}</th><td class="multiline">{{ val | e }}</td><th>{{ right | e }}</th><td>{{ other | e }}</td></tr>
+  <h1>{{ p.title | e }}{% if p.status %} <span class="status">{{ p.status | e }}</span>{% endif %}</h1>
+  <div class="department">{{ p.department | e }}</div>
+  <table class="party">
+    <colgroup>
+      <col style="width:17.24%"><col style="width:39.39%"><col style="width:19.30%"><col style="width:24.07%">
+    </colgroup>
+    {% for left, value, right, other in p.header %}
+    <tr>
+      <th>{{ left | e }}</th><td class="multiline">{{ value | e }}</td>
+      <th>{{ right | e }}</th><td class="multiline">{{ other | e }}</td>
+    </tr>
     {% endfor %}
   </table>
-  <table class="items">
-    <colgroup>{% for width in [5,13,18,6,7,10,11,7,12,11] %}<col style="width:{{ width }}%">{% endfor %}</colgroup>
-    <thead><tr>{% for label in p.columns %}<th>{{ label | e }}{% if loop.index in (6,7) %}<br>{{ p.currency | e }}{% endif %}</th>{% endfor %}</tr></thead>
+  <table class="items grid">
+    {{ item_columns() }}
+    <thead>
+      <tr>{% for label in p.columns %}<th class="multiline">{{ label | e }}</th>{% endfor %}</tr>
+    </thead>
     <tbody>
-    {% for row in p.rows %}
-      <tr>{% for cell in row %}<td class="{{ 'number' if loop.index in (5,6,7,8) else ('date' if loop.index == 9 else 'multiline') }}">
-        {%- if loop.index == 6 %}{{ "%.*f" | format(p.precision if p.precision > 4 else 4, cell) }}
-        {%- elif loop.index == 7 %}{{ "%.*f" | format(p.precision, cell) }}
-        {%- else %}{{ cell | e }}{% endif -%}
-      </td>{% endfor %}</tr>
-    {% endfor %}
+      {% for row in p.rows %}{{ item_row(row) }}{% endfor %}
     </tbody>
   </table>
-  <table class="totals">
-    <tr><th>{{ _("Net Total") }}</th><td class="number">{{ "%.*f" | format(p.precision, p.net) }}</td></tr>
-    <tr><th>{{ _("Taxes and Charges") }}</th><td class="number">{{ "%.*f" | format(p.precision, p.taxes) }}</td></tr>
-    {% if p.rounding %}<tr><th>{{ _("Rounding Adjustment") }}</th><td class="number">{{ "%.*f" | format(p.precision, p.rounding) }}</td></tr>{% endif %}
-    <tr><th>{{ _("Grand Total") }} ({{ p.currency | e }})</th><td class="number"><strong>{{ "%.*f" | format(p.precision, p.total) }}</strong></td></tr>
-  </table>
-  <h2>{{ _("Purchase Terms") }}</h2>
-  <ol>{% for term in p.terms %}<li>{{ term | e }}</li>{% endfor %}</ol>
-  {% if p.additional %}<div class="multiline">{{ p.additional | e }}</div>{% endif %}
-  {% if p.payment %}<h2>{{ _("Payment Terms") }}</h2><div class="multiline">{{ p.payment | e }}</div>{% endif %}
-  <table class="signs">
-    <tr>{% for label in p.signatures %}<td>{{ label | e }}</td>{% endfor %}</tr>
-    <tr>{% for label, person in p.approval %}<td>{{ label | e }} &nbsp; {{ person | e }}</td>{% endfor %}</tr>
-  </table>
-  <footer id="footer-html" style="text-align: right; font-size: 9pt">
-    AKI-CG-001 <span class="visible-pdf"> · <span class="page"></span> / <span class="topage"></span></span>
-  </footer>
+  <div class="closing">
+    <table class="grid tail">
+      {{ item_columns() }}
+      <tr class="spacer">{% for column in p.columns %}<td>&nbsp;</td>{% endfor %}</tr>
+      {% if p.rounding %}{{ total_row(p.rounding_label, p.rounding) }}{% endif %}
+      {{ total_row(p.total_label, p.total, final=true) }}
+    </table>
+    <div class="terms">
+      <p>{{ p.terms_heading | e }}</p>
+      {% for term in p.terms %}<p>{{ term | e }}</p>{% endfor %}
+    </div>
+    <table class="signatures">
+      <colgroup><col style="width:33.56%"><col style="width:34.07%"><col style="width:32.37%"></colgroup>
+      <tr>{% for label in p.signatures %}<td>{{ label | e }}</td>{% endfor %}</tr>
+    </table>
+    <table class="approval">
+      <colgroup><col style="width:33.56%"><col style="width:34.07%"><col style="width:32.37%"></colgroup>
+      <tr>{% for label in p.approval %}<td>{{ label | e }}</td>{% endfor %}</tr>
+    </table>
+    <div class="document-number">{{ p.document_number | e }}</div>
+  </div>
 </div>
