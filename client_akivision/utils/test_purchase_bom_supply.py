@@ -149,6 +149,26 @@ class TestPurchasePrintLayout(TestCase):
 			self.assertEqual(data.company, "阿基视觉科技（东莞）有限公司")
 			self.assertEqual(data.english_name, "AKI VISION TECHNOLOGY (Dongguan) co., ltd")
 
+	def test_excel_header_height_keeps_all_lines_of_a_hyphenated_email(self):
+		from openpyxl import load_workbook
+
+		email = "supplier-coordination-and-shipping@example-industrial-distribution.test"
+		doc = frappe._dict(
+			name="PO-PRINT-QA", company="test", currency="CNY", docstatus=1, transaction_date="2026-12-30",
+			contact_email=email, grand_total=0, precision=lambda _field: 2,
+		)
+		with (
+			patch.object(frappe, "get_cached_doc", return_value=frappe._dict()),
+			patch.object(purchase_order_print, "_money_rows", return_value=[]),
+		):
+			data = purchase_order_print._data(doc)
+		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
+		sheet = book.active
+		self.assertEqual(sheet["I7"].value, email)
+		self.assertEqual(sheet.row_dimensions[5].height, 18)
+		self.assertGreaterEqual(sheet.row_dimensions[7].height, 48)
+		book.close()
+
 	def test_long_delivery_plan_continues_in_excel_and_keeps_pdf_closing_on_one_page(self):
 		from unicodedata import normalize
 
@@ -549,6 +569,9 @@ class TestPurchaseBomSupply(TestCase):
 		self.assertNotIn("Rock Niu", page)
 		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
 		sheet = book.active
+		header_cells = [sheet[cell] for cell in ("A5", "C5", "G5", "I5")]
+		self.assertEqual({(cell.alignment.horizontal, cell.alignment.indent) for cell in header_cells}, {("left", 1)})
+		self.assertEqual({cell.fill.fgColor.rgb for cell in header_cells[::2]}, {"FFF3F3F3"})
 		self.assertEqual((sheet["F11"].value, sheet["G11"].value), (113, 226))
 		self.assertEqual((sheet["A11"].value, sheet["A12"].value, sheet["F13"].value, sheet["G13"].value),
 			(1, None, "合计", 226))

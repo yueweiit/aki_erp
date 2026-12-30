@@ -47,8 +47,13 @@
 .aki-po .status { font-size: 9pt; vertical-align: middle; }
 .aki-po .department { padding: 0.65mm 0; }
 .aki-po .party { border: 1px solid #000; }
-.aki-po .party th, .aki-po .party td { border: 1px solid #d4d4d4; height: 5.4mm; }
-.aki-po .party th { text-align: right; }
+.aki-po .party th, .aki-po .party td {
+  border: 1px solid #d4d4d4;
+  height: 5.4mm;
+  padding: 0.5mm 1.8mm;
+  text-align: left;
+}
+.aki-po .party th { background: #f3f3f3; }
 .aki-po .items { margin-top: 3.5mm; }
 .aki-po .items thead { display: table-header-group; }
 .aki-po .items tr { page-break-inside: avoid; }
@@ -82,7 +87,7 @@
   <div class="department">{{ p.department | e }}</div>
   <table class="party">
     <colgroup>
-      <col style="width:17.24%"><col style="width:39.39%"><col style="width:19.30%"><col style="width:24.07%">
+      <col style="width:14%"><col style="width:43%"><col style="width:14%"><col style="width:29%">
     </colgroup>
     {% for left, value, right, other in p.header %}
     <tr>

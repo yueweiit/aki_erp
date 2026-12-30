@@ -309,13 +309,35 @@ def _data(doc):
 	)
 
 
-def _sheet_text_height(value, width, font_size):
-	# Excel cannot autofit merged rows. Estimate line wrapping for full-width CJK glyphs.
+def _sheet_wrapped_line_count(line, capacity):
+	"""Estimate where Excel and WPS wrap words and full-width text."""
+	lines = 1
+	line_width = last_break = 0
+	for char in line.rstrip():
+		width = _text_width(char)
+		is_space = char.isspace()
+		break_around = is_space or width == 2
+		if break_around:
+			last_break = line_width
+		if line_width + width > capacity:
+			lines += 1
+			line_width -= last_break or line_width
+			last_break = 0
+		if line_width or not is_space:
+			line_width += width
+		if break_around or char == "-":
+			last_break = line_width
+	return lines
+
+
+def _sheet_text_height(value, width, font_size, *, wrap_words=False):
+	# Excel cannot autofit merged rows, so estimate the height before writing the cells.
 	capacity = _line_capacity(width, font_size)
-	lines = sum(
-		max(1, ceil(sum(map(_text_width, line)) / capacity))
-		for line in str(value or "").split("\n")
-	)
+	text_lines = str(value or "").split("\n")
+	if wrap_words:
+		lines = sum(_sheet_wrapped_line_count(line, capacity) for line in text_lines)
+	else:
+		lines = sum(max(1, ceil(sum(map(_text_width, line)) / capacity)) for line in text_lines)
 	return min(409, lines * font_size * 1.3 + 2)
 
 
@@ -347,8 +369,8 @@ def _excel(data):
 	title = wb.add_format(style | {"bold": True, "font_size": 15, "align": "center", "top": 1})
 	company_name = wb.add_format(style | {"font_size": 13})
 	english_name = wb.add_format(style | {"font_name": "Arial"})
-	meta = grid | {"border_color": "#bcbcbc"}
-	meta_label = wb.add_format(meta | {"align": "right"})
+	meta = grid | {"border_color": "#bcbcbc", "align": "left", "indent": 1}
+	meta_label = wb.add_format(meta | {"bg_color": "#f3f3f3"})
 	meta_value = wb.add_format(meta)
 	terms_box = style | {"font_size": terms_size, "left": 1, "right": 1}
 	terms_start = wb.add_format(terms_box | {"top": 1})
@@ -378,14 +400,18 @@ def _excel(data):
 	set_height(31)
 	ws.merge_range(3, 0, 3, 9, data.department, plain)
 	set_height(15)
+	# One Excel indent level takes three half-width spaces at the sheet's font size.
+	header_indent_pixels = 2 * font_size
+	left_value_width = sum(widths[2:6]) - header_indent_pixels
+	right_value_width = sum(widths[8:10]) - header_indent_pixels
 	for index, (left, val, right, other) in enumerate(data.header, start=4):
 		ws.merge_range(index, 0, index, 1, left, meta_label)
 		ws.merge_range(index, 2, index, 5, val, meta_value)
 		ws.merge_range(index, 6, index, 7, right, meta_label)
 		ws.merge_range(index, 8, index, 9, other, meta_value)
 		set_height(max(
-			18, _sheet_text_height(val, sum(widths[2:6]), font_size),
-			_sheet_text_height(other, sum(widths[8:10]), font_size),
+			18, _sheet_text_height(val, left_value_width, font_size, wrap_words=True),
+			_sheet_text_height(other, right_value_width, font_size, wrap_words=True),
 		))
 	set_height(9)
 	ws.write_row(9, 0, data.columns, head)
