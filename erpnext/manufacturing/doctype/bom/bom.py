@@ -599,7 +599,7 @@ class BOM(WebsiteGenerator):
 				else:
 					rate = get_bom_item_rate(arg, self)
 
-					if not rate:
+					if not rate and notify:
 						if self.rm_cost_as_per == "Price List":
 							frappe.msgprint(
 								_("Price not found for item {0} in price list {1}").format(
@@ -607,7 +607,7 @@ class BOM(WebsiteGenerator):
 								),
 								alert=True,
 							)
-						elif notify:
+						else:
 							frappe.msgprint(
 								_("{0} not found for item {1}").format(self.rm_cost_as_per, arg["item_code"]),
 								alert=True,
