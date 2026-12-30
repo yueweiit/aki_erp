@@ -142,7 +142,7 @@ class TestPurchasePrintLayout(TestCase):
 			data = purchase_order_print._data(doc)
 			self.assertEqual((data.company, data.english_name), ("样张公司", "Sample Ltd"))
 			self.assertEqual(data.columns[6], "金额（USD）")
-			self.assertEqual([row[0] for row in data.rows], list(range(1, 8)))
+			self.assertEqual(data.rows, [])
 			company.custom_aki_po_legal_name = "  "
 			company.custom_aki_po_english_name = ""
 			data = purchase_order_print._data(doc)
@@ -158,7 +158,7 @@ class TestPurchasePrintLayout(TestCase):
 		items = [
 			dict(name=f"ITEM-{i}", item_code=f"REVITEM{i:02d}", item_name="镜片", uom="Pcs",
 				qty=1, net_amount=25)
-			for i in range(1, 8)
+			for i in range(1, 9)
 		]
 		items[-1].update(qty=55, net_amount=1375)
 		plans = [
@@ -168,7 +168,7 @@ class TestPurchasePrintLayout(TestCase):
 		]
 		doc = frappe.get_doc(dict(
 			doctype="Purchase Order", company="test", name="LONG-PO-OUTPUT", currency="CNY",
-			conversion_rate=1, docstatus=1, grand_total=1525, items=items, custom_delivery_plans=plans,
+			conversion_rate=1, docstatus=1, grand_total=1550, items=items, custom_delivery_plans=plans,
 		))
 		with patch.object(frappe, "get_cached_doc", return_value=frappe._dict()):
 			data = purchase_order_print._data(doc)
@@ -178,9 +178,9 @@ class TestPurchasePrintLayout(TestCase):
 		dates = [purchase_order_print._date(plan["planned_date"]) for plan in plans]
 		remarks = "\n".join(row[9] for row in detail_rows if row[9])
 		self.assertEqual(remarks.splitlines(), ["交付计划", *(f"{day} · 1" for day in dates)])
-		self.assertEqual([row[0] for row in detail_rows if row[0]], list(range(1, 8)))
-		self.assertEqual(sum(row[4] or 0 for row in detail_rows), 61)
-		self.assertEqual(sum(row[6] or 0 for row in detail_rows), 1525)
+		self.assertEqual([row[0] for row in detail_rows if row[0]], list(range(1, 9)))
+		self.assertEqual(sum(row[4] or 0 for row in detail_rows), 62)
+		self.assertEqual(sum(row[6] or 0 for row in detail_rows), 1550)
 		self.assertGreater(sum(bool(row[9]) for row in detail_rows), 1)
 		self.assertLess(max(sheet.row_dimensions[i].height for i in range(11, 11+len(data.rows))), 409)
 		workbook.close()
@@ -190,7 +190,7 @@ class TestPurchasePrintLayout(TestCase):
 		self.assertGreater(len(pages), 1)
 		all_text = "".join(pages)
 		self.assertTrue(all(all_text.count(f"{day}·1") == 1 for day in dates))
-		self.assertEqual(all_text.count("REVITEM07"), 1)
+		self.assertEqual(all_text.count("REVITEM08"), 1)
 		for label in ("合计", "采购条约", "月结60天", "AKI-CG-001"):
 			self.assertIn(label, pages[-1])
 			self.assertEqual(all_text.count(label), 1)
@@ -519,6 +519,8 @@ class TestPurchaseBomSupply(TestCase):
 		po.submit()
 
 	def test_print_pdf_and_excel_use_saved_transaction_tax_and_blank_signatures(self):
+		from collections import Counter, defaultdict
+
 		from openpyxl import load_workbook
 		from pypdf import PdfReader
 
@@ -534,6 +536,8 @@ class TestPurchaseBomSupply(TestCase):
 			page = frappe.get_print(po.doctype, po.name, print_format=purchase_order_print.FORMAT,
 				no_letterhead=1, doc=po)
 		self.assertEqual((data.rows[0][5:8], data.total), ([113, 226, "13%"], 226))
+		self.assertEqual([row[0] for row in data.rows], [1])
+		self.assertEqual(page.count('<tr class="item">'), 1)
 		fmt = frappe.get_meta("Purchase Order").default_print_format
 		self.assertEqual(fmt, purchase_order_print.FORMAT)
 		self.assertIn("文件编号：AKI-CG-001", page)
@@ -546,16 +550,30 @@ class TestPurchaseBomSupply(TestCase):
 		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
 		sheet = book.active
 		self.assertEqual((sheet["F11"].value, sheet["G11"].value), (113, 226))
-		self.assertEqual((sheet["A17"].value, sheet["A18"].value, sheet["F19"].value, sheet["G19"].value),
-			(7, None, "合计", 226))
+		self.assertEqual((sheet["A11"].value, sheet["A12"].value, sheet["F13"].value, sheet["G13"].value),
+			(1, None, "合计", 226))
 		self.assertEqual(sheet.print_title_rows, "$10:$10")
-		self.assertEqual(tuple(sheet[f"A{index}"].value for index in range(21, 32)), data.terms)
-		self.assertEqual([sheet[cell].value for cell in ("A35", "D35", "H35")], ["采购申请：", "审核：", "批准："])
+		self.assertEqual(tuple(sheet[f"A{index}"].value for index in range(15, 26)), data.terms)
+		self.assertEqual([sheet[cell].value for cell in ("A29", "D29", "H29")], ["采购申请：", "审核：", "批准："])
 		book.close()
 		purchase_order_print.download(po.name, "pdf")
 		self.assertTrue(frappe.response.filecontent.startswith(b"%PDF-"))
 		reader = PdfReader(BytesIO(frappe.response.filecontent))
 		self.assertEqual(len(reader.pages), 1)
+		# wkhtmltopdf paints collapsed borders as filled rectangles. Ignore strokes rounded to zero width.
+		horizontal_rules = defaultdict(set)
+		operations = reader.pages[0].get_contents().operations
+		for (args, operator), (_, next_operator) in zip(operations, operations[1:]):
+			if operator == b"re" and next_operator in (b"f", b"f*"):
+				x, y, width, height = map(float, args)
+				if width > 5 and 0 < height <= 2:
+					horizontal_rules[y].add((x, width))
+		page_rule_width = max((width for rule in horizontal_rules.values() for _, width in rule), default=0)
+		table_rules = Counter(len(rule) for rule in horizontal_rules.values()
+			if sum(width for _, width in rule) >= page_rule_width * 0.95)
+		self.assertGreaterEqual(table_rules[4], 5, "Supplier table borders")
+		self.assertGreaterEqual(table_rules[len(data.columns)], 5, "Item and total table borders")
+		self.assertGreaterEqual(table_rules[3], 4, "Signature and approval table borders")
 		self.assertTrue(build_response().headers["Content-Disposition"].startswith("attachment;"))
 		frappe.local.response = frappe._dict()
 		purchase_order_print.download(po.name, "pdf", inline=1)
@@ -601,7 +619,7 @@ class TestPurchaseBomSupply(TestCase):
 		self.assertIn("金额（USD）", page)
 		self.assertIn("90.40", page)
 		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
-		self.assertEqual((book.active["G10"].value, book.active["G11"].value, book.active["G19"].value),
+		self.assertEqual((book.active["G10"].value, book.active["G11"].value, book.active["G13"].value),
 			("金额（USD）", 90.4, 90.4))
 		book.close()
 
@@ -624,7 +642,7 @@ class TestPurchaseBomSupply(TestCase):
 			([113.05, 113.04], 0.01, 226.10))
 		book = load_workbook(BytesIO(purchase_order_print._excel(data)))
 		sheet = book.active
-		self.assertEqual((sheet["F19"].value, sheet["G19"].value, sheet["F20"].value, sheet["G20"].value),
+		self.assertEqual((sheet["F14"].value, sheet["G14"].value, sheet["F15"].value, sheet["G15"].value),
 			("舍入调整", 0.01, "合计", 226.10))
 		book.close()
 		page = PdfReader(BytesIO(purchase_order_print._pdf(data))).pages[-1].extract_text()

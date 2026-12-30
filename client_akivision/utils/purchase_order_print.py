@@ -23,7 +23,6 @@ DOCUMENT_NUMBER = "AKI-CG-001"
 PRINT_CONTEXT = "AKI Purchase Order Print"
 DEFAULT_COMPANY_NAME = "阿基视觉科技（东莞）有限公司"
 DEFAULT_ENGLISH_NAME = "AKI VISION TECHNOLOGY (Dongguan) co., ltd"
-MIN_ITEM_ROWS = 7
 COLUMN_WIDTHS = (4.54, 12.70, 16.32, 6.60, 7.31, 9.16, 11.00, 8.30, 9.87, 14.20)
 SHEET_WIDTH_PIXELS = 714
 SHEET_FONT_SIZE = 9
@@ -274,7 +273,6 @@ def _data(doc):
 	precision = doc.precision("grand_total")
 	total = flt(doc.grand_total, precision)
 	rounding = flt(total - fsum(row[6] for row in rows), precision)
-	padding = [[number, *([None] * 9)] for number in range(len(rows) + 1, MIN_ITEM_ROWS + 1)]
 	currency = "RMB" if doc.currency == "CNY" else doc.currency
 	return frappe._dict(
 		title=_print_label(DOCTYPE),
@@ -298,7 +296,7 @@ def _data(doc):
 			_print_label("Amount ({0})").format(currency), _print_label("Tax Rate"),
 			_print_label("Arrival Date"), _print_label("Remarks"),
 		],
-		column_widths=COLUMN_WIDTHS, rows=list(_rows_with_remarks(rows + padding)),
+		column_widths=COLUMN_WIDTHS, rows=list(_rows_with_remarks(rows)),
 		total=total, total_label=_print_label("Total"), rounding=rounding,
 		rounding_label=_print_label("Rounding Adjustment"),
 		precision=precision, price_precision=max(4, precision),
