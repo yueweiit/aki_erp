@@ -258,10 +258,11 @@ def allocate(doc, row, needed, reserve=True, planned=None, sales_rows=(), *, exi
 	return allocations
 
 
-def drafts(doc):
-	return frappe.db.sql("""SELECT DISTINCT dn.name,dn.custom_auto_fulfilment FROM `tabDelivery Note` dn
+def drafts(doc, *, lock=True):
+	query = """SELECT DISTINCT dn.name,dn.custom_auto_fulfilment FROM `tabDelivery Note` dn
 		JOIN `tabDelivery Note Item` i ON i.parent=dn.name WHERE dn.docstatus=0 AND i.against_sales_order=%s
-		ORDER BY dn.name FOR UPDATE""", doc.name, as_dict=True)
+		ORDER BY dn.name"""
+	return frappe.db.sql(query + (" FOR UPDATE" if lock else ""), doc.name, as_dict=True)
 
 
 def _draft_contents(doc):

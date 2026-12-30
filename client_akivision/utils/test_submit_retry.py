@@ -61,6 +61,20 @@ class TestSubmitRetry(unittest.TestCase):
 				submit_retry._retry(submit)
 		delay.assert_not_called()
 
+	def test_warehouse_confirmation_retries_on_a_stale_snapshot(self):
+		from client_akivision.utils import sales_warehouse
+
+		confirmation = {"confirmed": True, "already_confirmed": True}
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch.object(sales_warehouse, "_confirm_delivery_warehouse",
+				side_effect=[frappe.QueryDeadlockError(), confirmation]) as confirm,
+		):
+			self.assertEqual(sales_warehouse.confirm_delivery_warehouse("DN-1", "version-1"), confirmation)
+		self.assertEqual([call.args for call in confirm.call_args_list], [("DN-1", "version-1")] * 2)
+		self.state.db.rollback.assert_called_once()
+
 	def test_worker_retry_keeps_its_job_and_user(self):
 		job = object()
 		self.state.local.job = job
@@ -429,6 +443,14 @@ class TestSubmitRetry(unittest.TestCase):
 			self.callbacks.run()
 			lock.release.assert_called_once()
 		self.assertEqual(events, ["submit", "rollback", "rollback", "locked order", "busy Item", "rollback", "submit"])
+
+	def test_purchase_retries_read_bin_names_in_one_query_and_preserve_pair_order(self):
+		pairs = [("a", "WH"), ("B", "WH"), ("C", "WH"), ("Historical", "WH")]
+		balances = {pairs[1]: ("BIN-B",), pairs[0]: ("BIN-A",), pairs[3]: ("BIN-A",)}
+		with patch("erpnext.stock.stock_balance._get_bin_values", return_value=balances) as lookup:
+			self.assertEqual(submit_retry._purchase_bin_names(pairs), ("BIN-A", "BIN-B"))
+		lookup.assert_called_once()
+		self.assertEqual(lookup.call_args.args[2]["pairs"], tuple(pairs))
 
 	def test_receipt_retry_locks_purchase_order_warehouses_in_a_fresh_transaction(self):
 		items = [

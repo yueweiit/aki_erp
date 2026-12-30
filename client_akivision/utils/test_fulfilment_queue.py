@@ -111,6 +111,24 @@ class TestFulfilmentQueue(unittest.TestCase):
 			self.assertEqual(frappe.session.user, "Guest")
 			self.assertFalse(frappe.db.exists(fulfilment_queue.DOCTYPE, name))
 
+	def test_sales_draft_worker_receives_durable_record_without_changing_queued_arguments(self):
+		if frappe.db.db_type != "mariadb":
+			self.skipTest("Requires the MariaDB first draft path")
+		with (
+			patch.object(frappe.db, "after_commit", self.callbacks),
+			patch.object(frappe.db, "after_rollback", CallbackManager()),
+		):
+			name = fulfilment_queue.enqueue(fulfilment_queue.SALES_DRAFT, queue="short", sales_order="SO-1")
+			record = fulfilment_queue._read_record(name)
+			self.assertEqual(frappe.parse_json(record.arguments), {"sales_order": "SO-1"})
+			original = frappe.get_attr
+			worker = MagicMock()
+			with patch.object(frappe, "get_attr",
+				side_effect=lambda method: worker if method == fulfilment_queue.SALES_DRAFT else original(method)):
+				fulfilment_queue._execute_claimed(name, record)
+			worker.assert_called_once_with(sales_order="SO-1", durable_job=name)
+			self.assertFalse(frappe.db.exists(fulfilment_queue.DOCTYPE, name))
+
 	def test_savepoint_rollback_removes_only_its_dispatch(self):
 		with patch.object(frappe.db, "after_commit", self.callbacks), patch.object(frappe.db, "after_rollback", CallbackManager()):
 			first = fulfilment_queue.enqueue(receiving.process, queue="short", doctype="Purchase Order", name="TEST-KEEP")

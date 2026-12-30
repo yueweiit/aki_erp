@@ -288,6 +288,52 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertEqual(order.reload().items[0].delivered_qty, 4)
 		self.assertEqual(get_stock_balance(self.item.name, warehouse), 2)
 
+	def test_manual_delivery_draft_checks_all_source_orders_before_locking_the_note(self):
+		from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note
+
+		first = self.order(2)
+		second = self.order(3)
+		orders = sorted((first.name, second.name))
+		draft = make_delivery_note(orders[0], target_doc=make_delivery_note(orders[1]))
+		read_values = frappe.db.get_values
+		load_previous_note = draft.load_doc_before_save
+		events = []
+
+		def get_values(doctype, filters=None, *args, **kwargs):
+			if doctype == "Sales Order" and kwargs.get("for_update"):
+				events.append(("orders", filters["name"][1], kwargs["order_by"]))
+			return read_values(doctype, filters, *args, **kwargs)
+
+		def load_previous(*args, **kwargs):
+			events.append(("delivery",))
+			return load_previous_note(*args, **kwargs)
+
+		with (
+			patch.object(frappe.db, "get_values", side_effect=get_values),
+			patch.object(draft, "load_doc_before_save", side_effect=load_previous),
+		):
+			draft.insert()
+			self.assertEqual(events[:2], [("orders", orders, "name"), ("delivery",)])
+			events.clear()
+			draft.remarks = "Corrected dispatch instructions"
+			draft.save()
+			self.assertEqual(events[:2], [("orders", orders, "name"), ("delivery",)])
+
+	def test_bulk_delivery_draft_requires_warehouse_confirmation(self):
+		from erpnext.utilities.bulk_transaction import task
+
+		assigned = self.order(2)
+		pending = self.order_without_warehouse(2)
+		bulk_transaction = frappe.flags.bulk_transaction
+		try:
+			task(assigned.name, "Sales Order", "Delivery Note")
+			self.assertEqual(len(auto.drafts(assigned, lock=False)), 1)
+			with self.assertRaisesRegex(frappe.ValidationError, "Confirm the source warehouse"):
+				task(pending.name, "Sales Order", "Delivery Note")
+			self.assertFalse(auto.drafts(pending, lock=False))
+		finally:
+			frappe.flags.bulk_transaction = bulk_transaction
+
 	def test_pending_delivery_uses_saved_state_and_batches_stock_reads(self):
 		from erpnext.stock.utils import get_bin
 
@@ -921,14 +967,17 @@ class TestNativeRollout(unittest.TestCase):
 		company = frappe.get_doc("Company", self.company.name)
 		company.custom_aki_fulfilment_user = user
 		company.save()
-		order = self.order_without_warehouse(2)
-		self.assertFalse(order.has_permission("read", user=user))
-		result = auto.process(order.name)
-		self.assertFalse(result["delivery_note"])
-		draft = frappe.get_doc("Delivery Note", result["draft"])
-		self.assertEqual(draft.get(sales_warehouse.STATUS), sales_warehouse.AWAITING)
-		self.assertFalse(draft.items[0].warehouse)
-		self.assertFalse(order.has_permission("read", user=user))
+		for first_draft in (False, True):
+			with self.subTest(first_draft=first_draft):
+				order = self.order_without_warehouse(2)
+				self.assertFalse(order.has_permission("read", user=user))
+				result = (sales_warehouse._prepare_first_draft(order.name, order)
+					if first_draft else auto.process(order.name))
+				self.assertFalse(result["delivery_note"])
+				draft = frappe.get_doc("Delivery Note", result["draft"])
+				self.assertEqual(draft.get(sales_warehouse.STATUS), sales_warehouse.AWAITING)
+				self.assertFalse(draft.items[0].warehouse)
+				self.assertFalse(order.has_permission("read", user=user))
 
 	def test_warehouse_tasks_fall_back_to_service_user_without_other_operators(self):
 		user = self.isolated_fulfilment_service()

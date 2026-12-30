@@ -297,18 +297,23 @@ def _lock_ordered_bins_for_purchase_order(data, deadline):
 		return
 
 	default_warehouse = source.get("set_warehouse")
-	pairs = {
+	candidates = {
 		(item, warehouse or default_warehouse)
 		for _row, item, warehouse, _free in rows
-		if (warehouse or default_warehouse) and frappe.get_cached_value("Item", item, "is_stock_item")
+		if warehouse or default_warehouse
 	}
+	codes = {item for item, _warehouse in candidates}
+	if len(codes) > 1:
+		from client_akivision.utils.supply_stock import component_items
+
+		stock_codes = {code for code, item in component_items(codes).items() if item and item.is_stock_item}
+	else:
+		stock_codes = {code for code in codes if frappe.get_cached_value("Item", code, "is_stock_item")}
+	pairs = sorted(pair for pair in candidates if pair[0] in stock_codes)
 	warehouses = {warehouse for _, warehouse in pairs}
 	if any(frappe.get_cached_value("Warehouse", warehouse, "company") != company for warehouse in warehouses):
 		return
-	bins = []
-	for item, warehouse in sorted(pairs):
-		if balance := frappe.db.get_value("Bin", {"item_code": item, "warehouse": warehouse}, "name"):
-			bins.append(balance)
+	bins = _purchase_bin_names(pairs)
 	if not bins:
 		return
 	rate_items = set()
@@ -336,6 +341,23 @@ def _lock_ordered_bins_for_purchase_order(data, deadline):
 		return
 	for balance in bins:
 		lock_rows("SELECT name FROM `tabBin` WHERE name=%s", balance)
+
+
+def _purchase_bin_names(pairs):
+	if not pairs:
+		return ()
+	if len(pairs) == 1:
+		item, warehouse = pairs[0]
+		name = frappe.db.get_value("Bin", {"item_code": item, "warehouse": warehouse}, "name")
+		return (name,) if name else ()
+
+	from erpnext.stock.stock_balance import _get_bin_values
+
+	# Match pairs with the database collation and lock by the original order.
+	bins = _get_bin_values(pairs, """SELECT item_code,warehouse,name FROM `tabBin`
+		WHERE item_code IN %(items)s AND (item_code,warehouse) IN %(pairs)s""",
+		{"items": tuple(dict.fromkeys(item for item, _warehouse in pairs)), "pairs": tuple(pairs)}, "name")
+	return tuple(dict.fromkeys(bins[pair][0] for pair in pairs if pair in bins))
 
 
 def _receipt_order_items(items):

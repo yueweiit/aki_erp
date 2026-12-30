@@ -21,6 +21,7 @@ PENDING_FIELDS = ("pending_key", "creation", "modified")
 VERSION_EVENT_PREFIX = "aki-fulfilment-version:"
 SUPPLY_SCAN = "client_akivision.utils.supply_events.replan_affected"
 AVAILABLE_STOCK_SCAN = "client_akivision.utils.automatic_delivery.replan_items"
+SALES_DRAFT = "client_akivision.utils.sales_order_auto_fulfilment.create_draft_fulfilment_documents"
 SUPPLY_SCAN_BATCH_SIZE = 32
 SUPPLY_SCAN_ITEM_LIMIT = 100
 
@@ -229,6 +230,8 @@ def _execute_claimed(name, record, *, batch_scans=False):
 				frappe.get_attr(record.method)(**arguments)
 			except TRANSIENT_ERRORS as error:
 				raise _RecordConflict from error
+		elif record.method == SALES_DRAFT and frappe.db.db_type == "mariadb":
+			frappe.get_attr(record.method)(**arguments, durable_job=name)
 		else:
 			frappe.get_attr(record.method)(**arguments)
 		try:

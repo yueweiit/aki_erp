@@ -1,6 +1,6 @@
 """Defer warehouse selection on AKI orders until the warehouse team takes the delivery."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import frappe
 from frappe import _
@@ -156,15 +156,27 @@ class DeliveryWarehouseMixin:
 
 	def check_if_latest(self):
 		# Confirmation and workers always take the order lock before the delivery lock.
-		if self.is_new():
-			# A worker can already hold the source lock when inserting a draft.
-			return super().check_if_latest()
-		self.flags.pop("aki_locked_draft_source", None)
-		if self.get(SOURCE) and configured():
-			order = frappe.db.get_value("Sales Order", self.get(SOURCE), ["company", PENDING, CONFIRMED_ON])
-			if order and (order[1] or order[2]):
-				source = _lock_order(self.get(SOURCE), order[0])
-				self.flags.aki_locked_draft_source = (_LOCKED_DRAFT_SOURCE, source)
+		if not self.is_new():
+			self.flags.pop("aki_locked_draft_source", None)
+			if self.get(SOURCE) and configured():
+				order = frappe.db.get_value("Sales Order", self.get(SOURCE), ["company", PENDING, CONFIRMED_ON])
+				if order and (order[1] or order[2]):
+					source = _lock_order(self.get(SOURCE), order[0])
+					self.flags.aki_locked_draft_source = (_LOCKED_DRAFT_SOURCE, source)
+		if (
+			self.docstatus == 0
+			and getattr(self, "_action", None) != "discard"
+			and not awaiting_draft(self)
+			and configured()
+		):
+			# A draft can link an order through its items without a system source.
+			# Take those source locks before the delivery lock or naming series.
+			orders = sorted({row.against_sales_order for row in self.items if row.against_sales_order})
+			if orders:
+				frappe.db.get_values(
+					"Sales Order", {"name": ["in", orders], "company": self.company}, "name",
+					order_by="name", for_update=True,
+				)
 		return super().check_if_latest()
 
 
@@ -180,6 +192,9 @@ def before_validate_delivery(doc, method=None):
 		for row in doc.items:
 			if not row.warehouse:
 				row.warehouse = doc.set_warehouse
+	if doc.flags.ignore_validate:
+		# Native bulk mapping skips the regular validate hook.
+		guard_fulfilment(doc)
 
 
 def protect_order(doc, method=None):
@@ -482,7 +497,74 @@ def _validate_manual_delivery(doc, previous, order):
 	validate_source_warehouses((row.warehouse for row in doc.items), doc.company)
 
 
-def prepare_draft(order):
+def first_draft_candidate(order):
+	return bool(
+		order and order.get(PENDING) and not order.get(CONFIRMED_ON) and not order.get("set_warehouse")
+		and active_order(order) and regular_order(order, doctype="Sales Order")
+	)
+
+
+def try_first_draft(name, snapshot, durable_job):
+	"""Prepare an unassigned draft using only the source lock."""
+	from client_akivision.utils import automatic_delivery
+	from client_akivision.utils.submit_retry import _restart_read_transaction, run_job
+
+	attempts_left = 2
+
+	def prepare():
+		nonlocal attempts_left
+		if not frappe.db.sql("SELECT name FROM `tabAKI Fulfilment Job` WHERE name=%s FOR UPDATE", durable_job):
+			return {"skipped": True}
+		if not attempts_left:
+			return
+		attempts_left -= 1
+		try:
+			return _prepare_first_draft(name, snapshot)
+		except automatic_delivery.SalesSourceSnapshotChanged:
+			attempts_left = 0
+			raise
+
+	# Native numbering can conflict when two drafts use the same series. Retry
+	# once with a fresh snapshot. A changed source goes to the company-first flow.
+	# Lock the intent and source before any consistent read in the new transaction.
+	_restart_read_transaction()
+	return run_job(prepare)
+
+
+def _prepare_first_draft(name, snapshot):
+	from client_akivision.utils import automatic_delivery
+	from client_akivision.utils.auto_draft_read import notify_follow_up
+
+	if not frappe.db.sql("SELECT name FROM `tabSales Order` WHERE name=%s FOR UPDATE", name):
+		raise automatic_delivery.SalesSourceSnapshotChanged(name)
+	automatic = automatic_delivery.enabled(snapshot.company)
+	actor = automatic_delivery.service_user(snapshot.company) if automatic else nullcontext()
+	with actor:
+		order = frappe.get_doc("Sales Order", name, for_update=True)
+		automatic_delivery._check_delivery_order_snapshot(snapshot, order)
+		if (
+			order.company != snapshot.company or not first_draft_candidate(order) or order.get("packed_items")
+			or any(row.warehouse or flt(row.stock_reserved_qty) > 0 or flt(row.delivered_qty) > 0
+				for row in order.items)
+		):
+			raise automatic_delivery.SalesSourceSnapshotChanged(name)
+		automatic_delivery._check_delivery_item_snapshot(order)
+		if frappe.db.sql(
+			"""SELECT name FROM `tabStock Reservation Entry` WHERE voucher_type='Sales Order' AND voucher_no=%s
+			AND docstatus=1 AND reserved_qty>delivered_qty LIMIT 1""", name,
+		):
+			raise automatic_delivery.SalesSourceSnapshotChanged(name)
+		if automatic:
+			frappe.has_permission("Delivery Note", "create", throw=True)
+		else:
+			order.check_permission("read")
+		with draft_source_reader(order):
+			draft = prepare_draft(order, first_only=True)
+	notify_follow_up("Sales Order", name)
+	return {"draft": draft, "delivery_note": None, "work_orders": [], "issues": []}
+
+
+def prepare_draft(order, *, first_only=False):
 	"""Create one native Delivery Note while the caller holds the order lock."""
 	from erpnext.selling.doctype.sales_order.sales_order import make_delivery_note_from_order
 
@@ -493,7 +575,10 @@ def prepare_draft(order):
 		return None
 	existing = None
 	saved = {}
-	if open_drafts := automatic_delivery.drafts(order):
+	# Draft writers take the same source lock before saving their order links.
+	if open_drafts := automatic_delivery.drafts(order, lock=not first_only):
+		if first_only:
+			raise automatic_delivery.SalesSourceSnapshotChanged(order.name)
 		if len(open_drafts) != 1:
 			frappe.throw(_("Review existing delivery drafts before automatic fulfilment."))
 		existing = frappe.get_doc("Delivery Note", open_drafts[0].name, for_update=True)
@@ -547,6 +632,15 @@ def prepare_draft(order):
 
 @frappe.whitelist(methods=["POST"])
 def confirm_delivery_warehouse(delivery_note: str, modified: str):
+	from client_akivision.utils.submit_retry import _retry
+
+	# A concurrent confirmation can commit while this request waits for the
+	# source lock. Use a fresh snapshot so the second request can return the
+	# existing result without registering another dispatch.
+	return _retry(_confirm_delivery_warehouse, delivery_note, modified)
+
+
+def _confirm_delivery_warehouse(delivery_note, modified):
 	from client_akivision.utils import automatic_delivery, auto_draft_read, sales_order_auto_fulfilment
 
 	if not has_warehouse_role():
@@ -664,14 +758,22 @@ def guard_fulfilment(doc, method=None):
 	orders = sorted({name for name, _, _ in links if name})
 	if not orders:
 		return
-	sources = frappe.get_all("Sales Order", filters={"name": ["in", orders]}, fields=["name", PENDING, CONFIRMED_ON])
+	# A draft save may have waited for an order update. Validate against the
+	# current rows under the source locks instead of the earlier save snapshot.
+	lock_sources = doc.doctype == "Delivery Note" and doc.docstatus == 0
+	sources = frappe.db.get_values(
+		"Sales Order", {"name": ["in", orders]}, ["name", PENDING, CONFIRMED_ON],
+		as_dict=True, order_by="name", for_update=lock_sources,
+	)
 	if any(order.get(PENDING) for order in sources):
 		frappe.throw(_("Confirm the source warehouse on the delivery note first."))
 	confirmed = {order.name for order in sources if order.get(CONFIRMED_ON)}
 	locations = [(name, line, warehouse) for name, line, warehouse in links if name in confirmed and line and warehouse]
 	if locations:
-		rows = frappe.get_all("Sales Order Item", filters={"name": ["in", sorted({line for _, line, _ in locations})]},
-			fields=["name", "parent", "warehouse"])
+		rows = frappe.db.get_values(
+			"Sales Order Item", {"name": ["in", sorted({line for _, line, _ in locations})]},
+			["name", "parent", "warehouse"], as_dict=True, order_by="name", for_update=lock_sources,
+		)
 		chosen = {(row.parent, row.name): row.warehouse for row in rows}
 		if any(warehouse != chosen.get((name, line)) for name, line, warehouse in locations):
 			frappe.throw(_("Use the source warehouse confirmed for this sales order line."))

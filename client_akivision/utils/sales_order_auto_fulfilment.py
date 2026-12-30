@@ -41,16 +41,36 @@ def recalculate_sales_order_fulfilment(sales_order):
 	return {"queued": True, "sales_order": doc.name}
 
 
-def create_draft_fulfilment_documents(sales_order, notify_user=None):
+def create_draft_fulfilment_documents(sales_order, notify_user=None, *, durable_job=None):
 	"""Use opt-in automatic delivery, preserving the previous draft-only flow."""
-	from client_akivision.utils.automatic_delivery import enabled, process
-	from client_akivision.utils import sales_warehouse
+	from client_akivision.utils import automatic_delivery, sales_warehouse
 	from client_akivision.utils.auto_draft_read import notify_follow_up
 	from client_akivision.utils.supply_stock import lock_company
 
-	company = frappe.db.get_value("Sales Order", sales_order, "company")
-	if enabled(company):
-		return process(sales_order, notify_user)
+	if (
+		durable_job
+		and not frappe.db.transaction_writes
+		and getattr(frappe.local, "job", None)
+		and sales_warehouse.configured()
+		and not frappe.flags.aki_supply_planning_only
+	):
+		snapshot = frappe.db.get_value("Sales Order", sales_order, (
+			"company", "docstatus", "modified", "status", "set_warehouse", "custom_aki_fulfilment_paused",
+			sales_warehouse.PENDING, sales_warehouse.CONFIRMED_ON, *sales_warehouse.ORDER_SCOPE_FIELDS,
+		), as_dict=True)
+		company = snapshot and snapshot.company
+		if sales_warehouse.first_draft_candidate(snapshot) and not frappe.db.exists(
+			"Sales Order Item", {"parent": sales_order, "parenttype": "Sales Order",
+				"parentfield": "items", "warehouse": ["is", "set"]},
+		):
+			result = sales_warehouse.try_first_draft(sales_order, snapshot, durable_job)
+			if result is not None:
+				return result
+			company = frappe.db.get_value("Sales Order", sales_order, "company")
+	else:
+		company = frappe.db.get_value("Sales Order", sales_order, "company")
+	if automatic_delivery.enabled(company):
+		return automatic_delivery.process(sales_order, notify_user)
 	if sales_warehouse.uses_warehouse_workflow(sales_order):
 		lock_company(company)
 	doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
