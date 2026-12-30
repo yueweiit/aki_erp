@@ -12,6 +12,7 @@ DEFAULTS_PENDING = "custom_aki_pending_fulfilment_switches"
 SUPPLY_DEMAND_FIELD = "custom_aki_supply_demand"
 STOCK_BUILD_QTY = "custom_aki_stock_build_qty"
 PLAN_QUANTITY_BASIS = "custom_aki_plan_quantity_basis"
+SUPPLY_SUBMITTED = "custom_aki_supply_submitted_on"
 DEMAND_SOURCE_DOCTYPES = ("Work Order", "Material Request", "ToDo")
 
 
@@ -68,6 +69,9 @@ def ensure_schema():
 				search_index=1,
 			)
 		]
+	for doctype in ("Sales Order", "Work Order"):
+		fields[doctype].append(dict(fieldname=SUPPLY_SUBMITTED, label="Supply Submitted On",
+			fieldtype="Datetime", read_only=1, hidden=1, no_copy=1))
 	create_custom_fields(fields, update=True)
 	ensure_work_order_plan_schema()
 	frappe.db.add_index("AKI Supply Demand", ["company", "item_code", "warehouse"], "supply_stock_lookup")
@@ -147,6 +151,7 @@ def schema_ready():
 		("Sales Order", PLAN_SUPPLY_FIELD),
 		("Sales Order", INFER_SUPPLY_FIELD),
 		("AKI Supply Demand", "route_basis"),
+		("AKI Supply Demand", "root_work_order"),
 		*((doctype, SUPPLY_DEMAND_FIELD) for doctype in DEMAND_SOURCE_DOCTYPES),
 	]
 	return all(
@@ -191,6 +196,46 @@ def stamp_order(doc, method=None):
 		# Replanning an already submitted order must never opt it into new sourcing rules.
 		if doc.meta.has_field(INFER_SUPPLY_FIELD):
 			doc.set(INFER_SUPPLY_FIELD, doc.custom_aki_plan_supply)
+	stamp_supply_date(doc)
+
+
+def stamp_supply_date(doc, method=None):
+	from frappe.utils import now_datetime
+
+	if doc.meta.has_field(SUPPLY_SUBMITTED):
+		doc.set(SUPPLY_SUBMITTED, now_datetime())
+
+
+def protect_supply_date(doc, method=None):
+	if doc.meta.has_field(SUPPLY_SUBMITTED):
+		previous = doc.get_doc_before_save()
+		doc.set(SUPPLY_SUBMITTED, previous.get(SUPPLY_SUBMITTED) if previous else None)
+
+
+def is_independent(work):
+	return bool(work and not work.get("sales_order") and not work.get("custom_parent_work_order")
+		and not work.get(SUPPLY_DEMAND_FIELD))
+
+
+def independent_ready():
+	return bool(frappe.get_meta("AKI Supply Demand").has_field("root_work_order")
+		and frappe.get_meta("Work Order").has_field(SUPPLY_SUBMITTED)
+		and frappe.get_meta("Sales Order").has_field(SUPPLY_SUBMITTED))
+
+
+def standalone_root(work):
+	if not independent_ready():
+		return None
+	if is_independent(work):
+		return work.name
+	if work and work.get(SUPPLY_DEMAND_FIELD):
+		return frappe.db.get_value("AKI Supply Demand", work.get(SUPPLY_DEMAND_FIELD), "root_work_order")
+	return None
+
+
+def active_work(work, *, root=False):
+	return bool(work and (work.docstatus == 1 if root else work.docstatus < 2)
+		and work.status not in ("Closed", "Stopped", "Completed", "Cancelled"))
 
 
 def protect_source(doc, method=None):

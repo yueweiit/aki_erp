@@ -39,7 +39,18 @@ def _submit(operation, doc, *args):
 	doctype = data.get("doctype")
 	if doctype not in FULFILMENT_DOCUMENTS:
 		return operation(doc, *args)
-	return _retry(operation, doc, *args, lock_keys=_retry_keys(data), planning_company=_planning_company(data))
+	planning_company = _planning_company(data)
+	if doctype == "Work Order" and planning_company and not data.get("custom_aki_supply_demand"):
+		# Independent production also updates shared Bin balances. Acquire the
+		# company lock before the handler opens a stock or document snapshot.
+		if company := planning_company():
+			from client_akivision.utils.supply_stock import lock_company
+
+			_restart_read_transaction()
+			lock_company(company, wait_seconds=GATE_WAIT_SECONDS)
+	return _retry(
+		operation, doc, *args, lock_keys=_retry_keys(data), planning_company=planning_company,
+	)
 
 
 def _planning_company(data):
@@ -48,7 +59,7 @@ def _planning_company(data):
 		isinstance(value, str) and value for value in (name, company)
 	):
 		return None
-	if doctype != "Sales Order" and not data.get("custom_aki_supply_demand"):
+	if doctype == "Material Request" and not data.get("custom_aki_supply_demand"):
 		return None
 	return partial(_authorized_planning_company, doctype, name, company, data)
 
@@ -65,7 +76,10 @@ def _authorized_planning_company(doctype, name, company, data):
 	if doctype == "Sales Order":
 		if not (data.get("custom_aki_plan_supply") or supply_setup.enabled(company)):
 			return
-	elif not source.get("custom_aki_supply_demand"):
+	elif not source.get("custom_aki_supply_demand") and not (
+		doctype == "Work Order" and supply_setup.enabled(company) and supply_setup.is_independent(source)
+		and supply_setup.independent_ready()
+	):
 		return
 
 	return company

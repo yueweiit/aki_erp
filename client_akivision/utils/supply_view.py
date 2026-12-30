@@ -15,6 +15,10 @@ def show_plan_on_form(doc, method=None):
 	if not supply_setup.enabled(doc.get("company")):
 		return
 	managed = doc.get("custom_aki_plan_supply") or doc.get("custom_aki_supply_demand")
+	if (doc.doctype == "Work Order" and doc.docstatus == 1 and supply_setup.is_independent(doc)
+			and supply_setup.independent_ready()):
+		managed = True
+		doc.set_onload("aki_independent_supply", True)
 	if not managed and doc.doctype == "Work Order" and doc.get("custom_direct_component_supply"):
 		managed = frappe.db.exists(DEMAND, {"work_order": doc.name, "company": doc.company})
 	if managed:
@@ -166,7 +170,7 @@ def _set_methods(doc, demands, refs):
 				routes.add(d.route_choice)
 			elif not routes and basis in ("ItemPurchase", "BuyMaterial"):
 				routes.add("Purchase")
-			elif not routes and basis in ("ItemManufacture", "MakeOnly"):
+			elif not routes and basis in ("ItemManufacture", "MakeOnly", "PreferManufacture"):
 				routes.add("Manufacture")
 			if not basis and d.status == "Choose Source":
 				basis = "Confirm"
@@ -332,19 +336,13 @@ def _get_plan(doc, filters):
 
 def _check_open_gap(d):
 	"""Recheck live commitments while holding the company lock, before recording a decision."""
-	order = frappe.get_doc("Sales Order", d.sales_order, for_update=True)
-	row = next((r for r in order.items if r.name == d.sales_order_item), None)
+	order, row = supply_stock.demand_source(d)
 	if (
-		not row
-		or order.company != d.company
-		or order.docstatus != 1
-		or order.status in ("Closed", "Cancelled", "On Hold")
-		or order.get("custom_aki_fulfilment_paused")
-		or not order.get(supply_setup.PLAN_SUPPLY_FIELD)
-		or not fulfilment._is_production_candidate(row)
+		not order
+		or (row and not fulfilment._is_production_candidate(row))
 		or (
 			not d.work_order
-			and (row.item_code != d.item_code or (row.warehouse or order.set_warehouse) != d.warehouse)
+			and (not row or row.item_code != d.item_code or (row.warehouse or order.set_warehouse) != d.warehouse)
 		)
 	):
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
@@ -407,13 +405,15 @@ def choose_source(doctype, name, demand, route, revision=None):
 	lock_company(doc.company)
 	d = choose(doc, demand, route, revision)
 	if d:
-		from client_akivision.utils.supply_events import enqueue_order
+		from client_akivision.utils.supply_events import enqueue_demand
 
-		enqueue_order(d.sales_order)
+		enqueue_demand(d)
 	return True
 
 
 def _managed_order(wo):
+	if wo and supply_setup.enabled(wo.company) and (work := supply_setup.standalone_root(wo)):
+		return "Work Order", work
 	if not wo or not (
 		wo.get("custom_aki_supply_demand") or wo.get("sales_order") or wo.get("custom_root_work_order")
 	):
@@ -431,7 +431,7 @@ def _managed_order(wo):
 		if wo.get("custom_aki_supply_demand"):
 			frappe.throw(_("The source demand is inactive. Review its linked documents."))
 		return None
-	return root
+	return "Sales Order", root
 
 
 def manual_shortages(wo, selections, *, detailed=False):
@@ -443,13 +443,14 @@ def manual_shortages(wo, selections, *, detailed=False):
 	lock_company(wo.company)
 	if not supply_setup.enabled(wo.company):
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
-	from client_akivision.utils.automatic_delivery import process
+	root_type, root_name = root
+	source_field = "root_work_order" if root_type == "Work Order" else "sales_order"
 
 	rows = frappe.qb.get_query(
 		DEMAND,
 		filters={
 			"company": wo.company,
-			"sales_order": root,
+			source_field: root_name,
 			"work_order": wo.name,
 			"status": ["!=", "Released"],
 		},
@@ -482,7 +483,11 @@ def manual_shortages(wo, selections, *, detailed=False):
 		) and route != r.route_choice:
 			frappe.throw(_("Refresh the supply plan before selecting a source."))
 	created = set()
-	result = process(root) or {}
+	if root_type == "Work Order":
+		from client_akivision.utils.supply_work_orders import process
+	else:
+		from client_akivision.utils.automatic_delivery import process
+	result = process(root_name) or {}
 	for dt, key in (("Work Order", "work_orders"), ("Material Request", "material_requests")):
 		created.update((dt, name) for name in result.get(key, []))
 	out = dict(created=[], existing=[], unresolved=[])

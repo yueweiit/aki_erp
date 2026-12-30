@@ -9,7 +9,7 @@ from frappe import _
 from frappe.custom.doctype.custom_field.custom_field import create_custom_fields
 from frappe.query_builder.functions import Coalesce
 from frappe.utils import cint, flt
-from pypika.terms import ExistsCriterion
+from pypika.terms import Case, ExistsCriterion
 
 from client_akivision.utils import automatic_delivery, fulfilment_queue, quality_release, supply_setup, supply_stock
 from client_akivision.utils import purchase_receiving_automation as receiving
@@ -86,16 +86,29 @@ def _active_work_query(*, draft=False):
 	work = frappe.qb.DocType("Work Order")
 	demand = frappe.qb.DocType(DEMAND)
 	order = frappe.qb.DocType("Sales Order")
+	root = frappe.qb.DocType("Work Order").as_("independent_root")
+	parent = frappe.qb.DocType("Work Order").as_("component_work")
 	active = demand.status != "Released"
 	if supply_setup.has_stock_build_field():
 		active |= Coalesce(work[supply_setup.STOCK_BUILD_QTY], 0) > 0
+	sales_source = ((order.company == work.company) & (order.docstatus == 1)
+		& order.status.notin(("Closed", "On Hold", "Cancelled"))
+		& (Coalesce(order.custom_aki_fulfilment_paused, 0) == 0))
+	work_source = ((Coalesce(demand.sales_order, "") == "") & (root.company == work.company)
+		& (root.docstatus == 1) & root.status.isin(ACTIVE_WORK)
+		& (parent.company == work.company) & (parent.docstatus < 2)
+		& parent.status.notin(("Closed", "Stopped", "Completed", "Cancelled")))
+	root_name = Case().when(Coalesce(parent.custom_root_work_order, "") == "", parent.name).else_(
+		parent.custom_root_work_order
+	)
 	return (frappe.qb.from_(work).join(demand).on(demand.name == work[supply_setup.SUPPLY_DEMAND_FIELD])
-		.join(order).on(order.name == demand.sales_order).select(work.name).where(
+		.left_join(order).on(order.name == demand.sales_order)
+		.left_join(parent).on(parent.name == demand.work_order)
+		.left_join(root).on(root.name == root_name)
+		.select(work.name).where(
 			((work.docstatus == 0) if draft else ((work.docstatus == 1) & work.status.isin(ACTIVE_WORK)))
 			& (work.company == demand.company) & (work.production_item == demand.item_code) & active
-			& (order.company == work.company) & (order.docstatus == 1)
-			& order.status.notin(("Closed", "On Hold", "Cancelled"))
-			& (Coalesce(order.custom_aki_fulfilment_paused, 0) == 0)
+			& (sales_source | work_source)
 		))
 
 
@@ -120,11 +133,17 @@ def _sales_share(work, *, lock, demand=None):
 		demand = frappe.get_doc(DEMAND, work.custom_aki_supply_demand, for_update=lock)
 	if demand.status == "Released":
 		return 0
-	row = frappe.db.get_value("Sales Order Item", {"name": demand.sales_order_item,
-		"parent": demand.sales_order}, ["name", "item_code", "stock_qty", "delivered_qty", "conversion_factor"],
-		as_dict=True, for_update=lock)
-	if not row:
-		return 0
+	order = None
+	if demand.get("root_work_order"):
+		order, row = supply_stock.demand_source(demand, lock=lock)
+		if not order:
+			return 0
+	else:
+		row = frappe.db.get_value("Sales Order Item", {"name": demand.sales_order_item,
+			"parent": demand.sales_order}, ["name", "item_code", "stock_qty", "delivered_qty", "conversion_factor"],
+			as_dict=True, for_update=lock)
+		if not row:
+			return 0
 	parent = frappe.get_doc("Work Order", demand.work_order, for_update=lock) if demand.work_order else None
 	required = supply_stock.live_required_qty(demand, row, parent, lock=lock)
 	if required <= EPSILON:
@@ -132,9 +151,9 @@ def _sales_share(work, *, lock, demand=None):
 	refs, on_hand = demand.supplies, demand.stock_qty
 	if lock:
 		# A delivery, receipt or sibling work order can commit before replanning runs.
-		order = frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
+		order = order or frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
 		on_hand = supply_stock.current_demand_stock(demand, required, order)
-		ambiguous = sum(r.item_code == row.item_code for r in order.items) > 1
+		ambiguous = bool(row and sum(r.item_code == row.item_code for r in order.items) > 1)
 		refs = work_references(order, row, parent, demand, ambiguous)
 		refs.extend(r for r in demand.supplies if r.kind != "Production")
 	return next((qty for ref, qty in production_shares(required, on_hand, refs)

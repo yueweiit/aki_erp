@@ -1132,8 +1132,14 @@ after_install.append("client_akivision.utils.sample_loan_settings.ensure_schema"
 after_install.append("client_akivision.patches.v0_0_1.stabilize_sample_unit_identity.ensure_unique_index")
 after_migrate.append("client_akivision.utils.supply_setup.ensure_schema")
 scheduler_events["daily"].append("client_akivision.utils.supply_events.refresh_due_supply")
+scheduler_events["daily"].append("client_akivision.utils.supply_events.refresh_due_work_orders")
 _aki_add_event("Company", "validate", "client_akivision.utils.supply_setup.validate_company")
 _aki_add_event("Sales Order", "before_submit", "client_akivision.utils.supply_setup.stamp_order")
+_aki_add_event("Work Order", "before_submit", "client_akivision.utils.supply_setup.stamp_supply_date")
+for _dt in ("Sales Order", "Work Order"):
+	_aki_add_event(_dt, "before_validate", "client_akivision.utils.supply_setup.protect_supply_date")
+for _event in ("on_submit", "on_update_after_submit", "on_change", "on_cancel"):
+	_aki_add_event("Work Order", _event, "client_akivision.utils.supply_work_orders.changed")
 for _dt in ("Work Order", "Material Request"):
 	_aki_add_event(_dt, "before_validate", "client_akivision.utils.supply_setup.protect_source")
 for _dt, _events in {
@@ -1155,6 +1161,7 @@ _aki_add_event("Material Request", "on_update_after_submit", "client_akivision.u
 for _dt in ("BOM", "Item", "Item Price", "Supplier Quotation", "Item Supplier Pricing Rule"):
 	for _event in ("on_update", "on_cancel"):
 		_aki_add_event(_dt, _event, "client_akivision.utils.supply_events.master_changed")
+_aki_add_event("BOM", "on_update_after_submit", "client_akivision.utils.supply_events.master_changed")
 _aki_add_event("Purchase Order", "validate", "client_akivision.utils.supply_buying.validate_order")
 for _dt in ("Work Order", "Material Request"):
 	_aki_add_event(_dt, "before_submit", "client_akivision.utils.supply_events.validate_source")
@@ -1213,6 +1220,27 @@ scheduler_events["cron"].setdefault("*/10 * * * *", []).append("client_akivision
 
 after_install.append("client_akivision.utils.customer_documents.ensure_schema")
 after_migrate.append("client_akivision.utils.customer_documents.ensure_schema")
+after_install.append("client_akivision.utils.purchase_order_print.ensure_schema")
+after_migrate.append("client_akivision.utils.purchase_order_print.ensure_schema")
+jinja = {"methods": ["client_akivision.utils.purchase_order_print.get_purchase_order_print_data"]}
+doctype_js["Purchase Order"].append("public/js/purchase_order_print.js")
+_aki_add_event("Purchase Order", "onload", "client_akivision.utils.purchase_order_print.onload")
+_bom_fifo = "client_akivision.utils.bom_fifo_costs"
+after_install += [_bom_fifo + ".ensure_schema", "client_akivision.utils.bom_cost_permissions.ensure_schema"]
+after_migrate.insert(after_migrate.index("client_akivision.utils.bom_cost_permissions.ensure_schema"), _bom_fifo + ".ensure_schema")
+_aki_add_event("Company", "validate", _bom_fifo + ".company_validate")
+_aki_add_event("BOM", "before_validate", _bom_fifo + ".protect_audit_fields")
+_aki_add_event("BOM", "onload", _bom_fifo + ".onload")
+for _dt in ("Purchase Receipt", "Purchase Invoice", "Stock Entry", "Stock Reconciliation", "Delivery Note"):
+	for _event in ("on_submit", "on_cancel"):
+		_aki_add_event(_dt, _event, _bom_fifo + ".schedule")
+for _dt in ("Purchase Order", "BOM"):
+	for _event in ("on_submit", "on_update_after_submit", "on_cancel"):
+		_aki_add_event(_dt, _event, _bom_fifo + ".schedule")
+scheduler_events["daily"].append(_bom_fifo + ".nightly_refresh")
+for _dt in ("BOM", "Company"):
+	_script = doctype_js.get(_dt) or []
+	doctype_js[_dt] = ([_script] if isinstance(_script, str) else _script) + ["public/js/bom_fifo_costs.js"]
 _aki_add_event("Customer", "validate", "client_akivision.utils.customer_documents.validate_format")
 _aki_add_event("Delivery Note", "onload", "client_akivision.utils.customer_documents.onload")
 _aki_add_event("Delivery Note", "before_print", "client_akivision.utils.customer_documents.before_print")

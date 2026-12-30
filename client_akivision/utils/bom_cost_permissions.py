@@ -10,7 +10,11 @@ from frappe import _
 
 ROLE = "BOM Cost Viewer"
 PERMLEVEL = 1
-EXTRA_COST_FIELDS = {"BOM Operation": {"cost_per_unit", "base_cost_per_unit"}}
+EXTRA_COST_FIELDS = {
+	"BOM Operation": {"cost_per_unit", "base_cost_per_unit"},
+	"BOM": {"custom_aki_fifo_cost_detail", "custom_aki_fifo_cost_status", "custom_aki_fifo_cost_updated",
+		"custom_aki_fifo_cost_backup"},
+}
 
 
 def can_view_costs(user=None):
@@ -25,7 +29,7 @@ def cost_fields():
 	doctypes = {"BOM"} | {df.options for df in frappe.get_meta("BOM").get_table_fields()}
 	return {
 		dt: {df.fieldname for df in frappe.get_meta(dt).fields if df.fieldtype == "Currency"}
-		| EXTRA_COST_FIELDS.get(dt, set())
+		| {df.fieldname for df in frappe.get_meta(dt).fields if df.fieldname in EXTRA_COST_FIELDS.get(dt, ())}
 		for dt in doctypes
 	}
 
@@ -164,6 +168,7 @@ def reprice_changed_items(doc):
 def before_print(doc, method=None, print_settings=None):
 	if not can_view_costs():
 		doc.apply_fieldlevel_read_permissions()
+	doc.set("custom_aki_fifo_cost_backup", None)
 
 
 def redact(value, fields=None):

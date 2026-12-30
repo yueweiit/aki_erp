@@ -294,7 +294,10 @@ def _merge_supply_scans(name, owner, arguments, *, method=SUPPLY_SCAN):
 	)
 	completed = []
 	for row in rows:
-		more = frappe.parse_json(row.arguments)["items"]
+		other = frappe.parse_json(row.arguments)
+		if bool(other.get("supply_only")) != bool(arguments.get("supply_only")):
+			continue
+		more = other["items"]
 		combined = items.union(more)
 		if len(combined) > SUPPLY_SCAN_ITEM_LIMIT:
 			continue

@@ -11,7 +11,14 @@ COMPONENT_BATCH_SIZE = 48
 
 # Ignore obsolete claims immediately, including records paused before the release hook existed.
 ACTIVE_CLAIM = """NOT EXISTS (SELECT 1 FROM `tabSales Order` so WHERE so.name=d.sales_order
-	AND (so.docstatus!=1 OR so.status IN ('Closed','On Hold','Cancelled') OR so.custom_aki_fulfilment_paused=1))"""
+	AND (so.docstatus!=1 OR so.status IN ('Closed','On Hold','Cancelled') OR so.custom_aki_fulfilment_paused=1))
+	AND (COALESCE(d.sales_order,'')!='' OR EXISTS (
+		SELECT 1 FROM `tabWork Order` work JOIN `tabWork Order` root
+			ON root.name=COALESCE(NULLIF(work.custom_root_work_order,''),work.name)
+		WHERE work.name=d.work_order AND work.company=d.company AND work.docstatus<2
+			AND work.status NOT IN ('Closed','Stopped','Completed','Cancelled')
+			AND root.company=d.company AND root.docstatus=1
+			AND root.status NOT IN ('Closed','Stopped','Completed','Cancelled')))"""
 RESERVED_QTY = "GREATEST(reserved_qty-delivered_qty-transferred_qty-consumed_qty,0)"
 
 
@@ -28,7 +35,12 @@ class SupplyDemandLockMixin:
 	def check_if_latest(self):
 		# Native save locks the document before before_submit runs. Follow the
 		# same company-first order as replanning and batch generation.
-		if self.get("custom_aki_supply_demand"):
+		from client_akivision.utils import supply_setup
+
+		if self.get("custom_aki_supply_demand") or (
+			self.doctype == "Work Order" and supply_setup.is_independent(self)
+			and supply_setup.enabled(self.company) and supply_setup.independent_ready()
+		):
 			lock_company(self.company)
 		return super().check_if_latest()
 
@@ -325,7 +337,19 @@ def live_required_qty(demand, row, work, *, lock=True, for_choice=False):
 	"""Check the root line before approving a supply document or using a child work order."""
 	from client_akivision.utils.sales_order_auto_fulfilment import _get_pending_stock_qty
 	from client_akivision.utils.supply_planning import OPEN_WORK
-	from client_akivision.utils.supply_setup import plan_quantity_changed_at, remaining_stock_build
+	from client_akivision.utils.supply_setup import active_work, plan_quantity_changed_at, remaining_stock_build
+
+	if demand.get("root_work_order"):
+		root = (work if work and work.name == demand.root_work_order else
+			frappe.get_doc("Work Order", demand.root_work_order, for_update=lock))
+		if (not active_work(root, root=True) or not active_work(work) or work.company != demand.company
+				or (work.name != root.name and work.get("custom_root_work_order") != root.name)):
+			return 0
+		pending = sum(component_remaining(work, component) for component in work.required_items
+			if component.item_code == demand.item_code and component_source(work, component) == demand.warehouse)
+		if for_choice and abs(pending - flt(demand.required_qty)) > EPSILON:
+			frappe.throw(_("Refresh the supply plan before selecting a source."))
+		return min(flt(demand.required_qty), pending)
 
 	pending = _get_pending_stock_qty(row)
 	# Approval and transfers cap to the planned quantity. A decision must also catch an increase
@@ -378,11 +402,32 @@ def live_required_qty(demand, row, work, *, lock=True, for_choice=False):
 	return min(flt(demand.required_qty), pending)
 
 
+def demand_source(demand, *, lock=True):
+	"""Resolve the actual source document without fabricating a sales reference for production."""
+	from client_akivision.utils import supply_setup
+
+	if demand.get("root_work_order"):
+		root = frappe.get_doc("Work Order", demand.root_work_order, for_update=lock)
+		if (root.company == demand.company and supply_setup.is_independent(root)
+				and supply_setup.active_work(root, root=True) and supply_setup.enabled(root.company)):
+			return root, None
+		return None, None
+	if not demand.sales_order:
+		return None, None
+	order = frappe.get_doc("Sales Order", demand.sales_order, for_update=lock)
+	if (
+		order.company != demand.company or order.docstatus != 1 or order.status in ("Closed", "On Hold", "Cancelled")
+		or order.get("custom_aki_fulfilment_paused") or not order.get(supply_setup.PLAN_SUPPLY_FIELD)
+	):
+		return None, None
+	row = next((r for r in order.items if r.name == demand.sales_order_item), None)
+	return (order, row) if row else (None, None)
+
+
 def excess_supply(demand):
 	"""Guard approvals between an order change and its after-commit planning job."""
-	order = frappe.get_doc("Sales Order", demand.sales_order, for_update=True)
-	row = next((r for r in order.items if r.name == demand.sales_order_item), None)
-	if not row:
+	order, row = demand_source(demand)
+	if not order:
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
 	balance, _refs = current_supply_balance(demand, order, row)
 	return max(balance, 0)
@@ -396,7 +441,7 @@ def current_supply_balance(demand, order, row, *, for_choice=False):
 	live_required = live_required_qty(demand, row, work, for_choice=for_choice)
 
 	on_hand = current_demand_stock(demand, live_required, order)
-	ambiguous = sum(r.item_code == row.item_code for r in order.items) > 1
+	ambiguous = bool(row and sum(r.item_code == row.item_code for r in order.items) > 1)
 	works = work_references(order, row, work, demand, ambiguous)
 	work_qty = sum(r.qty + r.held_qty for r in works)
 	refs = purchase_coverage(demand, live_required - on_hand - work_qty)
@@ -562,7 +607,7 @@ class PurchaseCoverageInputs:
 		self.loaded.update(names)
 
 
-def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None, inputs=None):
+def purchase_coverage(demand, net_need, *, sales_idx=None, sales_submitted=None, displaced=None, inputs=None):
 	"""Dedicated requests and their POs form one chain. Only unbound, submitted PO lots are shared."""
 	po_rows = purchase_rows(demand)
 	po_names = tuple(p.name for p in po_rows) or ("",)
@@ -710,14 +755,25 @@ def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None, input
 		return refs
 	shared = {p.name for p in po_rows if not p.warehouse}
 	claims = defaultdict(list)
+	stamp = "d.creation"
+	order_join = ""
+	if sales_submitted:
+		from client_akivision.utils.supply_setup import SUPPLY_SUBMITTED
+
+		order_join = "LEFT JOIN `tabSales Order` s ON s.name=d.sales_order"
+		stamp = "COALESCE(s.creation,d.creation)"
+		if frappe.get_meta("Sales Order").has_field(SUPPLY_SUBMITTED):
+			stamp = f"COALESCE(s.{SUPPLY_SUBMITTED},s.creation,d.creation)"
 	for r in frappe.db.sql(
 		f"""SELECT a.name allocation,a.reference_row,a.batch_key,a.qty,a.held_qty,d.name,d.need_date,
-			d.sales_order,si.idx,d.incoming_qty,d.held_qty held_total,d.status,d.required_qty,d.arranged_qty,d.stock_qty
+			d.sales_order,si.idx,d.incoming_qty,d.held_qty held_total,d.status,d.required_qty,d.arranged_qty,d.stock_qty,
+			{stamp} AS submitted
 		FROM `tabAKI Supply Allocation` a JOIN `tabAKI Supply Demand` d ON d.name=a.parent
 		LEFT JOIN `tabSales Order Item` si ON si.name=d.sales_order_item AND si.parent=d.sales_order
+		{order_join}
 		WHERE a.kind='Incoming' AND a.reference_row IN %s AND d.company=%s AND d.item_code=%s
 			AND d.status!='Released' AND {ACTIVE_CLAIM}
-		ORDER BY d.need_date,d.sales_order,si.idx,d.creation,d.name,a.idx FOR UPDATE""",
+		ORDER BY d.need_date,submitted,d.sales_order,si.idx,d.creation,d.name,a.idx FOR UPDATE""",
 		(po_names, demand.company, demand.item_code),
 		as_dict=True,
 	):
@@ -726,7 +782,8 @@ def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None, input
 		if date > getdate(demand.need_date) or date < getdate(today()):
 			qty = 0
 		take, take_held = _allocate_lot(
-			demand, remaining, qty, held, claims[row, batch], sales_idx, displaced if row in shared else None
+			demand, remaining, qty, held, claims[row, batch], sales_idx, displaced if row in shared else None,
+			sales_submitted=sales_submitted,
 		)
 		if take + take_held > EPSILON:
 			refs.append(reference("Incoming", "Purchase Order", parent, row, take, take_held, batch))
@@ -736,7 +793,7 @@ def purchase_coverage(demand, net_need, *, sales_idx=None, displaced=None, input
 	return refs
 
 
-def _allocate_lot(demand, remaining, qty, held, claims, sales_idx, displaced):
+def _allocate_lot(demand, remaining, qty, held, claims, sales_idx, displaced, *, sales_submitted=None):
 	"""A posted receipt stays with its holder. Only planning may move unreceived units."""
 	# A receipt can post before its planning job runs. Respect existing held allocations first,
 	# then credit newly posted units to the original claimants in sales-line order.
@@ -757,7 +814,8 @@ def _allocate_lot(demand, remaining, qty, held, claims, sales_idx, displaced):
 			displaced.append((r, 0, posted))
 		if (
 			displaced is not None and sales_idx and r.idx and unreceived > EPSILON
-			and (getdate(r.need_date), r.sales_order, r.idx) > (getdate(demand.need_date), demand.sales_order, sales_idx)
+			and (getdate(r.need_date), str(r.get("submitted") or ""), r.sales_order, r.idx)
+			> (getdate(demand.need_date), str(sales_submitted or ""), demand.sales_order, sales_idx)
 		):
 			later.append((r, unreceived))
 	take_held = min(remaining, max(available_held, 0))

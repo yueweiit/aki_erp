@@ -36,15 +36,17 @@ def demand_key(sales_row, work, item, warehouse):
 
 
 def get_demand(order, row, work, item, warehouse):
-	key = demand_key(row.name, work and work.name, item, warehouse)
+	root = order.name if order.doctype == "Work Order" else None
+	key = demand_key(row.name if row else f"Work Order:{root}", work and work.name, item, warehouse)
 	if frappe.db.get_value(DEMAND, key, "name", for_update=True):
 		return frappe.get_doc(DEMAND, key, for_update=True)
 	d = frappe.new_doc(DEMAND)
 	d.update(
 		dict(
 			company=order.company,
-			sales_order=order.name,
-			sales_order_item=row.name,
+			sales_order=order.name if row else None,
+			sales_order_item=row.name if row else None,
+			root_work_order=root,
 			work_order=work and work.name,
 			item_code=item,
 			warehouse=warehouse,
@@ -175,7 +177,7 @@ def sync_review(d):
 def _legacy_waiting(order, d):
 	"""A temporary release, full coverage or review cannot resolve a pending manual decision."""
 	return (
-		not order.get(supply_setup.INFER_SUPPLY_FIELD)
+		order.doctype == "Sales Order" and not order.get(supply_setup.INFER_SUPPLY_FIELD)
 		and not d.route_choice
 		and (d.status == "Choose Source" or d.get("route_basis") == "Legacy")
 	)
@@ -228,7 +230,8 @@ def release(d, reason=None, *, keep_waiting=False):
 
 
 def release_unused(order, seen=(), sales_rows=None):
-	filters = {"sales_order": order.name, "status": ["!=", "Released"]}
+	source = "root_work_order" if order.doctype == "Work Order" else "sales_order"
+	filters = {"company": order.company, source: order.name, "status": ["!=", "Released"]}
 	if sales_rows is not None:
 		filters["sales_order_item"] = ["in", list(sales_rows)]
 	freed = set()
@@ -249,6 +252,7 @@ def release_unused(order, seen=(), sales_rows=None):
 			items=sorted(freed),
 			queue="default",
 			coalesce_company=order.company,
+			**({"supply_only": True} if frappe.flags.aki_supply_planning_only else {}),
 		)
 
 
@@ -307,7 +311,7 @@ def create_request(d, order, info):
 			custom_production_shortage_request=1,
 			custom_layered_work_order=d.work_order,
 			custom_shortage_source_work_order=d.work_order,
-			custom_shortage_source_sales_order=order.name,
+			custom_shortage_source_sales_order=d.sales_order,
 		)
 	)
 	mr.custom_preferred_supplier = frappe.db.get_value(
@@ -387,17 +391,22 @@ def arrange(d, order, row, work, ancestors, result, *, waiting=False):
 		lock=True,
 		order=order,
 		paths={d.name: tuple(reversed(ancestors))},
-		sales_boms={row.name: row.get("bom_no")},
+		sales_boms={row.name: row.get("bom_no")} if row else {},
 	)[d.name]
 	route, d.route_basis, error = supply_routing.decide(
-		source, d.route_choice, infer=order.get(supply_setup.INFER_SUPPLY_FIELD), waiting=waiting
+		source, d.route_choice, infer=bool(d.get("root_work_order") or order.get(supply_setup.INFER_SUPPLY_FIELD)),
+		waiting=waiting,
 	)
 	if error:
 		mark_review(d, error)
 		return
 	if not route:
 		d.status = "Choose Source"
-		d.reason = _("Choose whether to purchase or manufacture this shortage.")
+		d.reason = (
+			source.bom_error if source.bom_error else
+			_("Submit an active BOM to resume manufacturing.") if d.route_basis == "Finished" else
+			_("Choose whether to purchase or manufacture this shortage.")
+		)
 		return
 	if route == "Purchase":
 		ref = create_request(d, order, source.item)
@@ -501,7 +510,9 @@ def plan_line(
 		production = work_references(order, row, work, d, ambiguous)
 		net = required - d.stock_qty - sum(r.qty + r.held_qty for r in production)
 		refs = production + stock.purchase_coverage(
-			d, net, sales_idx=row.idx, displaced=displaced, inputs=coverage_inputs
+			d, net, sales_idx=row.idx if row else None,
+			sales_submitted=(order.get(supply_setup.SUPPLY_SUBMITTED) or order.creation) if row else None,
+			displaced=displaced, inputs=coverage_inputs,
 		)
 		for ref in refs:
 			d.append("supplies", ref)
@@ -535,7 +546,7 @@ def plan_line(
 			d.route_basis = previous_basis
 	except (frappe.ValidationError, frappe.PermissionError) as exc:
 		mark_review(d, frappe.utils.strip_html(str(exc)))
-	if waiting:
+	if waiting and d.route_basis not in ("ItemManufacture", "MakeOnly", "PreferManufacture"):
 		d.route_basis = "Legacy"
 	previous = save_demand(d, previous, quantity_changed_at=quantity_changed_at)
 	if displaced:
@@ -588,6 +599,11 @@ def plan_components(
 			continue
 		remaining = stock.component_remaining(work, component, unused_output=unused_output)
 		grouped[(component.item_code, stock.component_source(work, component))] += remaining
+	if row and grouped:
+		from client_akivision.utils import supply_work_orders
+
+		supply_work_orders.earlier(order.company, {code for (code, _warehouse), qty in grouped.items() if qty > EPSILON},
+			material_date, supply_work_orders.submitted_at(order), order.name)
 	for (code, warehouse), qty in grouped.items():
 		if qty > EPSILON:
 			plan_line(

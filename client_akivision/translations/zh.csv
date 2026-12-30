@@ -3426,3 +3426,58 @@ Source warehouse confirmed for sales order {0}.,已确认销售订单 {0} 的发
 Confirm the source warehouse on the delivery note first.,请先在送货单上确认发料仓。
 Use the source warehouse confirmed for this sales order line.,请使用该销售订单明细已确认的发料仓。
 Confirm Sales Delivery Warehouse,确认销售送货发料仓
+Independent Root Work Order,独立根工单
+Supply Submitted On,备料提交时间
+Manufacture preferred with a valid BOM,已有有效 BOM，优先自制
+Submit an active BOM to resume manufacturing.,提交有效 BOM 后自动重算生产缺口。
+Enable sales supply planning before reviewing unfulfilled orders.,请先启用自动备料，再查看未结订单。
+Review unfulfilled orders,核对未结订单
+Download Detail Template,下载明细模板
+Purchase Order Output,采购单输出
+Print Purchase Order,打印采购订单
+Download PDF,下载 PDF
+Purchase Print Company Name,采购单打印公司全称
+Purchase Print English Name,采购单打印公司英文名
+Purchase price access is required.,需要采购价格查看权限。
+Purchase order Excel output is not permitted.,当前账号无权导出这张采购订单。
+This purchase order status cannot be printed.,当前打印设置不允许输出此状态的采购订单。
+The purchase order tax breakdown could not be calculated. Review the order totals.,无法复核采购订单的分项税额，请检查订单税费和合计。
+Tax-inclusive Unit Price,含税单价
+Tax-inclusive Amount,含税金额
+Purchase Order No.,采购订单号
+Purchasing Department,采购部
+Issuing Department,发行部门
+Purchase Terms,采购条款
+Supplier Confirmed Delivery Date,供应商回复交期
+Supplier Signature,供应商确认签章
+Purchasing Requester,采购申请
+Approved By,批准
+"Identify the purchase order, item code and quantity on the delivery note and packaging.",送货单及包装注明采购订单号、物料编码及数量。
+Confirm the delivery schedule with the purchasing department and report any changes promptly.,请与采购部确认交付日期。交付计划变更时，请及时通知。
+Goods must meet the specifications and inspection requirements stated in this order.,货物应符合本订单约定的规格和检验要求。
+Arrange return or replacement of rejected goods with the purchasing department.,不合格品由供应商与采购部确认退换安排。
+Invoice after reconciliation and follow the payment terms stated on this order.,对账确认后开票，按照本订单约定付款。
+Purchase FIFO BOM Cost,BOM 采购先进先出成本
+Purchase FIFO Cost Sources,采购成本来源
+Purchase FIFO Cost Status,采购成本完整状态
+Purchase FIFO Cost Updated,采购成本更新时间
+Previous BOM Cost Snapshot,切换前 BOM 成本记录
+Invalid cost action.,该成本操作无效。
+Purchase FIFO BOM costing enabled.,已启用 BOM 采购先进先出成本。
+Purchase FIFO BOM costing restored to the previous method.,已恢复原 BOM 取价方式。
+Restore Previous Cost Method,恢复原取价方式
+Enable Purchase FIFO BOM Cost,启用采购先进先出成本
+Restore the previous pricing method on BOMs affected by purchase FIFO costing for this company?,恢复本公司已按采购先进先出取价的 BOM 成本？
+Cannot restore BOM costs because BOM dependencies contain a cycle.,BOM 之间存在循环引用，无法恢复成本。
+Apply the previewed purchase FIFO method to active BOMs for this company?,按预览口径切换本公司在用 BOM 的材料成本？
+BOM cost update queued.,BOM 成本更新已加入队列。
+Previous Material Cost,原材料成本
+FIFO Material Cost,先进先出材料成本
+Previous Total Cost,原总成本
+FIFO Total Cost,先进先出总成本
+Missing / Unpriced Stock,缺量 / 无价数量
+Unpriced,无价
+Unpriced Stock,无价数量
+Purchase Batches,采购批次
+Review referenced BOMs,请核对引用的 BOM
+Rounding Adjustment,舍入调整

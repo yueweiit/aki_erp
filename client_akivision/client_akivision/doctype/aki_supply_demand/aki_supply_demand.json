@@ -14,6 +14,7 @@
   "company",
   "sales_order",
   "sales_order_item",
+  "root_work_order",
   "work_order",
   "item_code",
   "warehouse",
@@ -51,6 +52,13 @@
    "fieldname": "sales_order_item",
    "label": "Sales Order Item",
    "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "root_work_order",
+   "label": "Independent Root Work Order",
+   "fieldtype": "Data",
+   "search_index": 1,
    "read_only": 1
   },
   {

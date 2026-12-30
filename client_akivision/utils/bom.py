@@ -111,21 +111,69 @@ def validate_bom(doc):
 class AkivisionBOMMixin(Document):
 	"""Keep the standard BOM controller while replacing only first-version naming."""
 
+	def get_rm_rate(self, arg, notify=True):
+		# Missing prices are shown in the authorized cost summary. Validation
+		# of items, units, structure and price configuration still runs.
+		from client_akivision.utils.bom_fifo_costs import applies
+
+		if applies(self):
+			return 0
+		return super().get_rm_rate(arg, notify=False)
+
 	def calculate_rm_cost(self, save=False):
+		from client_akivision.utils import bom_fifo_costs
 		from client_akivision.utils.bom_cost_permissions import reprice_changed_items
 
+		if bom_fifo_costs.applies(self):
+			self.flags.akivision_reprice_items = []
+			return bom_fifo_costs.prepare_amounts(self, save=save)
 		reprice_changed_items(self)
 		return super().calculate_rm_cost(save=save)
+
+	def calculate_exploded_cost(self):
+		from client_akivision.utils import bom_fifo_costs
+
+		if bom_fifo_costs.applies(self):
+			return bom_fifo_costs.exploded_amounts(self, save=True)
+		return super().calculate_exploded_cost()
+
+	def calculate_cost(self, save_updates=False, update_hour_rate=False):
+		from client_akivision.utils import bom_fifo_costs
+
+		super().calculate_cost(save_updates=save_updates, update_hour_rate=update_hour_rate)
+		if not save_updates and bom_fifo_costs.applies(self):
+			bom_fifo_costs.exploded_amounts(self)
+
+	@frappe.whitelist()
+	def update_cost(self, update_parent=True, from_child_bom=False, update_hour_rate=True, save=True):
+		from client_akivision.utils import bom_fifo_costs
+
+		if not bom_fifo_costs.applies(self):
+			return super().update_cost(update_parent, from_child_bom, update_hour_rate, save)
+		return super().update_cost(False, from_child_bom, update_hour_rate, save)
+
+	def update_parent_cost(self):
+		from client_akivision.utils import bom_fifo_costs
+
+		if bom_fifo_costs.enabled(self.company):
+			return bom_fifo_costs.schedule(self)
+		return super().update_parent_cost()
 
 	def run_method(self, method, *args, **kwargs):
 		# The native controller RPC writes with db_update(), bypassing save hooks.
 		# Guard only the HTTP entry; internal costing keeps its normal lifecycle.
 		if method == "update_cost" and getattr(frappe.local, "request", None):
 			self.check_permission("write")
+			from client_akivision.utils import bom_fifo_costs
 			from client_akivision.utils.bom_cost_permissions import preserve_cost_inputs
 			if not self.is_new():
 				self._doc_before_save = frappe.get_doc("BOM", self.name)
+			bom_fifo_costs.protect_audit_fields(self)
 			preserve_cost_inputs(self)
+			if bom_fifo_costs.applies(self):
+				# Direct RPCs can preview edits. Validated save/submit and
+				# the price refresh job are the cost-writing entry points.
+				kwargs.update(update_parent=False, save=False)
 		return super().run_method(method, *args, **kwargs)
 
 	def autoname(self):

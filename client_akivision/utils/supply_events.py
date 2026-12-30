@@ -1,5 +1,7 @@
 """Wake affected sales lines after native documents commit. No synthetic inventory transactions."""
 
+from contextlib import contextmanager
+
 import frappe
 from frappe import _
 from frappe.utils import flt
@@ -7,7 +9,17 @@ from frappe.utils import flt
 from client_akivision.utils import fulfilment_queue, supply_setup
 from client_akivision.utils.supply_planning import DEMAND, release_unused
 from client_akivision.utils.purchase_destination import matches_demand
-from client_akivision.utils.supply_stock import ACTIVE_CLAIM, EPSILON, excess_supply, lock_company
+from client_akivision.utils.supply_stock import ACTIVE_CLAIM, EPSILON, demand_source, excess_supply, lock_company
+
+
+@contextmanager
+def planning_only(enabled=True):
+	previous = frappe.flags.aki_supply_planning_only
+	frappe.flags.aki_supply_planning_only = bool(previous or enabled)
+	try:
+		yield
+	finally:
+		frappe.flags.aki_supply_planning_only = previous
 
 
 def changed(doc, method=None):
@@ -82,24 +94,44 @@ def changed(doc, method=None):
 		)
 
 
-def enqueue_order(order, *, bulk=False, company=None):
+def enqueue_order(order, *, bulk=False, company=None, supply_only=False):
+	options = {"supply_only": True} if supply_only or frappe.flags.aki_supply_planning_only else {}
 	if bulk:
 		company = company or frappe.db.get_value("Sales Order", order, "company")
 		if not company:
 			return
 		fulfilment_queue.enqueue("client_akivision.utils.automatic_delivery.process", sales_order=order,
-			background_queue="default", queue="default", coalesce_company=company)
+			background_queue="default", queue="default", coalesce_company=company, **options)
 		return
 	fulfilment_queue.enqueue(
 		"client_akivision.utils.automatic_delivery.process",
 		sales_order=order,
 		queue="short",
+		**options,
 	)
+
+
+def enqueue_demand(demand, *, bulk=False):
+	if demand.get("root_work_order"):
+		from client_akivision.utils.supply_work_orders import enqueue
+
+		return enqueue(demand.root_work_order, demand.company, queue="default" if bulk else "short")
+	if bulk:
+		return enqueue_order(demand.sales_order, bulk=True, company=demand.company)
+	return enqueue_order(demand.sales_order)
 
 
 def earlier_lines(order, after=None):
 	"""Unassigned purchase lots are shared across warehouses of the same company."""
-	from client_akivision.utils import sales_warehouse
+	from client_akivision.utils import sales_warehouse, supply_work_orders
+
+	stamp = supply_setup.SUPPLY_SUBMITTED
+	has_stamp = frappe.get_meta("Sales Order").has_field(stamp)
+	submitted = f"COALESCE(so.{stamp},so.creation)" if has_stamp else "so.creation"
+	if after and len(after) == 3:
+		# In-flight jobs can retain the previous three-part cursor.
+		prior = frappe.db.get_value("Sales Order", after[1], [stamp, "creation"] if has_stamp else ["creation"], as_dict=True)
+		after = (after[0], (prior.get(stamp) or prior.creation) if prior else after[0], after[1], after[2])
 
 	items = sorted({
 		row.item_code for row in order.items
@@ -111,7 +143,8 @@ def earlier_lines(order, after=None):
 	return frappe.db.sql(
 		f"""SELECT si.name, so.name sales_order, si.idx, si.item_code,
 			COALESCE(NULLIF(si.warehouse,''),so.set_warehouse) warehouse,
-			COALESCE(si.delivery_date,so.delivery_date) need_date
+			COALESCE(si.delivery_date,so.delivery_date) need_date,
+			{submitted} submitted
 		FROM `tabSales Order Item` si JOIN `tabSales Order` so ON si.parent=so.name
 		WHERE so.company=%(company)s AND so.name!=%(order)s AND so.docstatus=1 AND so.custom_aki_plan_supply=1
 		{warehouse_ready}
@@ -121,18 +154,21 @@ def earlier_lines(order, after=None):
 		AND NOT EXISTS (SELECT 1 FROM `tabProduct Bundle` pb WHERE pb.name=si.item_code AND pb.disabled=0)
 		AND EXISTS (SELECT 1 FROM `tabSales Order Item` t WHERE t.parent=%(order)s
 			AND t.item_code=si.item_code AND t.qty>t.delivered_qty AND t.delivered_by_supplier=0
-			AND (COALESCE(si.delivery_date,so.delivery_date),so.name,si.idx)
-				<(COALESCE(t.delivery_date,%(date)s),%(order)s,t.idx))
-		AND (COALESCE(si.delivery_date,so.delivery_date),so.name,si.idx)>(%(after_date)s,%(after_order)s,%(after_idx)s)
-		ORDER BY need_date, so.name, si.idx LIMIT 21 FOR UPDATE""",
+			AND (COALESCE(si.delivery_date,so.delivery_date),{submitted},so.name,si.idx)
+				<(COALESCE(t.delivery_date,%(date)s),%(submitted)s,%(order)s,t.idx))
+		AND (COALESCE(si.delivery_date,so.delivery_date),{submitted},so.name,si.idx)
+			>(%(after_date)s,%(after_submitted)s,%(after_order)s,%(after_idx)s)
+		ORDER BY need_date,submitted,so.name,si.idx LIMIT 21 FOR UPDATE""",
 		dict(
 			company=order.company,
 			order=order.name,
 			items=tuple(items),
 			date=order.delivery_date,
+			submitted=supply_work_orders.submitted_at(order),
 			after_date=after[0] if after else "1000-01-01",
-			after_order=after[1] if after else "",
-			after_idx=after[2] if after else 0,
+			after_submitted=after[1] if after else "1000-01-01",
+			after_order=after[2] if after else "",
+			after_idx=after[3] if after else 0,
 		),
 		as_dict=True,
 	)
@@ -151,14 +187,16 @@ def refresh_due_supply(after=""):
 		as_dict=True,
 	)
 	for order in rows:
-		enqueue_order(order.sales_order, bulk=True, company=order.company)
+		enqueue_order(order.sales_order, bulk=True, company=order.company, supply_only=True)
 	if len(rows) == 100:
 		fulfilment_queue.enqueue(refresh_due_supply, after=rows[-1].sales_order, queue="default")
 
 
-def replan_affected(company, items, after_date=None, after_name=""):
+def replan_affected(company, items, after_date=None, after_name="", *, supply_only=False):
 	if not supply_setup.enabled(company) or not items:
 		return
+	if not after_name and not after_date:
+		replan_work_orders(company, items)
 	# Earlier deployments persisted a date-based cursor. New scans page by the
 	# stable order name so a changed need date cannot make an order repeat.
 	if after_date:
@@ -177,7 +215,7 @@ def replan_affected(company, items, after_date=None, after_name=""):
 		as_dict=True,
 	)
 	for r in sorted(orders, key=lambda row: row.sales_order):
-		enqueue_order(r.sales_order, bulk=True, company=company)
+		enqueue_order(r.sales_order, bulk=True, company=company, supply_only=supply_only)
 	if len(orders) == 100:
 		fulfilment_queue.enqueue(
 			replan_affected,
@@ -187,7 +225,46 @@ def replan_affected(company, items, after_date=None, after_name=""):
 			after_name=orders[-1].sales_order,
 			queue="default",
 			coalesce_company=company,
+			**({"supply_only": True} if supply_only else {}),
 		)
+
+
+def replan_work_orders(company, items=None, after=""):
+	if not supply_setup.enabled(company) or not supply_setup.independent_ready():
+		return
+	from client_akivision.utils.supply_work_orders import enqueue
+
+	# Keep a stable name-based cursor. Workers check cross-source priority
+	# after acquiring the common company lock.
+	demand_items = "AND d.item_code IN %(items)s" if items else ""
+	work_items = (
+		"AND EXISTS (SELECT 1 FROM `tabWork Order Item` i WHERE i.parent=w.name AND i.item_code IN %(items)s)"
+		if items else ""
+	)
+	names = frappe.db.sql(
+		f"""SELECT root FROM (
+			SELECT d.root_work_order AS root FROM `tabAKI Supply Demand` d
+			WHERE d.company=%(company)s AND d.status!='Released' AND d.root_work_order>%(after)s {demand_items}
+			UNION
+			SELECT w.name FROM `tabWork Order` w WHERE w.company=%(company)s AND w.docstatus=1
+			AND w.name>%(after)s AND w.status NOT IN ('Closed','Stopped','Completed','Cancelled')
+			AND COALESCE(w.sales_order,'')='' AND COALESCE(w.custom_parent_work_order,'')=''
+			AND COALESCE(w.custom_aki_supply_demand,'')='' {work_items}
+		) orders ORDER BY root LIMIT 100""",
+		dict(company=company, after=after, items=tuple(items or ())), pluck=True,
+	)
+	for name in names:
+		enqueue(name, company)
+	if len(names) == 100:
+		fulfilment_queue.enqueue(replan_work_orders, company=company, items=items, after=names[-1],
+			queue="default", coalesce_company=company)
+
+
+def refresh_due_work_orders():
+	if not supply_setup.independent_ready():
+		return
+	for company in frappe.get_all("Company", filters={supply_setup.PLAN_SUPPLY_FIELD: 1}, pluck="name"):
+		fulfilment_queue.enqueue(replan_work_orders, company=company, queue="default", coalesce_company=company)
 
 
 def credit_release(doc, method):
@@ -242,20 +319,8 @@ def validate_source(doc, method=None):
 		return
 	lock_company(doc.company)
 	d = frappe.get_doc(DEMAND, doc.custom_aki_supply_demand, for_update=True)
-	so = frappe.db.get_value(
-		"Sales Order",
-		d.sales_order,
-		["docstatus", "status", "custom_aki_fulfilment_paused"],
-		as_dict=True,
-		for_update=True,
-	)
-	if (
-		not so
-		or so.docstatus != 1
-		or so.status in ("Closed", "Cancelled", "On Hold")
-		or so.custom_aki_fulfilment_paused
-		or d.status == "Released"
-	):
+	order, _row = demand_source(d)
+	if not order or d.company != doc.company or d.status == "Released":
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
 	if doc.doctype == "Material Request":
 		if not matches_demand(doc, d):
@@ -291,10 +356,16 @@ def master_changed(doc, method=None):
 			continue
 		fulfilment_queue.enqueue(
 			replan_affected, company=company, items=sorted(items), queue="default", coalesce_company=company,
+			**({"supply_only": True} if doc.doctype == "BOM" else {}),
 		)
 		if doc.doctype not in ("BOM", "Item"):
 			fulfilment_queue.enqueue(retry_prices, company=company, items=sorted(items),
 				queue="default", coalesce_company=company)
+		elif doc.doctype == "BOM" and doc.docstatus == 1 and doc.is_active:
+			fulfilment_queue.enqueue(
+				"client_akivision.utils.supply_backfill.scan", company=company, item=doc.item,
+				queue="default", coalesce_company=company,
+			)
 
 
 def retry_prices(company, items):

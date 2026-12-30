@@ -374,9 +374,8 @@ def _locked(name, company):
 		from client_akivision.utils.supply_planning import work_references
 
 		d = frappe.get_doc("AKI Supply Demand", t.demand, for_update=True)
-		order = frappe.get_doc("Sales Order", d.sales_order, for_update=True)
-		line = next((r for r in order.items if r.name == d.sales_order_item), None)
-		if not line:
+		order, line = supply_stock.demand_source(d)
+		if not order:
 			frappe.throw(_("This transfer is no longer available."))
 		work = frappe.get_doc("Work Order", t.work_order, for_update=True)
 		required = supply_stock.live_required_qty(d, line, work)

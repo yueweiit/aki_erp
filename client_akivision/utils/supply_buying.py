@@ -189,14 +189,10 @@ def update_request_progress(name):
 
 def active_request(mr, *, skip_inactive=False):
 	d = frappe.get_doc("AKI Supply Demand", mr.custom_aki_supply_demand, for_update=True)
-	order = frappe.get_doc("Sales Order", d.sales_order, for_update=True)
-	if (
-		d.status == "Released"
-		or order.docstatus != 1
-		or order.status in ("Closed", "Cancelled", "On Hold")
-		or order.get("custom_aki_fulfilment_paused")
-		or not order.get("custom_aki_plan_supply")
-	):
+	from client_akivision.utils.supply_stock import demand_source
+
+	order, _row = demand_source(d)
+	if d.status == "Released" or not order or mr.company != d.company:
 		if skip_inactive:
 			return None
 		frappe.throw(_("The source demand is inactive. Review its linked documents."))
@@ -452,9 +448,9 @@ def handle_request(name, selected_supplier=None, requested_stock_qty=None, compa
 			record_buying_note(d, note)
 			return names
 		record_buying_note(d, "")
-		from client_akivision.utils.supply_events import enqueue_order
+		from client_akivision.utils.supply_events import enqueue_demand
 
-		enqueue_order(d.sales_order)
+		enqueue_demand(d)
 		return sorted({*names, po.name})
 	finally:
 		frappe.flags.aki_buying_supply = previous

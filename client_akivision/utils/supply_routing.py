@@ -7,7 +7,6 @@ import frappe
 from frappe import _
 from frappe.utils import getdate
 
-from client_akivision.utils import supply_setup
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP, PURCHASE_MATERIAL_GROUPS
 
 # Stored Select values in Item.custom_supply_mode. Demand choices use ERPNext codes.
@@ -84,20 +83,6 @@ def sources(company, demands, *, lock=False, paths=None, sales_boms=None, order=
 
 	def query(dt, filters, fields):
 		return frappe.qb.get_query(dt, filters=filters, fields=fields, for_update=lock).run(as_dict=True)
-
-	# Inferring an unselected BOM is also a new rule. Reuse the locked order in the planner,
-	# and check the same submission flag in bulk for Desk and manual confirmations.
-	infer_orders = set()
-	if order is not None:
-		if order.get(supply_setup.INFER_SUPPLY_FIELD):
-			infer_orders.add(order.name)
-	elif frappe.get_meta("Sales Order").has_field(supply_setup.INFER_SUPPLY_FIELD):
-		filters = {
-			"company": company,
-			"name": ["in", sorted({d.sales_order for d in demands})],
-			supply_setup.INFER_SUPPLY_FIELD: 1,
-		}
-		infer_orders = {r.name for r in query("Sales Order", filters, ["name"])}
 
 	if paths is None:
 		paths = _paths(company, demands, query)
@@ -178,7 +163,7 @@ def sources(company, demands, *, lock=False, paths=None, sales_boms=None, order=
 		selected = linked[path[0], d.item_code] if path else set()
 		default = (None if path else sales_boms.get(d.sales_order_item)) or item.default_bom
 		candidates = selected or ({default} if default else set())
-		if not candidates and d.sales_order in infer_orders:
+		if not candidates:
 			candidates = valid[d.item_code]
 		bom, error = None, ""
 		if len(candidates) > 1:
@@ -188,8 +173,6 @@ def sources(company, demands, *, lock=False, paths=None, sales_boms=None, order=
 			if bom in path or len(path) >= MAX_DEPTH:
 				bom = None
 				error = _("Review the cyclic or excessively deep BOM before planning.")
-		elif not candidates and valid[d.item_code]:
-			error = _("Set a default BOM or select a version for this existing order.")
 		elif candidates or d.item_code in known:
 			# A stale, cross-company or draft BOM must not turn a manufactured item into a purchase.
 			error = _("An active submitted BOM for this item and company is required.")
@@ -206,27 +189,28 @@ def decide(source, choice, *, infer, waiting=False):
 		if choice not in source.routes:
 			return None, "InvalidChoice", source.error(choice)
 		return choice, "Manual", ""
-	if mode in MODES and (infer or not waiting):
+	if mode in MODES and (infer or not waiting or mode == "自制" and source.bom):
 		route = MODES[mode]
 		if route not in source.routes:
 			return None, "InvalidDefault", source.error(route)
 		return route, "Item" + route, ""
 	if not source.routes:
+		if source.item.item_group == FINISHED_GOODS_ITEM_GROUP and not source.bom_error:
+			return None, "Finished", _("Submit an active BOM to resume manufacturing.")
 		return (
 			None,
 			"Blocked",
 			source.bom_error or _("Set up an active BOM or enable purchasing for this item."),
 		)
-	if not infer:
-		return None, "Legacy", ""
-	if mode:
-		return None, "Confirm", ""
-	if source.bom and not source.item.is_purchase_item:
-		return "Manufacture", "MakeOnly", ""
 	if source.bom:
-		return None, "Both", ""
+		if mode == "外购":
+			# This old demand still requires a manual purchase decision.
+			return None, "Legacy", ""
+		return "Manufacture", "PreferManufacture" if source.item.is_purchase_item else "MakeOnly", ""
 	if source.bom_error:
 		return None, "CheckBOM", ""
+	if not infer:
+		return None, "Legacy", ""
 	if source.item.item_group in PURCHASE_MATERIAL_GROUPS:
 		return "Purchase", "BuyMaterial", ""
 	if source.item.item_group == FINISHED_GOODS_ITEM_GROUP:
@@ -242,6 +226,7 @@ def basis_label(code):
 		"ItemPurchase": _("Item supply setting"),
 		"ItemManufacture": _("Item supply setting"),
 		"MakeOnly": _("Active BOM and purchasing disabled"),
+		"PreferManufacture": _("Manufacture preferred with a valid BOM"),
 		"BuyMaterial": _("Purchasable material without a BOM"),
 		"Both": _("Both supply methods are available"),
 		"Finished": _("Confirm purchasing this finished product without a BOM"),

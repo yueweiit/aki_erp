@@ -105,6 +105,13 @@
 		frappe.ui.form.on(doctype, {refresh(frm) {
 			if (frm.is_new() || !frm.doc.__onload?.aki_has_supply_plan) return;
 			frm.add_custom_button(__("Supply Plan"), () => show_plan(frm));
+			if (doctype === "Work Order" && frm.doc.__onload.aki_independent_supply && frm.perm?.[0]?.write) {
+				frm.add_custom_button(__("Recalculate supply plan"), async () => {
+					await frappe.xcall("client_akivision.utils.supply_work_orders.replan_work_order",
+						{work_order: frm.doc.name});
+					frappe.show_alert(__("Supply planning has been queued."));
+				});
+			}
 			if (doctype === "Work Order" && frm.doc.__onload.aki_can_adjust_planned_production) {
 				frm.add_custom_button(__("Adjust Planned Production Quantity"), () => adjust_work_order_plan(frm));
 			}

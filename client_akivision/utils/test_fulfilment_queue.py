@@ -403,6 +403,7 @@ class TestFulfilmentQueue(unittest.TestCase):
 		):
 			first = queue("ITEM-A")
 			second = queue("ITEM-B")
+			planning_only = queue("ITEM-PLAN", supply_only=True)
 			failed = queue("ITEM-FAILED")
 			other = queue("ITEM-C", target=f"{company} Other")
 			continuation = queue("ITEM-D", after_name="OTHER")
@@ -423,7 +424,7 @@ class TestFulfilmentQueue(unittest.TestCase):
 			self.assertEqual(enqueue_order.call_count, 100)
 			self.assertFalse(frappe.db.exists(fulfilment_queue.DOCTYPE, first))
 			self.assertFalse(frappe.db.exists(fulfilment_queue.DOCTYPE, second))
-			for name in (failed, other, continuation, short, another_actor):
+			for name in (failed, other, continuation, short, another_actor, planning_only):
 				self.assertTrue(frappe.db.exists(fulfilment_queue.DOCTYPE, name))
 			paged, = frappe.local.aki_fulfilment_jobs
 			args = frappe.parse_json(frappe.db.get_value(fulfilment_queue.DOCTYPE, paged, "arguments"))

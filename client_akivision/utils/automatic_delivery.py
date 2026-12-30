@@ -377,7 +377,8 @@ def waiting_delivery(doc, pending, existing, result, *, error=None, keep_reserva
 	return draft
 
 
-def process(sales_order, notify_user=None, priority_after=None, *, balance_retry=False, background_queue="short"):
+def process(sales_order, notify_user=None, priority_after=None, *, balance_retry=False, background_queue="short",
+	supply_only=False):
 	from client_akivision.utils.sales_warehouse import uses_warehouse_workflow
 
 	# On retry, take this lock before the first regular read establishes the
@@ -388,14 +389,14 @@ def process(sales_order, notify_user=None, priority_after=None, *, balance_retry
 		if supply_setup.enabled(company) or uses_warehouse_workflow(sales_order):
 			before_retry = partial(supply_stock.lock_company, company)
 	return run_job(_process_and_notify, sales_order, notify_user, priority_after=priority_after,
-		balance_retry=balance_retry, background_queue=background_queue, before_retry=before_retry)
+		balance_retry=balance_retry, background_queue=background_queue, supply_only=supply_only, before_retry=before_retry)
 
 
-def _process_and_notify(sales_order, notify_user, *, priority_after, balance_retry, background_queue):
+def _process_and_notify(sales_order, notify_user, *, priority_after, balance_retry, background_queue, supply_only=False):
 	from client_akivision.utils.auto_draft_read import notify_follow_up
 
 	result = _process(sales_order, notify_user, priority_after=priority_after,
-		balance_retry=balance_retry, background_queue=background_queue)
+		balance_retry=balance_retry, background_queue=background_queue, supply_only=supply_only)
 	if result is not None:
 		notify_follow_up("Sales Order", sales_order)
 	return result
@@ -404,6 +405,7 @@ def _process_and_notify(sales_order, notify_user, *, priority_after, balance_ret
 def process_earlier_lines(order, result, after, balance_retry, background_queue):
 	from client_akivision.utils.auto_draft_read import notify_follow_up
 	from client_akivision.utils.supply_events import earlier_lines
+	from client_akivision.utils.supply_work_orders import submitted_at
 
 	rows = earlier_lines(order, after)
 	if not rows:
@@ -411,7 +413,7 @@ def process_earlier_lines(order, result, after, balance_retry, background_queue)
 	page = rows[:20]
 
 	def priority(r):
-		return (str(r.need_date), r.sales_order, r.idx)
+		return (str(r.need_date), str(r.submitted), r.sales_order, r.idx)
 
 	# Include our own earlier rows if this order has two dates on opposite sides of a competitor.
 	# Match earlier_lines: an unassigned PO lot is shared by item across the company.
@@ -419,16 +421,18 @@ def process_earlier_lines(order, result, after, balance_retry, background_queue)
 	contenders = list(page)
 	for row in order.items:
 		last = last_by_item.get(row.item_code)
-		key = (str(row.delivery_date or order.delivery_date), order.name, row.idx)
+		key = (str(row.delivery_date or order.delivery_date), str(submitted_at(order)), order.name, row.idx)
 		if (
-			last and key < last and (not after or key > tuple(after))
+			last and key < last and (not after or len(after) != 4 or key > tuple(after))
 			and not row.delivered_by_supplier and legacy._get_pending_stock_qty(row) > EPSILON
 		):
 			contenders.append(frappe._dict(
-				name=row.name, sales_order=order.name, idx=row.idx, need_date=key[0]
+				name=row.name, sales_order=order.name, idx=row.idx, need_date=key[0], submitted=key[1]
 			))
 	for name, group in groupby(sorted(contenders, key=priority), key=lambda r: r.sales_order):
-		partial = _process(name, sales_rows={r.name for r in group}, balance_retry=balance_retry)
+		partial = _process(
+			name, sales_rows={r.name for r in group}, balance_retry=balance_retry, locked_company=order.company,
+		)
 		if name != order.name and partial is not None:
 			notify_follow_up("Sales Order", name)
 		if partial and partial.get("balance_changed"):
@@ -462,22 +466,83 @@ def queue_balance_retry(sales_order, after, background_queue):
 		**({"priority_after": after} if after else {}))
 
 
+def _delivery_work_coverage(doc, issues):
+	# The supply planner reads its own quantities. It only needs this legacy
+	# lookup to detect work orders whose product appears on multiple lines.
+	if doc.get("custom_aki_plan_supply") and len({row.item_code for row in doc.items}) == len(doc.items):
+		return {}, set()
+	work = frappe.db.sql("""SELECT sales_order_item, production_item, SUM(GREATEST(qty-produced_qty-process_loss_qty,0)) qty
+		FROM `tabWork Order` WHERE sales_order=%s AND docstatus<2 AND status NOT IN ('Closed','Stopped','Completed','Cancelled')
+		GROUP BY sales_order_item, production_item FOR UPDATE""", doc.name, as_dict=True)
+	# Finished output awaiting inspection/release is still committed supply.
+	held = frappe.db.sql("""SELECT wo.sales_order_item, wo.production_item, SUM(GREATEST(i.transfer_qty
+		-COALESCE((SELECT SUM(q.custom_rejected_qty) FROM `tabQuality Inspection` q
+		WHERE q.docstatus=1 AND q.reference_type='Stock Entry' AND q.reference_name=s.name
+		AND q.custom_aki_source_row=i.name),0)
+		-COALESCE((SELECT SUM(r.transfer_qty) FROM `tabStock Entry Detail` r
+		JOIN `tabStock Entry` release_doc ON release_doc.name=r.parent WHERE release_doc.docstatus=1
+		AND r.custom_aki_source_row=i.name AND r.custom_aki_release_kind='Accepted'),0),0)) qty
+		FROM `tabStock Entry` s JOIN `tabStock Entry Detail` i ON i.parent=s.name
+		JOIN `tabWork Order` wo ON wo.name=s.work_order
+		WHERE s.docstatus=1 AND s.custom_aki_quarantine_receipt=1 AND i.is_finished_item=1
+		AND wo.sales_order=%s GROUP BY wo.sales_order_item, wo.production_item""", doc.name, as_dict=True)
+	return legacy.work_order_coverage(doc, [*work, *held], issues)
+
+
+def _plan_sales_only(doc, result, sales_rows):
+	from client_akivision.utils.supply_events import planning_only
+	from client_akivision.utils.supply_planning import plan_order
+
+	rows = sorted(
+		(r for r in doc.items if (sales_rows is None or r.name in sales_rows)
+			and legacy._is_production_candidate(r) and legacy._get_pending_stock_qty(r) > EPSILON),
+		key=lambda r: (r.delivery_date or doc.delivery_date, r.idx),
+	)
+	names = [row.name for row in rows]
+	existing = reservations_by_row(doc, names) if rows else {}
+	available = supply_stock.SalesAllocationStock(
+		doc.company, {row.item_code for row in rows}, names,
+	) if len(rows) > 1 else None
+	planned, shortages, soft_claims = {}, {}, {}
+	checked = set()
+	for row in rows:
+		needed = legacy._get_pending_stock_qty(row)
+		reservations = existing[row.name]
+		stock = allocate(doc, row, needed, reserve=False, planned=planned, sales_rows=names,
+			existing=reservations, stock=available, checked_warehouses=checked)
+		warehouse = row.warehouse or doc.set_warehouse
+		already_reserved = sum(flt(r.qty) for r in reservations if r.warehouse == warehouse)
+		soft_claims[row.name] = max(stock.get(warehouse, 0) - already_reserved, 0)
+		shortages[row.name] = max(needed - sum(stock.values()), 0)
+
+	with planning_only():
+		_work_qty, ambiguous = _delivery_work_coverage(doc, result["issues"])
+		plan_order(doc, shortages, ambiguous, result, soft_claims, sales_rows)
+	return finish(doc, result)
+
+
 def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=None, balance_retry=False,
-	background_queue="short"):
+	background_queue="short", locked_company=None, supply_only=False):
 	from client_akivision.utils import sales_warehouse
 
-	company = frappe.db.get_value("Sales Order", sales_order, "company")
-	if not enabled(company): return None
+	company = locked_company or frappe.db.get_value("Sales Order", sales_order, "company")
+	if not enabled(company):
+		return None
+	supply_only = supply_only or frappe.flags.aki_supply_planning_only
 	with service_user(company):
 		plan_enabled = supply_setup.enabled(company)
 		# Load shared policy and document metadata before taking the planning lock.
 		settings = frappe.get_cached_doc("Stock Settings")
 		frappe.get_meta("Delivery Note")
-		if plan_enabled or sales_warehouse.uses_warehouse_workflow(sales_order):
+		if not locked_company and (plan_enabled or sales_warehouse.uses_warehouse_workflow(sales_order)):
 			supply_stock.lock_company(company)
 		doc = frappe.get_doc("Sales Order", sales_order, for_update=True)
+		if doc.company != company:
+			return {"skipped": True}
 		result = {"delivery_note": None, "draft": None, "work_orders": [], "issues": []}
 		if doc.get(sales_warehouse.PENDING) and sales_warehouse.active_order(doc):
+			if supply_only:
+				return result
 			frappe.has_permission("Delivery Note", "create", throw=True)
 			with sales_warehouse.draft_source_reader(doc):
 				result["draft"] = sales_warehouse.prepare_draft(doc)
@@ -486,11 +551,15 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 		managed = doc.get("custom_aki_plan_supply") and plan_enabled
 		if doc.docstatus != 1 or doc.status in ("Closed", "On Hold", "Cancelled") or doc.get("custom_aki_fulfilment_paused"):
 			if managed:
+				from client_akivision.utils.supply_events import planning_only
 				from client_akivision.utils.supply_planning import release_unused
-				release_unused(doc)
+				with planning_only(supply_only):
+					release_unused(doc)
 			return {"skipped": True}
 		if doc.get(sales_warehouse.PENDING):
 			return {"skipped": True}
+		if supply_only:
+			return _plan_sales_only(doc, result, sales_rows) if managed else result
 		if sales_rows is None and managed:
 			priority_pass = process_earlier_lines(doc, result, priority_after, balance_retry, background_queue)
 			if priority_pass:
@@ -522,6 +591,16 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 				"custom_aki_warehouse_task": 1, "status": ["!=", "Closed"]}, "status", "Closed")
 			return result
 		recalculating = set(pending) if sales_rows is None else pending.keys() & sales_rows
+		if managed and recalculating:
+			from client_akivision.utils import supply_work_orders
+
+			dates = {}
+			for row in doc.items:
+				if row.name in recalculating:
+					date = row.delivery_date or doc.delivery_date
+					dates.setdefault(date, set()).add(row.item_code)
+			for date, codes in sorted(dates.items()):
+				supply_work_orders.earlier(company, codes, date, supply_work_orders.submitted_at(doc), doc.name)
 		if not recalculating:
 			if managed:
 				from client_akivision.utils.supply_planning import plan_order
@@ -605,22 +684,7 @@ def _process(sales_order, notify_user=None, *, sales_rows=None, priority_after=N
 			if not baseline:
 				return finish(doc, result)
 			todo(baseline, "Awaiting Stock")
-		work = frappe.db.sql("""SELECT sales_order_item, production_item, SUM(GREATEST(qty-produced_qty-process_loss_qty,0)) qty
-			FROM `tabWork Order` WHERE sales_order=%s AND docstatus<2 AND status NOT IN ('Closed','Stopped','Completed','Cancelled')
-			GROUP BY sales_order_item, production_item FOR UPDATE""", doc.name, as_dict=True)
-		# Finished output awaiting inspection/release is still committed supply.
-		held = frappe.db.sql("""SELECT wo.sales_order_item, wo.production_item, SUM(GREATEST(i.transfer_qty
-			-COALESCE((SELECT SUM(q.custom_rejected_qty) FROM `tabQuality Inspection` q
-			WHERE q.docstatus=1 AND q.reference_type='Stock Entry' AND q.reference_name=s.name
-			AND q.custom_aki_source_row=i.name),0)
-			-COALESCE((SELECT SUM(r.transfer_qty) FROM `tabStock Entry Detail` r
-			JOIN `tabStock Entry` release_doc ON release_doc.name=r.parent WHERE release_doc.docstatus=1
-			AND r.custom_aki_source_row=i.name AND r.custom_aki_release_kind='Accepted'),0),0)) qty
-			FROM `tabStock Entry` s JOIN `tabStock Entry Detail` i ON i.parent=s.name
-			JOIN `tabWork Order` wo ON wo.name=s.work_order
-			WHERE s.docstatus=1 AND s.custom_aki_quarantine_receipt=1 AND i.is_finished_item=1
-			AND wo.sales_order=%s GROUP BY wo.sales_order_item, wo.production_item""", doc.name, as_dict=True)
-		work_qty, unassigned = legacy.work_order_coverage(doc, [*work, *held], result["issues"])
+		work_qty, unassigned = _delivery_work_coverage(doc, result["issues"])
 		if doc.get("custom_aki_plan_supply"):
 			if managed and not doc.get("custom_aki_fulfilment_paused"):
 				from client_akivision.utils.supply_planning import plan_order

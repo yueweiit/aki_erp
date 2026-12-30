@@ -27,7 +27,7 @@ class TestSupplyDecision(unittest.TestCase):
 			("辅材", 1, None, "Purchase", "BuyMaterial"),
 			("电子", 1, None, None, "Confirm"),
 			("成品", 1, None, None, "Finished"),
-			("镜片", 1, "BOM", None, "Both"),
+			("镜片", 1, "BOM", "Manufacture", "PreferManufacture"),
 			("镜片", 0, "BOM", "Manufacture", "MakeOnly"),
 			("五金", 0, None, None, "Blocked"),
 		):
@@ -2184,7 +2184,7 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		self.assertEqual(d.reload().arranged_qty, 2)
 		self.assertFalse(supply_view.get_plan("Sales Order", order.name)[0].can_choose)
 
-	def test_only_new_orders_can_infer_a_unique_unselected_bom(self):
+	def test_unfulfilled_orders_can_infer_a_unique_unselected_bom(self):
 		raw = self.component()
 		self.set_mode(self.item, "自制")
 		old = self.fixture.order(1)
@@ -2192,21 +2192,18 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		new = self.fixture.order(2)
 		bom = self.make_bom(self.item, raw.name, 1)
 		self._item_settings(self.item, default_bom=None)
-		self.assertFalse(auto.process(old.name)["work_orders"])
-		plan = supply_view.get_plan("Sales Order", old.name)[0]
-		self.assertEqual((plan.route_basis, plan.available_routes), ("InvalidDefault", ["Purchase"]))
-		with self.assertRaises(frappe.ValidationError):
-			supply_view.choose_source("Sales Order", old.name, plan.name, "Manufacture", plan.choice_revision)
+		(old_work,) = auto.process(old.name)["work_orders"]
 		(work,) = auto.process(new.name)["work_orders"]
 		self.assertEqual(frappe.db.get_value("Work Order", work, "bom_no"), bom.name)
-		self.assertFalse(self.demand(old).supplies)
+		self.assertEqual(frappe.db.get_value("Work Order", old_work, "bom_no"), bom.name)
+		self.assertEqual(self.demand(old).route_basis, "ItemManufacture")
 
 	def test_claim_choice_before_enqueue_and_recheck_permissions_and_stock(self):
 		raw = self.component()
-		self.make_bom(self.item, raw.name, 1)
 		self.set_mode(self.item, "可外购/可自制")
 		order = self.fixture.order(2)
 		auto.process(order.name)
+		self.make_bom(self.item, raw.name, 1)
 		plan = supply_view.get_plan("Sales Order", order.name)[0]
 		self.assertCountEqual(plan.available_routes, ["Purchase", "Manufacture"])
 		original = frappe.permissions.has_permission
@@ -2307,7 +2304,6 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		)
 
 		raw = self.component()
-		self.make_bom(raw.name, self.component().name, 1)
 		self.make_bom(self.item, raw.name, 2)
 		self.set_mode(self.item, "自制")
 		self.set_mode(raw.name, "可外购/可自制")
@@ -2328,21 +2324,22 @@ class TestSalesSupplyPlan(unittest.TestCase):
 		refresh = layered.allocate_direct_component_shortage(entry, [dict(**key, plan_only=True)])
 		self.assertFalse(refresh["created"] or d.reload().route_choice)
 		plan = refresh["rows"][0]["plan"]
-		self.assertCountEqual(plan["routes"], ["Purchase", "Manufacture"])
+		self.assertEqual(plan["routes"], ["Purchase"])
 		with self.assertRaises(frappe.ValidationError):
 			layered.allocate_direct_component_shortage(entry, [implicit])
 		shortcut = create_purchase_requests_for_shortages("Work Order", work.name, [key])
 		self.assertFalse(shortcut["created"])
 		self.assertEqual(shortcut["failures"][0]["item_code"], raw.name)
 		self.assertFalse(d.reload().route_choice or d.supplies)
+		self.stock(raw.name, 1)
 		with self.assertRaises(frappe.ValidationError):
 			layered.allocate_direct_component_shortage(entry, [dict(**implicit, revision=plan["revision"])])
-		plan = layered.get_shortage_details(entry)["rows"][0]["plan"]
+		plan = layered.allocate_direct_component_shortage(entry, [dict(**key, plan_only=True)])["rows"][0]["plan"]
 		chosen = layered.allocate_direct_component_shortage(
 			entry, [dict(**implicit, revision=plan["revision"])]
 		)
 		self.assertEqual(chosen["created"][0]["doctype"], "Material Request")
-		self.assertEqual((d.reload().route_choice, d.arranged_qty), ("Purchase", 6))
+		self.assertEqual((d.reload().route_choice, d.arranged_qty), ("Purchase", 5))
 
 	def test_partial_issue_previews_the_quantity_for_the_whole_work_order(self):
 		from erpnext.manufacturing.doctype.work_order.work_order import make_stock_entry
