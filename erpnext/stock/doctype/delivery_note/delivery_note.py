@@ -420,22 +420,19 @@ class DeliveryNote(SellingController):
 				frappe.throw(_("Warehouse required for stock Item {0}").format(d["item_code"]))
 
 	def update_current_stock(self):
-		if self.get("_action") and self._action != "update_after_submit":
-			for d in self.get("items"):
-				d.actual_qty = frappe.db.get_value(
-					"Bin", {"item_code": d.item_code, "warehouse": d.warehouse}, "actual_qty"
-				)
+		if not self.get("_action") or self._action == "update_after_submit":
+			return
+		from erpnext.stock.stock_balance import get_bin_stock_levels
 
-			for d in self.get("packed_items"):
-				bin_qty = frappe.db.get_value(
-					"Bin",
-					{"item_code": d.item_code, "warehouse": d.warehouse},
-					["actual_qty", "projected_qty"],
-					as_dict=True,
-				)
-				if bin_qty:
-					d.actual_qty = flt(bin_qty.actual_qty)
-					d.projected_qty = flt(bin_qty.projected_qty)
+		items = self.get("items")
+		packed = self.get("packed_items")
+		levels = get_bin_stock_levels((row.item_code, row.warehouse) for row in (*items, *packed)
+			if row.item_code and row.warehouse)
+		for row in items:
+			row.actual_qty = levels.get((row.item_code, row.warehouse), (None, None))[0]
+		for row in packed:
+			if pair := levels.get((row.item_code, row.warehouse)):
+				row.actual_qty, row.projected_qty = map(flt, pair)
 
 	def on_submit(self):
 		self.validate_packed_qty()

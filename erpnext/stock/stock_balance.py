@@ -4,7 +4,7 @@
 
 import frappe
 from frappe.query_builder.functions import Coalesce, Sum
-from frappe.utils import cint, cstr, flt, nowdate, nowtime
+from frappe.utils import cint, create_batch, cstr, flt, nowdate, nowtime
 from pypika.terms import Tuple
 
 from erpnext.controllers.stock_controller import create_repost_item_valuation_entry
@@ -138,8 +138,30 @@ def get_reserved_qty_by_bin(item_warehouses):
 
 def get_bin_quantities(pairs, query, values):
 	"""Map grouped item_code, warehouse and qty results to the requested bin keys."""
+	return {pair: qty for pair, (qty,) in _get_bin_values(pairs, query, values, "qty").items()}
+
+
+def get_bin_stock_levels(item_warehouses):
+	"""Read recorded and projected quantities for the requested item and warehouse pairs."""
+	result = {}
+	bin = frappe.qb.DocType("Bin")
+	for pairs in create_batch(sorted(set(item_warehouses)), 100):
+		query = frappe.qb.from_(bin).select(bin.item_code, bin.warehouse, bin.actual_qty, bin.projected_qty)
+		if len(pairs) == 1:
+			item, warehouse = pairs[0]
+			query = query.where((bin.item_code == item) & (bin.warehouse == warehouse))
+		else:
+			query = query.where(
+				bin.item_code.isin(list(dict.fromkeys(item for item, _ in pairs)))
+				& Tuple(bin.item_code, bin.warehouse).isin(pairs)
+			)
+		result.update(_get_bin_values(pairs, *query.walk(), "actual_qty", "projected_qty"))
+	return result
+
+
+def _get_bin_values(pairs, query, values, *fields):
 	if len(pairs) == 1:
-		return {pairs[0]: qty for _, _, qty in frappe.db.sql(query, values)}
+		return {pairs[0]: tuple(row[2:]) for row in frappe.db.sql(query, values)}
 
 	# Match in SQL so historical link spellings follow the database collation.
 	# The ordinal preserves each input key even when several spellings match one bin.
@@ -154,12 +176,13 @@ def get_bin_quantities(pairs, query, values):
 			f"SELECT {index} AS bin_index, %({item_param})s AS item_code, %({warehouse_param})s AS warehouse"
 		)
 	bins = " UNION ALL ".join(keys)
+	columns = ", ".join(f"totals.{field}" for field in fields)
 	rows = frappe.db.sql(
-		f"""SELECT bins.bin_index, totals.qty FROM ({query}) totals
+		f"""SELECT bins.bin_index, {columns} FROM ({query}) totals
 		JOIN ({bins}) bins ON totals.item_code=bins.item_code AND totals.warehouse=bins.warehouse""",
 		parameters,
 	)
-	return {pairs[index]: qty for index, qty in rows}
+	return {pairs[row[0]]: tuple(row[1:]) for row in rows}
 
 
 def get_indented_qty(item_code, warehouse):
