@@ -131,9 +131,7 @@ class SellingController(StockController):
 				lead = self.party_name
 
 		if customer:
-			from erpnext.accounts.party import _get_party_details
-
-			party_details = _get_party_details(
+			party_details = self._get_customer_party_details(
 				customer,
 				ignore_permissions=self.flags.ignore_permissions,
 				doctype=self.doctype,
@@ -164,6 +162,11 @@ class SellingController(StockController):
 			taxes = get_taxes_and_charges("Sales Taxes and Charges Template", self.taxes_and_charges)
 			for tax in taxes:
 				self.append("taxes", tax)
+
+	def _get_customer_party_details(self, customer, **options):
+		from erpnext.accounts.party import _get_party_details
+
+		return _get_party_details(customer, **options)
 
 	def set_price_list_and_item_details(self, for_validate=False):
 		self.set_price_list_currency("Selling")
