@@ -145,6 +145,7 @@
 
 	function stopPolling(frm) {
 		clearTimeout(frm._akiProgressTimer);
+		frm._akiProgressTimer = null;
 		frm._akiPollGeneration = null;
 	}
 
@@ -152,19 +153,25 @@
 		return generation?.doctype === doc.doctype && generation.name === doc.name;
 	}
 
+	function pollDelays(connected, retry) {
+		if (retry) return connected ? [1400, 2000, 3200, 8000] : [350, 850, 1300, 1700, 8000];
+		return connected ? [4200, 10400, 16400] : [450, 1850, 4200, 8000];
+	}
+
 	function schedule(frm, doc, retry = null) {
 		// Reloading the same source must not cancel the pending check.
 		stopPolling(frm);
 		// A progress request started before the retry was queued cannot report its result.
 		if (retry) frm._akiProgressToken = null;
-		// A healthy socket normally announces the commit. Keep bounded checks
-		// for missed events and give a disconnected form an earlier first check.
-		const delays = frappe.realtime.socket?.connected ? [1400, 2000, 3200, 8000] : [350, 850, 1300, 1700, 8000];
-		delays[0] += Math.floor(Math.random() * 200);
+		// The commit event wakes a connected form. Leave more time between
+		// fallback checks during a burst and keep quicker checks after a retry.
+		let preferEvents = Boolean(frappe.realtime.socket?.connected);
+		let delays = pollDelays(preferEvents, retry);
+		const jitter = Math.floor(Math.random() * 200);
+		delays[0] += jitter;
 		let extendOffline = !retry;
 		const generation = frm._akiPollGeneration = {doctype: doc.doctype, name: doc.name, retry};
-		const poll = async () => {
-			if (generation !== frm._akiPollGeneration) return;
+		async function poll() {
 			const source = frm.doc;
 			if (!sameSource(generation, source) || !current(frm, source) || source.docstatus !== 1) {
 				return stopPolling(frm);
@@ -186,9 +193,31 @@
 			if (completed || !delays.length || !sameSource(generation, frm.doc) || !current(frm, frm.doc)) {
 				return stopPolling(frm);
 			}
-			frm._akiProgressTimer = setTimeout(poll, delays.shift());
+			queueNextPoll();
+		}
+
+		function queueNextPoll() {
+			const timer = setTimeout(() => {
+				if (frm._akiProgressTimer !== timer || generation !== frm._akiPollGeneration) return;
+				frm._akiProgressTimer = null;
+				delays.shift();
+				return poll();
+			}, delays[0]);
+			frm._akiProgressTimer = timer;
+		}
+
+		generation.useOfflinePolling = () => {
+			if (!preferEvents || !delays.length) return;
+			preferEvents = false;
+			delays = pollDelays(false, retry).slice(0, delays.length);
+			delays[0] += jitter;
+			// An in-flight poll will use the new interval when it completes.
+			if (frm._akiProgressTimer !== null) {
+				clearTimeout(frm._akiProgressTimer);
+				queueNextPoll();
+			}
 		};
-		frm._akiProgressTimer = setTimeout(poll, delays.shift());
+		queueNextPoll();
 	}
 
 	async function refreshSource({doctype, name}) {
@@ -216,6 +245,14 @@
 	}
 
 	frappe.realtime.on("aki_follow_up_changed", refreshSource);
+	frappe.realtime.on("disconnect", () => {
+		const frm = window.cur_frm;
+		const doc = frm?.doc;
+		const generation = frm?._akiPollGeneration;
+		if (doc?.docstatus === 1 && sameSource(generation, doc) && current(frm, doc)) {
+			generation.useOfflinePolling();
+		}
+	});
 	frappe.realtime.on("connect", () => {
 		const frm = window.cur_frm;
 		const doc = frm?.doc;
@@ -295,7 +332,8 @@
 			return true;
 		}
 		if (!active()) return;
-		if (plan && data?.links_only) {
+		const preview = plan && data?.links_only && !data.details_complete;
+		if (preview) {
 			const hasLink = nextDocuments(data, args.doctype).length > 0;
 			// Query actions and complete progress after the link has rendered.
 			// If there is no link, fetch the reason or available action immediately.
@@ -304,7 +342,7 @@
 			}, hasLink ? 500 + Math.floor(Math.random() * 600) : 0);
 			if (!hasLink) return false;
 		}
-		token.linkPreview = Boolean(plan && data?.links_only);
+		token.linkPreview = Boolean(preview);
 		token.detailsError = null;
 		panel.empty().hide();
 		if (!data) {

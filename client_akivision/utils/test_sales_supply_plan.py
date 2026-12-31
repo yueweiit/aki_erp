@@ -149,6 +149,90 @@ class TestSalesSupplyPlan(unittest.TestCase):
 			"Material Request Item", {"parent": demand.supplies[0].reference_name}, "qty"
 		), 3)
 
+	def test_unassigned_sales_submit_keeps_the_company_lock_for_stock_and_credit(self):
+		from client_akivision.utils import sales_warehouse, submit_retry
+
+		for warehouse, limit in ((False, 0), (True, 0), (False, 100000)):
+			with self.subTest(warehouse=warehouse, limit=limit):
+				frappe.db.set_value("Company", self.company.name, "credit_limit", limit)
+				frappe.clear_document_cache("Company", self.company.name)
+				make_order = self.fixture.order if warehouse else self.fixture.order_without_warehouse
+				order = make_order(1, submit=False)
+				operation = submit_retry._allow_unassigned_submit_once(order.submit, order.name)
+
+				with patch.object(supply_stock, "lock_company", wraps=supply_stock.lock_company) as lock:
+					operation()
+				self.assertEqual(lock.called, bool(warehouse or limit))
+				self.assertEqual(order.docstatus, 1)
+				if not warehouse:
+					self.assertTrue(order.get(sales_warehouse.PENDING))
+					self.assertFalse(frappe.db.exists("Stock Reservation Entry", {"voucher_no": order.name}))
+
+	def test_unassigned_sales_submit_rechecks_company_credit_after_eligibility(self):
+		from client_akivision.utils import sales_warehouse, submit_retry
+
+		frappe.db.set_value("Company", self.company.name, "credit_limit", 0)
+		frappe.clear_document_cache("Company", self.company.name)
+		order = self.fixture.order_without_warehouse(1, submit=False)
+		can_submit = sales_warehouse.can_submit_unassigned
+
+		def change_limit_after_check(doc):
+			self.assertTrue(can_submit(doc))
+			frappe.db.set_value("Company", self.company.name, "credit_limit", 1)
+			return True
+
+		operation = submit_retry._allow_unassigned_submit_once(order.submit, order.name)
+		with patch.object(sales_warehouse, "can_submit_unassigned", side_effect=change_limit_after_check):
+			with self.assertRaises(sales_warehouse.SalesSubmitNeedsCompanyLock):
+				operation()
+		self.assertEqual(frappe.db.get_value("Sales Order", order.name, "docstatus"), 0)
+
+	def test_unassigned_sales_submit_retries_if_a_validation_assigns_a_warehouse(self):
+		from client_akivision.utils import sales_warehouse, submit_retry
+
+		order = self.fixture.order_without_warehouse(1, submit=False)
+		payload = order.as_json()
+		validate = sales_warehouse.stamp_order
+
+		def assign_during_validation(doc, method=None):
+			doc.items[0].warehouse = self.wh
+			return validate(doc, method)
+
+		def submit():
+			return frappe.get_doc(frappe.parse_json(payload)).submit()
+
+		operation = submit_retry._allow_unassigned_submit_once(submit, order.name)
+		with (
+			patch.object(sales_warehouse, "stamp_order", side_effect=assign_during_validation) as stamp,
+			patch.object(supply_stock, "lock_company", wraps=supply_stock.lock_company) as lock,
+			patch.object(submit_retry, "sleep"),
+		):
+			# Use a savepoint for the failed attempt to keep the test fixtures.
+			frappe.db.savepoint("before_unassigned_submit")
+			with self.assertRaises(sales_warehouse.SalesSubmitNeedsCompanyLock):
+				operation()
+			frappe.db.rollback(save_point="before_unassigned_submit")
+			operation()
+		self.assertEqual(stamp.call_count, 2)
+		lock.assert_called_once_with(order.company)
+		order.reload()
+		self.assertEqual((order.docstatus, order.items[0].warehouse), (1, self.wh))
+		self.assertFalse(order.get(sales_warehouse.PENDING))
+
+	def test_submitting_an_unsaved_order_uses_the_existing_company_lock(self):
+		from client_akivision.utils import sales_warehouse
+
+		template = self.fixture.order_without_warehouse(1, submit=False)
+		order = frappe.copy_doc(template)
+		with (
+			patch.object(sales_warehouse, "can_submit_unassigned", wraps=sales_warehouse.can_submit_unassigned) as check,
+			patch.object(supply_stock, "lock_company", wraps=supply_stock.lock_company) as lock,
+		):
+			order.submit()
+		check.assert_not_called()
+		lock.assert_called_once_with(order.company)
+		self.assertTrue(order.get(sales_warehouse.PENDING))
+
 	def test_component_batch_matches_current_stock_with_reservations_and_historical_keys(self):
 		other = self.component()
 		self.stock(self.item, 12)

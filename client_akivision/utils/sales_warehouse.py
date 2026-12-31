@@ -1,6 +1,7 @@
 """Defer warehouse selection on AKI orders until the warehouse team takes the delivery."""
 
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 
 import frappe
 from frappe import _
@@ -154,6 +155,18 @@ class DeliveryWarehouseMixin:
 				return
 		return super().set_missing_lead_customer_details(for_validate=for_validate)
 
+	def _get_customer_party_details(self, customer, **options):
+		get_details = super()._get_customer_party_details
+		if not self.flags.aki_reuse_mapped_party_details or not (self.is_new() and creating_draft(self)):
+			return get_details(customer, **options)
+
+		key = (frappe.session.user, customer, options)
+		if (cached := self.flags.aki_mapped_party_details) and cached[0] == key:
+			return deepcopy(cached[1])
+		details = get_details(customer, **options)
+		self.flags.aki_mapped_party_details = (key, deepcopy(details))
+		return details
+
 	def check_if_latest(self):
 		# Confirmation and workers always take the order lock before the delivery lock.
 		if not self.is_new():
@@ -222,6 +235,47 @@ def mark_pending(doc):
 		# The native submitted-item editor can cancel and recreate existing reservations.
 		for row in doc.items:
 			row.reserve_stock = 0
+
+
+class SalesSubmitNeedsCompanyLock(frappe.QueryDeadlockError):
+	"""Retry an ineligible sales submit with the normal lock order."""
+
+
+def unassigned_submit_shape(doc):
+	if (
+		not regular_order(doc) or doc.get(CONFIRMED_ON)
+		or any(doc.get(field) for field in (
+			"set_warehouse", "packed_items", "project", "coupon_code", "custom_aki_fulfilment_paused",
+		))
+		or not doc.items
+	):
+		return False
+	return all(
+		physical_item(row) and flt(row.qty) > 0
+		and not any(row.get(field) for field in (
+			"warehouse", "stock_reserved_qty", "delivered_qty", "prevdoc_docname", "blanket_order",
+			"project", "serial_and_batch_bundle",
+		))
+		for row in doc.items
+	)
+
+
+def can_submit_unassigned(doc):
+	"""Identify a saved draft that can submit without shared stock or credit work."""
+	from erpnext.selling.doctype.customer.customer import get_credit_limit
+
+	if not unassigned_submit_shape(doc):
+		return False
+	stored = frappe.db.get_value("Sales Order", doc.name, ("company", "customer", "docstatus"))
+	if stored != (doc.company, doc.customer, 0):
+		return False
+	# Outstanding orders enter ERPNext's credit checks. Keep them on the
+	# existing company path whenever a customer, group or company limit applies.
+	if get_credit_limit(doc.customer, doc.company) > 0:
+		return False
+	return not frappe.db.exists(
+		"Stock Reservation Entry", {"voucher_type": "Sales Order", "voucher_no": doc.name, "docstatus": 1},
+	)
 
 
 def lock_item_update(doc, method=None):
@@ -505,28 +559,28 @@ def first_draft_candidate(order):
 
 
 def try_first_draft(name, snapshot, durable_job):
-	"""Prepare an unassigned draft using only the source lock."""
+	"""Try preparing an unassigned draft independently of company planning."""
 	from client_akivision.utils import automatic_delivery
-	from client_akivision.utils.submit_retry import _restart_read_transaction, run_job
+	from client_akivision.utils.submit_retry import RETRY_DELAYS, _restart_read_transaction, run_job
 
-	attempts_left = 2
+	attempts_left = len(RETRY_DELAYS)
 
 	def prepare():
 		nonlocal attempts_left
+		parallel = attempts_left > 0
+		attempts_left -= 1
 		if not frappe.db.sql("SELECT name FROM `tabAKI Fulfilment Job` WHERE name=%s FOR UPDATE", durable_job):
 			return {"skipped": True}
-		if not attempts_left:
+		if not parallel:
 			return
-		attempts_left -= 1
 		try:
 			return _prepare_first_draft(name, snapshot)
 		except automatic_delivery.SalesSourceSnapshotChanged:
 			attempts_left = 0
 			raise
 
-	# Native numbering can conflict when two drafts use the same series. Retry
-	# once with a fresh snapshot. A changed source goes to the company-first flow.
-	# Lock the intent and source before any consistent read in the new transaction.
+	# Reserve the last attempt for the company-first flow when the source changes
+	# or contention persists. Reacquire the intent before handing off.
 	_restart_read_transaction()
 	return run_job(prepare)
 
@@ -605,6 +659,7 @@ def prepare_draft(order, *, first_only=False):
 	target.custom_auto_fulfilment = 1
 	target.flags.aki_create_warehouse_draft = True
 	target.flags.aki_locked_draft_source = (_LOCKED_DRAFT_SOURCE, order)
+	target.flags.aki_reuse_mapped_party_details = first_only
 	# This submitted order is already authorized. The worker creates a linked draft
 	# even when the approver's Sales Order role cannot create Delivery Notes.
 	target.flags.ignore_permissions = True
@@ -625,7 +680,11 @@ def prepare_draft(order, *, first_only=False):
 		automatic_delivery.todo(existing, AWAITING)
 		return existing.name
 	automatic_delivery.set_delivery_discount(order, draft, draft)
-	draft.insert()
+	try:
+		draft.insert()
+	finally:
+		draft.flags.pop("aki_reuse_mapped_party_details", None)
+		draft.flags.pop("aki_mapped_party_details", None)
 	automatic_delivery.todo(draft, AWAITING)
 	return draft.name
 

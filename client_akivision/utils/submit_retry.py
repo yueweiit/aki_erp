@@ -55,10 +55,29 @@ def _submit(operation, doc, *args):
 
 			_restart_read_transaction()
 			lock_company(company, wait_seconds=GATE_WAIT_SECONDS)
+	if doctype == "Sales Order" and frappe.db.db_type == "mariadb":
+		operation = _allow_unassigned_submit_once(operation, data["name"])
 	return _retry(
 		operation, doc, *args, lock_keys=_retry_keys(data), planning_company=planning_company,
 		lock_purchase_stock=lock_purchase_stock,
 	)
+
+
+def _allow_unassigned_submit_once(operation, name):
+	"""Only the original request attempt can submit without the company lock."""
+	first_attempt = True
+
+	def submit_sales_order(*args):
+		nonlocal first_attempt
+		previous = frappe.flags.get("aki_unassigned_sales_submit")
+		frappe.flags.aki_unassigned_sales_submit = name if first_attempt else None
+		first_attempt = False
+		try:
+			return operation(*args)
+		finally:
+			frappe.flags.aki_unassigned_sales_submit = previous
+
+	return submit_sales_order
 
 
 def _planning_company(data):

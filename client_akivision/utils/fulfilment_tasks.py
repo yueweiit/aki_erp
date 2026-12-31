@@ -687,7 +687,10 @@ def get_progress(doctype: str, name: str, waiting: bool = False, links_only: boo
 	doc, filters = supply_view.scope(doctype, name)
 	if doc.docstatus != 1:
 		return None
-	managed = supply_setup.enabled(doc.company) and (doc.get("custom_aki_plan_supply") or doc.get(SUPPLY_DEMAND))
+	awaiting_warehouse = doctype == "Sales Order" and doc.get(sales_warehouse.PENDING)
+	managed = not awaiting_warehouse and supply_setup.enabled(doc.company) and (
+		doc.get("custom_aki_plan_supply") or doc.get(SUPPLY_DEMAND)
+	)
 	if not managed and doctype != "Sales Order":
 		return None
 	result = frappe._dict(links=[], next_documents=[], steps=[], issues=[], claim_purchase=False, retry_production=False)
@@ -747,7 +750,10 @@ def get_progress(doctype: str, name: str, waiting: bool = False, links_only: boo
 		for entry in frappe.get_all("Delivery Note Item", filters={"against_sales_order": name,
 			"docstatus": ["<", 2]}, pluck="parent", distinct=True, order_by="parent", limit=10):
 			add_link("Delivery Note", entry, next_document=True)
-		if doc.get(sales_warehouse.PENDING):
+		if awaiting_warehouse:
+			# This response already contains the full summary for this state.
+			if links_only:
+				result.details_complete = True
 			result.steps.append(_("Awaiting Warehouse"))
 			return result
 		if doc.get("custom_aki_fulfilment_paused"):

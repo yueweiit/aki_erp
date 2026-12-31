@@ -161,18 +161,20 @@ class TestNativeRollout(unittest.TestCase):
 		doc.insert(); doc.submit()
 		return doc
 
-	def order(self, qty, **values):
+	def order(self, qty, *, submit=True, **values):
 		doc = frappe.get_doc({"doctype": "Sales Order", "customer": self.customer.name,
 			"company": self.company.name, "currency": "CNY", "conversion_rate": 1, "selling_price_list": "Rollout Selling",
 			"transaction_date": today(), "delivery_date": add_days(today(), 7), "po_no": "QA-PO",
 			"items": [{"item_code": self.item.name, "qty": qty, "rate": 100, "warehouse": self.warehouses["Available"],
 				"delivery_date": add_days(today(), 7)}]})
 		doc.update(values)
-		doc.insert(); doc.submit()
+		doc.insert()
+		if submit:
+			doc.submit()
 		return doc
 
-	def order_without_warehouse(self, qty):
-		return self.order(qty, items=[{"item_code": self.item.name, "qty": qty, "rate": 100,
+	def order_without_warehouse(self, qty, *, submit=True):
+		return self.order(qty, submit=submit, items=[{"item_code": self.item.name, "qty": qty, "rate": 100,
 			"delivery_date": add_days(today(), 7)}])
 
 	def warehouse_operator(self, warehouse):
@@ -364,6 +366,45 @@ class TestNativeRollout(unittest.TestCase):
 		self.assertTrue(all(row.actual_qty == 5 for row in draft.items[:-1]))
 		self.assertIsNone(draft.items[-1].actual_qty)
 		self.assertEqual((packed.actual_qty, packed.projected_qty), (5, 7))
+
+	def test_first_warehouse_draft_reuses_party_details_and_returns_complete_progress(self):
+		from erpnext.accounts import party
+
+		from client_akivision.utils import fulfilment_tasks
+
+		order = self.order_without_warehouse(2)
+		with patch.object(party, "_get_party_details", wraps=party._get_party_details) as get_party_details:
+			name = sales_warehouse.prepare_draft(order, first_only=True)
+		self.assertEqual(get_party_details.call_count, 1)
+		draft = frappe.get_doc("Delivery Note", name)
+		self.assertEqual((draft.customer, draft.grand_total), (order.customer, order.grand_total))
+		self.assertEqual((draft.items[0].so_detail, draft.items[0].qty), (order.items[0].name, 2))
+
+		full = fulfilment_tasks.get_progress(order.doctype, order.name)
+		quick = fulfilment_tasks.get_progress(order.doctype, order.name, links_only=True)
+		self.assertTrue(quick.pop("links_only"))
+		self.assertTrue(quick.pop("details_complete"))
+		self.assertEqual(quick, full)
+		self.assertEqual(quick.next_documents, [{"doctype": "Delivery Note", "name": name}])
+		self.assertIn(frappe._(sales_warehouse.AWAITING), quick.steps)
+
+	def test_new_warehouse_draft_reloads_party_details_when_posting_date_changes(self):
+		from erpnext.accounts import party
+
+		order = self.order_without_warehouse(1)
+		draft = frappe.new_doc("Delivery Note")
+		draft.update({
+			"custom_auto_fulfilment": 1, sales_warehouse.SOURCE: order.name,
+			sales_warehouse.STATUS: sales_warehouse.AWAITING,
+		})
+		draft.flags.aki_create_warehouse_draft = True
+		draft.flags.aki_reuse_mapped_party_details = True
+		with patch.object(party, "_get_party_details", wraps=party._get_party_details) as get_party_details:
+			draft._get_customer_party_details(order.customer, doctype=draft.doctype,
+				company=order.company, posting_date=today())
+			draft._get_customer_party_details(order.customer, doctype=draft.doctype,
+				company=order.company, posting_date=add_days(today(), 1))
+		self.assertEqual(get_party_details.call_count, 2)
 
 	def test_deferred_warehouse_keeps_explicit_lines_and_waits_if_the_chosen_warehouse_is_empty(self):
 		frappe.db.set_single_value("Selling Settings", "allow_multiple_items", 1)

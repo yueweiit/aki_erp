@@ -169,6 +169,26 @@ class TestAmountProtection(TestCase):
 			review.before_submit(doc)
 		self.assertTrue(review.pending(doc))
 
+	def test_direct_submission_registers_review_before_locking_it(self):
+		self.activate(sales=1, review_sales=1)
+		doc = frappe.copy_doc(self.copy_order("Sales Order"))
+		doc.po_no = "AKI-TEST-MONEY-DIRECT"
+		for row in doc.items:
+			row.rate = row.rate or 1
+		read_review = review.open_review
+
+		def check_registration(doctype, name, *, lock=False):
+			if lock:
+				self.assertTrue(frappe.db.exists(policy.REVIEW, review.key(doctype, name)))
+			return read_review(doctype, name, lock=lock)
+
+		with patch.object(review, "open_review", side_effect=check_registration) as read:
+			doc.submit()
+		read.assert_any_call(doc.doctype, doc.name, lock=True)
+		self.assertEqual(
+			frappe.db.get_value(policy.REVIEW, review.key(doc.doctype, doc.name), "reviewed_by"), policy.ADMIN
+		)
+
 	def test_generated_descriptions_and_serialized_amounts(self):
 		self.activate(sales=1)
 		for dt, key in (

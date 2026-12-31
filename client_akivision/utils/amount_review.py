@@ -98,15 +98,11 @@ def onload(doc, method=None):
 
 
 def before_submit(doc, method=None):
-	active = policy.enabled(lock=True)
-	if not active and not frappe.db.table_exists(policy.REVIEW):
-		return
-	outstanding = open_review(doc.doctype, doc.name, lock=True)
+	active = policy.enabled(lock="shared")
+	outstanding = None if active else open_review(doc.doctype, doc.name, lock=True)
 	if not active and not outstanding:
 		return
 	policy.invalidate()
-	if outstanding and outstanding.company != doc.company:
-		policy.reject(_("The company of an order awaiting price review cannot be changed."))
 	if not can_review(doc):
 		policy.reject(
 			_("An authorized reviewer must check the prices and submit this order."), frappe.PermissionError
@@ -114,8 +110,13 @@ def before_submit(doc, method=None):
 	for row in doc.items:
 		if not flt(row.rate) and not cint(row.get("is_free_item")):
 			policy.reject(_("Row {0} needs a price or an explicit free item designation.").format(row.idx))
-	if not outstanding:
+	if active:
+		# Insert before a locking read. Locking a missing key can take a gap lock
+		# that conflicts with concurrent inserts for other orders in the same gap.
 		_register(doc.doctype, [doc])
+		outstanding = open_review(doc.doctype, doc.name, lock=True)
+	if outstanding and outstanding.company != doc.company:
+		policy.reject(_("The company of an order awaiting price review cannot be changed."))
 	frappe.db.set_value(
 		policy.REVIEW,
 		key(doc.doctype, doc.name),

@@ -71,6 +71,10 @@ function setup(doctype, values) {
 	refresh();
 	return {
 		frappe, frm, calls, routes, actions, timers, delays, refresh, subscriptions, reconnect: () => realtime.connect(),
+		disconnect() {
+			frappe.realtime.socket.connected = false;
+			realtime.disconnect();
+		},
 		visit: (...next) => { route = next; },
 		submit: () => handlers[doctype].on_submit(frm),
 		refreshSource: (type = doctype, name = frm.doc.name) =>
@@ -137,6 +141,25 @@ test("a sales form shows the committed link before reading the full progress", a
 	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Delivery Note/DN-1");
 	await flow.respond(2, {links: [link], next_documents: [link], issues: [], steps: ["Full progress"]});
 	assert.equal(flow.frm._akiProgress.content[0].label, "Full progress");
+});
+
+test("a pending warehouse draft uses the complete summary from the notification", async () => {
+	const flow = setup("Sales Order", {docstatus: 1, __onload: {aki_has_supply_plan: true}});
+	flow.frappe.realtime.socket.connected = true;
+	await flow.respond(0, {links: [], next_documents: [], issues: []});
+	flow.submit();
+	assert.ok(flow.delays[0] >= 4000);
+
+	const notification = flow.refreshSource();
+	assert.equal(flow.calls[1].request.args.links_only, true);
+	const link = {doctype: "Delivery Note", name: "DN-WAREHOUSE"};
+	await flow.respond(1, {links_only: true, details_complete: true, links: [link], next_documents: [link],
+		issues: [], steps: ["Awaiting Warehouse"]});
+	await notification;
+	assert.equal(flow.frm._akiProgress.content[1].attrs.href, "Delivery Note/DN-WAREHOUSE");
+	assert.equal(flow.timers.length, 1);
+	await flow.timers[0]();
+	assert.equal(flow.calls.length, 2);
 });
 
 test("a failed detail read keeps its confirmed link and a later refresh clears the warning", async () => {
@@ -214,7 +237,7 @@ test("a newly submitted source keeps checking limited times if the socket is una
 		await flow.respond(0, empty);
 		flow.submit();
 		flow.frappe.realtime.socket.connected = false;
-		const initialChecks = initiallyConnected ? 4 : 5;
+		const initialChecks = initiallyConnected ? 3 : 4;
 		for (let i = 0; i < initialChecks; i++) {
 			const pending = flow.timers[i]();
 			assert.equal(flow.calls[i + 1].request.args.waiting, true);
@@ -228,6 +251,49 @@ test("a newly submitted source keeps checking limited times if the socket is una
 		assert.equal(flow.timers.length, initialChecks + 1);
 		assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR-LATE");
 	}
+});
+
+test("a disconnect advances the next progress check once without restarting the waiting form", async () => {
+	const flow = setup("Purchase Order", {docstatus: 1, __onload: {aki_auto_receiving: true}});
+	const empty = {doctype: "Purchase Receipt", drafts: []};
+	flow.frappe.realtime.socket.connected = true;
+	await flow.respond(0, empty);
+	flow.submit();
+	const first = flow.timers[0]();
+	await flow.respond(1, empty);
+	await first;
+	assert.equal(flow.delays[1], 10400);
+	const generation = flow.frm._akiPollGeneration;
+
+	flow.disconnect();
+	flow.disconnect();
+	assert.equal(flow.frm._akiPollGeneration, generation);
+	assert.equal(flow.timers.length, 3);
+	assert.ok(flow.delays[2] >= 450 && flow.delays[2] < 650);
+	await flow.timers[1](); // The previous callback may already have been queued.
+	assert.equal(flow.calls.length, 2);
+	const next = flow.timers[2]();
+	await flow.respond(2, {...empty, drafts: ["PR-OFFLINE"]});
+	await next;
+	assert.equal(flow.frm._akiProgress.content[0].attrs.href, "Purchase Receipt/PR-OFFLINE");
+	assert.equal(flow.timers.length, 3);
+});
+
+test("a disconnect during a progress read waits for that read before arming another check", async () => {
+	const flow = setup("Purchase Order", {docstatus: 1, __onload: {aki_auto_receiving: true}});
+	const empty = {doctype: "Purchase Receipt", drafts: []};
+	flow.frappe.realtime.socket.connected = true;
+	await flow.respond(0, empty);
+	flow.submit();
+	const first = flow.timers[0]();
+
+	flow.disconnect();
+	assert.equal(flow.timers.length, 1);
+	assert.equal(flow.calls.length, 2);
+	await flow.respond(1, empty);
+	await first;
+	assert.equal(flow.timers.length, 2);
+	assert.ok(flow.delays[1] >= 450 && flow.delays[1] < 650);
 });
 
 test("finding a manual putaway action on form refresh stops the submit poll", async () => {

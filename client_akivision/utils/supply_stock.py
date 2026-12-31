@@ -47,21 +47,58 @@ class SupplyDemandLockMixin:
 
 
 class SalesOrderSupplyLockMixin:
-	def _lock_supply_plan(self):
+	def _uses_supply_plan(self):
 		from client_akivision.utils import supply_setup
 
-		if self.get(supply_setup.PLAN_SUPPLY_FIELD) or supply_setup.enabled(self.company):
-			lock_company(self.company)
+		return self.get(supply_setup.PLAN_SUPPLY_FIELD) or supply_setup.enabled(self.company)
 
 	def check_if_latest(self):
-		if self.docstatus != 0:
-			# The planner locks the same order and its lines under the company
-			# lock. Keep a submit from changing those rows during that pass.
-			self._lock_supply_plan()
+		from client_akivision.utils import sales_warehouse
+
+		self.flags.aki_unassigned_submit_parties = None
+		if self.docstatus != 0 and self._uses_supply_plan():
+			request_source = frappe.flags.get("aki_unassigned_sales_submit")
+			if (
+				self.docstatus == 1 and request_source and self.name == request_source and not self.is_new()
+				and sales_warehouse.can_submit_unassigned(self)
+			):
+				# Keep the company credit limit stable until the native credit check
+				# and order commit. Other eligible orders can share this lock.
+				limits = frappe.db.sql(
+					"SELECT credit_limit FROM tabCompany WHERE name=%s LOCK IN SHARE MODE", self.company
+				)
+				if not limits or flt(limits[0][0]) > 0:
+					frappe.clear_document_cache("Company", self.company)
+					raise sales_warehouse.SalesSubmitNeedsCompanyLock(self.name)
+				result = super().check_if_latest()
+				previous = self.get_doc_before_save()
+				parties = (self.company, self.customer)
+				if not previous or self._action != "submit" or (previous.company, previous.customer) != parties:
+					raise sales_warehouse.SalesSubmitNeedsCompanyLock(self.name)
+				self.flags.aki_unassigned_submit_parties = parties
+				return result
+			# The planner locks the same order and its lines under the company lock.
+			lock_company(self.company)
 		return super().check_if_latest()
 
+	def run_before_save_methods(self):
+		from client_akivision.utils import sales_warehouse
+
+		super().run_before_save_methods()
+		parties = self.flags.aki_unassigned_submit_parties
+		if parties and (
+			parties != (self.company, self.customer)
+			or not self.get(sales_warehouse.PENDING) or not sales_warehouse.active_order(self)
+			or not sales_warehouse.unassigned_submit_shape(self)
+			or self.reserve_stock or any(row.reserve_stock for row in self.items)
+		):
+			# The Sales Order row is already locked. Retry from a new transaction
+			# instead of acquiring the company lock out of order.
+			raise sales_warehouse.SalesSubmitNeedsCompanyLock(self.name)
+
 	def update_status(self, status):
-		self._lock_supply_plan()
+		if self._uses_supply_plan():
+			lock_company(self.company)
 		return super().update_status(status)
 
 

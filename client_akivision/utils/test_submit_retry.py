@@ -75,6 +75,55 @@ class TestSubmitRetry(unittest.TestCase):
 		self.assertEqual([call.args for call in confirm.call_args_list], [("DN-1", "version-1")] * 2)
 		self.state.db.rollback.assert_called_once()
 
+	def test_first_warehouse_draft_keeps_order_scope_during_database_retries(self):
+		from client_akivision.utils import sales_warehouse
+
+		self.state.local.job = object()
+		self.state.db.sql.return_value = [("JOB-1",)]
+		draft = {"draft": "DN-1"}
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(sales_warehouse, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch.object(sales_warehouse, "_prepare_first_draft", side_effect=[
+				frappe.QueryDeadlockError(), frappe.QueryDeadlockError(), frappe.QueryTimeoutError(), draft,
+			]) as prepare,
+		):
+			self.assertEqual(sales_warehouse.try_first_draft("SO-1", object(), "JOB-1"), draft)
+		self.assertEqual(prepare.call_count, 4)
+		self.assertEqual(self.state.db.sql.call_count, 4)
+
+	def test_first_warehouse_draft_falls_back_after_continuous_database_conflicts(self):
+		from client_akivision.utils import sales_warehouse
+
+		self.state.local.job = object()
+		self.state.db.sql.return_value = [("JOB-1",)]
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(sales_warehouse, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch.object(sales_warehouse, "_prepare_first_draft", side_effect=frappe.QueryDeadlockError()) as prepare,
+		):
+			self.assertIsNone(sales_warehouse.try_first_draft("SO-1", object(), "JOB-1"))
+		self.assertEqual(prepare.call_count, len(submit_retry.RETRY_DELAYS))
+		self.assertEqual(self.state.db.sql.call_count, prepare.call_count + 1)
+
+	def test_first_warehouse_draft_falls_back_after_relocking_a_changed_source_intent(self):
+		from client_akivision.utils import automatic_delivery, sales_warehouse
+
+		self.state.local.job = object()
+		self.state.db.sql.return_value = [("JOB-1",)]
+		with (
+			patch.object(submit_retry, "frappe", self.state),
+			patch.object(sales_warehouse, "frappe", self.state),
+			patch.object(submit_retry, "sleep"),
+			patch.object(sales_warehouse, "_prepare_first_draft",
+				side_effect=automatic_delivery.SalesSourceSnapshotChanged("SO-1")) as prepare,
+		):
+			self.assertIsNone(sales_warehouse.try_first_draft("SO-1", object(), "JOB-1"))
+		prepare.assert_called_once()
+		self.assertEqual(self.state.db.sql.call_count, 2)
+
 	def test_worker_retry_keeps_its_job_and_user(self):
 		job = object()
 		self.state.local.job = job

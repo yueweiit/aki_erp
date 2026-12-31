@@ -48,6 +48,14 @@ def enabled(*, lock=False):
 	if lock:
 		if not frappe.db.exists("DocType", SETTINGS):
 			return False
+		if lock == "shared" and frappe.db.db_type == "mariadb":
+			# Reviewing different orders can proceed together. A settings save
+			# still acquires an exclusive lock on the same row.
+			rows = frappe.db.sql(
+				"SELECT value FROM tabSingles WHERE doctype=%s AND field='enabled' LOCK IN SHARE MODE",
+				SETTINGS,
+			)
+			return bool(rows and cint(rows[0][0]))
 		return bool(cint(frappe.db.get_single_value(SETTINGS, "enabled", for_update=True)))
 	if frappe.flags.get("aki_amount_enabled") is None:
 		value = frappe.db.get_value(
