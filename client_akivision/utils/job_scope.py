@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import frappe
 from frappe import _
 from frappe.permissions import get_allowed_docs_for_doctype, get_user_permissions
+from frappe.utils.caching import request_cache
 
 from client_akivision.utils import job_profiles as jobs, sample_loan_access
 from client_akivision.utils.item_categories import FINISHED_GOODS_ITEM_GROUP
@@ -42,6 +43,13 @@ def companies(user, doctype):
 			links = set(sites) if len(sites) == 1 else set()
 		cache[user] = links - {None, ""}
 	return cache[user]
+
+
+@request_cache
+def can_read_or_select_company(user, company):
+	return frappe.has_permission("Company", "read", doc=company, user=user) or frappe.has_permission(
+		"Company", "select", doc=company, user=user
+	)
 
 
 def _company(field, user, doctype):

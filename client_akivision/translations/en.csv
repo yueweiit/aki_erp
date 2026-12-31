@@ -1,5 +1,14 @@
 总订单数,Total Orders
 Amount permissions have changed,Amount permissions have changed
+Temporary amount protection settings changed,Temporary amount protection settings changed
+Document permissions have changed,Document permissions have changed
+A temporary grant is due for a permission check,A temporary grant is due for a permission check
+Could not confirm access to this session,Could not confirm access to this session
+Check Permissions Again,Check Permissions Again
+Check your permissions again or reload Desk. Reloading may discard unsaved changes.,Check your permissions again or reload Desk. Reloading may discard unsaved changes.
+The permission check will resume when you are back online.,The permission check will resume when you are back online.
+Checking permissions…,Checking permissions…
+Could not check permissions. Please try again.,Could not check permissions. Please try again.
 Reload Desk to apply your current permissions. Reloading may discard unsaved changes.,Reload Desk to apply your current permissions. Reloading may discard unsaved changes.
 Reload Desk to use your updated permissions.,Reload Desk to use your updated permissions.
 Reload Desk before saving. Your amount or document permissions have changed.,Reload Desk before saving. Your amount or document permissions have changed.

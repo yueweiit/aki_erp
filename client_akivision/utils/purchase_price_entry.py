@@ -52,8 +52,7 @@ def _companies(user, dt):
 		sorted(
 			company
 			for company in job_scope.companies(user, dt)
-			if frappe.has_permission("Company", "read", doc=company)
-			or frappe.has_permission("Company", "select", doc=company)
+			if job_scope.can_read_or_select_company(user, company)
 		)
 	)
 

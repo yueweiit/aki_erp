@@ -3079,6 +3079,15 @@ Submit,提交
 Temporary Amount Grants,临时金额授权
 Temporary amount protection does not allow this action.,当前临时金额权限不允许此操作。
 Amount permissions have changed,金额权限已更新
+Temporary amount protection settings changed,临时金额保护开关已变更
+Document permissions have changed,岗位或单据权限已变更
+A temporary grant is due for a permission check,临时授权已到复核时间
+Could not confirm access to this session,无法确认当前会话的访问权限
+Check Permissions Again,重新核对权限
+Check your permissions again or reload Desk. Reloading may discard unsaved changes.,请重新核对权限或重新加载工作台。重新加载可能丢失未保存的内容。
+The permission check will resume when you are back online.,网络恢复后将继续核对权限。
+Checking permissions…,正在核对权限…
+Could not check permissions. Please try again.,无法核对权限，请重试。
 Reload Desk to apply your current permissions. Reloading may discard unsaved changes.,请重新加载工作台以应用当前权限。重新加载可能丢失未保存的内容。
 Reload Desk to use your updated permissions.,请重新加载工作台以使用更新后的权限。
 Reload Desk before saving. Your amount or document permissions have changed.,金额或单据权限已更新。请重新加载工作台后再保存。

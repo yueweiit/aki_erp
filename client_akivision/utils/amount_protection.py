@@ -1,10 +1,12 @@
 """Temporary monetary authorization. This layer can only narrow existing permissions."""
 
+from datetime import date, datetime, time, timedelta
 from hashlib import sha256
+from zoneinfo import ZoneInfo
 
 import frappe
 from frappe import _
-from frappe.utils import cint, getdate, nowdate
+from frappe.utils import cint, get_system_timezone, getdate
 from frappe.utils.caching import request_cache
 
 SETTINGS = "AKI Temporary Amount Protection"
@@ -70,11 +72,15 @@ def invalidate():
 		frappe.flags.pop(key, None)
 
 
-def grants(user=None):
-	user = user or frappe.session.user
+def _site_now():
+	return datetime.now(ZoneInfo(get_system_timezone()))
+
+
+def _grant_snapshot(user):
 	cache = frappe.flags.setdefault("aki_amount_grants", {})
 	if user not in cache:
-		cache[user] = {}
+		rights, valid_through = {}, {}
+		checked_at = _site_now()
 		if user != "Guest" and frappe.db.table_exists(GRANT) and frappe.db.get_value("User", user, "enabled"):
 			rows = frappe.get_all(
 				GRANT,
@@ -82,9 +88,17 @@ def grants(user=None):
 				fields=["company", "expires_on", *RIGHTS],
 			)
 			for row in rows:
-				if not row.expires_on or getdate(row.expires_on) >= getdate(nowdate()):
-					cache[user][row.company] = frozenset(k for k in RIGHTS if cint(row.get(k)))
+				expires_on = getdate(row.expires_on) if row.expires_on else None
+				if row.expires_on and (expires_on is None or expires_on < checked_at.date()):
+					continue
+				rights[row.company] = frozenset(k for k in RIGHTS if cint(row.get(k)))
+				valid_through[row.company] = expires_on
+		cache[user] = (rights, valid_through, checked_at)
 	return cache[user]
+
+
+def grants(user=None):
+	return _grant_snapshot(user or frappe.session.user)[0]
 
 
 def allowed(company, *required, user=None, output=False):
@@ -105,10 +119,13 @@ def require(company, *required, output=False):
 		reject(_("Temporary amount protection does not allow this action."), frappe.PermissionError)
 
 
-def reviewer(doctype, company, user=None):
+def _can_review(doctype, rights):
 	category = ORDERS[doctype]
-	rights = grants(user).get(company, ())
 	return category in rights and f"review_{category}" in rights
+
+
+def reviewer(doctype, company, user=None):
+	return _can_review(doctype, grants(user).get(company, ()))
 
 
 def validate_grants(rows):
@@ -194,34 +211,52 @@ def native_access_version(user):
 	])
 
 
-def context():
-	from client_akivision.utils import purchase_price_entry
+def context(*, check_only=False):
+	from client_akivision.utils import job_scope, purchase_price_entry
 	from client_akivision.utils.kpi_page_permissions import protected_dashboard_grants
 
+	user = frappe.session.user
 	active = enabled()
-	current = grants() if active or frappe.db.table_exists(REVIEW) else {}
+	has_review = active or frappe.db.table_exists(REVIEW)
+	current, valid_through, checked_at = _grant_snapshot(user) if has_review else ({}, {}, _site_now())
 	visible = {
 		company: sorted(rights)
 		for company, rights in current.items()
-		if frappe.has_permission("Company", "read", doc=company)
-		or frappe.has_permission("Company", "select", doc=company)
+		if job_scope.can_read_or_select_company(user, company)
 	}
-	return {
+	review = {
+		dt: [company for company, rights in visible.items() if _can_review(dt, rights)]
+		for dt in ORDERS
+	}
+	dashboard = list(protected_dashboard_grants()) if active else []
+	expiring = {company for companies in review.values() for company in companies}
+	if active:
+		expiring.update(company for company, rights in visible.items() if rights)
+		expiring.update(dashboard)
+	last_day = min(
+		(day for company in expiring if (day := valid_through.get(company)) and day < date.max),
+		default=None,
+	)
+	# The grant is valid through the specified day in the site's timezone.
+	deadline = datetime.combine(last_day + timedelta(days=1), time.min, checked_at.tzinfo) if last_day else None
+	result = {
 		"enabled": active,
-		"native_access_version": native_access_version(frappe.session.user),
+		"native_access_version": native_access_version(user),
 		"purchase_entry": purchase_price_entry.access(),
 		"grants": visible if active else {},
-		"dashboard_companies": list(protected_dashboard_grants()) if active else [],
-		"review": {dt: [company for company in visible if reviewer(dt, company)] for dt in ORDERS},
-		"pending": {
-			dt: active
-			or bool(
-				frappe.db.table_exists(REVIEW)
-				and frappe.db.exists(REVIEW, {"voucher_type": dt, "reviewed_by": ["is", "not set"]})
-			)
-			for dt in ORDERS
-		},
+		"dashboard_companies": dashboard,
+		"review": review,
+		"server_now_ms": int(checked_at.timestamp() * 1000),
+		"next_expiry_at_ms": int(deadline.timestamp() * 1000) if deadline else None,
 	}
+	if not check_only:
+		result["pending"] = {
+			dt: active or bool(has_review and frappe.db.exists(REVIEW, {
+				"voucher_type": dt, "reviewed_by": ["is", "not set"],
+			}))
+			for dt in ORDERS
+		}
+	return result
 
 
 def boot(bootinfo):
@@ -233,8 +268,8 @@ def boot(bootinfo):
 
 
 @frappe.whitelist(methods=["GET"])
-def current_access():
-	return context()
+def current_access(check_only=0):
+	return context(check_only=cint(check_only) == 1)
 
 
 def publish_change():

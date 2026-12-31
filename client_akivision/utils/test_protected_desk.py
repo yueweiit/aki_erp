@@ -2,8 +2,11 @@
 
 import json
 import unittest
+from collections import defaultdict
 from copy import deepcopy
+from datetime import UTC, datetime
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 import frappe
 from werkzeug.wrappers import Request
@@ -11,12 +14,14 @@ from werkzeug.wrappers import Request
 from client_akivision.utils import amount_fields
 from client_akivision.utils import amount_guard as guard
 from client_akivision.utils import inventory_navigation as nav
+from client_akivision.utils import job_scope, purchase_price_entry
 
 
 class TestProtectedDesk(unittest.TestCase):
 	def setUp(self):
 		self.enterContext(patch.object(frappe.local, "session", frappe._dict(user="desk@example.test")))
 		self.enterContext(patch.object(frappe.local, "flags", frappe._dict()))
+		self.enterContext(patch.object(frappe.local, "request_cache", defaultdict(dict)))
 		self.enterContext(patch.object(frappe.local, "message_log", []))
 		self.protection = self.enterContext(patch.object(guard.policy, "enabled", return_value=True))
 		self.enterContext(patch.object(nav.jobs, "assigned", return_value=set()))
@@ -33,6 +38,72 @@ class TestProtectedDesk(unittest.TestCase):
 				guard.policy.boot(boot)
 			self.assertEqual(boot.notes, [] if enabled else original)
 			self.assertEqual(notes, original)
+
+	def test_access_checks_skip_pending_queries_and_share_company_permission_lookups(self):
+		policy = guard.policy
+		self.protection.return_value = False
+		now = datetime(2026, 12, 31, 21, tzinfo=ZoneInfo("Asia/Shanghai"))
+		grant = frappe._dict(company="Company A", expires_on="2026-12-31", purchase=1, review_purchase=1)
+		with (
+			patch.object(policy, "_site_now", return_value=now),
+			patch.object(policy, "native_access_version", return_value="same-native-access"),
+			patch.object(purchase_price_entry, "is_buyer", return_value=True),
+			patch.object(job_scope, "companies", return_value={"Company A"}),
+			patch.object(frappe, "has_permission", side_effect=lambda dt, action, **kw: dt != "Company" or action == "select") as permission,
+			patch.object(frappe, "get_all", return_value=[grant]) as get_all,
+			patch.object(frappe.db, "table_exists", return_value=True),
+			patch.object(frappe.db, "get_value", return_value=1),
+			patch.object(frappe.db, "exists", return_value=True) as exists,
+		):
+			checked = policy.current_access(check_only="1")
+			exists.assert_not_called()
+			self.assertNotIn("pending", checked)
+			self.assertEqual(checked["review"]["Purchase Order"], ["Company A"])
+			self.assertEqual(checked["purchase_entry"]["Purchase Order"], ["Company A"])
+			self.assertEqual(checked["grants"], {})
+			self.assertEqual(checked["next_expiry_at_ms"], int(datetime(2026, 12, 31, 16, tzinfo=UTC).timestamp() * 1000))
+			get_all.assert_called_once()
+			self.assertEqual(get_all.call_args.kwargs["filters"]["user"], frappe.session.user)
+			self.assertEqual(
+				[call.args for call in permission.call_args_list if call.args[0] == "Company"],
+				[("Company", "read"), ("Company", "select")],
+			)
+
+			full = policy.current_access()
+			self.assertEqual(full.pop("pending"), {"Sales Order": True, "Purchase Order": True})
+			self.assertEqual(full, checked)
+			self.assertEqual(exists.call_count, 2)
+
+	def test_access_expiry_uses_the_sites_next_midnight_and_visible_nonempty_grants(self):
+		policy = guard.policy
+		zone = ZoneInfo("America/New_York")
+		rows = [
+			frappe._dict(company="Company A", expires_on="2026-03-08", purchase=1),
+			frappe._dict(company="Company B", expires_on="2026-03-16", sales=1),
+			frappe._dict(company="No grants", expires_on="2026-03-07"),
+			frappe._dict(company="Outside scope", expires_on="2026-03-07", purchase=1),
+		]
+		with (
+			patch.object(policy, "_site_now", return_value=datetime(2026, 3, 7, 12, tzinfo=zone)) as clock,
+			patch.object(policy, "native_access_version", return_value="same-native-access"),
+			patch.object(purchase_price_entry, "access", return_value={}),
+			patch.object(job_scope, "can_read_or_select_company", side_effect=lambda user, co: co != "Outside scope"),
+			patch("client_akivision.utils.kpi_page_permissions.protected_dashboard_grants", return_value={}),
+			patch.object(frappe, "get_all", return_value=rows),
+			patch.object(frappe.db, "table_exists", return_value=True),
+			patch.object(frappe.db, "get_value", return_value=1),
+		):
+			before = policy.current_access(check_only=1)
+			self.assertIn("Company A", before["grants"])
+			self.assertNotIn("Outside scope", before["grants"])
+			# Daylight saving starts on the grant's last day. The next midnight uses the new offset.
+			self.assertEqual(before["next_expiry_at_ms"], int(datetime(2026, 3, 9, 4, tzinfo=UTC).timestamp() * 1000))
+			clock.return_value = datetime(2026, 3, 9, 0, tzinfo=zone)
+			policy.invalidate()
+			after = policy.current_access(check_only=1)
+			self.assertEqual(after["grants"], {"Company B": ["sales"]})
+			self.assertEqual(after["server_now_ms"], before["next_expiry_at_ms"])
+			self.assertGreater(after["next_expiry_at_ms"], after["server_now_ms"])
 
 	def test_loaded_order_rejects_amount_permission_changes_before_saving(self):
 		policy = guard.policy

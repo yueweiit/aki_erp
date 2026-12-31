@@ -165,11 +165,18 @@
 	}
 
 	function snapshot(access) {
-		if (typeof access?.enabled !== "boolean") throw new Error("Invalid access response");
+		const stringList = values => Array.isArray(values) && values.every(value => typeof value === "string");
+		if (typeof access?.enabled !== "boolean" || typeof access.native_access_version !== "string"
+			|| !access.native_access_version || !stringList(access.dashboard_companies)) {
+			throw new Error("Invalid access response");
+		}
 		const permissions = new Set();
 		const amountPermissions = new Set();
 		for (const field of ["purchase_entry", "grants", "review"]) {
-			for (const [scope, values] of Object.entries(access[field] || {})) {
+			const groups = access[field];
+			if (!groups || typeof groups !== "object" || Array.isArray(groups)) throw new Error("Invalid access scope");
+			for (const [scope, values] of Object.entries(groups)) {
+				if (!stringList(values)) throw new Error("Invalid access scope");
 				for (const value of values) {
 					const permission = JSON.stringify([field, scope, value]);
 					permissions.add(permission);
@@ -180,13 +187,41 @@
 				}
 			}
 		}
-		for (const company of access.dashboard_companies || []) {
+		for (const company of access.dashboard_companies) {
 			permissions.add(JSON.stringify(["dashboard", company]));
 		}
-		return {enabled: access.enabled, nativeAccess: access.native_access_version, permissions, amountPermissions};
+		// An older server omits timing. A null deadline is an explicit answer.
+		let expiresIn;
+		if ("next_expiry_at_ms" in access || "server_now_ms" in access) {
+			const {server_now_ms: checkedAt, next_expiry_at_ms: expiresAt} = access;
+			if (!Number.isSafeInteger(checkedAt)
+				|| (expiresAt !== null && (!Number.isSafeInteger(expiresAt) || expiresAt <= checkedAt))) {
+				throw new Error("Invalid access expiry");
+			}
+			expiresIn = expiresAt === null ? null : expiresAt - checkedAt;
+		}
+		return {enabled: access.enabled, nativeAccess: access.native_access_version, permissions, amountPermissions, expiresIn};
 	}
 
-	function showAccessNotice(locked) {
+	function changedAccess(initial, current) {
+		if (current.enabled !== initial.enabled) return {reason: "protection", locked: true};
+		if (current.nativeAccess !== initial.nativeAccess) return {reason: "document", locked: true};
+		const locked = [...initial.permissions].some(permission => !current.permissions.has(permission))
+			|| [...current.amountPermissions].some(permission => !initial.amountPermissions.has(permission));
+		if (locked || current.permissions.size !== initial.permissions.size) return {reason: "amount", locked};
+	}
+
+	function noticeTitle(reason) {
+		switch (reason) {
+			case "protection": return __("Temporary amount protection settings changed");
+			case "document": return __("Document permissions have changed");
+			case "expiry": return __("A temporary grant is due for a permission check");
+			case "session": return __("Could not confirm access to this session");
+			default: return __("Amount permissions have changed");
+		}
+	}
+
+	function showAccessNotice(locked, recheck) {
 		const notice = document.createElement(locked ? "dialog" : "aside");
 		notice.id = "aki-amount-access-notice";
 		notice.setAttribute("aria-labelledby", "aki-amount-access-title");
@@ -196,18 +231,21 @@
 		const title = document.createElement("h2");
 		title.id = "aki-amount-access-title";
 		title.className = "h5";
-		title.textContent = __("Amount permissions have changed");
 		const message = document.createElement("p");
 		message.id = "aki-amount-access-message";
-		message.textContent = locked
-			? __("Reload Desk to apply your current permissions. Reloading may discard unsaved changes.")
-			: __("Reload Desk to use your updated permissions.");
+		const status = document.createElement("p");
+		status.setAttribute("role", "status");
+		const check = document.createElement("button");
+		check.type = "button";
+		check.className = "btn btn-default btn-sm mr-2";
+		check.textContent = __("Check Permissions Again");
+		check.addEventListener("click", recheck);
 		const reload = document.createElement("button");
 		reload.type = "button";
 		reload.className = "btn btn-primary btn-sm";
 		reload.textContent = __("Reload");
 		reload.addEventListener("click", () => window.location.reload());
-		notice.append(title, message, reload);
+		notice.append(title, message, status, check, reload);
 		document.body.append(notice);
 
 		if (locked) {
@@ -215,56 +253,192 @@
 			notice.addEventListener("cancel", event => event.preventDefault());
 			notice.showModal();
 		}
-		return notice;
+		return {notice, title, message, status};
 	}
 
 	$(document).on("app_ready", () => {
 		if (!frappe.boot?.aki_amount_protection || frappe.session.user === "Guest") return;
 		const initial = snapshot(policy());
-		let timer, revision = 0, notice;
+		const endpoint = "/api/method/client_akivision.utils.amount_protection.current_access?check_only=1";
+		const retryDelays = [1000, 3000];
+		const checkDelay = 100;
+		const online = () => navigator.onLine !== false;
+		let displayed, change, blocker, queued;
+		let checkTimer, expiryTimer, deadline = null;
+		let running = false, failed = false, retries = 0;
 
-		function updateNotice(current) {
-			const locked = current.enabled !== initial.enabled
-				|| current.nativeAccess !== initial.nativeAccess
-				|| [...initial.permissions].some(permission => !current.permissions.has(permission))
-				|| [...current.amountPermissions].some(permission => !initial.amountPermissions.has(permission));
-			const changed = locked || current.permissions.size !== initial.permissions.size;
-			if (changed && notice && Boolean(notice.open) === locked) return;
+		function clearNotice() {
+			if (displayed?.notice.open) displayed.notice.close();
+			displayed?.notice.remove();
+			displayed = undefined;
+		}
 
-			if (notice?.open) notice.close();
-			notice?.remove();
-			notice = changed ? showAccessNotice(locked) : undefined;
+		function updateNotice() {
+			const state = blocker ? {reason: blocker, locked: true} : change;
+			if (!state) {
+				clearNotice();
+				return;
+			}
+			if (!displayed || Boolean(displayed.notice.open) !== state.locked) {
+				clearNotice();
+				displayed = showAccessNotice(state.locked, () => requestCheck({manual: true}));
+			}
+			displayed.title.textContent = noticeTitle(state.reason);
+			if (blocker) {
+				displayed.message.textContent = __("Check your permissions again or reload Desk. Reloading may discard unsaved changes.");
+			} else {
+				displayed.message.textContent = state.locked
+					? __("Reload Desk to apply your current permissions. Reloading may discard unsaved changes.")
+					: __("Reload Desk to use your updated permissions.");
+			}
+			let status = "";
+			if (running) status = __("Checking permissions…");
+			else if (failed) status = __("Could not check permissions. Please try again.");
+			else if (!online()) status = __("The permission check will resume when you are back online.");
+			displayed.status.textContent = status;
+			displayed.status.hidden = !status;
+		}
+
+		function currentTime() {
+			return {monotonic: performance.now(), wall: Date.now()};
+		}
+
+		function timeUntilExpiry(time = currentTime()) {
+			if (deadline === null) return Infinity;
+			// A clock correction cannot delay the monotonic deadline. Wall time also counts sleep.
+			return Math.min(deadline.monotonic - time.monotonic, deadline.wall - time.wall);
+		}
+
+		function noteExpiry() {
+			if (timeUntilExpiry() <= 0 && blocker !== "session") blocker = "expiry";
+		}
+
+		function watchExpiry({expiresIn}, requestedAt, shortenOnly = false) {
+			if (expiresIn === undefined || (shortenOnly && expiresIn === null)) return;
+			// Anchor to request start so response latency cannot extend the old view's deadline.
+			const next = expiresIn === null ? null : {
+				monotonic: requestedAt.monotonic + expiresIn,
+				wall: requestedAt.wall + expiresIn,
+			};
+			if (shortenOnly && deadline) {
+				next.monotonic = Math.min(next.monotonic, deadline.monotonic);
+				next.wall = Math.min(next.wall, deadline.wall);
+				if (next.monotonic === deadline.monotonic && next.wall === deadline.wall) return;
+			}
+			clearTimeout(expiryTimer);
+			deadline = next;
+			if (deadline === null) return;
+			function arm() {
+				// A future grant can outlast the browser's maximum timer delay.
+				const remaining = Math.max(0, timeUntilExpiry());
+				expiryTimer = setTimeout(() => {
+					if (timeUntilExpiry() <= 0) requestCheck();
+					else arm();
+				}, Math.min(remaining, 2147483647));
+			}
+			arm();
+		}
+
+		function scheduleCheck(delay, manual = false) {
+			clearTimeout(checkTimer);
+			checkTimer = setTimeout(() => runCheck(manual), delay);
 		}
 
 		// A suspended tab can miss the site event. Recheck effective permissions on
 		// resume as well. The existence of pending review orders is not a permission.
-		function checkAccess() {
-			clearTimeout(timer);
-			const request = ++revision;
-			timer = setTimeout(async () => {
-				try {
-					const access = await get("current_access");
-					if (request !== revision) return;
-					updateNotice(snapshot(access));
-				} catch (error) {
-					// Never infer that protection ended from a failed network request.
-					console.warn("Unable to refresh temporary amount access", error?.status || error?.name);
-				}
-			}, 100);
+		function requestCheck({manual = false, permissionsChanged = false} = {}) {
+			noteExpiry();
+			// The browser's network indicator can be wrong for an intranet site.
+			if (running) {
+				if (manual) queued = "manual";
+				else if (!queued && (online() || permissionsChanged)) queued = "background";
+			} else if ((manual || online()) && (checkTimer === undefined || manual)) {
+				retries = 0;
+				scheduleCheck(manual ? 0 : checkDelay, manual);
+			}
+			updateNotice();
 		}
 
-		frappe.realtime?.on("aki_amount_protection_changed", checkAccess);
-		frappe.realtime?.on("update_user_permissions", checkAccess);
+		async function runCheck(manual) {
+			checkTimer = undefined;
+			noteExpiry();
+			if (!manual && !online()) {
+				updateNotice();
+				return;
+			}
+			const startedAt = currentTime();
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), 8000);
+			let retry = false;
+			running = true;
+			failed = false;
+			updateNotice();
+			try {
+				// Background failures should not open Frappe's request error dialogs.
+				const response = await fetch(endpoint, {
+					method: "GET", headers: {Accept: "application/json"}, cache: "no-store", signal: controller.signal,
+				});
+				if (response.status === 401 || response.status === 403) {
+					blocker = "session";
+					return;
+				}
+				if (!response.ok) {
+					failed = true;
+					retry = response.status >= 500;
+					return;
+				}
+				const access = snapshot((await response.json()).message);
+				controller.signal.throwIfAborted();
+				if (timeUntilExpiry() <= 0 && timeUntilExpiry(startedAt) > 0) {
+					noteExpiry();
+					queued ||= "background";
+				}
+				const difference = changedAccess(initial, access);
+				if (!queued) {
+					change = difference;
+					blocker = undefined;
+				} else if (difference?.locked) {
+					// An older response may tighten the cover. Only the follow-up can clear it.
+					change = difference;
+				}
+				watchExpiry(access, startedAt, Boolean(queued));
+				noteExpiry();
+			} catch {
+				failed = true;
+				retry = true;
+			} finally {
+				clearTimeout(timeout);
+				running = false;
+				if (queued) {
+					const manualFollowUp = queued === "manual";
+					queued = undefined;
+					retries = 0;
+					if (manualFollowUp || online()) scheduleCheck(manualFollowUp ? 0 : checkDelay, manualFollowUp);
+				} else if (retry && online() && retries < retryDelays.length) {
+					scheduleCheck(retryDelays[retries++]);
+				}
+				updateNotice();
+			}
+		}
+
+		// Boot captures permissions during navigation, before Desk scripts finish loading.
+		const bootTime = currentTime();
+		watchExpiry(initial, {monotonic: 0, wall: bootTime.wall - bootTime.monotonic});
+		const checkAccess = () => requestCheck();
+		const checkChangedAccess = () => requestCheck({permissionsChanged: true});
+		frappe.realtime?.on("aki_amount_protection_changed", checkChangedAccess);
+		frappe.realtime?.on("update_user_permissions", checkChangedAccess);
 		frappe.realtime?.on("connect", checkAccess);
-		document.addEventListener("aki_amount_protection_saved", checkAccess);
+		document.addEventListener("aki_amount_protection_saved", checkChangedAccess);
 		window.addEventListener("keydown", event => {
-			if (!notice?.open) return;
+			if (!displayed?.notice.open) return;
 			// Frappe listens on window even when a native modal makes Desk inert.
 			event.stopImmediatePropagation();
 			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") event.preventDefault();
 		}, true);
 		window.addEventListener("focus", checkAccess);
 		window.addEventListener("online", checkAccess);
+		window.addEventListener("offline", updateNotice);
 		window.addEventListener("pageshow", event => { if (event.persisted) checkAccess(); });
 		document.addEventListener("visibilitychange", () => { if (!document.hidden) checkAccess(); });
 	});

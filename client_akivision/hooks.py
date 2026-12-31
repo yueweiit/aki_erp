@@ -1254,7 +1254,7 @@ for _dt in ("Sales Order", "Delivery Note", "Quality Inspection"):
 company_scoped_supplier_prices = True
 
 # Temporary rollout guard. No role, field permission or document share changes.
-app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026123101")
+app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026123103")
 app_include_js.append("/assets/client_akivision/js/protected_desk.js?v=2026122204")
 auth_hooks.append("client_akivision.utils.amount_guard.authorize")
 after_request.insert(0, "client_akivision.utils.amount_guard.after_request")
