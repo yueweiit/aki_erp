@@ -164,31 +164,80 @@
 		});
 	}
 
-	// A suspended tab can miss the site event. Only access changes require a
-	// fresh boot, not normal changes to the number of orders awaiting review.
-	function accessKey(access) {
-		const grants = access.grants || {};
-		return JSON.stringify([
-			access.enabled,
-			access.purchase_entry || {},
-			Object.keys(grants).sort().map(company => [company, grants[company]]),
-			[...(access.dashboard_companies || [])].sort(),
-		]);
+	function snapshot(access) {
+		if (typeof access?.enabled !== "boolean") throw new Error("Invalid access response");
+		const permissions = new Set();
+		const amountPermissions = new Set();
+		for (const field of ["purchase_entry", "grants", "review"]) {
+			for (const [scope, values] of Object.entries(access[field] || {})) {
+				for (const value of values) {
+					const permission = JSON.stringify([field, scope, value]);
+					permissions.add(permission);
+					if (field === "purchase_entry" || (field === "grants" &&
+						!["review_sales", "review_purchase", "allow_output"].includes(value))) {
+						amountPermissions.add(permission);
+					}
+				}
+			}
+		}
+		for (const company of access.dashboard_companies || []) {
+			permissions.add(JSON.stringify(["dashboard", company]));
+		}
+		return {enabled: access.enabled, nativeAccess: access.native_access_version, permissions, amountPermissions};
+	}
+
+	function showAccessNotice(locked) {
+		const notice = document.createElement(locked ? "dialog" : "aside");
+		notice.id = "aki-amount-access-notice";
+		notice.setAttribute("aria-labelledby", "aki-amount-access-title");
+		notice.setAttribute("aria-describedby", "aki-amount-access-message");
+		notice.setAttribute("role", locked ? "alertdialog" : "status");
+
+		const title = document.createElement("h2");
+		title.id = "aki-amount-access-title";
+		title.className = "h5";
+		title.textContent = __("Amount permissions have changed");
+		const message = document.createElement("p");
+		message.id = "aki-amount-access-message";
+		message.textContent = locked
+			? __("Reload Desk to apply your current permissions. Reloading may discard unsaved changes.")
+			: __("Reload Desk to use your updated permissions.");
+		const reload = document.createElement("button");
+		reload.type = "button";
+		reload.className = "btn btn-primary btn-sm";
+		reload.textContent = __("Reload");
+		reload.addEventListener("click", () => window.location.reload());
+		notice.append(title, message, reload);
+		document.body.append(notice);
+
+		if (locked) {
+			// The opaque native modal covers cached forms, workspaces and other dialogs.
+			notice.addEventListener("cancel", event => event.preventDefault());
+			notice.showModal();
+		}
+		return notice;
 	}
 
 	$(document).on("app_ready", () => {
 		if (!frappe.boot?.aki_amount_protection || frappe.session.user === "Guest") return;
-		const initial = accessKey(policy());
-		let timer, revision = 0;
+		const initial = snapshot(policy());
+		let timer, revision = 0, notice;
 
-		function reloadDesk() {
-			clearTimeout(timer);
-			revision++;
-			// The settings form reloads after its own save has completed.
-			if (window.cur_frm?.doctype === settings && frappe.ui.form.is_saving) return;
-			window.location.reload();
+		function updateNotice(current) {
+			const locked = current.enabled !== initial.enabled
+				|| current.nativeAccess !== initial.nativeAccess
+				|| [...initial.permissions].some(permission => !current.permissions.has(permission))
+				|| [...current.amountPermissions].some(permission => !initial.amountPermissions.has(permission));
+			const changed = locked || current.permissions.size !== initial.permissions.size;
+			if (changed && notice && Boolean(notice.open) === locked) return;
+
+			if (notice?.open) notice.close();
+			notice?.remove();
+			notice = changed ? showAccessNotice(locked) : undefined;
 		}
 
+		// A suspended tab can miss the site event. Recheck effective permissions on
+		// resume as well. The existence of pending review orders is not a permission.
 		function checkAccess() {
 			clearTimeout(timer);
 			const request = ++revision;
@@ -196,8 +245,7 @@
 				try {
 					const access = await get("current_access");
 					if (request !== revision) return;
-					if (typeof access?.enabled !== "boolean") throw new Error("Invalid access response");
-					if (accessKey(access) !== initial) reloadDesk();
+					updateNotice(snapshot(access));
 				} catch (error) {
 					// Never infer that protection ended from a failed network request.
 					console.warn("Unable to refresh temporary amount access", error?.status || error?.name);
@@ -205,8 +253,16 @@
 			}, 100);
 		}
 
-		frappe.realtime?.on("aki_amount_protection_changed", reloadDesk);
+		frappe.realtime?.on("aki_amount_protection_changed", checkAccess);
+		frappe.realtime?.on("update_user_permissions", checkAccess);
 		frappe.realtime?.on("connect", checkAccess);
+		document.addEventListener("aki_amount_protection_saved", checkAccess);
+		window.addEventListener("keydown", event => {
+			if (!notice?.open) return;
+			// Frappe listens on window even when a native modal makes Desk inert.
+			event.stopImmediatePropagation();
+			if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") event.preventDefault();
+		}, true);
 		window.addEventListener("focus", checkAccess);
 		window.addEventListener("online", checkAccess);
 		window.addEventListener("pageshow", event => { if (event.persisted) checkAccess(); });

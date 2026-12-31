@@ -118,22 +118,22 @@ test("currency follows the selected company for tiles, targets and table rows", 
 	assert.equal(view.format({value: 9, datatype: "Currency", currency: "EUR"}), "EUR 9");
 });
 
-test("after a successful grant or revocation the saving tab rebuilds all boot permissions", () => {
+test("a successful settings save rechecks the saving tab without relying on realtime", () => {
 	const formScript = readFileSync(require.resolve(
 		"../../../client_akivision/doctype/aki_temporary_amount_protection/aki_temporary_amount_protection.js"
 	), "utf8");
 	let handlers;
-	let reloads = 0;
+	const events = [];
 	const frappe = {ui: {form: {on: (dt, opts) => {handlers = opts;}}}};
 	vm.runInNewContext(formScript, {
 		frappe, __: text => text,
-		window: {location: {reload: () => {reloads++;}}},
+		document: {dispatchEvent: event => events.push(event.type)},
+		Event,
 	});
-	assert.equal(reloads, 0);
 	for (const enabled of [1, 1, 0]) {
 		const doc = {enabled, __confirm_amount_exit: 1};
 		handlers.after_save({doc});
 		assert.equal(doc.__confirm_amount_exit, undefined);
 	}
-	assert.equal(reloads, 3);
+	assert.deepEqual(events, Array(3).fill("aki_amount_protection_saved"));
 });

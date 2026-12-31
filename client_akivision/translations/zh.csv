@@ -3073,6 +3073,10 @@ Send,发送
 Submit,提交
 Temporary Amount Grants,临时金额授权
 Temporary amount protection does not allow this action.,当前临时金额权限不允许此操作。
+Amount permissions have changed,金额权限已更新
+Reload Desk to apply your current permissions. Reloading may discard unsaved changes.,请重新加载工作台以应用当前权限。重新加载可能丢失未保存的内容。
+Reload Desk to use your updated permissions.,请重新加载工作台以使用更新后的权限。
+Reload Desk before saving. Your amount or document permissions have changed.,金额或单据权限已更新。请重新加载工作台后再保存。
 The company of an order awaiting price review cannot be changed.,待核价订单不能更改公司。
 The sheet requires additional field permissions.,该作业单需要额外的字段读取权限。
 This action is unavailable during temporary amount protection.,临时金额保护期间无法使用此操作。

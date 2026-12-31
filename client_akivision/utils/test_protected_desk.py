@@ -8,6 +8,7 @@ from unittest.mock import patch
 import frappe
 from werkzeug.wrappers import Request
 
+from client_akivision.utils import amount_fields
 from client_akivision.utils import amount_guard as guard
 from client_akivision.utils import inventory_navigation as nav
 
@@ -32,6 +33,84 @@ class TestProtectedDesk(unittest.TestCase):
 				guard.policy.boot(boot)
 			self.assertEqual(boot.notes, [] if enabled else original)
 			self.assertEqual(notes, original)
+
+	def test_loaded_order_rejects_amount_permission_changes_before_saving(self):
+		policy = guard.policy
+		persisted = frappe.get_doc({
+			"doctype": "Sales Order", "name": "QA-SO", "company": "Test",
+			"items": [{"name": "QA-LINE", "item_code": "QA-ITEM", "uom": "Nos", "qty": 2, "rate": 100}],
+		})
+		with (
+			patch.object(policy, "grants", return_value={}) as grants,
+			patch.object(policy, "native_access_version", return_value="original-native-access") as native,
+		):
+			doc = amount_fields.sanitize_document(persisted.as_dict())
+			self.assertNotIn("rate", doc["items"][0])
+			self.assertIn(amount_fields.FORM_ACCESS_VERSION, doc["__onload"])
+			draft = frappe.get_doc(frappe.parse_json(frappe.as_json(doc)))
+			draft._doc_before_save = persisted
+			draft.items[0].rate = 0
+			frappe.flags.aki_protected_save = "Sales Order"
+			amount_fields.protect_inputs(draft)
+			self.assertEqual(draft.items[0].rate, 100)
+
+			grants.return_value = {"Test": {"sales"}}
+			draft.items[0].rate = 0
+			with self.assertRaises(frappe.ValidationError):
+				amount_fields.protect_inputs(draft)
+			self.assertEqual(persisted.items[0].rate, 100)
+
+			# A newly loaded, authorized form may still intentionally change its price.
+			fresh = frappe.get_doc(amount_fields.sanitize_document(persisted.as_dict()))
+			fresh._doc_before_save = persisted
+			fresh.items[0].rate = 85
+			amount_fields.protect_inputs(fresh)
+			self.assertEqual(fresh.items[0].rate, 85)
+			native.return_value = "changed-native-access"
+			with self.assertRaises(frappe.ValidationError):
+				amount_fields.protect_inputs(fresh)
+
+			# Even with the guard off, an older protected form needs fresh data.
+			self.protection.return_value = False
+			frappe.flags.pop("aki_protected_save")
+			with self.assertRaises(frappe.ValidationError):
+				amount_fields.protect_inputs(draft)
+			draft.get("__onload").pop(amount_fields.FORM_ACCESS_VERSION)
+			with self.assertRaises(frappe.ValidationError):
+				amount_fields.protect_inputs(draft)
+
+	def test_native_access_version_tracks_fields_actions_and_user_scope(self):
+		policy = guard.policy
+		actions = {"read": 1, "write": 1, "submit": 1}
+		scopes = {"Company": [
+			{"doc": "Test", "is_default": 1}, {"doc": "Other", "is_default": 0},
+		]}
+		model_fields = ["qty", "rate"]
+		with (
+			patch.object(policy, "ORDER_ACCESS_FORMS", ("Purchase Order",)),
+			patch("frappe.get_roles", return_value=["Purchase User", "Stock User"]) as roles,
+			patch("frappe.permissions.get_role_permissions", return_value=actions),
+			patch("frappe.permissions.get_user_permissions", return_value=scopes),
+			patch("frappe.model.get_permitted_fields", return_value=model_fields),
+		):
+			# Read a fresh revision for each simulated request.
+			def version():
+				return policy.native_access_version.__wrapped__(frappe.session.user)
+
+			original = version()
+			roles.return_value.reverse()
+			scopes["Company"].reverse()
+			scopes["Company"][0]["is_default"] = 1
+			self.assertEqual(original, version())
+
+			model_fields.remove("rate")
+			self.assertNotEqual(original, version())
+			model_fields.append("rate")
+			actions["submit"] = 0
+			self.assertNotEqual(original, version())
+			actions["submit"] = 1
+			scopes["Company"].pop()
+			self.assertNotEqual(original, version())
 
 	def test_filter_both_public_and_personal_layouts_without_overwriting_cached_page(self):
 		blocks = [

@@ -173,6 +173,35 @@
 	min-width: 0;
 }
 
+#aki-amount-access-notice {
+	position: fixed;
+	inset: auto 1rem 1rem auto;
+	z-index: 1050;
+	width: min(28rem, calc(100% - 2rem));
+	padding: 1rem;
+	margin: 0;
+	color: var(--text-color);
+	background: var(--fg-color, #fff);
+	border: 1px solid var(--border-color);
+	border-radius: var(--border-radius);
+	box-shadow: var(--shadow-md);
+}
+
+#aki-amount-access-notice:modal {
+	inset: 0;
+	margin: auto;
+}
+
+#aki-amount-access-notice::backdrop {
+	background: var(--bg-color, #fff);
+}
+
+@media print {
+	body:has(#aki-amount-access-notice:modal) > :not(#aki-amount-access-notice) {
+		display: none !important;
+	}
+}
+
 /* DataTable's fixed layout writes an inline pixel width on every render.
  * The scroll viewport follows its container in both directions; column widths
  * and native header/footer scrolling remain controlled by DataTable.

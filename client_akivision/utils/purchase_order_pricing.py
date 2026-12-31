@@ -7,6 +7,7 @@ import frappe
 from frappe import _
 from frappe.model import get_permitted_fields
 from frappe.utils import cint, flt, getdate, today
+from pypika import Order
 
 from client_akivision.utils import amount_protection
 from client_akivision.utils import purchase_price_entry as entry
@@ -353,47 +354,84 @@ def validate_aggregate_item_pricing(doc, method=None):
 		frappe.msgprint("<br>".join(result["warnings"]), indicator="orange", title=_("阶梯报价提示"))
 
 
-def _summarize_arrivals(order_items, arrivals):
-	by_order_item = defaultdict(list)
-	for arrival in arrivals:
-		by_order_item[arrival.get("purchase_order_item")].append(arrival)
-
+def _summarize_arrivals(order_items, order_fields):
 	summary = []
 	for row in order_items:
-		received_qty = sum(flt(item.get("qty")) for item in by_order_item[row.name])
-		summary.append(
-			{
-				"purchase_order_item": row.name,
-				"item_code": row.item_code,
-				"item_name": row.item_name,
-				"ordered_qty": flt(row.qty),
-				"received_qty": received_qty,
-				"remaining_qty": max(flt(row.qty) - received_qty, 0),
-				"uom": row.uom,
-				"rate": flt(row.rate),
-			}
-		)
+		result = {"purchase_order_item": row.name}
+		result.update({key: row.get(key) for key in ("item_code", "item_name", "uom") if key in order_fields})
+		if "rate" in order_fields:
+			result["rate"] = flt(row.rate)
+		if "qty" in order_fields:
+			result["ordered_qty"] = flt(row.qty)
+		if "received_qty" in order_fields:
+			# ERPNext records the received quantity on the order in its own UOM.
+			result["received_qty"] = flt(row.received_qty)
+			if "ordered_qty" in result:
+				result["remaining_qty"] = max(result["ordered_qty"] - result["received_qty"], 0)
+		summary.append(result)
 	return summary
 
 
+def _readable_fields(doctype, parenttype=None):
+	return set(get_permitted_fields(doctype, parenttype=parenttype, permission_type="read")) - {
+		df.fieldname for df in frappe.get_meta(doctype).get_masked_fields()
+	}
+
+
+def _arrival_item_fields(doctype, company):
+	meta = frappe.get_meta(doctype)
+	table = meta.get_field("items")
+	if table.permlevel and table.permlevel not in meta.get_permlevel_access("read"):
+		return set()
+	fields = _readable_fields(table.options, parenttype=doctype)
+	if not amount_protection.allowed(company, "purchase"):
+		fields -= {"rate", "amount"}
+	return fields
+
+
+def _readable_receipt_arrivals(order, fields):
+	from client_akivision.utils.auto_draft_read import _apply_document_read
+
+	if "purchase_order" not in fields:
+		return []
+	doctype = "Purchase Receipt"
+	header_fields = ["name"]
+	if "posting_date" in _readable_fields(doctype):
+		header_fields.append("posting_date")
+	receipts = frappe.qb.get_query(
+		doctype,
+		fields=header_fields,
+		filters={"docstatus": 1, "company": order.company},
+		ignore_permissions=False,
+	)
+	# Read access to an order does not grant access to its receipts or their warehouses.
+	receipts = _apply_document_read(receipts, doctype, frappe.session.user).as_("visible_receipts")
+	line = frappe.qb.DocType("Purchase Receipt Item")
+	columns = ("purchase_order_item", "item_code", "item_name", "qty", "uom", "rate", "amount", "warehouse")
+	query = (
+		frappe.qb.from_(line)
+		.join(receipts)
+		.on(receipts.name == line.parent)
+		.select(receipts.name.as_("purchase_receipt"), *(line[key] for key in columns if key in fields))
+		.where((line.purchase_order == order.name) & (line.parenttype == doctype) & (line.parentfield == "items"))
+	)
+	if "posting_date" in header_fields:
+		query = query.select(receipts.posting_date).orderby(receipts.posting_date, order=Order.desc)
+	return query.orderby(line.parent, order=Order.desc).orderby(line.idx).run(as_dict=True)
+
+
 @frappe.whitelist()
-def get_actual_arrival_summary(purchase_order):
-	"""Return submitted receipt rows only; Purchase Receipt remains the source of truth."""
+def get_actual_arrival_summary(purchase_order: str):
+	"""Return readable receipt rows and the purchase order's readable progress."""
 	if not purchase_order:
 		frappe.throw(_("缺少采购订单。"))
 	order = frappe.get_doc("Purchase Order", purchase_order)
 	order.check_permission("read")
-	arrivals = frappe.db.sql(
-		"""
-		select
-			pr.name as purchase_receipt, pr.posting_date, pri.purchase_order_item,
-			pri.item_code, pri.item_name, pri.qty, pri.uom, pri.rate, pri.amount, pri.warehouse
-		from `tabPurchase Receipt Item` pri
-		inner join `tabPurchase Receipt` pr on pr.name = pri.parent
-		where pri.purchase_order = %s and pr.docstatus = 1
-		order by pr.posting_date desc, pr.name desc, pri.idx asc
-		""",
-		purchase_order,
-		as_dict=True,
-	)
-	return {"arrivals": arrivals, "summary": _summarize_arrivals(order.items, arrivals)}
+	order_fields = _arrival_item_fields(order.doctype, order.company)
+	receipt_fields = set()
+	if frappe.has_permission("Purchase Receipt", "read"):
+		receipt_fields = _arrival_item_fields("Purchase Receipt", order.company)
+
+	arrivals = _readable_receipt_arrivals(order, receipt_fields)
+	summary = _summarize_arrivals(order.items, order_fields) if order_fields else []
+	return {"arrivals": arrivals, "summary": summary}

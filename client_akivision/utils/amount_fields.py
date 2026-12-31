@@ -10,6 +10,8 @@ from frappe.utils.caching import request_cache
 from client_akivision.utils import amount_protection as policy
 from client_akivision.utils import purchase_price_entry as entry
 
+FORM_ACCESS_VERSION = "aki_form_access_version"
+
 SALES = {"Sales Order", "Quotation", "Delivery Note", "Sales Invoice", "Blanket Order", "Opportunity"}
 BUYING = {
 	"Purchase Order",
@@ -373,13 +375,45 @@ def sanitize_document(data):
 		policy.require_admin()
 		return data
 	result = scrub(data, dt, data.get("company"), typed=True)
-	result["__onload"] = result.get("__onload") or {}
-	result["__onload"]["aki_amount_fields"] = field_map(dt)
+	onload = result["__onload"] = result.get("__onload") or {}
+	onload["aki_amount_fields"] = field_map(dt)
+	if any(onload["aki_amount_fields"].values()):
+		onload[FORM_ACCESS_VERSION] = form_access_version(dt, data.get("company"))
 	return result
+
+
+def form_access_version(doctype, company):
+	active = policy.enabled()
+	rights = policy.grants().get(company, ()) if active and isinstance(company, str) else ()
+	return policy.access_version([
+		active,
+		sorted(set(rights).intersection(policy.CATEGORIES)),
+		bool(active and company and company in entry.companies(doctype)),
+		policy.native_access_version(frappe.session.user),
+	])
+
+
+def remember_form_access(doc, method=None):
+	if doc.doctype in policy.ORDER_ACCESS_FORMS:
+		doc.set_onload(FORM_ACCESS_VERSION, form_access_version(doc.doctype, doc.get("company")))
+
+
+def check_form_access(doc):
+	onload = doc.get("__onload")
+	if doc.is_new() or not isinstance(onload, dict):
+		return
+	version = onload.get(FORM_ACCESS_VERSION)
+	if version is None and not onload.get("aki_amount_fields"):
+		return
+	if version != form_access_version(doc.doctype, doc.get("company")):
+		# A form loaded with fewer readable fields can carry pricing defaults.
+		# Reject its stale payload before normal validation can recalculate it.
+		policy.reject(_("Reload Desk before saving. Your amount or document permissions have changed."))
 
 
 def protect_inputs(doc, method=None):
 	"""Restore server fields only on the submitted HTTP payload, never on downstream drafts."""
+	check_form_access(doc)
 	if frappe.flags.get("aki_protected_save") != doc.doctype or not policy.enabled():
 		return
 	previous = doc.get_doc_before_save()

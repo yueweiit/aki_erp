@@ -95,9 +95,8 @@
 		},
 		after_save(frm) {
 			delete frm.doc.__confirm_amount_exit;
-			// Desk builds the route guard, sidebar and landing page from boot.
-			// This tab deliberately skips the realtime reload while saving.
-			window.location.reload();
+			// Recheck the saving tab even when its realtime connection is unavailable.
+			document.dispatchEvent(new Event("aki_amount_protection_saved"));
 		},
 	});
 })();

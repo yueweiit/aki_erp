@@ -84,7 +84,7 @@ app_include_js = [
 app_include_css = [
 	"/assets/client_akivision/css/order_ledger.css?v=2026122803",
 	"/assets/client_akivision/css/job_home.css?v=2026122204",
-	"/assets/client_akivision/css/desk_layout.css?v=2026122402",
+	"/assets/client_akivision/css/desk_layout.css?v=2026123001",
 	"/assets/client_akivision/css/sales_product_ranking.css?v=2026122504",
 	"/assets/client_akivision/css/list_quick_entry.css?v=2026121402",
 	"/assets/client_akivision/css/bom_form.css?v=2026120202",
@@ -1251,7 +1251,7 @@ for _dt in ("Sales Order", "Delivery Note", "Quality Inspection"):
 company_scoped_supplier_prices = True
 
 # Temporary rollout guard. No role, field permission or document share changes.
-app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026122202")
+app_include_js.append("/assets/client_akivision/js/amount_protection.js?v=2026123101")
 app_include_js.append("/assets/client_akivision/js/protected_desk.js?v=2026122204")
 auth_hooks.append("client_akivision.utils.amount_guard.authorize")
 after_request.insert(0, "client_akivision.utils.amount_guard.after_request")
@@ -1260,6 +1260,7 @@ extend_bootinfo.append("client_akivision.utils.amount_protection.boot")
 for _dt in ("AKI Temporary Amount Protection", "AKI Amount Grant", "AKI Price Review"):
 	has_permission[_dt] = "client_akivision.utils.amount_protection.settings_permission"
 	permission_query_conditions[_dt] = "client_akivision.utils.amount_protection.settings_condition"
+_aki_add_event("*", "onload", "client_akivision.utils.amount_fields.remember_form_access")
 for _event in ("before_validate", "before_update_after_submit", "before_cancel"):
 	_aki_add_event("*", _event, "client_akivision.utils.amount_fields.protect_inputs")
 for _dt in ("Purchase Order", "Supplier Quotation"):

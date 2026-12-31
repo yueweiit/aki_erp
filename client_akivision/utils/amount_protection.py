@@ -1,8 +1,11 @@
 """Temporary monetary authorization. This layer can only narrow existing permissions."""
 
+from hashlib import sha256
+
 import frappe
 from frappe import _
 from frappe.utils import cint, getdate, nowdate
+from frappe.utils.caching import request_cache
 
 SETTINGS = "AKI Temporary Amount Protection"
 GRANT = "AKI Amount Grant"
@@ -10,6 +13,10 @@ REVIEW = "AKI Price Review"
 INTERNAL = {SETTINGS, GRANT, REVIEW}
 CATEGORIES = ("sales", "purchase", "cost", "finance", "profit")
 ORDERS = {"Sales Order": "sales", "Purchase Order": "purchase"}
+ORDER_ACCESS_FORMS = (
+	"Sales Order", "Delivery Note", "Quotation", "Sales Invoice",
+	"Purchase Order", "Purchase Receipt", "Supplier Quotation", "Purchase Invoice",
+)
 RIGHTS = (*CATEGORIES, "review_sales", "review_purchase", "allow_output")
 CHANGED = "aki_amount_protection_changed"
 ADMIN = "Administrator"
@@ -122,6 +129,63 @@ def pending_names(doctype):
 	)
 
 
+def access_version(parts):
+	"""An equality check for a loaded view. It never authorizes a request."""
+	return sha256(frappe.as_json(parts, indent=None).encode()).hexdigest()
+
+
+def _native_order_access(doctype, user):
+	from frappe.model import get_permitted_fields
+	from frappe.permissions import get_role_permissions
+
+	meta = frappe.get_meta(doctype)
+	permissions = get_role_permissions(meta, user=user, is_owner=True)
+	owner = permissions.get("if_owner", {})
+	actions = [
+		(bool(permissions.get(action)), bool(owner.get(action)))
+		for action in ("read", "create", "write", "submit", "cancel")
+	]
+	table = meta.get_field("items")
+	if not any(allowed or owner_allowed for allowed, owner_allowed in actions):
+		return actions, []
+
+	field_access = []
+	for action in ("read", "write"):
+		table_allowed = not table.permlevel or table.permlevel in meta.get_permlevel_access(action, user=user)
+		for target, parenttype in ((doctype, None), (table.options, doctype)):
+			fields = set()
+			if not parenttype or table_allowed:
+				fields.update(get_permitted_fields(target, parenttype=parenttype, user=user, permission_type=action))
+				if action == "read":
+					fields.difference_update(df.fieldname for df in frappe.get_meta(target).get_masked_fields())
+			field_access.append(sorted(fields))
+	return actions, field_access
+
+
+@request_cache
+def native_access_version(user):
+	from frappe.permissions import get_user_permissions
+
+	from client_akivision.utils import access_policy, job_profiles
+
+	if user == ADMIN:
+		return access_version([user])
+	scopes = {
+		(doctype, row.get("doc") or "", row.get("applicable_for") or "", cint(row.get("hide_descendants")))
+		for doctype, rows in get_user_permissions(user).items()
+		for row in rows
+	}
+	return access_version([
+		user,
+		sorted(frappe.get_roles(user)),
+		sorted(job_profiles.assigned(user)),
+		access_policy.enabled(),
+		sorted(scopes),
+		bool(scopes and cint(frappe.get_system_settings("apply_strict_user_permissions"))),
+		[_native_order_access(doctype, user) for doctype in ORDER_ACCESS_FORMS],
+	])
+
+
 def context():
 	from client_akivision.utils import purchase_price_entry
 	from client_akivision.utils.kpi_page_permissions import protected_dashboard_grants
@@ -136,6 +200,7 @@ def context():
 	}
 	return {
 		"enabled": active,
+		"native_access_version": native_access_version(frappe.session.user),
 		"purchase_entry": purchase_price_entry.access(),
 		"grants": visible if active else {},
 		"dashboard_companies": list(protected_dashboard_grants()) if active else [],
