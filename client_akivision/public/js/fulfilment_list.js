@@ -90,7 +90,8 @@
 			if (!view) return;
 			const id = ++sequence;
 			lastPurpose = stockPurpose();
-			const args = {doctype, view, company: company.get_value(), query: search.val(), page: number, purpose: lastPurpose};
+			const args = {doctype, view, company: company.get_value(), query: search.val(), page: number, purpose: lastPurpose,
+				...(list.akiSubcontracting ? {aki_subcontracting: 1} : {})};
 			panel.empty();
 			if (!args.company) return panel.text(__("Select a company to view fulfilment tasks."));
 			panel.text(__("Loading"));

@@ -68,6 +68,7 @@ settings.add_fields = [
 				open_url_post("/api/method/client_akivision.utils.selected_document_export.download_reconciliation_export", {
 					document_type: "Purchase Order",
 					document_names: JSON.stringify(names),
+					...(listview.akiSubcontracting ? {aki_subcontracting: 1} : {}),
 				});
 			});
 		});

@@ -107,7 +107,14 @@ def _list_filters(meta, filters, excluded):
 
 
 @frappe.whitelist()
-def download_document_export(document_type, document_names=None, filters=None, product_table=0, product_scope=None):
+def download_document_export(
+	document_type, document_names=None, filters=None, product_table=0, product_scope=None, aki_subcontracting=0
+):
+	scope = None
+	if cint(aki_subcontracting):
+		from client_akivision.utils.subcontracting_view import condition
+
+		scope = condition(document_type)
 	if document_type == "Item":
 		return _download_item_export(document_names, filters, product_table, product_scope)
 	if document_type not in CONFIG:
@@ -127,8 +134,13 @@ def download_document_export(document_type, document_names=None, filters=None, p
 	if not details:
 		frappe.throw(_("Invalid export field selection."), frappe.PermissionError)
 	names = _names(document_names)
-	if names is None:
-		conditions = _list_filters(parent_meta, filters, excluded)
+	if names is None or scope is not None:
+		conditions = (
+			_list_filters(parent_meta, filters, excluded)
+			if names is None else [[document_type, "name", "in", names]]
+		)
+		if scope is not None:
+			conditions.append(scope)
 		# A child filter can match several rows of the same document. Apply the
 		# owner restriction before the limit and export each matching document once.
 		names = frappe.get_list(

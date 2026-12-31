@@ -52,6 +52,7 @@
 					filters: filters ? JSON.stringify(filters) : "",
 					product_table: listview._sales_product_view ? 1 : 0,
 					...(listview.product_scope ? {product_scope: listview.product_scope} : {}),
+					...(listview.akiSubcontracting ? {aki_subcontracting: 1} : {}),
 				});
 			};
 			listview.page.add_action_item(__("导出已选数据"), () => {
@@ -61,7 +62,7 @@
 			});
 			listview.page.add_action_item(__("导出筛选结果"), () => {
 				const filters = listview.get_filters_for_args();
-				if (!listview._sales_product_view && !filters.length) {
+				if (!listview._sales_product_view && !listview.akiSubcontracting && !filters.length) {
 					return frappe.msgprint(__("请先设置筛选条件。"));
 				}
 				frappe.confirm(__("导出当前筛选条件下的全部结果？"), () => download({filters}));

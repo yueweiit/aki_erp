@@ -11,7 +11,7 @@ const sales_products_source = fs.readFileSync(
 
 // The DOM layout is exercised in Desk. This small stand-in lets the data and
 // selection tests control the order in which native list/count promises resolve.
-function element() {
+function element(target) {
 	const nodes = new Map();
 	const el = {
 		0: { contains: () => false, isConnected: true },
@@ -59,6 +59,12 @@ function element() {
 	]) {
 		el[method] = () => {
 			el.last_method = method;
+			return el;
+		};
+	}
+	if (target?.dataset?.pageRoute) {
+		el.on = (event, callback) => {
+			(target.events ||= new Map()).set(event, callback);
 			return el;
 		};
 	}
@@ -151,18 +157,22 @@ function setup({
 			return "http://test.localhost/desk/item";
 		}
 		avoid_realtime_update() {
-			return this.disable_list_update || state.editing_filter;
+			return Boolean(this.disable_list_update || state.editing_filter);
 		}
 		debounced_refresh() {
 			state.retry_realtime = () => this.process_document_refreshes();
 		}
 		setup_realtime_updates() {
 			this.pending_document_refreshes = [];
-			if (!this.list_view_settings.disable_auto_refresh) this.realtime_events_setup = true;
+			if (!this.list_view_settings.disable_auto_refresh) {
+				this.realtime_events_setup = true;
+				state.realtime_view = this;
+			}
 		}
 		disable_realtime_updates() {
 			this.unsubscribed = true;
 			this.realtime_events_setup = false;
+			if (state.realtime_view === this) state.realtime_view = null;
 		}
 		get_unique_cdt_in_view() {
 			return state.children || [];
@@ -376,6 +386,31 @@ test("235 records use offsets, per-user size, page replacement and current-page 
 	assert.equal(setup({ saved: 500 }).pager.size, 500);
 	assert.equal(setup({ saved: 2500, size: 100 }).pager.size, 100);
 	assert.equal(pager.load({ size: 2500 }), undefined);
+});
+
+test("scoped automatic and exact counts use the same query as the displayed list", async () => {
+	const {state, view, pager} = setup({
+		doctype: "Purchase Order", route: "List/Purchase Order/List/subcontracting", total: 1225,
+	});
+	const get_call_args = view.get_call_args.bind(view);
+	view.get_call_args = () => {
+		const call = get_call_args();
+		call.args.aki_subcontracting = 1;
+		return call;
+	};
+	const counts = [];
+	view.aki_get_record_count = async (args, limit) => {
+		counts.push({args, limit});
+		return limit || 1225;
+	};
+	await view.refresh();
+	assert.equal(pager.capped, true);
+	await pager.count(true);
+	assert.equal(pager.total, 1225);
+	assert.deepEqual(counts.map(({limit}) => limit), [1001, 0]);
+	assert(counts.every(({args}) => args.aki_subcontracting === state.calls[0].aki_subcontracting));
+	assert.deepEqual(counts[1].args.filters, state.calls[0].filters);
+	assert.equal(state.counts.length, 0);
 });
 
 test("filters and sort reset page; a superseded row or count response cannot replace newer data", async () => {
@@ -720,6 +755,40 @@ test("inactive routes discard pending data; realtime reloads offsets only on act
 	assert.ok(embedded.native_paging);
 	view.setup_paging_area();
 	assert.equal(view.aki_pager, pager);
+});
+
+test("switching between two purchase lists releases the hidden subscription and rebinds the visible one", async () => {
+	const {state, view: scoped, ListView} = setup({
+		doctype: "Purchase Order", route: "List/Purchase Order/List/subcontracting",
+	});
+	await scoped.refresh();
+	assert.equal(state.realtime_view, scoped);
+	scoped.pending_document_refreshes.push({name: "PO-1"});
+	const hide_scoped = scoped.parent.events.get("hide.akiListPager");
+	hide_scoped({target: {}});
+	assert.equal(scoped.realtime_events_setup, true);
+
+	state.route = "List/Purchase Order/List";
+	hide_scoped({target: scoped.parent});
+	assert.equal(scoped.realtime_events_setup, false);
+	assert.equal(scoped.pending_document_refreshes.length, 0);
+	assert.equal(scoped.avoid_realtime_update(), true);
+
+	const general = new ListView();
+	general.setup_paging_area();
+	await general.refresh();
+	assert.equal(state.realtime_view, general);
+	// A late callback on the old list cannot drop the active DocType room.
+	scoped.pending_document_refreshes.push({name: "PO-2"});
+	scoped.process_document_refreshes();
+	assert.equal(state.realtime_view, general);
+
+	state.route = scoped.page_name;
+	general.parent.events.get("hide.akiListPager")({target: general.parent});
+	await scoped.refresh();
+	assert.equal(general.realtime_events_setup, false);
+	assert.equal(state.realtime_view, scoped);
+	assert.equal(scoped.avoid_realtime_update(), false);
 });
 
 test("notifications arriving during a read coalesce after it, including during the follow-up", async () => {

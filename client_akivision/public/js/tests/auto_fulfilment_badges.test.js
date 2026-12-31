@@ -6,12 +6,13 @@ const vm = require("node:vm");
 
 const script = fs.readFileSync(path.join(__dirname, "../auto_fulfilment_badges.js"), "utf8");
 
-function setup() {
+function setup({pathname = "/desk/delivery-note", boot = {}} = {}) {
 	let now = 0;
 	let nextTimer = 0;
 	const timers = new Map();
 	const calls = [];
 	const listUpdates = [];
+	const requests = [];
 	const aborts = [];
 	const pending = [];
 	const displayed = [];
@@ -20,7 +21,7 @@ function setup() {
 	const windowEvents = {};
 	const documentEvents = {};
 	const anchor = {
-		origin: "https://aki.example.test", pathname: "/desk/delivery-note", search: "", hash: "",
+		origin: "https://aki.example.test", pathname, search: "", hash: "",
 		querySelector: () => ({}),
 		parentElement: {querySelector: () => anchor.badge},
 		after: badge => { anchor.badge = badge; },
@@ -31,7 +32,7 @@ function setup() {
 		return id;
 	};
 	const document = {
-		hidden: false, body: {}, querySelector: () => null, querySelectorAll: () => [anchor],
+		hidden: false, baseURI: anchor.origin, body: {}, querySelector: () => null, querySelectorAll: () => [anchor],
 		createElement: () => ({
 			setAttribute() {},
 			set textContent(value) { displayed.push([now, value]); },
@@ -39,12 +40,13 @@ function setup() {
 		addEventListener: (name, fn) => { documentEvents[name] = fn; },
 	};
 	const frappe = {
-		boot: {aki_unread_drafts: {types: {"delivery-note": "Delivery Note"}}},
+		boot: {aki_unread_drafts: {types: {"delivery-note": "Delivery Note"}}, ...boot},
 		session: {user: "sales@example.test"},
 		router: {on: (name, fn) => { routes[name] = fn; }},
 		realtime: {socket: {connected: true}, on: (name, fn) => { realtime[name] = fn; }},
-		call() {
+		call(options) {
 			calls.push(now);
+			requests.push(options);
 			const request = new Promise((resolve, reject) => pending.push({resolve, reject}));
 			request.abort = () => aborts.push(now);
 			return request;
@@ -56,7 +58,7 @@ function setup() {
 	};
 	vm.runInNewContext(script, {
 		window, document, frappe, setTimeout, clearTimeout: id => timers.delete(id),
-		URLSearchParams, __: message => message,
+		URL, URLSearchParams, __: message => message,
 		Math: {random: () => 0.999, floor: Math.floor},
 		MutationObserver: class { observe() {} disconnect() {} },
 		$: () => ({on() {}, trigger: name => { listUpdates.push([name, now]); }}),
@@ -75,12 +77,33 @@ function setup() {
 	async function finishRequest(count = 1) {
 		const request = pending.shift();
 		if (count instanceof Error) request.reject(count);
-		else request.resolve({message: {delivery_note: count}});
+		else request.resolve({message: typeof count === "number" ? {delivery_note: count} : count});
 		await new Promise(resolve => setImmediate(resolve));
 	}
 	return {advance, finishRequest, calls, aborts, displayed, listUpdates, realtime, routes, window, windowEvents,
-		document, documentEvents};
+		document, documentEvents, anchor, requests};
 }
+
+test("the subcontracting badge uses its own count and unread list", async () => {
+	const pathname = "/desk/purchase-order/view/list/subcontracting";
+	const ui = setup({pathname, boot: {
+		aki_unread_drafts: {types: {"purchase-order": "Purchase Order"}},
+		workspace_sidebar_item: {subcontracting: {items: [
+			{type: "Link", link_type: "DocType", link_to: "Purchase Order", aki_subcontracting_route: pathname},
+		]}},
+	}});
+	ui.advance(1000);
+	assert.equal(ui.requests[0].args.aki_subcontracting, 1);
+	await ui.finishRequest({purchase_order: 7, subcontracting: {purchase_order: 2}});
+	assert.deepEqual(ui.displayed, [[1000, "2"]]);
+	assert.equal(ui.anchor.badge.href, "/desk/aki-unread-drafts/purchase-order/subcontracting");
+	ui.anchor.pathname = "/desk/purchase-order";
+	ui.advance(1500);
+	ui.window.clientAkivisionRefreshAutoFulfilmentBadges();
+	await ui.finishRequest({purchase_order: 7, subcontracting: {purchase_order: 2}});
+	assert.deepEqual(ui.displayed.at(-1), [1500, "7"]);
+	assert.equal(ui.anchor.badge.href, "/desk/aki-unread-drafts/purchase-order");
+});
 
 test("continuous draft events merge with the first event's three-second deadline", async () => {
 	const ui = setup();

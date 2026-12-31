@@ -5,7 +5,7 @@ from datetime import datetime
 
 import frappe
 from frappe import _
-from frappe.utils import now_datetime
+from frappe.utils import cint, now_datetime
 from frappe.utils.xlsxutils import make_xlsx
 from frappe.desk.utils import provide_binary_file
 
@@ -59,7 +59,7 @@ def _row_value(row, fieldname):
 
 
 @frappe.whitelist()
-def download_reconciliation_export(document_type: str, document_names):
+def download_reconciliation_export(document_type: str, document_names, aki_subcontracting: int = 0):
 	config = EXPORT_CONFIG.get(document_type)
 	if not config:
 		frappe.throw(_("不支持的对账导出单据类型。"))
@@ -87,6 +87,8 @@ def download_reconciliation_export(document_type: str, document_names):
 				frappe.has_permission(document_type, "read", doc=doc, throw=True)
 		except (frappe.DoesNotExistError, frappe.PermissionError):
 			skipped.append([name, "无读取权限或单据不存在"])
+			continue
+		if aki_subcontracting and (document_type != "Purchase Order" or not cint(doc.get("is_subcontracted"))):
 			continue
 		if doc.docstatus not in config["allowed_docstatus"]:
 			skipped.append([name, "单据状态不符合导出要求"])

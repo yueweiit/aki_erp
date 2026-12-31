@@ -39,6 +39,8 @@ def hide_selling_pos_and_non_delivery_reports(bootinfo):
         {"Setup", "Master", "Masters", "主数据", "设置"},
         {"Item", "BOM"},
     )
+    from client_akivision.utils.subcontracting_view import configure_sidebar
+    configure_sidebar(sidebars.get("subcontracting"))
 
     filter_sidebar_reports(
         sidebars.get("selling"),

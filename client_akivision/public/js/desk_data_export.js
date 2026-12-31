@@ -24,7 +24,11 @@
 		const scopes = [];
 		if (names.length) scopes.push(["selected", __("Selected records ({0})", [names.length])]);
 		if (list_filters.length) scopes.push(["filtered", __("Current filters (all pages)")]);
-		if (!register) scopes.push(["all", product ? __("All permitted products") : __("All permitted records")]);
+		if (!register) {
+			const all_label = view?.akiSubcontracting ? __("All subcontracting records")
+				: product ? __("All permitted products") : __("All permitted records");
+			scopes.push(["all", all_label]);
+		}
 		else if (!names.length) scopes.push(["filtered", __("System records matching the current filters (all pages)")]);
 		const scope = select(__("Records to export"), "export-scope", scopes);
 		if (!view) {
@@ -101,6 +105,7 @@
 					scope: range, filters: range === "filtered" ? filters : [],
 					names: range === "selected" ? names : [], product_table: Number(product),
 					...(product_scope ? {product_scope} : {}),
+					...(view?.akiSubcontracting ? {aki_subcontracting: 1} : {}),
 				});
 			},
 			dispose() {

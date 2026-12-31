@@ -9,6 +9,7 @@ from frappe.utils import cint, now_datetime
 from pypika import Order
 from pypika.terms import Criterion, ExistsCriterion
 
+from client_akivision.utils import subcontracting_view
 from client_akivision.utils.auto_draft_rules import (
 	DRAFT_REVISION,
 	FINANCE_SOURCE,
@@ -173,7 +174,7 @@ def _apply_document_read(query, doctype, user):
 	return query.where(read_share if visible is None else visible | read_share)
 
 
-def _draft_query(doctype, fields, *, names=None, unread=True):
+def _draft_query(doctype, fields, *, names=None, unread=True, scoped=False):
 	"""One permission-filtered result set for counts, row badges, pages and read receipts."""
 	user = frappe.session.user
 	source = SOURCE_FIELDS.get(doctype)
@@ -210,6 +211,8 @@ def _draft_query(doctype, fields, *, names=None, unread=True):
 			doctype, fields=fields, filters=filters, distinct=True, ignore_permissions=False
 		)
 	query = _apply_document_read(query, doctype, user)
+	if scoped:
+		query = query.where(subcontracting_view.condition(doctype))
 	if doctype == "Delivery Note":
 		from client_akivision.utils import sales_warehouse
 
@@ -245,33 +248,38 @@ def _count(query):
 	return frappe.qb.from_(query).select(Count("*")).run()[0][0] if query is not None else 0
 
 
-def unread_count(doctype):
-	return _count(_draft_query(doctype, ["name"]))
+def unread_count(doctype, *, scoped=False):
+	return _count(_draft_query(doctype, ["name"], scoped=scoped))
 
 
 @frappe.whitelist()
-def get_unread_auto_draft_counts():
+def get_unread_auto_draft_counts(aki_subcontracting: int = 0):
 	counts = {key: unread_count(dt) for dt, key in COUNT_KEYS.items()}
-	return {**counts, "unread_total": sum(counts.values())}
+	result = {**counts, "unread_total": sum(counts.values())}
+	if aki_subcontracting:
+		result["subcontracting"] = {
+			COUNT_KEYS[dt]: unread_count(dt, scoped=True) for dt in subcontracting_view.DOCTYPES
+		}
+	return result
 
 
 @frappe.whitelist()
-def get_unread_auto_draft_names(doctype: str, names=None):
+def get_unread_auto_draft_names(doctype: str, names=None, aki_subcontracting: int = 0):
 	names = frappe.parse_json(names) if isinstance(names, str) else names
 	if not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names):
 		return []
-	query = _draft_query(doctype, ["name"], names=names)
+	query = _draft_query(doctype, ["name"], names=names, scoped=bool(aki_subcontracting))
 	return query.run(pluck=True) if query is not None else []
 
 
 @frappe.whitelist()
-def get_unread_draft_page(doctype: str, page: int = 1, page_size: int = 20):
+def get_unread_draft_page(doctype: str, page: int = 1, page_size: int = 20, aki_subcontracting: int = 0):
 	if doctype not in SOURCE_FIELDS or page < 1 or page_size not in (20, 100, 500):
 		frappe.throw(_("Invalid unread draft page."))
 	fields = ["name", "creation"]
 	if doctype == "Sales Order":
 		fields += ["customer", "customer_name", "po_no"]
-	query = _draft_query(doctype, fields)
+	query = _draft_query(doctype, fields, scoped=bool(aki_subcontracting))
 	total = _count(query)
 	offset = (page - 1) * page_size
 	if offset >= total:

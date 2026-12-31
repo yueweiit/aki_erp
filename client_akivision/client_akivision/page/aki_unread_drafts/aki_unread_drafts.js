@@ -1,12 +1,14 @@
 frappe.pages["aki-unread-drafts"].on_page_load = function (wrapper) {
 	const page = frappe.ui.make_app_page({parent: wrapper, title: __("My Unread Drafts"), single_column: true});
 	const $body = $('<div class="aki-unread-drafts"></div>').appendTo(page.main);
-	let currentSlug, pager;
+	let currentPath, pager;
 
 	function show() {
-		const slug = frappe.get_route()[1] || "sales-order";
-		if (currentSlug === slug && pager) return pager.load();
-		currentSlug = slug;
+		const [, slug = "sales-order", scope] = frappe.get_route();
+		const scoped = scope === "subcontracting";
+		const path = frappe.get_route_str();
+		if (currentPath === path && pager) return pager.load();
+		currentPath = path;
 		pager = null;
 		$body.empty();
 		const types = window.client_akivision.unreadDraftTypes;
@@ -16,7 +18,11 @@ frappe.pages["aki-unread-drafts"].on_page_load = function (wrapper) {
 			return;
 		}
 		const doctype = types[slug];
-		page.set_title(__("{0} · My Unread Drafts", [__(doctype)]));
+		const title = scoped ? ({
+			"Purchase Order": "Subcontracting Purchase Orders",
+			"Stock Entry": "Subcontracting Stock Movements",
+		})[doctype] : doctype;
+		page.set_title(__("{0} · My Unread Drafts", [__(title || doctype)]));
 		const $shell = $("<div>").appendTo($body);
 		const $scroll = $('<div class="aki-page-results"></div>').appendTo($shell);
 		const $table = $('<table class="table table-hover"></table>').appendTo($scroll);
@@ -29,7 +35,7 @@ frappe.pages["aki-unread-drafts"].on_page_load = function (wrapper) {
 		pager = new window.client_akivision.PagePager($shell, {
 			fetch: async (page, size) => (await frappe.call({
 				method: "client_akivision.utils.auto_draft_read.get_unread_draft_page",
-				args: {doctype, page, page_size: size},
+				args: {doctype, page, page_size: size, ...(scoped ? {aki_subcontracting: 1} : {})},
 			})).message,
 			render({rows}) {
 				$rows.empty();

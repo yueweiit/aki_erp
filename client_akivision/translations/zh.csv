@@ -2486,6 +2486,11 @@ Active Subcontracted Items,启用的委外物料数
 Subcontracting Inward Order Count,受托加工订单数
 Subcontracting Outward Order Count,委外加工订单数
 Subcontracting Outward Order,委外加工订单
+Subcontracting Purchase Orders,委外采购订单
+Subcontracting Stock Movements,委外出入库单
+All subcontracting records,全部委外单据
+No matching subcontracting records.,没有符合条件的委外单据。
+Invalid subcontracting list.,不支持的委外列表。
 Subcontracting Inward and Outward,受托加工与委外加工
 Audits,审计
 Feedback Template,反馈模板

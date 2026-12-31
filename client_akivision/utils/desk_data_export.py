@@ -226,7 +226,7 @@ def _scope_filters(meta, scope, filters, names, product_table, excluded, product
 @frappe.whitelist()
 def download_desk_export(
 	doctype, fields, purpose="view", scope="all", filters=None, names=None, file_type="Excel",
-	product_table=0, product_scope=None,
+	product_table=0, product_scope=None, aki_subcontracting=0,
 ):
 	meta = _context(doctype)
 	excluded = blocked_columns(meta)
@@ -247,6 +247,10 @@ def download_desk_export(
 		if values:
 			columns[key] = list(dict.fromkeys((["name"] if purpose == "update" else []) + values))
 	query_filters = _scope_filters(meta, scope, filters, names, product_table, excluded, product_scope)
+	if cint(aki_subcontracting):
+		from client_akivision.utils.subcontracting_view import condition
+
+		query_filters.append(condition(doctype))
 	if purpose == "update":
 		return download_template(doctype, columns, "by_filter", query_filters, file_type)
 	BusinessExporter(

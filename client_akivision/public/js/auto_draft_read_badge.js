@@ -16,7 +16,8 @@
 				if (!names.length) return;
 				frappe.call({
 					method: "client_akivision.utils.auto_draft_read.get_unread_auto_draft_names",
-					args: {doctype: listview.doctype, names},
+					args: {doctype: listview.doctype, names,
+						...(listview.akiSubcontracting ? {aki_subcontracting: 1} : {})},
 				}).then(({message}) => {
 					if (job !== request) return;
 					const unread = new Set(message || []);

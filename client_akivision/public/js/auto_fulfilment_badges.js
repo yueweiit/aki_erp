@@ -18,21 +18,28 @@
 		return options.size > 0;
 	}
 
-	function listSlug(link) {
+	function listRoute(link) {
 		if (link.origin !== window.location.origin) return null;
 		// Frappe can append route options after the tab fragment.
 		const fragmentQuery = link.hash.indexOf("?");
 		if (hasBusinessFilters(link.search) ||
 			(fragmentQuery !== -1 && hasBusinessFilters(link.hash.slice(fragmentQuery)))) return null;
-		const slug = link.pathname.match(/^\/(?:desk|app)\/([^/]+)(?:\/view\/list)?\/?$/)?.[1];
-		return Object.hasOwn(types, slug) ? slug : null;
+		const match = link.pathname.match(/^\/(?:desk|app)\/([^/]+)(?:\/view\/list(\/subcontracting)?)?\/?$/);
+		if (!match || !Object.hasOwn(types, match[1])) return null;
+		const [, slug, scoped] = match;
+		if (scoped && !["purchase-order", "stock-entry"].includes(slug)) return null;
+		return {slug, scoped: Boolean(scoped)};
 	}
 
-	function sidebarListSlug(item) {
+	function sidebarListRoute(item) {
 		if (item.type !== "Link") return null;
 		try {
+			if (item.aki_subcontracting_route) {
+				const path = desk.subcontracting_path?.(item) ?? item.aki_subcontracting_route;
+				return listRoute(new URL(path, document.baseURI));
+			}
 			if (item.link_type === "URL") {
-				return item.url ? listSlug(new URL(item.url, document.baseURI)) : null;
+				return item.url ? listRoute(new URL(item.url, document.baseURI)) : null;
 			}
 			if (item.link_type !== "DocType" || !item.link_to) return null;
 			const slug = frappe.router.slug(item.link_to);
@@ -43,15 +50,17 @@
 			if (Object.keys(filters || {}).length || hasBusinessFilters(options || {})) {
 				return null;
 			}
-			return slug;
+			return {slug, scoped: false};
 		} catch (error) {
 			if (error instanceof SyntaxError || error instanceof TypeError) return null;
 			throw error;
 		}
 	}
 
-	function unreadCount(slug) {
-		return slug ? unreadCounts[slug.replaceAll("-", "_")] || 0 : 0;
+	function unreadCount(route) {
+		if (!route) return 0;
+		const counts = route.scoped ? unreadCounts.subcontracting : unreadCounts;
+		return counts?.[route.slug.replaceAll("-", "_")] || 0;
 	}
 
 	function renderModuleBadges() {
@@ -64,7 +73,7 @@
 			const opensFolder = !icon.parent_icon && (icon.icon_type === "Folder" || parentLabels.has(icon.label));
 			if (icon.link_type !== "Workspace Sidebar" || opensFolder) continue;
 			const items = sidebars[icon.label.toLowerCase()]?.items || [];
-			if (items.some(item => unreadCount(sidebarListSlug(item)) > 0)) {
+			if (items.some(item => unreadCount(sidebarListRoute(item)) > 0)) {
 				unreadModules.add(icon.parent_icon || icon.label);
 			}
 		}
@@ -80,8 +89,8 @@
 	function renderBadges() {
 		for (const link of document.querySelectorAll(".body-sidebar .sidebar-items a.item-anchor[href]")) {
 			const row = link.parentElement;
-			const slug = listSlug(link);
-			const count = unreadCount(slug);
+			const route = listRoute(link);
+			const count = unreadCount(route);
 			let badge = row.querySelector(":scope > .auto-fulfilment-badge");
 			if (!(count > 0) || !link.querySelector(".sidebar-item-label")) {
 				badge?.remove();
@@ -92,7 +101,8 @@
 				badge.className = "auto-fulfilment-badge";
 				link.after(badge);
 			}
-			badge.href = "/desk/aki-unread-drafts/" + slug;
+			const {slug, scoped} = route;
+			badge.href = "/desk/aki-unread-drafts/" + slug + (scoped ? "/subcontracting" : "");
 			badge.textContent = count > 99 ? "99+" : String(count);
 			const label = __("{0}: {1} unread drafts", [__(types[slug]), count]);
 			badge.title = label;
@@ -120,9 +130,12 @@
 			return queuedRefresh;
 		}
 
+		const scoped = frappe.boot.workspace_sidebar_item?.subcontracting?.items
+			?.some(item => sidebarListRoute(item)?.scoped);
 		refreshRequest = Promise.resolve(frappe.call({
 			method: "client_akivision.utils.auto_draft_read.get_unread_auto_draft_counts",
 			quiet: true,
+			...(scoped ? {args: {aki_subcontracting: 1}} : {}),
 		})).then(
 			(response) => {
 				if (!response?.message) return false;

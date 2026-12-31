@@ -283,6 +283,10 @@ def get_desktop_page(page):
 	for key, field in (("shortcuts", "link_to"), ("quick_lists", "document_type")):
 		if key in data:
 			data[key]["items"] = [row for row in data[key]["items"] if visible(row, field)]
+	if workspace == "Subcontracting":
+		from client_akivision.utils.subcontracting_view import configure_workspace
+
+		configure_workspace(data)
 	numbers = data.get("number_cards", {}).get("items", [])
 	if numbers and kpi.DASHBOARD_PAGE not in pages:
 		denied = set(frappe.get_all("Number Card", filters={"name": ["in", [n.get("number_card_name") for n in numbers]],

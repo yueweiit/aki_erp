@@ -280,6 +280,19 @@
 				}
 				return schedule(...args);
 			};
+			// Desk reuses list instances across tabs. Release the native listener's
+			// subscription when leaving this page so the visible list can bind again.
+			const setup_realtime = view.setup_realtime_updates.bind(view);
+			view.setup_realtime_updates = () => {
+				if (is_active(view) && !view.realtime_events_setup) setup_realtime();
+			};
+			const avoid_realtime = view.avoid_realtime_update.bind(view);
+			view.avoid_realtime_update = () => !is_active(view) || avoid_realtime();
+			$(view.parent).on("hide.akiListPager", (event) => {
+				if (event.target !== view.parent) return;
+				view.pending_document_refreshes = [];
+				if (view.realtime_events_setup) view.disable_realtime_updates();
+			});
 			const set_height = view.set_result_height.bind(view);
 			view.set_result_height = () => {
 				set_height();
@@ -640,8 +653,7 @@
 				delete state.aki_list_page;
 				window.history.replaceState(state, "");
 			}
-			// Native setup empties the notification queue, even when already subscribed.
-			if (!view.realtime_events_setup) view.setup_realtime_updates();
+			view.setup_realtime_updates();
 			view.apply_styles_basedon_dropdown();
 			if (changed) {
 				view.$result.parent().scrollTop(0);
@@ -688,14 +700,18 @@
 					(args.group_by ||
 						view.get_unique_cdt_in_view().length ||
 						args.filters.some((f) => f.length >= 4 && f[0] !== view.doctype));
-				const value = report_rows
-					? (
-							await frappe.call({
-								method: "client_akivision.api.list_pagination.count_report_rows",
-								args: { ...args, limit },
-							})
-					  ).message
-					: await frappe.db.count(view.doctype, { filters: args.filters, limit });
+				let value;
+				if (view.aki_get_record_count) {
+					value = await view.aki_get_record_count(args, limit);
+				} else if (report_rows) {
+					const response = await frappe.call({
+						method: "client_akivision.api.list_pagination.count_report_rows",
+						args: { ...args, limit },
+					});
+					value = response.message;
+				} else {
+					value = await frappe.db.count(view.doctype, { filters: args.filters, limit });
+				}
 				if (this.count_job !== job) return;
 				if (!exact && value === COUNT_LIMIT) {
 					this.capped = true;
@@ -890,7 +906,7 @@
 			if (!this.pending_document_refreshes?.length) return;
 			if (this.list_view_settings?.disable_auto_refresh || !is_active(this)) {
 				this.pending_document_refreshes = [];
-				this.disable_realtime_updates();
+				if (this.realtime_events_setup) this.disable_realtime_updates();
 			} else if (this.aki_pager.has_selection() || this.avoid_realtime_update()) {
 				// Recheck queued changes after selection, filter editing or a bulk action ends.
 				this.debounced_refresh();

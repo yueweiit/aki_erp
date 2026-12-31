@@ -10,7 +10,7 @@ from frappe.utils import cstr, flt
 from pypika.functions import Abs, Sum
 from pypika.terms import Case, ExistsCriterion, ValueWrapper
 
-from client_akivision.utils import production_drafts, quality_release, sales_warehouse, supply_setup
+from client_akivision.utils import production_drafts, quality_release, sales_warehouse, subcontracting_view, supply_setup
 from client_akivision.utils import purchase_receiving_automation as receiving
 from client_akivision.utils.auto_draft_read import _apply_document_read, document_link_conditions
 from client_akivision.utils.order_record_permissions import permission_query_conditions
@@ -296,7 +296,7 @@ def _order_submit_condition(table, user):
 	return allowed | shared
 
 
-def _candidate_query(stage, doctype, filters, company, query, *, names_only=False):
+def _candidate_query(stage, doctype, filters, company, query, *, names_only=False, scope=None):
 	meta = frappe.get_meta(doctype)
 	if not frappe.has_permission(doctype, "read") or not all(meta.has_field(key) or key == "docstatus" for key in filters):
 		return None
@@ -306,6 +306,8 @@ def _candidate_query(stage, doctype, filters, company, query, *, names_only=Fals
 		rows = frappe.qb.get_query(doctype, fields=["name"] if names_only else ["name", "modified"], ignore_permissions=False,
 			filters={"company": company, **filters}, distinct=True)
 	rows = _apply_document_read(rows, doctype, frappe.session.user)
+	if scope is not None:
+		rows = rows.where(scope)
 	if stage == "confirm_delivery_warehouse":
 		if not frappe.has_permission("Delivery Note", "submit") or not frappe.has_permission("Delivery Note", "write"):
 			return None
@@ -425,13 +427,13 @@ def annotate_sales_steps(page, stage, company):
 			entry["task_issue"] = issues.get(entry["number"]) or _("Automatic fulfilment is paused. Review the sales order.")
 
 
-def _candidates(company, roles, view, query, page, target=None, purpose=None):
+def _candidates(company, roles, view, query, page, target=None, purpose=None, scope=None):
 	queries = [
 		rows for role in roles for stage, doctype, filters in _sources(role, view)
 		if (not target or doctype == target) and (not purpose or stage in ("review_stock_entry", "await_inspection_draft", "retry"))
 		if not purpose or stage == "review_stock_entry" or purpose == MAKE
 		if (rows := _candidate_query(stage, doctype, {**filters, **({"purpose": purpose} if purpose else {})},
-			company, query)) is not None
+			company, query, scope=scope)) is not None
 	]
 	if not queries:
 		return []
@@ -574,14 +576,15 @@ def get_fulfilment_exceptions(company: str | None = None, role: str | None = Non
 
 @frappe.whitelist(methods=["GET"])
 def get_list_steps(doctype: str, view: str, company: str | None = None, query: str = "", page: int = 1,
-	purpose: str | None = None):
+	purpose: str | None = None, aki_subcontracting: int = 0):
 	if not doctype or (purpose and (doctype != "Stock Entry" or purpose not in PRODUCTION_PURPOSES)):
 		frappe.throw(_("Invalid fulfilment task filters."))
 	frappe.has_permission(doctype, "read", throw=True)
-	return _results(company, None, view, query, page, doctype, purpose)
+	scope = subcontracting_view.condition(doctype) if aki_subcontracting else None
+	return _results(company, None, view, query, page, doctype, purpose, scope)
 
 
-def _results(company, role, view, query, page, target=None, purpose=None):
+def _results(company, role, view, query, page, target=None, purpose=None, scope=None):
 	roles = available_roles()
 	if not roles or (role and role not in roles):
 		frappe.throw(_("You do not have access to this fulfilment role."), frappe.PermissionError)
@@ -594,7 +597,7 @@ def _results(company, role, view, query, page, target=None, purpose=None):
 	result = dict(company=company, role=role, roles=roles, tasks=[], next_page=None)
 	if company:
 		_check_company(company, warehouse_delivery=warehouse_delivery)
-		rows = _candidates(company, roles if target else [role], view, query.strip(), page, target, purpose)
+		rows = _candidates(company, roles if target else [role], view, query.strip(), page, target, purpose, scope)
 		for row in rows[:PAGE_SIZE]:
 			try:
 				if task := _task(row, company, view):
